@@ -197,7 +197,7 @@ fn main(_: u64) -> u32 {
         let mut carried = None;
         let result = match Request::decode(&buf[..received.len]) {
             Some(r) if r.op == Op::Grant && received.label == 0 => {
-                server.grant(r.data).and_then(|label| {
+                server.grant(r.data, r.a != 0).and_then(|label| {
                     carried = Some(requests.label(label).map_err(|_| FsError::NoMemory)?);
                     Ok(Vec::from([0]))
                 })
@@ -217,11 +217,12 @@ fn main(_: u64) -> u32 {
 
 impl Server {
     /// Remembers what a label allows. The same grants get the same label.
-    fn grant(&mut self, data: &[u8]) -> Result<u32, FsError> {
+    /// If there are too many, those not used for long end, unless they are to be `kept`.
+    fn grant(&mut self, data: &[u8], kept: bool) -> Result<u32, FsError> {
         let grants = access::decode(data).ok_or(FsError::InvalidName)?;
-        let now = time_ms();
+        let now = if kept { u64::MAX } else { time_ms() };
         if let Some(known) = self.grants.iter_mut().find(|g| g.1 == grants) {
-            known.2 = now;
+            known.2 = known.2.max(now);
             return Ok(known.0);
         }
         if self.last_label as u64 == MAX_LABEL {
@@ -242,7 +243,7 @@ impl Server {
             return Ok(());
         }
         let known = self.grants.iter_mut().find(|g| g.0 == label).ok_or(FsError::Denied)?;
-        known.2 = time_ms();
+        known.2 = known.2.max(time_ms());
         match allowed(&known.1, path) {
             Some(may_write) if may_write || !write => Ok(()),
             _ => Err(FsError::Denied),

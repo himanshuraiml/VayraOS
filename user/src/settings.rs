@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::files::{self, Grant, SYSTEM};
+use crate::files::{self, FileError, FsError, Grant, SYSTEM};
 use crate::gfx::theme::THEMES;
 use crate::trees::{self, Outcome};
 use crate::windows::AppInfo;
@@ -13,19 +13,33 @@ use crate::{env, time};
 const PATH: &str = "/System/settings";
 const DOCUMENTS: &str = "/Documents";
 
-fn read() -> String {
-    files::read_all(PATH).map_or_else(|_| String::new(), |c| String::from_utf8_lossy(&c).into_owned())
+/// Fails if there may be settings that cannot be read now.
+fn read() -> Result<String, FileError> {
+    match files::read_all(PATH) {
+        Ok(c) => Ok(String::from_utf8_lossy(&c).into_owned()),
+        Err(FileError::Fs(FsError::NotFound)) => Ok(String::new()),
+        // Without a disk there never were any.
+        Err(_) if env::files().is_none() => Ok(String::new()),
+        Err(e) => Err(e),
+    }
 }
 
+fn find(name: &str) -> Result<Option<String>, FileError> {
+    let text = read()?;
+    let value = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
+    Ok(value.map(String::from))
+}
+
+/// For settings where the usual value does no harm.
 fn get(name: &str) -> Option<String> {
-    let text = read();
-    let value = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='))?;
-    Some(value.into())
+    find(name).ok().flatten()
 }
 
 fn set(name: &str, value: &str) -> Outcome {
     let mut text = String::new();
-    for line in read().lines().filter(|l| l.split('=').next() != Some(name)) {
+    // Else a failure here would erase all other settings.
+    let old = trees::say(PATH, read())?;
+    for line in old.lines().filter(|l| l.split('=').next() != Some(name)) {
         text += line;
         text.push('\n');
     }
@@ -83,13 +97,15 @@ pub fn load_access(app: &AppInfo) -> Access {
     if access.files == FileAccess::Settings {
         return access; // Else nobody could change it back.
     }
-    let value = get(&format!("access.{}", app.name)).unwrap_or_default();
+    let value = match find(&format!("access.{}", app.name)) {
+        Ok(Some(value)) => value,
+        Ok(None) => return access,
+        Err(_) => String::new(), // The user may have forbidden something.
+    };
     let mut parts = value.split(',');
     let chosen = parts.next().and_then(|v| FileAccess::CHOICES.iter().find(|c| c.1 == v));
-    if let Some((files, _)) = chosen {
-        access.files = *files;
-        access.internet = parts.next() == Some("Internet");
-    }
+    access.files = chosen.map_or(FileAccess::Opened, |c| c.0);
+    access.internet = chosen.is_some() && parts.next() == Some("Internet");
     access
 }
 

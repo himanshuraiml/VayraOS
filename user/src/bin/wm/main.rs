@@ -20,6 +20,8 @@ use new_os_hal::access::allowed;
 use vayra_user::files::{FileError, FsError, Grant};
 use vayra_user::gfx::theme::{theme, Theme, THEMES};
 use vayra_user::gfx::{Font, Rect};
+use vayra_link::message::Kind;
+use vayra_user::link::role;
 use vayra_user::ui::key;
 use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS};
 use vayra_user::*;
@@ -48,6 +50,10 @@ const LOOK_MS: u64 = 500;
 const MAX_WINDOWS: usize = 16;
 /// Events kept for an app that is busy.
 const MAX_BACKLOG: usize = 200;
+/// Label of messages from the server for the link to the other device.
+const LINK: u32 = 1;
+/// Longest name of the other device in the bar.
+const MAX_PARTNER: usize = 16;
 
 pub struct Window {
     pid: u64,
@@ -154,6 +160,22 @@ pub struct Desktop {
     /// Minutes from UTC.
     zone: i32,
     lock: Option<Lock>,
+    link: Option<Link>,
+}
+
+/// The link to the user's other device.
+struct Link {
+    server: Cap,
+    /// For Files, which may only send.
+    sender: Option<Cap>,
+    /// For Settings.
+    owner: Option<Cap>,
+    /// Its name while it is connected.
+    partner: Option<String>,
+    /// The clipboard was changed, but the server was busy.
+    unshared: bool,
+    /// The app that was asked what it is doing.
+    asked: Option<u64>,
 }
 
 /// A program started from here.
@@ -214,6 +236,7 @@ fn run() -> Result<u32, String> {
         super_held: false,
         zone: 0,
         lock: None,
+        link: start_link(clients, phone),
     };
     d.lock();
     d.load_settings();
@@ -229,6 +252,7 @@ fn run() -> Result<u32, String> {
         for _ in 0..64 {
             match receive_any(system, clients, &mut buf, wait) {
                 Ok((r, false)) => d.system_message(&buf[..r.len], r.sender),
+                Ok((r, true)) if r.label == LINK => d.link_event(&buf[..r.len], r.cap),
                 Ok((r, true)) => d.request(&buf[..r.len], r.cap, r.sender),
                 Err(SysError::TimedOut) => break,
                 Err(e) => return Err(format!("{e:?}")),
@@ -241,6 +265,7 @@ fn run() -> Result<u32, String> {
             d.look_after_strangers();
         }
         d.windows.iter_mut().for_each(Window::send_backlog);
+        d.share_clipboard();
         while let Some(i) = d.windows.iter().position(|w| w.gone) {
             d.remove(i);
         }
@@ -275,7 +300,8 @@ impl Desktop {
         if self.has_strangers() {
             until(look_at);
         }
-        if self.windows.iter().any(|w| !w.backlog.is_empty()) {
+        let unshared = self.link.as_ref().is_some_and(|l| l.unshared);
+        if unshared || self.windows.iter().any(|w| !w.backlog.is_empty()) {
             until(now + RETRY_MS);
         }
         Wait::Ms(ms)
@@ -289,7 +315,7 @@ impl Desktop {
     // --- Lock ---
 
     fn lock(&mut self) {
-        if self.lock.is_none() && files::disk_state().is_ok_and(|s| s.has_password) {
+        if self.lock.is_none() && files::needs_password() {
             self.set_launcher(self.phone.then_some(0));
             self.release();
             self.lock = Some(Lock::default());
@@ -560,10 +586,16 @@ impl Desktop {
 
     /// Starts an app, or shows it if it is one that needs only one window.
     fn launch(&mut self, name: &str, args: &[String], opened: &[Grant]) {
+        self.launch_with(name, args, opened, None);
+    }
+
+    /// `state`: what the app was doing on the other device.
+    fn launch_with(&mut self, name: &str, args: &[String], opened: &[Grant], state: Option<(Cap, u32)>) {
         self.set_launcher(None);
         let Some(info) = app(name) else { return };
-        let single = self.phone && args.is_empty()
+        let mut single = self.phone && args.is_empty()
             || matches!(info.name, "settings" | "calc" | "activity");
+        single &= state.is_none();
         if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
             self.raise(i);
             return;
@@ -575,6 +607,12 @@ impl Desktop {
         let started = Command {
             files,
             network: env::network().filter(|_| access.internet),
+            link: self.link.as_ref().and_then(|l| match info.name {
+                "files" => l.sender,
+                "settings" => l.owner,
+                _ => None,
+            }),
+            state,
             ..Command::new(info.name, args)
         }
         .start();
@@ -653,8 +691,11 @@ impl Desktop {
             (request::LOCK, ..) if self.is_app(sender, "Settings") => self.lock(),
             // The clipboard belongs to the program the user is working with.
             (request::COPY, Some(_), Some(memory)) if self.focused == Some(sender) => {
-                if let Some((old, _)) = self.clipboard.replace((memory, a)) {
-                    let _ = old.close();
+                self.set_clipboard(memory, a);
+                // Files puts paths there, which mean nothing on another device.
+                let is_text = window.is_some_and(|i| self.windows[i].app != "files");
+                if let Some(link) = &mut self.link {
+                    link.unshared = is_text;
                 }
                 return None;
             }
@@ -665,6 +706,7 @@ impl Desktop {
                 };
                 return Some(answer);
             }
+            (request::STATE, Some(i), Some(memory)) => self.send_state(i, memory, a),
             (request::CLOSING, Some(i), _) => self.windows[i].close_by = None,
             // The kernel refuses programs that were not started from this desktop.
             (request::END, ..) if self.is_app(sender, "Activity") => {
@@ -901,6 +943,9 @@ impl Desktop {
             }
             return;
         }
+        if self.link_chip().is_some_and(|(r, _)| r.contains(x, y)) {
+            return self.continue_elsewhere();
+        }
         if self.launcher.is_some() {
             match (0..APPS.len()).find(|i| self.launcher_cell(*i).contains(x, y)) {
                 Some(i) => self.launch(APPS[i].name, &[], &[]),
@@ -979,6 +1024,10 @@ impl Desktop {
                 self.set_launcher(None);
                 return self.lock();
             }
+            keys::C if self.super_held => {
+                self.set_launcher(None);
+                return self.continue_elsewhere();
+            }
             keys::TAB if modifiers & ALT != 0 => return self.switch(),
             keys::F4 if modifiers & ALT != 0 => {
                 if self.top().is_some() {
@@ -1011,6 +1060,123 @@ impl Desktop {
             // Its app has just ended: the key is for the window below.
             self.remove(last);
         }
+    }
+}
+
+/// Asks for events about the other device. Nothing here waits for the network.
+fn start_link(clients: Cap, phone: bool) -> Option<Link> {
+    let server = env::link()?;
+    let link = Link {
+        server,
+        sender: link::grant(role::SENDER),
+        owner: link::grant(role::OWNER),
+        partner: None,
+        unshared: false,
+        asked: None,
+    };
+    let events = clients.label(LINK).ok()?;
+    let name = if phone { "Phone" } else { "Laptop" };
+    let _ = server.send_with(&[&[link::request::SUBSCRIBE], name.as_bytes()].concat(), events);
+    let _ = events.close();
+    Some(link)
+}
+
+/// The other device.
+impl Desktop {
+    fn link_event(&mut self, m: &[u8], cap: Option<Cap>) {
+        let (Some((&op, data)), Some(link)) = (m.split_first(), &mut self.link) else { return };
+        match (op, cap) {
+            (link::event::CONNECTED, _) => {
+                let name = title(data.get(1..).unwrap_or(&[])).chars().take(MAX_PARTNER).collect();
+                link.partner = (data.first() == Some(&1)).then_some(name);
+                self.damage_bar();
+            }
+            (link::event::NOTICE, _) => self.show_notice(title(data)),
+            (link::event::SHARED, Some(memory)) => {
+                let Some(([kind, len @ ..], label)) = data.split_first_chunk::<5>() else { return };
+                let len = u32::from_le_bytes(*len);
+                match Kind::from_code(*kind) {
+                    Some(Kind::Clipboard) => return self.set_clipboard(memory, len as i32),
+                    Some(Kind::App) => {
+                        let name = core::str::from_utf8(label).unwrap_or("");
+                        if app(name).is_some_and(|a| a.continues) {
+                            self.launch_with(name, &[], &[], Some((memory, len)));
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = memory.close();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_clipboard(&mut self, memory: Cap, len: i32) {
+        if let Some((old, _)) = self.clipboard.replace((memory, len)) {
+            let _ = old.close();
+        }
+    }
+
+    fn share_clipboard(&mut self) {
+        let (Some(link), Some((memory, len))) = (&mut self.link, self.clipboard) else { return };
+        if link.unshared {
+            // Without a connection it stays here.
+            let sent = link.partner.is_some().then(|| link.share(Kind::Clipboard, "", memory, len));
+            link.unshared = sent == Some(Err(SysError::WouldBlock));
+        }
+    }
+
+    /// The part of the bar about the other device: its place and text.
+    fn link_chip(&self) -> Option<(Rect, String)> {
+        let name = self.link.as_ref()?.partner.as_ref()?;
+        let text = match (self.top_continues(), self.phone) {
+            (false, _) => name.clone(),
+            (true, true) => "Continue".into(),
+            (true, false) => format!("Continue on {name}"),
+        };
+        let right = self.screen.area.w - if self.phone { 66 } else { 250 };
+        let w = Font::Ui.width(&text) + 34;
+        Some((Rect::new(right - w, 4, w, BAR - 8), text))
+    }
+
+    fn top_continues(&self) -> bool {
+        self.top().is_some_and(|w| app(&w.app).is_some_and(|a| a.continues))
+    }
+
+    /// Asks the app in front what it is doing, to go on with it on the other device.
+    fn continue_elsewhere(&mut self) {
+        let Some(link) = self.link.as_ref().filter(|l| l.partner.is_some()) else {
+            return self.show_notice("No other device is connected".into());
+        };
+        let name = link.partner.clone().unwrap_or_default();
+        if !self.top_continues() {
+            return self.show_notice(format!("Connected to {name}"));
+        }
+        let last = self.windows.len() - 1;
+        let pid = self.windows[last].pid;
+        self.windows[last].send(encode(event::CONTINUE, &[], &[]));
+        if let Some(link) = &mut self.link {
+            link.asked = Some(pid);
+        }
+    }
+
+    fn send_state(&mut self, i: usize, memory: Cap, len: i32) {
+        let Some(link) = &mut self.link else { return };
+        // Only what the user asked for leaves this device.
+        if link.asked.take_if(|pid| *pid == self.windows[i].pid).is_none() {
+            return;
+        }
+        if link.share(Kind::App, &self.windows[i].app, memory, len).is_err() {
+            self.show_notice("The other device is busy, try again".into());
+        }
+    }
+}
+
+impl Link {
+    fn share(&self, kind: Kind, label: &str, memory: Cap, len: i32) -> Result<(), SysError> {
+        let head = [link::request::SHARE, kind as u8];
+        let m = [&head[..], &(len.max(0) as u32).to_le_bytes(), label.as_bytes()].concat();
+        self.server.try_send_with(&m, memory)
     }
 }
 

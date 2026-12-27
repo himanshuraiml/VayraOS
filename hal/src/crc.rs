@@ -17,7 +17,12 @@ const TABLE: [u32; 256] = {
 };
 
 pub fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(u32::MAX, |crc, b| {
+    extend(0, data)
+}
+
+/// The checksum of data whose first part has the checksum `sum`, followed by `data`.
+pub fn extend(sum: u32, data: &[u8]) -> u32 {
+    !data.iter().fold(!sum, |crc, b| {
         (crc >> 8) ^ TABLE[((crc ^ *b as u32) & 0xFF) as usize]
     })
 }
@@ -27,5 +32,6 @@ mod tests {
     #[test]
     fn matches_standard_check_value() {
         assert_eq!(super::crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(super::extend(super::crc32(b"1234"), b"56789"), 0xCBF4_3926);
     }
 }

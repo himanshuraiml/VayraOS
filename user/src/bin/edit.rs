@@ -6,6 +6,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use new_os_hal::text::{Move, Pos, Text};
 use vayra_user::files::{file_name, Kind};
@@ -34,6 +35,8 @@ enum Dialog {
 struct Editor {
     text: Text,
     path: Option<String>,
+    /// Suggested when the user saves for the first time.
+    suggested: String,
     changed: bool,
     first: usize,
     /// First visible column.
@@ -59,6 +62,7 @@ fn main(_: u64) -> u32 {
     let mut app = Editor {
         text: Text::new(""),
         path: None,
+        suggested: "/Documents/Untitled.txt".into(),
         changed: false,
         first: 0,
         left: 0,
@@ -78,10 +82,35 @@ fn main(_: u64) -> u32 {
             app.path = Some(path);
         }
     }
+    if let Some(state) = env::take_state() {
+        app.go_on_with(&state);
+    }
     ui::run("edit", (700, 480), None, &mut app)
 }
 
 impl Editor {
+    /// The opposite of [`App::state`]. The other device may send anything.
+    fn go_on_with(&mut self, state: &[u8]) {
+        let read = || {
+            let mut parts = core::str::from_utf8(state).ok()?.splitn(4, '\n');
+            let (line, column) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+            Some((line, column, parts.next()?, parts.next()?))
+        };
+        let Some((line, column, path, text)) = read() else {
+            self.status = Err("What came from the other device cannot be read".into());
+            return;
+        };
+        self.text = Text::new(text);
+        let cursor = self.text.at_column(line, column);
+        self.text.place(cursor, false);
+        self.first = cursor.line.saturating_sub(5);
+        // The file is on the other device, so this one has nothing of it yet.
+        self.changed = true;
+        if path.starts_with('/') {
+            self.suggested = path.into();
+        }
+    }
+
     /// Saves to the file it came from, or asks for one.
     fn save(&mut self, after: After, ui: &mut Ui) {
         match self.path.clone() {
@@ -91,7 +120,7 @@ impl Editor {
     }
 
     fn ask_path(&mut self, after: After) {
-        let path = self.path.as_deref().unwrap_or("/Documents/Untitled.txt");
+        let path = self.path.as_deref().unwrap_or(&self.suggested);
         self.dialog = Some(Dialog::SaveAs(Field::new(path), after));
     }
 
@@ -308,7 +337,10 @@ impl App for Editor {
             Ok(_) if self.changed => ui.canvas.label(room, "Not saved yet", Font::Ui, t.muted),
             Ok(text) => ui.canvas.label(room, text, Font::Ui, t.muted),
         }
-        let name = self.path.as_deref().map_or("Untitled", file_name);
+        let name = match file_name(self.path.as_ref().unwrap_or(&self.suggested)) {
+            "Untitled.txt" if self.path.is_none() => "Untitled",
+            name => name,
+        };
         let mark = if self.changed { "* " } else { "" };
         ui.set_title(&format!("{mark}{name} - Editor"));
 
@@ -318,6 +350,14 @@ impl App for Editor {
         if held.is_some() || ui.event == Event::None {
             self.answer_dialog(ui);
         }
+    }
+
+    /// Line and column of the cursor, path, and text, each on a new line.
+    fn state(&self) -> Option<Vec<u8>> {
+        let cursor = self.text.cursor;
+        let path = self.path.as_ref().unwrap_or(&self.suggested);
+        let head = format!("{}\n{}\n{}\n", cursor.line, self.column(cursor), path.replace('\n', " "));
+        Some([head.as_bytes(), self.text.content().as_bytes()].concat())
     }
 
     fn close(&mut self, _: &mut Ui) -> bool {

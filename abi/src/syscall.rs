@@ -261,6 +261,11 @@ pub mod startup {
     pub const NETWORK: u8 = 12;
     /// Followed by the options given to the kernel, such as `tz=330`.
     pub const OPTIONS: u8 = 13;
+    /// Attached: the server for the link to the user's other device.
+    pub const LINK: u8 = 14;
+    /// Followed by a length (`u32`). Attached: shared memory with what the app was doing on
+    /// the other device.
+    pub const STATE: u8 = 15;
 }
 
 /// The ARM exception class that killed the task, or `None` for a normal exit.

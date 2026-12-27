@@ -78,6 +78,12 @@ pub trait App {
     /// A message on the extra endpoint given to [`run`].
     fn message(&mut self, _ui: &mut Ui, _data: &[u8], _cap: Option<Cap>, _sender: u64) {}
 
+    /// What the app is doing, so that it can go on with it on another device. It gets this
+    /// there from `env::take_state`. Only asked if [`windows::AppInfo::continues`].
+    fn state(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Whether the window may close now.
     fn close(&mut self, _ui: &mut Ui) -> bool {
         true
@@ -249,6 +255,14 @@ impl Ui {
                 self.react(app, event);
             }
             event::FOCUS if a != 0 => self.react(app, Event::Focus),
+            event::CONTINUE => {
+                if let Some(state) = app.state() {
+                    let memory = share(&state)?;
+                    let sent = server.send_with(&encode(request::STATE, &[state.len() as i32], &[]), memory);
+                    memory.close()?;
+                    sent?;
+                }
+            }
             event::CLOSE => {
                 server.send(&[request::CLOSING])?;
                 self.quit |= app.close(self);

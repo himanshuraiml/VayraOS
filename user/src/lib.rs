@@ -9,6 +9,7 @@ pub mod files;
 pub mod gfx;
 mod heap;
 pub mod http;
+pub mod link;
 pub mod net;
 pub mod tls;
 pub mod settings;
@@ -247,6 +248,31 @@ impl Cap {
     pub fn listen_to_input(self, endpoint: Cap) -> Result<(), SysError> {
         call(SyscallNumber::InputListen, self.0, endpoint.0, 0).map(drop)
     }
+}
+
+/// Puts data into new shared memory, which others can only read.
+pub fn share(data: &[u8]) -> Result<Cap, SysError> {
+    let memory = shared_memory(data.len().max(1))?;
+    let filled = memory.map_raw(true).and_then(|(at, _)| {
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
+        unsafe { unmap(at)? };
+        memory.restrict(Rights::READ)
+    });
+    memory.close()?;
+    filled
+}
+
+/// The first `len` bytes of shared memory; `None` if it is smaller.
+pub fn read_shared(memory: Cap, len: usize) -> Option<alloc::vec::Vec<u8>> {
+    let (at, size) = memory.map_raw(false).ok()?;
+    let mut data = None;
+    if len <= size {
+        let mut copy = alloc::vec![0; len];
+        unsafe { core::ptr::copy_nonoverlapping(at, copy.as_mut_ptr(), len) };
+        data = Some(copy);
+    }
+    unsafe { unmap(at) }.ok()?;
+    data
 }
 
 /// Removes a mapping made with [`Cap::map_raw`].

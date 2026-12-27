@@ -13,8 +13,9 @@ test = false
 new_os_abi = { path = "../abi" }
 new_os_hal = { path = "../hal" }
 vayra_vault = { path = "../vault" }
+vayra_link = { path = "../link" }
 # Network and cryptography come from established projects.
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dns", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dns", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 ring = { version = "0.17", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
 webpki-roots = "1"

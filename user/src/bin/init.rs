@@ -7,6 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 
+use new_os_hal::access::PRIVATE;
 use new_os_hal::legacy;
 use vayra_user::env::Command;
 use vayra_user::trees::{self, say, Outcome};
@@ -15,8 +16,10 @@ use vayra_user::*;
 entry!(main);
 
 fn main(_: u64) -> u32 {
+    // Each server gets only what it is given here, not what other programs may use.
     env::set_files(start_files());
-    env::set_network(start_network());
+    let network = start_network();
+    env::set_network(network.map(|(outgoing, _)| outgoing));
     // Not if it is locked: then it was in use before.
     let settings = files::stat("/System/settings");
     if settings.err() == Some(files::FileError::Fs(files::FsError::NotFound)) {
@@ -24,6 +27,7 @@ fn main(_: u64) -> u32 {
             eprintln!("init: cannot prepare the disk: {e}");
         }
     }
+    env::set_link(start_link(network.map(|(_, all)| all)));
     match keep_running() {
         Ok(never) => never,
         Err(e) => {
@@ -91,34 +95,57 @@ fn start_files() -> Option<Cap> {
         eprintln!("No disk for files: nothing you save will be kept.");
         return None;
     };
-    let server = start_server(Command {
+    let [server] = start_server(Command {
         disk: Some(disk),
+        files: None,
+        network: None,
         ..Command::new("fsd", &[])
     });
     let _ = disk.close();
     server
 }
 
-fn start_network() -> Option<Cap> {
+/// Returns the endpoint for ordinary programs, and the one that also allows to be reached.
+fn start_network() -> Option<(Cap, Cap)> {
     let device = env::network_device()?;
-    let server = start_server(Command {
+    let [outgoing, all] = start_server(Command {
         network_device: Some(device),
+        files: None,
+        network: None,
         ..Command::new("netd", &[])
     });
     let _ = device.close();
+    outgoing.zip(all)
+}
+
+fn start_link(network: Option<Cap>) -> Option<Cap> {
+    let grant = |path: &str| files::Grant { path: path.into(), write: true };
+    let files = files::lasting_grant(&[grant(PRIVATE), grant("/Documents")]).ok();
+    let [server] = start_server(Command {
+        files,
+        network,
+        ..Command::new("linkd", &[])
+    });
+    for cap in [files, network].into_iter().flatten() {
+        let _ = cap.close();
+    }
     server
 }
 
-/// Starts a server and waits until it says where it takes requests.
-fn start_server(command: Command) -> Option<Cap> {
-    let ready = endpoint().ok()?;
-    let theirs = ready.restrict(Rights::WRITE).ok()?;
+/// Starts a server and waits until it says where it takes requests: `N` endpoints.
+fn start_server<const N: usize>(command: Command) -> [Option<Cap>; N] {
+    try_start(command).unwrap_or([None; N])
+}
+
+fn try_start<const N: usize>(command: Command) -> Result<[Option<Cap>; N], SysError> {
+    let ready = endpoint()?;
+    let theirs = ready.restrict(Rights::WRITE)?;
     let started = Command {
         ready: Some(theirs),
         ..command
     }
     .start();
-    let listen = ready.restrict(Rights::READ).ok()?;
+    let listen = ready.restrict(Rights::READ)?;
     // Only the server can answer now, so its end is noticed.
     for cap in [theirs, ready] {
         let _ = cap.close();
@@ -126,7 +153,7 @@ fn start_server(command: Command) -> Option<Cap> {
     if let Err(e) = started {
         eprintln!("init: cannot start a server: {e:?}");
     }
-    let server = listen.receive(&mut [0; 8]).ok().and_then(|r| r.cap);
+    let servers = [(); N].map(|_| listen.receive(&mut [0; 8]).ok().and_then(|r| r.cap));
     let _ = listen.close();
-    server
+    Ok(servers)
 }

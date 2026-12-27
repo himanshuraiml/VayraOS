@@ -6,6 +6,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use vayra_user::gfx::{Font, Rect};
 use vayra_user::ui::{self, key, App, Ui};
@@ -32,6 +33,9 @@ fn main(_: u64) -> u32 {
         done: true,
         waiting: None,
     };
+    if let Some(before) = env::take_state().as_deref().and_then(Calculator::from_state) {
+        app = before;
+    }
     ui::run("calc", (300, 400), None, &mut app)
 }
 
@@ -54,6 +58,19 @@ fn display(x: f64) -> String {
 }
 
 impl Calculator {
+    /// The opposite of [`App::state`]. The other device may send anything.
+    fn from_state(state: &[u8]) -> Option<Self> {
+        let mut lines = core::str::from_utf8(state).ok()?.lines();
+        let shown = lines.next().filter(|s| s.len() <= 32 && s.parse::<f64>().is_ok())?;
+        let done = lines.next()? == "done";
+        let waiting = lines.next().and_then(|w| {
+            let (operation, number) = w.split_at_checked(1)?;
+            let operation = "+-*/".contains(operation).then(|| operation.as_bytes()[0])?;
+            Some((number.parse().ok()?, operation))
+        });
+        Some(Self { shown: shown.into(), done, waiting })
+    }
+
     fn value(&self) -> f64 {
         self.shown.parse().unwrap_or(f64::NAN)
     }
@@ -119,6 +136,15 @@ impl Calculator {
 }
 
 impl App for Calculator {
+    fn state(&self) -> Option<Vec<u8>> {
+        let shown = if self.shown == "Error" { "0" } else { &self.shown };
+        let mut text = format!("{shown}\n{}\n", if self.done { "done" } else { "typing" });
+        if let Some((number, operation)) = self.waiting {
+            text += &format!("{}{number:e}\n", operation as char);
+        }
+        Some(text.into_bytes())
+    }
+
     fn frame(&mut self, ui: &mut Ui) {
         if let Some(k) = ui.key() {
             self.press(match k.code {

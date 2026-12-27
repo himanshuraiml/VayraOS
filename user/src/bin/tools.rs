@@ -56,6 +56,19 @@ fn main(_: u64) -> u32 {
             println!("No errors found.");
             print_usage(u);
         }),
+        "sum" => each(&args, |p| {
+            let (mut sum, mut at) = (0, 0);
+            loop {
+                let part = say(p, files::read(p, at))?;
+                if part.is_empty() {
+                    break;
+                }
+                sum = new_os_hal::crc::extend(sum, &part);
+                at += part.len() as u64;
+            }
+            println!("{sum:08x} {at} {p}");
+            Ok(())
+        }),
         "net" => net::status().map(|s| env::output(s.as_bytes())).map_err(|e| format!("{e}")),
         "uname" => {
             println!("VayraOS 0.2 aarch64, {} CPU(s)", cpu_count());

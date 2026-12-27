@@ -11,7 +11,7 @@ only passes unit tests does not count.
 | **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | **Done** in QEMU |
 | **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | **Done** in QEMU |
 | **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | **Done** in QEMU |
-| **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | Not started |
+| **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | **Done** in QEMU |
 | **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | Not started |
 | **7. Product** | App installer, updates, crash reports, one real laptop, then one real phone | A new user can install it and use it daily | Not started |
 
@@ -108,8 +108,39 @@ only passes unit tests does not count.
 - Files opened from Files are added for that one start. `/System` can be changed only by Settings.
 - A program started from Terminal may do what Terminal may. The serial port has full access.
 
+## Stage 5 checklist
+
+- [x] Pairing in Settings, Devices: one device shows a code of six digits, the other enters it
+- [x] The devices find each other in the network and connect by themselves, also after a restart
+- [x] Files: "Send" copies a file to `Documents/Received` on the other device
+- [x] Shared clipboard for text, with a switch to turn it off
+- [x] Editor and Calculator: "Continue" in the bar (or Windows key + C) goes on with the open text
+      or calculation on the other device
+- [x] `link` command on the serial port; `scripts/run.sh` can run laptop and phone at once
+- [x] Tests with two and three machines: wrong codes, strangers, damaged data, a cut cable, a full
+      disk, a locked disk
+
+### How the link is kept safe
+
+- The protocols are SPAKE2 (pairing) and Noise (`XXpsk0`, then `IK`) from the crates `spake2` and
+  `snow`. The crate `link/` puts them together. Neither crate had a formal security audit.
+- A code is good for one guess: after a wrong one the device shows another, and after five it stops.
+- After pairing, a device answers only the key of its partner. Beacons that help to find it
+  tell others that there is a VayraOS device, but not which one. The name is visible only while a
+  code is shown.
+- `linkd` is the only program that can be reached from the network. It can use two folders:
+  `/Documents` and `/System/private`, where its key is. No app can read that folder, not even one
+  that may use all files. While the disk is locked, the key is, too.
+- Only Files may send, only Settings may pair. An app's state leaves the device only after a click
+  on "Continue".
+
 ## Known limits
 
+- A device has one partner. Both must be in the same local network; there is no Bluetooth.
+- "Continue" copies the work: later changes are not kept the same on both devices. An open file is
+  saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
+- Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
+- `linkd` is not started again if it stops.
 - `netd` is not started again if it stops, and there is no IPv6 yet.
 - Changed app permissions count from the next start of the app.
 - Disks from Stage 3 keep working but are not encrypted and cannot have a password.
@@ -124,8 +155,6 @@ only passes unit tests does not count.
 - One user. There are no separate accounts.
 - If `fsd` itself stops, files are unavailable until a restart.
 - The shell has no pipes and no `*` patterns.
-- There is no link between phone and laptop. The demo of the prototype had no real security and was
-  removed; Stage 5 builds the real one, with pairing.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
 - Programs cannot return memory before they exit, use at most 512 MiB each, and have one thread.
 - Only the first RAM bank in the device tree is used.
@@ -138,7 +167,7 @@ cargo test                                                    # portable logic, 
 python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
 python3 scripts/boot_test.py power-cut files                  # only some of the tests
 scripts/run.sh                                                # starts VayraOS in a window
-LAYOUT=phone scripts/run.sh                                   # the same with the phone layout
+LAYOUT=phone scripts/run.sh                                   # the phone, also next to the laptop
 ```
 
 ---

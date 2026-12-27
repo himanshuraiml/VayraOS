@@ -10,6 +10,10 @@ pub struct Grant {
     pub write: bool,
 }
 
+/// Keys and the like. Only a grant for this folder itself, or something in it, reaches it;
+/// one for everything does not.
+pub const PRIVATE: &str = "/System/private";
+
 fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|p| !p.is_empty())
 }
@@ -20,12 +24,13 @@ pub fn allowed(grants: &[Grant], path: &str) -> Option<bool> {
     if parts(path).any(|p| p == "." || p == "..") {
         return None; // Not used by the filesystem either.
     }
+    let is_in = |path: &str, folder: &str| {
+        let mut inside = parts(path);
+        parts(folder).all(|p| inside.next() == Some(p))
+    };
     grants
         .iter()
-        .filter(|g| {
-            let mut inside = parts(path);
-            parts(&g.path).all(|p| inside.next() == Some(p))
-        })
+        .filter(|g| is_in(path, &g.path) && (!is_in(path, PRIVATE) || is_in(&g.path, PRIVATE)))
         .max_by_key(|g| (parts(&g.path).count(), !g.write))
         .map(|g| g.write)
 }
@@ -84,6 +89,16 @@ mod tests {
             assert_eq!(allowed(&g, "/System/settings"), Some(false));
             assert_eq!(allowed(&g, "//System"), Some(false));
         }
+    }
+
+    #[test]
+    fn private_files_need_their_own_grant() {
+        let g = grants("w/ w/System r/System/settings");
+        for path in ["/System/private", "/System/private/identity", "//System//private/"] {
+            assert_eq!(allowed(&g, path), None, "{path}");
+        }
+        assert_eq!(allowed(&g, "/System/private2"), Some(true));
+        assert_eq!(allowed(&grants("w/System/private"), "/System/private/identity"), Some(true));
     }
 
     #[test]

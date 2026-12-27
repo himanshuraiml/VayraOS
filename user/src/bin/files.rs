@@ -8,6 +8,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use new_os_abi::syscall::console;
+use vayra_user::env::Command;
 use vayra_user::files::{file_name, join, Entry, Kind};
 use vayra_user::gfx::{Font, Rect, WHITE};
 use vayra_user::trees::{self, say, Outcome};
@@ -38,9 +40,17 @@ struct Files {
     dialog: Option<Dialog>,
     /// Shown at the bottom.
     status: Result<String, String>,
+    /// Where programs started from here report.
+    reports: Cap,
+    /// The program that sends a file, and what it said so far.
+    sending: Option<(u64, String)>,
 }
 
 fn main(_: u64) -> u32 {
+    let Ok(reports) = endpoint() else { return 1 };
+    if watch_children(reports).is_err() {
+        return 1;
+    }
     let mut app = Files {
         folder: String::new(),
         entries: Vec::new(),
@@ -49,6 +59,8 @@ fn main(_: u64) -> u32 {
         visible: 1,
         dialog: None,
         status: Ok(String::new()),
+        reports,
+        sending: None,
     };
     let start = match env::args().get(1) {
         Some(path) => files::full_path(path),
@@ -57,7 +69,7 @@ fn main(_: u64) -> u32 {
     if !app.open_folder(&start) {
         app.open_folder("/");
     }
-    ui::run("files", (720, 460), None, &mut app)
+    ui::run("files", (720, 460), Some(reports), &mut app)
 }
 
 impl Files {
@@ -235,6 +247,26 @@ impl Files {
         }
     }
 
+    /// Sends a file to the user's other device. Another program does it, since it can take
+    /// long.
+    fn send(&mut self) {
+        let Some(path) = self.current_path() else { return };
+        let args = ["send".into(), path];
+        let start = || {
+            let console = self.reports.restrict(Rights::WRITE)?;
+            let started = Command { console: Some(console), ..Command::new("link", &args) }.start();
+            console.close()?;
+            started
+        };
+        self.status = match start() {
+            Ok(pid) => {
+                self.sending = Some((pid, String::new()));
+                Ok(format!("Sending {} ...", file_name(&args[1])))
+            }
+            Err(_) => Err("Not enough memory to send it".into()),
+        };
+    }
+
     /// The buttons of the toolbar.
     fn act(&mut self, button: usize) {
         let name = self.current().map(|e| e.name.clone());
@@ -247,6 +279,7 @@ impl Files {
             (5, _) => self.put_on_clipboard(CUT),
             (6, _) => self.paste(),
             (7, Some(_)) => self.dialog = Some(Dialog::Delete),
+            (8, Some(_)) => self.send(),
             _ => {}
         }
     }
@@ -266,6 +299,24 @@ fn move_to(from: &str, to: &str) -> Outcome {
 }
 
 impl App for Files {
+    fn message(&mut self, _: &mut Ui, data: &[u8], cap: Option<Cap>, sender: u64) {
+        if let Some(cap) = cap {
+            let _ = cap.close();
+        }
+        let Some((pid, said)) = &mut self.sending else { return };
+        match (ended_child(sender, data), data.split_first()) {
+            (Some((ended, status)), _) if ended == *pid => {
+                let said = said.trim().trim_start_matches("link: ").into();
+                self.status = if status == 0 { Ok(said) } else { Err(said) };
+                self.sending = None;
+            }
+            (None, Some((&console::WRITE, text))) if sender == *pid && said.len() < 1000 => {
+                *said += &String::from_utf8_lossy(text);
+            }
+            _ => {}
+        }
+    }
+
     fn frame(&mut self, ui: &mut Ui) {
         let t = ui.theme;
         let held = self.dialog.is_some().then(|| ui.hold_event());
@@ -274,6 +325,7 @@ impl App for Files {
         }
         let mut area = ui.area;
         let one = self.selected.is_some();
+        let is_file = self.current().is_some_and(|e| e.stat.kind == Kind::File);
         let buttons = [
             ("Up", self.folder != "/"),
             ("New folder", true),
@@ -283,6 +335,7 @@ impl App for Files {
             ("Cut", one),
             ("Paste", true),
             ("Delete", one),
+            ("Send", is_file && self.sending.is_none() && env::link().is_some()),
         ];
         let pressed = ui.toolbar(&mut area, &buttons);
 

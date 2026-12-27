@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::gfx::Icon;
 use crate::settings::{Access, FileAccess};
-use crate::{env, shared_memory, unmap, Cap, Rights, SysError, MAX_MAP};
+use crate::{env, read_shared, share, SysError, MAX_MAP};
 
 /// From an app to the server.
 pub mod request {
@@ -36,6 +36,9 @@ pub mod request {
     pub const ZONE: u8 = 11;
     /// Lock the screen, if there is a password. From Settings.
     pub const LOCK: u8 = 12;
+    /// Answer to `CONTINUE`. Length in bytes; attached: shared memory with what the app is
+    /// doing.
+    pub const STATE: u8 = 13;
 }
 
 /// From the server to an app.
@@ -52,6 +55,8 @@ pub mod event {
     pub const FOCUS: u8 = 5;
     /// Number of the theme.
     pub const THEME: u8 = 6;
+    /// The user wants to go on with this on another device.
+    pub const CONTINUE: u8 = 7;
 
     pub const MOUSE_DOWN: i32 = 0;
     pub const MOUSE_UP: i32 = 1;
@@ -71,6 +76,8 @@ pub struct AppInfo {
     pub icon: Icon,
     /// Until the user decides otherwise.
     pub access: Access,
+    /// Whether another device can go on with what it is doing (see `App::state`).
+    pub continues: bool,
 }
 
 const fn access(files: FileAccess, internet: bool) -> Access {
@@ -83,36 +90,42 @@ pub const APPS: [AppInfo; 6] = [
         name: "files",
         title: "Files",
         icon: Icon::Files,
+        continues: false,
         access: access(FileAccess::All, false),
     },
     AppInfo {
         name: "edit",
         title: "Editor",
         icon: Icon::Editor,
+        continues: true,
         access: access(FileAccess::Documents, false),
     },
     AppInfo {
         name: "term",
         title: "Terminal",
         icon: Icon::Terminal,
+        continues: false,
         access: access(FileAccess::All, true),
     },
     AppInfo {
         name: "calc",
         title: "Calculator",
         icon: Icon::Calculator,
+        continues: true,
         access: access(FileAccess::Opened, false),
     },
     AppInfo {
         name: "activity",
         title: "Activity",
         icon: Icon::Activity,
+        continues: false,
         access: access(FileAccess::Opened, false),
     },
     AppInfo {
         name: "settings",
         title: "Settings",
         icon: Icon::Settings,
+        continues: false,
         access: access(FileAccess::Settings, false),
     },
 ];
@@ -159,16 +172,9 @@ pub fn copy(text: &str) -> bool {
         if text.len() as u64 > MAX_MAP {
             return Err(SysError::NoMemory);
         }
-        let memory = shared_memory(text.len().max(1))?;
-        let sent = memory.map_raw(true).and_then(|(at, _)| {
-            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), at, text.len()) };
-            unsafe { unmap(at)? };
-            let theirs = memory.restrict(Rights::READ)?;
-            let sent = to.send_with(&encode(request::COPY, &[text.len() as i32], &[]), theirs);
-            theirs.close()?;
-            sent
-        });
-        memory.close()?;
+        let theirs = share(text.as_bytes())?;
+        let sent = to.send_with(&encode(request::COPY, &[text.len() as i32], &[]), theirs);
+        theirs.close()?;
         sent
     };
     copy().is_ok()
@@ -183,15 +189,4 @@ pub fn paste() -> Option<String> {
     let text = read_shared(memory, len as usize);
     let _ = memory.close();
     text.map(|t| String::from_utf8_lossy(&t).into_owned())
-}
-
-fn read_shared(memory: Cap, len: usize) -> Option<Vec<u8>> {
-    let (at, size) = memory.map_raw(false).ok()?;
-    let mut text = Vec::new();
-    if len <= size {
-        text.resize(len, 0);
-        unsafe { core::ptr::copy_nonoverlapping(at, text.as_mut_ptr(), len) };
-    }
-    unsafe { unmap(at) }.ok()?;
-    Some(text)
 }

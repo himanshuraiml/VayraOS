@@ -57,7 +57,9 @@ fn add_ring_assembly() {
 /// Where cargo keeps the source of the version in use.
 fn ring_folder() -> PathBuf {
     let out = Command::new(env::var("CARGO").unwrap())
+        // Only what this processor needs: the rest may not have been downloaded.
         .args(["metadata", "--format-version=1", "--offline", "--locked"])
+        .args(["--filter-platform", &env::var("TARGET").unwrap()])
         .output()
         .expect("could not run cargo metadata");
     let text = String::from_utf8(out.stdout).unwrap();

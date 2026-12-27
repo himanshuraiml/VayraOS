@@ -48,10 +48,15 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let name = download.url.file_name();
-    let mut path = to.map_or_else(|| full_path(&name), |t| full_path(t));
+    // Not from `download.url`: a server could choose that with a redirect.
+    let name = url.file_name();
+    let mut path = full_path(to.map_or(".", |t| t));
     if files::stat(&path).is_ok_and(|s| s.kind == Kind::Dir) {
         path = join(&path, &name);
+        // Only a file that the user named may be replaced.
+        if files::stat(&path).is_ok() {
+            return Err(format!("{path}: already exists (give this name after the address to replace it)"));
+        }
     }
     let partial = format!("{path}.part~");
     say(&partial, files::create(&partial))?;

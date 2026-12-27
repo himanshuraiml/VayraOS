@@ -1,12 +1,21 @@
 #!/bin/bash
 # Builds VayraOS and starts it in a QEMU window (macOS).
+#   scripts/run.sh                 the laptop
+#   LAYOUT=phone scripts/run.sh    the phone; both can run at the same time and be paired
 #   vayraos_data.img   your files; created on first use
+#   vayraos_phone.img  those of the phone
 #   vayraos_disk.img   note and theme of the first version; only read, if it exists
-# Override with DATA=path, STATE=path, DISPLAY_TYPE=none. LAYOUT=phone shows the phone layout.
+# Override with DATA=path, STATE=path, DISPLAY_TYPE=none.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DATA=${DATA:-vayraos_data.img}
+size=xres=1280,yres=720
+disk=vayraos_data.img
+if [ "${LAYOUT:-laptop}" = phone ]; then
+    size=xres=400,yres=800
+    disk=vayraos_phone.img
+fi
+DATA=${DATA:-$disk}
 STATE=${STATE:-vayraos_disk.img}
 
 cargo build -q --release -p new_os_kernel --target aarch64-unknown-none
@@ -20,9 +29,17 @@ if [ -e "$STATE" ]; then
     state_disk=(-drive "file=$STATE,if=none,format=raw,id=state,readonly=on" -device virtio-blk-device,drive=state)
 fi
 
-size=xres=1280,yres=720
-if [ "${LAYOUT:-laptop}" = phone ]; then
-    size=xres=400,yres=800
+# Machines with different disks are different computers, also on the network.
+number=$(printf %s "$DATA" | cksum | cut -d ' ' -f 1)
+mac=$(printf '52:54:00:%02x:%02x:%02x' $((number >> 16 & 255)) $((number >> 8 & 255)) $((number & 255)))
+switch=${TMPDIR:-/tmp}/vayraos-network
+if python3 scripts/switch.py "$switch"; then
+    stream=stream,server=off,addr.type=unix,addr.path=$switch
+    network=(-netdev "$stream,id=n0" -netdev user,id=user -netdev "$stream.up,id=up"
+        -netdev hubport,id=h1,hubid=1,netdev=user -netdev hubport,id=h2,hubid=1,netdev=up)
+else
+    echo "Without python3 the machines cannot reach each other, only the internet."
+    network=(-netdev user,id=n0)
 fi
 
 # Minutes from UTC, for a new system; can be changed in Settings.
@@ -34,6 +51,7 @@ exec qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-l
     -device "virtio-gpu-device,$size" -device virtio-keyboard-device -device virtio-tablet-device \
     -drive "file=$DATA,if=none,format=raw,id=data" -device virtio-blk-device,drive=data \
     ${state_disk[@]+"${state_disk[@]}"} \
-    -netdev user,id=n0 -device virtio-net-device,netdev=n0,mac=52:54:00:00:00:02 \
+    "${network[@]}" -device "virtio-net-device,netdev=n0,mac=$mac" \
     -device virtio-rng-device \
-    -kernel target/aarch64-unknown-none/release/new_os_kernel
+    -kernel target/aarch64-unknown-none/release/new_os_kernel \
+    2> >(grep -v 'hub 1 with no nics' >&2)

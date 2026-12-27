@@ -3,6 +3,7 @@
 use vayra_user::windows::{ALT, CTRL, SHIFT};
 
 pub const TAB: i32 = 15;
+pub const C: i32 = 46;
 pub const L: i32 = 38;
 pub const F4: i32 = 62;
 pub const SUPER: i32 = 125;

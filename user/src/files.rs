@@ -340,17 +340,33 @@ pub fn join(folder: &str, name: &str) -> String {
 
 /// A capability for the filesystem that reaches only what `grants` say.
 pub fn grant(grants: &[Grant]) -> Result<Cap> {
+    ask_grant(grants, false)
+}
+
+/// For a server: never ends, however long it is not used.
+pub fn lasting_grant(grants: &[Grant]) -> Result<Cap> {
+    ask_grant(grants, true)
+}
+
+fn ask_grant(grants: &[Grant], kept: bool) -> Result<Cap> {
     let data = new_os_hal::access::encode(grants);
-    call_cap(Op::Grant, "/", 0, 0, &data)?.1.ok_or(FileError::NoFiles)
+    call_cap(Op::Grant, "/", kept as u64, 0, &data)?.1.ok_or(FileError::NoFiles)
 }
 
 pub fn disk_state() -> Result<DiskState> {
-    let bits = call(Op::State, "/", 0, 0, &[])?.first().copied().unwrap_or(0);
+    let answer = call(Op::State, "/", 0, 0, &[])?;
+    let bits = *answer.first().ok_or(FileError::Fs(FsError::Io))?;
     Ok(DiskState {
         encrypted: bits & 1 != 0,
         has_password: bits & 2 != 0,
         locked: bits & 4 != 0,
     })
+}
+
+/// Whether to ask for the password before anybody may go on. If the state of the disk is
+/// not known, ask: `unlock` accepts anything if there is no password.
+pub fn needs_password() -> bool {
+    env::files().is_some() && !disk_state().is_ok_and(|s| !s.has_password)
 }
 
 /// Fails with `Denied` if the password is wrong. Takes a moment on purpose.

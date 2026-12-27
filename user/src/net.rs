@@ -7,6 +7,9 @@ use core::fmt;
 
 use crate::*;
 
+/// Label of the capability that ordinary programs get: they can only connect to others.
+pub const OUTGOING: u32 = 1;
+
 /// From a program to the server. The first byte is the operation.
 pub mod request {
     /// Port (`u16`), then host name or address. Attached: where to send events.
@@ -17,11 +20,18 @@ pub mod request {
     pub const CLOSE: u8 = 3;
     /// Attached: where to send the status as text.
     pub const STATUS: u8 = 4;
+    // The rest is refused to `OUTGOING`.
+    /// Port (`u16`). Attached: where to send events. Takes one connection.
+    pub const LISTEN: u8 = 5;
+    /// Port (`u16`). Attached: where to send `DATAGRAM` events. Replaces the one before.
+    pub const DATAGRAMS: u8 = 6;
+    /// Address (4 bytes), port (`u16`), then data.
+    pub const SEND_DATAGRAM: u8 = 7;
 }
 
 /// From the server to a program, about one connection.
 pub mod event {
-    /// Connection number (`u32`).
+    /// Connection number (`u32`), then the address of the other side (4 bytes).
     pub const OPENED: u8 = 1;
     /// Followed by the data.
     pub const DATA: u8 = 2;
@@ -29,6 +39,10 @@ pub mod event {
     pub const ENDED: u8 = 3;
     /// Reason, see [`super::NetError`].
     pub const FAILED: u8 = 4;
+    /// Address of the sender (4 bytes), then data.
+    pub const DATAGRAM: u8 = 5;
+    /// Connection number (`u32`): nobody has connected yet, but it can be closed.
+    pub const LISTENING: u8 = 6;
 }
 
 /// Data per message.
@@ -95,10 +109,10 @@ impl Stream {
             id: 0,
             ended: false,
         };
-        let mut buf = [0; 8];
+        let mut buf = [0; 16];
         let n = stream.event(&mut buf, timeout_ms)?;
-        match (buf[0], buf[1..n].try_into()) {
-            (event::OPENED, Ok(id)) => stream.id = u32::from_le_bytes(id),
+        match (buf[0], buf[1..n].first_chunk()) {
+            (event::OPENED, Some(id)) => stream.id = u32::from_le_bytes(*id),
             _ => return Err(NetError::Lost),
         }
         Ok(stream)

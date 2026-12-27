@@ -1,5 +1,6 @@
 //! The network server: the only program that uses the network card. It gets an address,
-//! looks up names and carries TCP connections (all with smoltcp) for other programs.
+//! looks up names and carries TCP connections and datagrams (all with smoltcp) for other
+//! programs. Most of them can only connect to others; being reachable is for the system.
 #![no_std]
 #![no_main]
 
@@ -12,10 +13,10 @@ use alloc::vec::Vec;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, dns, tcp};
+use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
-use vayra_user::net::{event, request, NetError, CHUNK};
+use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
+use vayra_user::net::{event, request, NetError, CHUNK, OUTGOING};
 use vayra_user::*;
 
 entry!(main);
@@ -27,6 +28,9 @@ const SEND_BUFFER: usize = 16 * 1024;
 /// Data that is not acknowledged for this long means that the connection is dead.
 const TIMEOUT: Duration = Duration::from_secs(20);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Datagrams, both waiting to be sent and to be read.
+const DATAGRAMS: usize = 8;
+const MAX_DATAGRAM: usize = 512;
 /// How often to look whether the owners of connections still run.
 const LOOK_MS: u64 = 2000;
 /// How soon to offer data again to a program that is busy.
@@ -77,6 +81,8 @@ impl Device for Card {
 }
 
 enum Stage {
+    /// Nobody has connected yet.
+    Listening,
     LookingUp(dns::QueryHandle),
     Connecting,
     Open,
@@ -110,6 +116,7 @@ struct Server<'a> {
     lease: Option<Lease>,
     connections: Vec<Connection>,
     next_id: u32,
+    datagrams: Option<(SocketHandle, Cap)>,
 }
 
 fn now() -> Instant {
@@ -152,10 +159,12 @@ fn run() -> Result<u32, SysError> {
         lease: None,
         connections: Vec::new(),
         next_id: 1,
+        datagrams: None,
     };
-    let send = clients.restrict(Rights::WRITE)?;
-    ready.send_with(&[], send)?;
-    send.close()?;
+    for cap in [clients.label(OUTGOING)?, clients.restrict(Rights::WRITE)?] {
+        ready.send_with(&[], cap)?;
+        cap.close()?;
+    }
     ready.close()?;
 
     let mut buf = [0; MAX_MESSAGE];
@@ -166,7 +175,9 @@ fn run() -> Result<u32, SysError> {
         let busy = s.serve();
         // Serving may have made room or added data.
         s.interface.poll(now(), &mut card, &mut s.sockets);
-        if time_ms() >= look_at && !s.connections.is_empty() {
+        // Somebody who only listens costs nothing, so the machine can sleep.
+        let active = s.connections.iter().any(|c| !matches!(c.stage, Stage::Listening));
+        if time_ms() >= look_at && active {
             look_at = time_ms() + LOOK_MS;
             s.drop_abandoned();
         }
@@ -175,14 +186,14 @@ fn run() -> Result<u32, SysError> {
         if busy {
             ms = ms.min(RETRY_MS);
         }
-        if !s.connections.is_empty() {
+        if active {
             ms = ms.min(LOOK_MS);
         }
         let mut wait = if ms == u64::MAX { Wait::Forever } else { Wait::Ms(ms) };
         for _ in 0..16 {
             match receive_any(frames, clients, &mut buf, wait) {
                 Ok((r, false)) => take_frames(&buf[..r.len], &mut card.received),
-                Ok((r, true)) => s.request(&buf[..r.len], r.cap, r.sender),
+                Ok((r, true)) => s.request(&buf[..r.len], &r),
                 Err(SysError::TimedOut) => break,
                 Err(e) => return Err(e),
             }
@@ -200,6 +211,19 @@ fn take_frames(m: &[u8], to: &mut VecDeque<Vec<u8>>) {
         to.push_back(frame.to_vec());
         rest = next;
     }
+}
+
+fn new_socket() -> tcp::Socket<'static> {
+    let buffer = |n| tcp::SocketBuffer::new(alloc::vec![0; n]);
+    let mut socket = tcp::Socket::new(buffer(RECEIVE_BUFFER), buffer(SEND_BUFFER));
+    socket.set_timeout(Some(TIMEOUT));
+    socket.set_keep_alive(Some(KEEP_ALIVE));
+    socket
+}
+
+fn refuse(events: Cap, why: NetError) {
+    let _ = events.try_send(&[event::FAILED, why as u8]);
+    let _ = events.close();
 }
 
 impl Server<'_> {
@@ -242,8 +266,9 @@ impl Server<'_> {
         text
     }
 
-    fn request(&mut self, m: &[u8], cap: Option<Cap>, sender: u64) {
-        let (Some((&op, rest)), cap) = (m.split_first(), cap) else { return };
+    fn request(&mut self, m: &[u8], received: &Received) {
+        let (cap, sender) = (received.cap, received.sender);
+        let Some((&op, rest)) = m.split_first() else { return };
         let number = rest.split_first_chunk::<4>().map(|(id, data)| (u32::from_le_bytes(*id), data));
         let mine = |s: &Self, id| s.connections.iter().position(|c| c.id == id && c.owner == sender);
         let unused = match (op, cap) {
@@ -257,6 +282,16 @@ impl Server<'_> {
                     }
                 }
                 Some(answer) // Closing it says no.
+            }
+            (request::LISTEN, Some(events)) if received.label != OUTGOING => {
+                return self.listen(rest, events, sender);
+            }
+            (request::DATAGRAMS, Some(events)) if received.label != OUTGOING => {
+                return self.take_datagrams(rest, events);
+            }
+            (request::SEND_DATAGRAM, cap) if received.label != OUTGOING => {
+                self.send_datagram(rest);
+                cap
             }
             (request::CLOSE, cap) => {
                 if let Some(i) = number.and_then(|(id, _)| mine(self, id)) {
@@ -286,11 +321,7 @@ impl Server<'_> {
                 return Err(NetError::NoAddress);
             }
             let port = u16::from_le_bytes(*port);
-            let buffer = |n| tcp::SocketBuffer::new(alloc::vec![0; n]);
-            let mut socket = tcp::Socket::new(buffer(RECEIVE_BUFFER), buffer(SEND_BUFFER));
-            socket.set_timeout(Some(TIMEOUT));
-            socket.set_keep_alive(Some(KEEP_ALIVE));
-            let socket = s.sockets.add(socket);
+            let socket = s.sockets.add(new_socket());
             let stage = match host.parse::<Ipv4Address>() {
                 Ok(address) => s.open(socket, address.into(), port).map(|_| Stage::Connecting),
                 Err(_) => {
@@ -308,24 +339,77 @@ impl Server<'_> {
             }
         };
         match start(self) {
-            Ok((socket, stage, port)) => {
-                self.connections.push(Connection {
-                    id: self.next_id,
-                    owner,
-                    port,
-                    socket,
-                    stage,
-                    events,
-                    sending: None,
-                    held: None,
-                    told_end: false,
-                });
-                self.next_id = self.next_id.wrapping_add(1);
-            }
-            Err(e) => {
-                let _ = events.try_send(&[event::FAILED, e as u8]);
-                let _ = events.close();
-            }
+            Ok((socket, stage, port)) => self.add(socket, stage, port, events, owner),
+            Err(e) => refuse(events, e),
+        }
+    }
+
+    fn add(&mut self, socket: SocketHandle, stage: Stage, port: u16, events: Cap, owner: u64) {
+        self.connections.push(Connection {
+            id: self.next_id,
+            owner,
+            port,
+            socket,
+            stage,
+            events,
+            sending: None,
+            held: None,
+            told_end: false,
+        });
+        self.next_id = self.next_id.wrapping_add(1);
+    }
+
+    fn listen(&mut self, m: &[u8], events: Cap, owner: u64) {
+        self.drop_abandoned(); // Else one that ended would still be called.
+        if self.connections.len() >= MAX_CONNECTIONS {
+            return refuse(events, NetError::TooMany);
+        }
+        let port = m.try_into().map_or(0, u16::from_le_bytes);
+        let mut socket = new_socket();
+        if socket.listen(port).is_err() {
+            return refuse(events, NetError::Unavailable);
+        }
+        let told = [&[event::LISTENING], &self.next_id.to_le_bytes()[..]].concat();
+        if events.try_send(&told).is_err() {
+            return refuse(events, NetError::Unavailable);
+        }
+        let socket = self.sockets.add(socket);
+        self.add(socket, Stage::Listening, port, events, owner);
+    }
+
+    fn take_datagrams(&mut self, m: &[u8], events: Cap) {
+        if let Some((socket, before)) = self.datagrams.take() {
+            self.sockets.remove(socket);
+            let _ = before.close();
+        }
+        let buffer = || {
+            let about = alloc::vec![udp::PacketMetadata::EMPTY; DATAGRAMS];
+            udp::PacketBuffer::new(about, alloc::vec![0; DATAGRAMS * MAX_DATAGRAM])
+        };
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        if socket.bind(m.try_into().map_or(0, u16::from_le_bytes)).is_err() {
+            return refuse(events, NetError::Unavailable);
+        }
+        self.datagrams = Some((self.sockets.add(socket), events));
+    }
+
+    /// Lost if there is no network or no room, as datagrams may be.
+    fn send_datagram(&mut self, m: &[u8]) {
+        let Some((address, rest)) = m.split_first_chunk::<4>() else { return };
+        let Some((port, data)) = rest.split_first_chunk::<2>() else { return };
+        if let (Some((socket, _)), Some(_)) = (&self.datagrams, &self.lease) {
+            let to = (IpAddress::Ipv4(Ipv4Address::from(*address)), u16::from_le_bytes(*port));
+            let _ = self.sockets.get_mut::<udp::Socket>(*socket).send_slice(data, to);
+        }
+    }
+
+    fn deliver_datagrams(&mut self) {
+        let Some((socket, events)) = &self.datagrams else { return };
+        let socket = self.sockets.get_mut::<udp::Socket>(*socket);
+        while let Ok((data, from)) = socket.recv() {
+            let IpAddress::Ipv4(address) = from.endpoint.addr;
+            let m = [&[event::DATAGRAM], &address.octets()[..], data].concat();
+            let _ = events.try_send(&m);
         }
     }
 
@@ -348,6 +432,7 @@ impl Server<'_> {
 
     /// Moves every connection forward. `true` if a program has no room for its data.
     fn serve(&mut self) -> bool {
+        self.deliver_datagrams();
         let mut busy = false;
         let mut i = 0;
         while i < self.connections.len() {
@@ -384,11 +469,15 @@ impl Server<'_> {
         }
         let socket = self.sockets.get_mut::<tcp::Socket>(c.socket);
         match c.stage {
-            Stage::Connecting => match socket.state() {
+            Stage::Listening | Stage::Connecting => match socket.state() {
                 tcp::State::Closed => return Err(Some(NetError::Refused)),
-                tcp::State::SynSent | tcp::State::SynReceived => return Ok(false),
+                tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived => return Ok(false),
                 _ => {
-                    c.held = Some([&[event::OPENED], &c.id.to_le_bytes()[..]].concat());
+                    let address = match socket.remote_endpoint() {
+                        Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) => a.octets(),
+                        None => return Err(Some(NetError::Lost)),
+                    };
+                    c.held = Some([&[event::OPENED], &c.id.to_le_bytes()[..], &address].concat());
                     c.stage = Stage::Open;
                 }
             },
@@ -399,15 +488,20 @@ impl Server<'_> {
             }
             _ => {}
         }
+        let mut busy = false;
         if let Some((data, answer)) = &mut c.sending {
             if socket.can_send() {
                 let n = socket.send_slice(data).map_err(|_| Some(NetError::Lost))?;
                 data.drain(..n);
             }
             if data.is_empty() {
-                let _ = answer.try_send(&[]);
-                let _ = answer.close();
-                c.sending = None;
+                // Some programs collect answers and events in one place, which may be full.
+                if answer.try_send(&[]) == Err(SysError::WouldBlock) {
+                    busy = true;
+                } else {
+                    let _ = answer.close();
+                    c.sending = None;
+                }
             }
         }
         loop {
@@ -427,7 +521,7 @@ impl Server<'_> {
                     c.told_end = true;
                 }
             }
-            let Some(m) = &c.held else { return Ok(false) };
+            let Some(m) = &c.held else { return Ok(busy) };
             match c.events.try_send(m) {
                 Err(SysError::WouldBlock) => return Ok(true),
                 Err(_) => {

@@ -11,7 +11,7 @@ entry!(main);
 
 fn main(_: u64) -> u32 {
     let how = env::args().get(1).map_or("", |a| a.as_str());
-    match run(how) {
+    match if how == "reach" { reach() } else { run(how) } {
         Ok(()) => 0,
         Err(e) => {
             println!("badapp: {e:?}");
@@ -89,6 +89,26 @@ fn run(how: &str) -> Result<(), SysError> {
                 return Ok(());
             }
         },
+    }
+    Ok(())
+}
+
+/// Tries what only the system may do: be reached from the network, end the pairing.
+fn reach() -> Result<(), SysError> {
+    let network = env::network().ok_or(SysError::Denied)?;
+    for op in [net::request::LISTEN, net::request::DATAGRAMS] {
+        let both = endpoint()?;
+        let (events, theirs) = (both.restrict(Rights::READ)?, both.restrict(Rights::WRITE)?);
+        both.close()?;
+        network.send_with(&[&[op], &5000u16.to_le_bytes()[..]].concat(), theirs)?;
+        theirs.close()?;
+        // Closed at once if refused.
+        let refused = events.receive_within(&mut [0; 16], 1000).err() == Some(SysError::Closed);
+        println!("{}", if refused { "refused" } else { "ALLOWED" });
+    }
+    env::set_link(link::grant(link::role::SENDER));
+    for op in [link::request::FORGET, link::request::SHOW, link::request::GRANT] {
+        println!("{}", link::tell(op, &[2]).err().unwrap_or("ALLOWED".into()));
     }
     Ok(())
 }

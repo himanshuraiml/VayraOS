@@ -24,7 +24,7 @@ Ctrl-D   end of typed input          Page Up  scroll back";
 
 /// Returns once the user is known, if there is a password.
 fn login() {
-    while files::disk_state().is_ok_and(|s| s.has_password) {
+    while files::needs_password() {
         env::output(b"Password: ");
         let Some(line) = env::read_secret() else {
             println!();
@@ -33,7 +33,10 @@ fn login() {
         match files::unlock(line.trim_end_matches('\n')) {
             Ok(()) => return,
             Err(FileError::Fs(FsError::Denied)) => println!("Wrong password."),
-            Err(e) => eprintln!("{e}"),
+            Err(e) => {
+                eprintln!("{e}");
+                sleep_ms(1000);
+            }
         }
     }
 }

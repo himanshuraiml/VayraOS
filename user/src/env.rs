@@ -24,6 +24,8 @@ struct Env {
     old_state: Vec<u8>,
     network_device: Option<Cap>,
     network: Option<Cap>,
+    link: Option<Cap>,
+    state: Option<Vec<u8>>,
     options: String,
     output: Option<FileOutput>,
 }
@@ -52,6 +54,8 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     old_state: Vec::new(),
     network_device: None,
     network: None,
+    link: None,
+    state: None,
     options: String::new(),
     output: None,
 }));
@@ -90,6 +94,15 @@ pub fn start(arg: u64, cap: u64) -> u64 {
             startup::OLD_STATE => e.old_state = data.to_vec(),
             startup::NETWORK_DEVICE => e.network_device = r.cap,
             startup::NETWORK => e.network = r.cap,
+            startup::LINK => e.link = r.cap,
+            startup::STATE => {
+                let len = data.try_into().map_or(0, u32::from_le_bytes);
+                e.state = r.cap.and_then(|memory| {
+                    let state = read_shared(memory, len as usize);
+                    let _ = memory.close();
+                    state
+                });
+            }
             startup::OPTIONS => e.options = String::from_utf8_lossy(data).into_owned(),
             startup::OUTPUT => {
                 let path = String::from_utf8_lossy(data).into_owned();
@@ -170,6 +183,20 @@ pub fn network() -> Option<Cap> {
 
 pub fn set_network(cap: Option<Cap>) {
     env().network = cap;
+}
+
+/// The server for the link to the user's other device.
+pub fn link() -> Option<Cap> {
+    env().link
+}
+
+pub fn set_link(cap: Option<Cap>) {
+    env().link = cap;
+}
+
+/// What this app was doing on the other device, if it is to go on with that.
+pub fn take_state() -> Option<Vec<u8>> {
+    env().state.take()
 }
 
 /// The value of an option given to the kernel as `name=value`.
@@ -315,6 +342,9 @@ pub struct Command<'a> {
     /// What the program may reach; this program's own files and network unless changed.
     pub files: Option<Cap>,
     pub network: Option<Cap>,
+    pub link: Option<Cap>,
+    /// Shared memory and its length, for [`take_state`].
+    pub state: Option<(Cap, u32)>,
 }
 
 impl<'a> Command<'a> {
@@ -330,6 +360,8 @@ impl<'a> Command<'a> {
             network_device: None,
             files: files(),
             network: network(),
+            link: link(),
+            state: None,
         }
     }
 
@@ -353,6 +385,7 @@ impl<'a> Command<'a> {
                 (startup::READY, self.ready),
                 (startup::WINDOWS, windows()),
                 (startup::NETWORK, self.network),
+                (startup::LINK, self.link),
                 (startup::NETWORK_DEVICE, self.network_device),
                 (startup::SCREEN, self.screen.map(|s| s.0)),
                 (startup::FRAMEBUFFER, self.screen.map(|s| s.1)),
@@ -361,6 +394,9 @@ impl<'a> Command<'a> {
                 if let Some(cap) = cap {
                     to.send_with(&[tag], cap)?;
                 }
+            }
+            if let Some((memory, len)) = self.state {
+                to.send_with(&[&[startup::STATE], &len.to_le_bytes()[..]].concat(), memory)?;
             }
             to.send(&text)?;
             // No more than 8 messages in all: nobody receives them yet.

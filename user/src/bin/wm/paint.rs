@@ -273,8 +273,16 @@ fn bar(d: &Desktop, c: &mut Canvas) {
     c.text(r.w - 14 - Font::Ui.width(&clock), y, &clock, Font::Ui, t.text);
     c.circle(20, BAR / 2, 5, t.accent);
     let x = c.text(34, y, "VayraOS", Font::Ui, t.text);
+    let mut end = r.w / 2 + 18;
+    if let Some((chip, text)) = d.link_chip() {
+        c.round(chip, 9, t.card);
+        c.outline(chip, 9, t.border);
+        c.circle(chip.x + 14, BAR / 2, 4, 0x28_C840);
+        c.text(chip.x + 24, y, &text, Font::Ui, t.text);
+        end = end.min(chip.x - 10);
+    }
     if let Some(w) = d.top() {
-        let room = Rect::new(x + 18, 0, (r.w / 2 - x).max(0), BAR);
+        let room = Rect::new(x + 18, 0, (end - x - 18).max(0), BAR);
         c.label(room, &w.title, Font::Ui, t.muted);
     }
 }

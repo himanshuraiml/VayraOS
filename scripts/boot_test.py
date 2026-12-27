@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the kernel, boots it in QEMU and checks what Stages 1 to 4 promise.
+"""Builds the kernel, boots it in QEMU and checks what Stages 1 to 5 promise.
 
 Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarch64, openssl)
 Independent virtual machines run at the same time.
@@ -8,6 +8,8 @@ Uses temporary disks only; never touches vayraos_disk.img.
 import http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
 import tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
+
+from switch import Switch, cables
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = "aarch64-unknown-none"
@@ -149,9 +151,9 @@ def new_disk(tmp, mib=1):
 class Shell:
     """A machine without display, driven through the shell on its serial port."""
 
-    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True):
-        self.cpus = cpus
-        budget.take(cpus)
+    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True, reserved=False):
+        self.cpus = 0 if reserved else cpus
+        budget.take(self.cpus)
         cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-smp", str(cpus),
                "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57", "-m", "128M",
                "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
@@ -212,12 +214,15 @@ class Shell:
         return self.prompt(timeout)
 
 
-def storage(name, test):
-    """Runs `test(tmp)`, which returns a list of `(what, ok)` and uses `Shell`s."""
+def storage(name, test, cpus=0):
+    """Runs `test(tmp)`, which returns a list of `(what, ok)` and uses `Shell`s. Tests with
+    several machines at once say how many `cpus` they need in all: if each waited for its
+    second machine while holding the first, none would go on."""
     shells = []
+    budget.take(cpus)
 
     def start(*args, kind=Shell, **options):
-        shells.append(kind(*args, **options))
+        shells.append(kind(*args, reserved=cpus > 0, **options))
         return shells[-1]
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -228,6 +233,7 @@ def storage(name, test):
         finally:
             for s in shells:
                 s.cut_power()
+            budget.give(cpus)
         logs = "\n=== next machine ===\n".join(s.text[-3000:] for s in shells)
         panicked = any("PANIC" in s.text for s in shells)
         check(name, not problems and not panicked, f"wrong: {problems}\n{logs}")
@@ -398,7 +404,8 @@ class Desktop(Shell):
     KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "/": "slash", ".": "dot", "-": "minus"}
     SHIFTED = {">": "dot", "*": "8", ":": "semicolon"}
 
-    def __init__(self, files, tmp, state=None, size=(1280, 720), **options):
+    def __init__(self, files, tmp, state=None, size=(1280, 720), network=NETWORK,
+                 **options):
         state_disk = ["-drive", f"file={state},if=none,format=raw,id=h,readonly=on",
                       "-device", "virtio-blk-device,drive=h"] if state else []
         self.qmp = None
@@ -407,13 +414,14 @@ class Desktop(Shell):
         super().__init__(files, extra=[
             "-device", f"virtio-gpu-device,xres={size[0]},yres={size[1]}",
             "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
-            *state_disk, *NETWORK,
+            *state_disk, *network,
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off"], **options)
 
     def command(self, name, **arguments):
         if not self.qmp:
             sock = socket.socket(socket.AF_UNIX)
             sock.connect(self.qmp_path)
+            sock.settimeout(30)
             self.qmp = sock.makefile("rw")
             self.qmp.readline()
             self.command("qmp_capabilities")
@@ -660,6 +668,15 @@ def downloads(tmp, start):
                 and s.content("/text") == text
             yield "in chunks", get(f"{site.url}/chunks -") == text
             yield "redirected", get(f"{site.url}/moved -") == text
+            s.run("mkdir /d")
+            get(f"{site.url}/moved /d")
+            yield "a redirect does not choose the file name", s.run("ls /d") == "moved\n"
+            s.run("echo mine > /d/moved")
+            yield "what exists is not replaced unasked", (
+                "already exists" in get(f"{site.url}/moved /d")
+                and s.content("/d/moved") == "mine\n")
+            get(f"{site.url}/moved /d/moved")
+            yield "but if it is named", s.content("/d/moved") == text
             yield "large", f"{site.LARGE >> 20} MiB" in get(f"{site.url}/large /large", 60)
             for name, what, reason in [
                     ("certificate of another site", f"{site.wrong}/text", "belongs to another"),
@@ -694,9 +711,345 @@ def downloads(tmp, start):
         yield "no network card", "no network" in s.run("get example.com -")
 
 
+class Network(Switch):
+    def __init__(self, tmp):
+        super().__init__(f"{tmp}/switch")
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            self.port = free.getsockname()[1]
+
+    def cable(self, number):
+        """QEMU options for machine `number`. Number 1 can be reached at `self.port`."""
+        forward = f",hostfwd=tcp:127.0.0.1:{self.port}-10.0.2.15:5390" if number == 1 else ""
+        return cables(self.path, f"52:54:00:00:00:{number:02}", forward)
+
+
+def eventually(what, timeout=20):
+    end = time.time() + timeout
+    while not (result := what()) and time.time() < end:
+        time.sleep(0.4)
+    return result
+
+
+def pair(a, b, enter=lambda code: code):
+    """Lets `a` show a code and `b` enter it. Returns what `b` says."""
+    eventually(lambda: "Not paired" in a.run("link") and "Not paired" in b.run("link"))
+    code = re.search(r": (\d{6})", a.run("link show"))[1]
+    eventually(lambda: "Nearby" in b.run("link"))
+    said = b.run(f"link enter {enter(code)}")
+    if enter(code) == code and "Paired with" not in said:
+        raise ValueError(f"not paired: {said}")  # Nothing else would work.
+    return said
+
+
+CONNECTED = "Connected to"
+
+
+def linked(*machines, timeout=20):
+    return eventually(lambda: all(CONNECTED in s.run("link") for s in machines), timeout)
+
+
+def link_machines(tmp, start, number):
+    """Their network, a function that starts one of them, and all of them started."""
+    network = Network(tmp)
+    disks = [new_disk(tmp, 32 + i) for i in range(number)]
+    machine = lambda i: start(disks[i], extra=network.cable(i + 1), cpus=1)
+    machines = []
+    for i in range(number):
+        machines.append(machine(i))
+        machines[i].prompt()
+        # One after the other, so that the first gets the address that `Network` expects.
+        eventually(lambda: f"10.0.2.{15 + i}/" in machines[i].run("net"))
+    return network, machine, machines
+
+
+def link_devices(tmp, start):
+    """Two devices are paired and exchange files; then one gets another partner."""
+    network, _, (a, b, c) = link_machines(tmp, start, 3)
+    yield "nobody is paired", all("Not paired" in s.run("link") for s in (a, b, c))
+    yield "the right code", "Paired with" in pair(a, b)
+    yield "both are connected", linked(a, b)
+    yield "a paired device shows no code", "already paired" in a.run("link show")
+    yield "the key is not readable by others", "identity" in a.run("ls /System/private")
+
+    a.run("echo from a > /a.txt")
+    yield "a file", "Sent a.txt" in a.run("link send /a.txt")
+    yield "arrives", b.content("/Documents/Received/a.txt") == "from a\n"
+    a.run("echo second > /a.txt")
+    a.run("link send /a.txt")
+    yield "a second one with this name replaces nothing", (
+        b.content("/Documents/Received/a.txt") == "from a\n"
+        and b.content("'/Documents/Received/a copy.txt'") == "second\n")
+    b.run("touch /empty")
+    yield "an empty file, the other way", "Sent" in b.run("link send /empty") \
+        and a.run("ls /Documents/Received") == "empty\n"
+    yield "folders are refused", "is a folder" in a.run("link send /Documents")
+
+    yield "forgetting", a.run("link forget") == "" and "Not paired" in a.run("link")
+    yield "holds for both", eventually(lambda: "Not paired" in b.run("link"))
+    yield "then another device can be paired", "Paired with" in pair(c, a) and linked(a, c)
+    network.close()
+
+
+def link_strangers(tmp, start):
+    """Who does not know the code or the key gets nowhere."""
+    network, _, (a, b, c) = link_machines(tmp, start, 3)
+    code_of = lambda s: (re.search(r"Code: (\d+)", s.run("link")) or [None, None])[1]
+    wrong = lambda code: f"{(int(code) + 1) % 1000000:06}"
+    a.run("link show")
+    codes = [code_of(a)]
+    for i in range(5):
+        eventually(lambda: "Nearby" in c.run("link"))
+        said = c.run(f"link enter {wrong(codes[-1])}")
+        yield f"wrong code {i + 1} is refused: {said}", "Wrong code" in said
+        eventually(lambda: code_of(a) != codes[-1])
+        codes.append(code_of(a))
+    yield f"each time there is a new one, but only five: {codes}", (
+        len(set(codes)) == 6 and codes[-1] is None and "Too many" in a.run("link"))
+    yield "nobody is paired yet", all("Not paired" in s.run("link") for s in (a, b, c))
+
+    pair(a, b)
+    yield "paired", linked(a, b)
+    said = c.run("link enter 123456 10.0.2.15")
+    yield f"a third device is refused: {said}", "Wrong code" in said
+
+    def refused(data):
+        try:
+            with socket.create_connection(("127.0.0.1", network.port), 10) as stranger:
+                stranger.settimeout(12)
+                stranger.sendall(data)
+                return stranger.recv(100) == b""
+        except TimeoutError:
+            return False
+        except ConnectionError:
+            return True
+
+    # Strangers who talk to the port directly, some of them at the same time.
+    data = [b"", b"\xff" * 5000, b"\x20\x00" + b"a" * 32, b"\x60\x00" + os.urandom(96),
+            b"GET / HTTP/1.1\r\n\r\n"] * 3
+    with ThreadPoolExecutor(5) as pool:
+        results = list(pool.map(refused, data))
+    yield f"strangers get no answer: {results}", all(results)
+    a.run("touch /empty")
+    yield "and do no harm", CONNECTED in a.run("link") and "Sent" in a.run("link send /empty")
+    network.close()
+
+
+def link_restarts(tmp, start):
+    """The devices find each other again."""
+    network, machine, (a, b) = link_machines(tmp, start, 2)
+    pair(a, b)
+    a.run("touch /empty")
+    linked(a, b)
+    a.run("sync")
+    a.cut_power()
+    a = machine(0)
+    a.prompt()
+    yield "one restarts at once", eventually(lambda: "Sent" in a.run("link send /empty"))
+    b.cut_power()
+    yield "a lost device is noticed", eventually(lambda: "Looking for" in a.run("link"), 40)
+    yield "and nothing sent", "is not connected" in a.run("link send /empty")
+    b = machine(1)
+    b.prompt()
+    yield "it is found again", linked(a, b)
+    network.close()
+
+
+def link_desktops(tmp, start):
+    """A laptop and a phone, used with mouse and keyboard."""
+    network = Network(tmp)
+    laptop, phone = (
+        start(new_disk(tmp, 32 + i), tmp, size=size, network=network.cable(i + 1), kind=Desktop)
+        for i, size in enumerate([(1280, 720), (400, 800)]))
+    for s in (laptop, phone):
+        s.prompt()
+        s.move(5, 5)
+    laptop.open("settings")
+    tab(laptop, "devices")
+    phone.click(325, 212)
+    phone.running("settings")
+    phone.settle()
+    phone.click(277, 67)
+    phone.settle("link-phone")
+    laptop.settle("link-laptop")
+    laptop.click(380, 220)  # Show a code
+    eventually(lambda: "Code" in laptop.run("link"))
+    laptop.settle("link-code")
+    code = re.search(r"Code: (\d+)", laptop.run("link"))[1]
+    eventually(lambda: "Nearby" in phone.run("link"))
+    time.sleep(1)
+    phone.settle("link-found")
+    phone.click(70, 230)
+    phone.settle("link-entering")
+    for d in code:  # With the keys on the screen
+        x, y = (1, 3) if d == "0" else ((int(d) - 1) % 3, (int(d) - 1) // 3)
+        phone.click(57 + 84 * x, 199 + 42 * y)
+    yield "paired on the screen", linked(laptop, phone)
+    time.sleep(1)
+    laptop.settle("link-laptop-paired")
+    phone.settle("link-phone-paired")
+
+    def save_as(s, path):
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard(path + "\n")
+        s.settle()
+
+    # What was typed on the laptop goes on, on the phone.
+    laptop.open("edit")
+    laptop.keyboard("begun here\nand")
+    laptop.settle("link-editor")
+    laptop.click(960, 17)
+    phone.running("edit")
+    phone.settle("link-continued")
+    phone.keyboard(" ended there")
+    phone.press("ctrl", "s")  # Asks for a name: this device does not have the file yet.
+    phone.settle("link-continued-saving")
+    phone.keyboard("/Documents/both.txt\n")
+    phone.settle()
+    yield "an open text goes on, with the cursor", (
+        phone.content("/Documents/both.txt") == "begun here\nand ended there")
+    laptop.settle("link-continued-laptop")
+
+    # The clipboard is the same.
+    phone.press("ctrl", "a")
+    phone.press("ctrl", "c")
+    time.sleep(0.5)
+    laptop.press("ctrl", "a")
+    laptop.press("ctrl", "v")
+    save_as(laptop, "/Documents/pasted.txt")
+    yield "clipboard, from the phone", (
+        laptop.content("/Documents/pasted.txt") == "begun here\nand ended there")
+    laptop.run("link clipboard off")
+    laptop.press("ctrl", "a")
+    laptop.keyboard("private")
+    laptop.press("ctrl", "a")
+    laptop.press("ctrl", "c")
+    time.sleep(0.5)
+    phone.press("ctrl", "a")
+    phone.press("ctrl", "v")
+    phone.press("ctrl", "s")
+    phone.settle()
+    yield "not if it is switched off", (
+        phone.content("/Documents/both.txt") == "begun here\nand ended there")
+
+    laptop.open("calc")
+    laptop.keyboard("12*")
+    laptop.keyboard("3")
+    laptop.press("meta_l", "c")
+    phone.running("calc")
+    phone.keyboard("4\n")
+    result = phone.settle("link-calc")
+    phone.press("esc")
+    phone.keyboard("408")
+    yield "a calculation goes on: 12 * 34", phone.see(lambda p: p[45:700] == result[45:700])
+
+    laptop.open("files")
+    laptop.press("down")
+    laptop.click(902, 191)  # Send
+    yield "Files sends a file", eventually(
+        lambda: "pasted.txt" in phone.run("ls /Documents/Received"))
+    laptop.settle("link-files")
+    phone.settle("link-received")
+    phone.cut_power()
+    yield "both off", eventually(lambda: "Looking for" in laptop.run("link"), 40)
+    laptop.click(902, 191)
+    laptop.settle("link-files-failed")
+    network.close()
+
+
+def link_locked(tmp, start):
+    """Nothing of the link works before the disk is unlocked. Waiting costs nothing."""
+    network = Network(tmp)
+    disk = new_disk(tmp, 32)
+    machine = lambda: start(disk, tmp, network=network.cable(1), kind=Desktop)
+    a = machine()
+    a.prompt()
+    eventually(lambda: "10.0.2.15/" in a.run("net"))
+    b = start(new_disk(tmp, 33), extra=network.cable(2), cpus=1)
+    b.prompt()
+    pair(a, b)
+    yield "paired", linked(a, b)
+
+    def busy(s):
+        before = cpu_seconds(s.p.pid)
+        time.sleep(5)
+        return (cpu_seconds(s.p.pid) - before) / 5
+
+    time.sleep(1)
+    used = busy(a)
+    yield f"the connection keeps the CPU busy ({used:.1%})", used < 0.012
+    a.open("settings")
+    tab(a, "password")
+    a.keyboard("first pass\tfirst pass\n")
+    a.settle()
+    a.run("sync")
+    a.cut_power()
+    a = machine()
+    a.until("Password: ")
+    yield "a lost device is noticed", eventually(lambda: "Looking for" in b.run("link"), 40)
+    time.sleep(4)
+    yield "a locked one does not connect", CONNECTED not in b.run("link")
+    a.type("first pass\n")
+    a.prompt()
+    yield "but once it is unlocked", linked(a, b, timeout=40)
+    b.cut_power()
+    eventually(lambda: "Looking for" in a.run("link"), 40)
+    time.sleep(3)
+    used = busy(a)
+    yield f"looking for the other keeps the CPU busy ({used:.1%})", used < 0.012
+    network.close()
+
+
+def link_transfers(tmp, start):
+    """Large files, and a cable that is cut in the middle."""
+    switch = Network(tmp)
+    disks = [new_disk(tmp, size) for size in (64, 32)]
+    with Site(tmp) as site:
+        a, b = (start(d, extra=switch.cable(i + 1), cpus=1) for i, d in enumerate(disks))
+        for s in (a, b):
+            s.prompt()
+        yield "paired", "Paired with" in pair(b, a)
+        a.run(f"get {site.plain}/large /large", 60)
+        size = site.LARGE
+        started = time.time()
+        yield "a large file", "Sent" in a.run("link send /large", 60)
+        speed = size / 2**20 / (time.time() - started)
+        yield f"in reasonable time ({speed:.1f} MiB/s)", speed > 1
+        content = zlib.crc32(random.Random(1).randbytes(size))
+        yield "arrives unchanged", b.run("sum /Documents/Received/large") == (
+            f"{content:08x} {size} /Documents/Received/large\n")
+
+        a.type("link send /large\n")
+        time.sleep(0.4)
+        a.type("\x03")
+        a.prompt()
+        yield "ended by Ctrl-C: no remains", eventually(
+            lambda: b.run("ls /Documents/Received") == "large\n")
+
+        before = switch.passed
+        a.type("link send /large\n")
+        eventually(lambda: switch.passed > before + size // 4)
+        switch.cut = True
+        yield "cable cut: the sender is told", "lost" in a.until("$ ", 60)
+        yield "the receiver keeps no part", eventually(
+            lambda: b.run("ls /Documents/Received") == "large\n", 40)
+        switch.cut = False
+        yield "connected again by itself", eventually(
+            lambda: CONNECTED in a.run("link") and CONNECTED in b.run("link"), 60)
+        yield "and it works again", "Sent" in a.run("link send /large", 60)
+        out = ""
+        for _ in range(8):
+            out = a.run("link send /large", 60)
+            if "Sent" not in out:
+                break
+        yield "full disk", "space" in out
+        yield "still connected", CONNECTED in a.run("link")
+    switch.close()
+
+
 def tab(s, name, before=0):
     """Shows a part of the Settings app. Each window opened `before` it moved its place."""
-    at = {"look": 330, "apps": 406, "password": 510, "about": 616}[name]
+    at = {"look": 330, "apps": 406, "password": 510, "about": 616, "devices": 700}[name]
     s.click(at + 30 * before, 111 + 30 * before)
     s.settle()
 
@@ -840,6 +1193,8 @@ def permissions(tmp, start):
     with Site(tmp) as site, start(disk, tmp, kind=Desktop) as s:
         s.prompt()
         yield "restricted capabilities hold", "fstest: OK" in s.run("fstest grants")
+        yield "programs cannot be reached or change the pairing", (
+            s.run("badapp reach") == "refused\n" * 2 + "not allowed\n" * 3)
 
         def in_terminal(*commands):
             s.open("term")
@@ -857,9 +1212,13 @@ def permissions(tmp, start):
             s.settle(name)
 
         address = f"{site.plain}/text"
-        in_terminal(f"get {address} /one", "echo x > /System/evil", "rm /System/settings")
+        in_terminal(f"get {address} /one", "echo x > /System/evil", "rm /System/settings",
+                    "cp /System/private/identity /stolen", "link show > /link")
         yield "Terminal may use the internet", s.content("/one") == site.TEXT.decode()
-        yield "but not change the settings", s.run("ls /System") == "settings\n"
+        yield "but not read the key of this device", (
+            "identity" in s.run("ls /System/private") and "stolen" not in s.run("ls /"))
+        yield "or use the link", "Not paired\n" == s.run("link")
+        yield "or change the settings", "evil" not in s.run("ls /System")
 
         s.open("edit")
         s.keyboard("text")
@@ -882,6 +1241,17 @@ def permissions(tmp, start):
         s.running("settings", 0)
         in_terminal(f"get {address} /two")
         yield "Terminal may not any more", "two" not in s.run("ls /")
+        s.run("cp /System/settings /kept")
+        for name, spoil in [("nonsense", "echo access.term=Any,Internet > /System/settings"),
+                            ("cannot be read", "rm /System/settings; mkdir /System/settings")]:
+            for c in spoil.split("; "):
+                s.run(c)
+            in_terminal(f"get {address} /three", "echo x > /four")
+            here = s.run("ls /")
+            yield f"settings: {name}: nothing is allowed", "three" not in here and "four" not in here
+        s.run("rm /System/settings")
+        s.run("cp /kept /System/settings")
+        yield "settings restored", s.content("/System/settings") == settings
         s.open("edit")
         s.keyboard("text")
         save_as("/outside.txt", "editor-allowed")
@@ -1266,6 +1636,12 @@ if __name__ == "__main__":
         "mobile": (storage, "phone layout", phone_layout),
         "downloads": (storage, "downloads from good and bad servers", downloads),
         "login": (storage, "password, lock screen and encrypted disk", login),
+        "link": (storage, "pairing two devices and sending files", link_devices, 3),
+        "link-strangers": (storage, "strangers on the network", link_strangers, 3),
+        "link-restarts": (storage, "finding the other device again", link_restarts, 2),
+        "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
+        "link-locked": (storage, "the link and a locked disk", link_locked, 3),
+        "transfers": (storage, "large files between two devices", link_transfers, 2),
         "old-disk": (storage, "a disk without encryption", old_disk),
         "permissions": (storage, "what apps may use", permissions),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),

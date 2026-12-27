@@ -1,0 +1,12 @@
+[package]
+name = "vayra_link"
+version = "0.1.0"
+edition = "2021"
+description = "Pairing and encrypted connection between two VayraOS devices: SPAKE2 and Noise."
+
+[dependencies]
+blake2 = { version = "0.10", default-features = false }
+rand_core = { version = "0.6", default-features = false }
+snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2"] }
+spake2 = { version = "0.4", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
