@@ -161,6 +161,11 @@ pub struct Desktop {
     zone: i32,
     lock: Option<Lock>,
     link: Option<Link>,
+    /// For apps: they may play, but not change the volume.
+    player: Option<Cap>,
+    /// 0 to 100, and whether nothing is heard for now.
+    volume: i32,
+    muted: bool,
 }
 
 /// The link to the user's other device.
@@ -237,6 +242,9 @@ fn run() -> Result<u32, String> {
         zone: 0,
         lock: None,
         link: start_link(clients, phone),
+        player: sound::player(),
+        volume: 0,
+        muted: false,
     };
     d.lock();
     d.load_settings();
@@ -310,6 +318,30 @@ impl Desktop {
     fn load_settings(&mut self) {
         self.zone = settings::load_zone();
         self.set_theme(settings::load_theme());
+        self.volume = settings::load_volume();
+        sound::set_volume(self.volume);
+    }
+
+    /// For the keys that many keyboards have for this. They work on a locked screen, too.
+    fn volume_key(&mut self, code: i32) {
+        match code {
+            keys::MUTE => self.muted ^= true,
+            _ => {
+                self.muted = false;
+                let by = if code == keys::LOUDER { 10 } else { -10 };
+                self.volume = (self.volume + by).clamp(0, 100);
+                if self.lock.is_none() {
+                    let _ = settings::save_volume(self.volume);
+                }
+            }
+        }
+        sound::set_volume(if self.muted { 0 } else { self.volume });
+        let text = match (env::sound(), self.muted) {
+            (None, _) => "No sound device".into(),
+            (_, true) => "Sound off".into(),
+            _ => format!("Volume {} %", self.volume),
+        };
+        self.show_notice(text);
     }
 
     // --- Lock ---
@@ -595,16 +627,26 @@ impl Desktop {
         self.set_launcher(None);
         let Some(info) = app(name) else { return };
         let mut single = self.phone && args.is_empty()
-            || matches!(info.name, "settings" | "calc" | "activity");
+            || matches!(info.name, "settings" | "calc" | "activity")
+            || args.is_empty() && info.name == "music";
         single &= state.is_none();
         if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
             self.raise(i);
             return;
         }
+        // Nobody wants to hear two songs at once.
+        if let Some(i) = self.windows.iter().position(|w| info.name == "music" && w.app == name) {
+            self.close(i);
+        }
         let access = settings::load_access(info);
         // Without files if there is no disk, or it is locked.
         let grants = access.files.grants(opened);
-        let files = files::grant(&grants).ok();
+        let mut all = grants.clone();
+        if info.keeps_data && trees::make_folders(&info.own_folder()).is_ok() {
+            // Not in `grants`: it cannot let others in.
+            all.push(Grant { path: info.own_folder(), write: true });
+        }
+        let files = files::grant(&all).ok();
         let started = Command {
             files,
             network: env::network().filter(|_| access.internet),
@@ -613,6 +655,7 @@ impl Desktop {
                 "settings" => l.owner,
                 _ => None,
             }),
+            sound: self.player,
             state,
             ..Command::new(info.name, args)
         }
@@ -688,6 +731,10 @@ impl Desktop {
             (request::ZONE, ..) if time::ZONES.contains(&a) => {
                 self.zone = a;
                 self.damage_bar();
+            }
+            (request::VOLUME, ..) if self.is_app(sender, "Settings") => {
+                (self.volume, self.muted) = (a.clamp(0, 100), false);
+                sound::set_volume(self.volume);
             }
             (request::LOCK, ..) if self.is_app(sender, "Settings") => self.lock(),
             // The clipboard belongs to the program the user is working with.
@@ -1014,6 +1061,9 @@ impl Desktop {
         }
         if self.keyboard.track(code, down) || !down {
             return;
+        }
+        if let keys::MUTE | keys::QUIETER | keys::LOUDER = code {
+            return self.volume_key(code);
         }
         if self.lock.is_some() {
             return self.lock_key(code);

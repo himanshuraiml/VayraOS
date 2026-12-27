@@ -141,6 +141,8 @@ pub struct Style {
     pub float: Option<bool>,
     /// Below floats at the left, at the right.
     pub clear: [bool; 2],
+    /// It reaches around the floats in it.
+    pub holds_floats: bool,
     pub clips: bool,
     pub vertical: Vertical,
     pub column: bool,
@@ -196,6 +198,7 @@ impl Style {
             border_box: false,
             float: None,
             clear: [false; 2],
+            holds_floats: false,
             clips: false,
             vertical: Vertical::Baseline,
             column: false,
@@ -963,6 +966,11 @@ impl Styles {
             let text = |n: usize| Some((n, sheet.text(doc, n, &around[doc.nodes[n].parent], after)?));
             (1..doc.nodes.len()).filter(shown).filter_map(text).collect()
         });
+        for n in 1..doc.nodes.len() {
+            if let Some(s) = &mut styles[n] {
+                s.holds_floats = s.clips || sheet.clears_after(doc, n, &around[doc.nodes[n].parent]);
+            }
+        }
         Self { styles, texts }
     }
 

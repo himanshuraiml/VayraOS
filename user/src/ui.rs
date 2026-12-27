@@ -487,6 +487,11 @@ impl Field {
         }
     }
 
+    /// With this in it, and nothing selected.
+    pub fn holding(text: &str, secret: bool) -> Self {
+        Self { text: text.into(), cursor: text.len(), replace: false, secret }
+    }
+
     /// What is drawn; as many bytes as the text.
     fn shown(&self) -> String {
         if self.secret { "*".repeat(self.text.len()) } else { self.text.clone() }

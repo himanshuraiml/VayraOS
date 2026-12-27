@@ -55,6 +55,7 @@ pub enum VirtioDeviceKind {
     Console,
     Gpu,
     Input,
+    Sound,
     Other(u32),
 }
 
@@ -67,6 +68,7 @@ impl VirtioDeviceKind {
             3 => Self::Console,
             16 => Self::Gpu,
             18 => Self::Input,
+            25 => Self::Sound,
             other => Self::Other(other),
         }
     }
@@ -79,6 +81,7 @@ impl VirtioDeviceKind {
             Self::Console => "Console",
             Self::Gpu => "Gpu",
             Self::Input => "Input",
+            Self::Sound => "Sound",
             Self::Other(_) => "Other",
         }
     }

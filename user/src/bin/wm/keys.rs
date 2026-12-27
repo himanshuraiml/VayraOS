@@ -7,6 +7,9 @@ pub const C: i32 = 46;
 pub const L: i32 = 38;
 pub const F4: i32 = 62;
 pub const SUPER: i32 = 125;
+pub const MUTE: i32 = 113;
+pub const QUIETER: i32 = 114;
+pub const LOUDER: i32 = 115;
 
 /// Characters of the keys from code 0 on, without and with Shift. `\0`: none.
 const PLAIN: &[u8; 58] = b"\0\x001234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";

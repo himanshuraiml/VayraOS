@@ -253,6 +253,9 @@ fn floats() {
     let p = page("<div style='float:left;width:100px;height:30px'>L</div><div style='float:right;width:50px'>R</div>aaaa<p style='clear:both;margin:0'>below");
     assert_eq!((at(&p, "L").0, at(&p, "R").0, at(&p, "aaaa").0), (0, 350, 100));
     assert_eq!(at(&p, "below"), (0, 45));
+    // A box after the content makes it reach around the floats.
+    let p = page("<style>.r:after{content:' ';display:table;clear:both}</style><div class=r><div style='float:left;height:30px'>L</div></div><div class=r><div style='float:left'>M</div></div>");
+    assert_eq!((at(&p, "L"), at(&p, "M")), ((0, 15), (0, 45)));
     // Text is beside it, then below it.
     let p = page("<div style='float:left;width:360px;height:19px'></div>aaaa bbbb cccc");
     assert_eq!(texts(&p).iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [(360, 15), (0, 34)]);
@@ -330,14 +333,24 @@ fn forms() {
     let go = find(&doc, "submit");
     let place = p.items.iter().find_map(|i| if let Item::Link { node, rect } = i { (*node == go).then_some(*rect) } else { None }).unwrap();
     assert_eq!(p.link_at(place.x + 5, place.y + 5), Some(go));
-    assert_eq!(doc.submit(go, &|_| None).unwrap(), "/find?q=a+b&h=%C3%A9&s=1&go=Go");
+    assert_eq!(doc.submit(go, &|_| None).unwrap().address, "/find?q=a+b&h=%C3%A9&s=1&go=Go");
     let q = doc.find("input").unwrap();
     let (c, s) = (find(&doc, "checkbox"), doc.find("select").unwrap());
     assert!(doc.press(c) && doc.press(s) && !doc.press(q));
-    assert_eq!(doc.submit(q, &|n| (n == q).then(|| "x&y".to_string())).unwrap(), "/find?q=x%26y&h=%C3%A9&c=on&s=Two");
+    assert_eq!(doc.submit(q, &|n| (n == q).then(|| "x&y".to_string())).unwrap().address, "/find?q=x%26y&h=%C3%A9&c=on&s=Two&go=Go");
     assert!(doc.submit(doc.find("button").unwrap(), &|_| None).is_err());
-    let doc = Document::parse("<form method=POST><input>");
-    assert!(doc.submit(4, &|_| None).is_err());
+    let send = |html: &str| {
+        let doc = Document::parse(html);
+        doc.submit(find(&doc, "submit"), &|_| None).unwrap()
+    };
+    let sent = |address: &str, kind: &str, data: &str| Submission { address: address.into(), post: Some((kind.into(), data.into())) };
+    let usual = "application/x-www-form-urlencoded";
+    let login = "<form id=f method=POST action='/in?a=1#x'><input name=user value=me><input type=password name=pw value='a&b'><textarea name=t>1\n2</textarea></form>";
+    assert_eq!(send(&(login.to_string() + "<input type=submit form=f>")), sent("/in?a=1", usual, "user=me&pw=a%26b&t=1%0D%0A2"));
+    assert_eq!(send("<form><input name=q value=1><button type=submit formmethod=post formaction=/x>"), sent("/x", usual, "q=1"));
+    assert_eq!(send("<form method=post enctype=multipart/form-data><input name='a\"' value='----VayraOSForm'><input type=submit>"),
+        sent("", "multipart/form-data; boundary=----VayraOSForm1",
+            "------VayraOSForm1\r\nContent-Disposition: form-data; name=\"a%22\"\r\n\r\n----VayraOSForm\r\n------VayraOSForm1--\r\n"));
 }
 
 #[test]
@@ -345,4 +358,58 @@ fn addresses() {
     assert_eq!(encode_address(" /a b?q=é\n#x "), "/a%20b?q=%C3%A9#x");
     let doc = Document::parse("<link rel=stylesheet href=a.css><link rel='alternate stylesheet' href=b><link rel=icon href=c><link rel=stylesheet media=print href=d>");
     assert_eq!(style_sheets(&doc), vec![Wanted { node: 2, address: "a.css".into() }]);
+}
+
+#[test]
+fn records() {
+    let d = Document::parse("<title>t</title><p class=a id=b>One &amp; <b>two</b><br>");
+    let (copy, keys) = Document::from_records(&d.to_records()).unwrap();
+    assert_eq!(format!("{d:?}"), format!("{copy:?}"));
+    assert_eq!(keys, (0..d.nodes.len() as u32).collect::<Vec<_>>());
+    assert_eq!(Document::from_records("").unwrap().0.nodes.len(), 1);
+    // Broken ones: a parent that comes later, one that is a text, missing parts.
+    let bad = |parts: &[&str]| Document::from_records(&parts.join("\0")).is_none();
+    assert!(bad(&["1", "1", "p", "0"]) && bad(&["0", "1", "", "x", "1", "2", "p", "0"]));
+    assert!(bad(&["0", "1", "p", "2", "a", "b"]) && bad(&["0", "1", "p", "-1"]) && bad(&["0"]) && bad(&["x", "1", "p", "0"]));
+    // Too deep.
+    let deep: Vec<String> = (0..5000).map(|i| format!("{i}\0{i}\0b\00")).collect();
+    let (d, _) = Document::from_records(&deep.join("\0")).unwrap();
+    let mut n = d.nodes.len() - 1;
+    let mut depth = 0;
+    while n != 0 {
+        (n, depth) = (d.nodes[n].parent, depth + 1);
+    }
+    assert!(depth <= html::MAX_DEPTH + 1);
+}
+
+#[test]
+fn where_things_are() {
+    let doc = Document::parse("<style>body{margin:0}</style><div id=a style='padding:10px'>ab<i id=b>cd <b id=c>ef</b></i></div><p id=d hidden>x</p>");
+    let mut sheet = Sheet::default();
+    sheet.add("body{margin:0}", 400);
+    let p = layout_with(&doc, &Styles::new(&doc, &sheet, 400, 600), &BTreeMap::new(), &Even, 400, true);
+    let id = |id: &str| (0..doc.nodes.len()).find(|n| doc.attr(*n, "id") == Some(id)).unwrap();
+    let boxes = p.boxes(&doc);
+    assert_eq!(boxes[&id("a")], Rect { x: 0, y: 0, w: 400, h: 39 });
+    assert_eq!((boxes[&id("b")].x, boxes[&id("b")].w, boxes[&id("c")].x, boxes.contains_key(&id("d"))), (26, 24, 50, false));
+    assert_eq!([(12, 20), (30, 20), (55, 20), (300, 20)].map(|(x, y)| p.node_at(x, y).unwrap()), ["a", "b", "c", "a"].map(id));
+    assert_eq!(p.node_at(5, 300), None);
+}
+
+#[test]
+fn comments() {
+    let html = "<!doctype html><!--top--><head><link rel=a><!-- x --></head><body>a<!-- -->b<!---->c<p id=p>d<!>e</p><!-- open <b>f";
+    let (plain, full) = (Document::parse(html), Document::parse_with_comments(html));
+    assert_eq!(full.nodes.iter().filter(|n| n.tag == "!--").count(), 6);
+    // What both have, has the same number.
+    let (doc, keys) = Document::from_records(&full.to_records()).unwrap();
+    for (n, key) in keys.iter().enumerate().skip(1) {
+        if let Some(same) = plain.nodes.get(*key as usize) {
+            assert_eq!(same.tag, doc.nodes[n].tag);
+            assert!(same.text.starts_with(&doc.nodes[n].text));
+        }
+    }
+    let link = keys[doc.find("link").unwrap()] as usize;
+    assert_eq!(plain.tag(link), "link");
+    assert_eq!(keys.iter().collect::<alloc::collections::BTreeSet<_>>().len(), keys.len());
 }

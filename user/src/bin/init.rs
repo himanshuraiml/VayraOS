@@ -20,6 +20,8 @@ fn main(_: u64) -> u32 {
     env::set_files(start_files());
     let network = start_network();
     env::set_network(network.map(|(outgoing, _)| outgoing));
+    let sound = start_sound();
+    env::set_sound(sound.map(|(player, _)| player));
     // Not if it is locked: then it was in use before.
     let settings = files::stat("/System/settings");
     if settings.err() == Some(files::FileError::Fs(files::FsError::NotFound)) {
@@ -28,7 +30,7 @@ fn main(_: u64) -> u32 {
         }
     }
     env::set_link(start_link(network.map(|(_, all)| all)));
-    match keep_running() {
+    match keep_running(sound.map(|(_, all)| all)) {
         Ok(never) => never,
         Err(e) => {
             eprintln!("init: {e:?}");
@@ -37,7 +39,8 @@ fn main(_: u64) -> u32 {
     }
 }
 
-fn keep_running() -> Result<u32, SysError> {
+/// `sound`: what the desktop gets, to set the volume.
+fn keep_running(sound: Option<Cap>) -> Result<u32, SysError> {
     let ends = endpoint()?;
     watch_children(ends)?;
     let programs = ["sh", "wm"];
@@ -53,6 +56,7 @@ fn keep_running() -> Result<u32, SysError> {
             let args: &[_] = if is_desktop { &[] } else { &login };
             let command = Command {
                 screen: env::screen().filter(|_| is_desktop),
+                sound: if is_desktop { sound } else { env::sound() },
                 ..Command::new(name, args)
             };
             match command.start() {
@@ -116,6 +120,19 @@ fn start_network() -> Option<(Cap, Cap)> {
     });
     let _ = device.close();
     outgoing.zip(all)
+}
+
+/// Returns the endpoint for ordinary programs, and the one that also sets the volume.
+fn start_sound() -> Option<(Cap, Cap)> {
+    let device = env::sound_device()?;
+    let [player, all] = start_server(Command {
+        sound_device: Some(device),
+        files: None,
+        network: None,
+        ..Command::new("soundd", &[])
+    });
+    let _ = device.close();
+    player.zip(all)
 }
 
 fn start_link(network: Option<Cap>) -> Option<Cap> {

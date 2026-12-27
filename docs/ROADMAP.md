@@ -142,9 +142,12 @@ only passes unit tests does not count.
 - [x] Forms that ask for something, such as a search
 - [x] "Continue" opens the page on the other device at the same place
 - [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
-- [ ] Sound
-- [ ] Logging in to websites: cookies and forms that send data
-- [ ] Scripts (JavaScript): needs a decision between our own small engine and porting a large one
+- [x] Sound: a driver for the sound card, a server that mixes what programs play (`soundd`), volume in
+      Settings and with the volume keys, the app Music and the command `play` for MP3 and WAV files
+- [x] Logging in to websites: cookies and forms that send data. You stay logged in after a restart if the
+      site wants that; the start page lists the sites and logs out of all of them
+- [x] Scripts (JavaScript) with QuickJS-ng, in a program without access to files. Sites made with React,
+      Vue, Svelte, Angular, Lit and jQuery work. Scripts can be switched off on the start page
 
 ### How the Browser is kept safe
 
@@ -152,7 +155,35 @@ only passes unit tests does not count.
   sends to the Browser is checked again. Pages, pictures, nesting and numbers of elements have limits.
 - Pages are HTTPS unless the user says otherwise; "Not secure" is shown for the others. A server
   that nobody trustworthy vouches for is refused. Secure pages load no parts without encryption.
-- No scripts and no cookies.
+- `webload` talks to one server only. If that sends it elsewhere, the Browser checks the new address and
+  starts another `webload`. So the address bar never depends on what a page has sent.
+- Cookies are kept in the encrypted private folder of the Browser, which no other app can open. Only the
+  site that set a cookie gets it back; pictures and styles from other sites get none and can set none.
+- The list of endings under which anyone can have a site (`hal/src/suffixes.txt`, from publicsuffix.org,
+  Mozilla Public License 2.0) stops a site from setting cookies for others. `scripts/public_suffixes.py`
+  renews it.
+- What is typed into a form on a secure page is never sent to an address that is not secure.
+- The scripts of a page run in a program of their own (`webscript`) without files, windows or network.
+  It can only ask the Browser, which checks everything it says like something from a stranger, and
+  never waits for it: a stuck page can always be left. One script may run for 10 seconds.
+- Scripts can read answers of their own site only, or of others that allow it. They cannot see cookies
+  that a site keeps from them (`HttpOnly`). What a site stores (`localStorage`) is kept for that site
+  alone, in the private folder of the Browser; "Log out everywhere" deletes it.
+- If there is too little memory, the page is shown as it came, without its scripts.
+
+### Scripts
+
+- `script/` holds the engine QuickJS-ng 0.19.0 (`quickjs/`, unchanged, MIT licence), a small C library
+  for it, and `src/dom.js`: the objects of a page (elements, events, timers, `fetch`, `Intl`...).
+- `webscript` gets a copy of the page and sends it back when scripts have changed it; the Browser draws
+  it. What a page writes to its console is shown on the serial port as `[page] ...`.
+
+### Sound
+
+- Each program shares one second of memory with `soundd`, which checks every number in it. The device
+  is off while nothing plays. Apps can play without asking, but only the desktop changes the volume.
+- `media/` reads files in small parts, so a long song needs no more memory than a short one. MP3 is
+  decoded by the crate `nanomp3`, which has no unsafe code.
 
 ### Fonts
 
@@ -163,11 +194,21 @@ only passes unit tests does not count.
 
 ## Known limits
 
-- Browser: no scripts, cookies, logins, video, or WebP, GIF and SVG pictures. No background pictures.
+- Browser: no video, or WebP, GIF and SVG pictures. No background pictures.
   Elements placed by hand (`position`) and grids with named areas are shown one below the other, so
   some pages look different. No text selection, no search in a page, no saved bookmarks.
+- Scripts: no canvas, WebSocket, workers, frames, and no events when the mouse only moves over
+  something. Questions of a page (`confirm`) are answered with no. `Content-Security-Policy` is not
+  read, and requests to other sites that would need to ask first (CORS preflight) are refused. Dates and
+  numbers are written in English. Checks against robots (Cloudflare, for example) do not let us in.
+- Large sites need more memory with scripts: with 128 MB some are shown without them, 512 MB is enough
+  for all that were tried. They are slow in QEMU.
+- No saved passwords, no passkeys and no sending of files.
 - Letters outside the Latin, Greek and Cyrillic scripts are mostly missing: no Hindi, Chinese or emoji.
 
+- Music reads no titles or pictures inside the files, and there are no FLAC, AAC or OGG files, no
+  recording, and no sound in the Browser. Lengths of some MP3 files are estimates.
+- `soundd` is not started again if it stops.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
@@ -198,7 +239,7 @@ brew install qemu openssl    # once; rustup reads the rest from rust-toolchain.t
 cargo test                                                    # portable logic, on the host
 python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
 python3 scripts/boot_test.py power-cut files                  # only some of the tests
-scripts/run.sh                                                # starts VayraOS in a window
+scripts/run.sh                                                # starts VayraOS in a window (MEMORY=128M for less)
 LAYOUT=phone scripts/run.sh                                   # the phone, also next to the laptop
 ```
 

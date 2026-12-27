@@ -54,6 +54,7 @@ pub enum Device {
     Disk,
     Screen,
     Network,
+    Sound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

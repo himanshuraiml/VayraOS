@@ -1,0 +1,135 @@
+//! Reads sound files (MP3 and WAV) and brings them to the format of the sound server:
+//! 48 kHz, left and right, 16 bits. Only small parts of a file are in memory at a time.
+//!
+//! Files come from strangers: whatever they contain, reading ends, does not panic and needs
+//! little memory.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod mp3;
+mod rate;
+mod wav;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use rate::Converter;
+
+/// Pairs of samples per second in everything that comes out.
+pub const RATE: u32 = 48_000;
+
+pub type Pair = [i16; 2];
+
+/// Where the bytes of a file come from.
+pub trait Source {
+    fn size(&self) -> u64;
+    /// Some bytes from `at` on, at least one before the end.
+    fn read(&mut self, at: u64) -> Result<Vec<u8>, String>;
+}
+
+/// Up to `len` bytes from `at` on; fewer only at the end of the file.
+fn read_exactly(source: &mut impl Source, at: u64, len: usize) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    while data.len() < len {
+        let part = source.read(at + data.len() as u64)?;
+        if part.is_empty() {
+            break;
+        }
+        data.extend_from_slice(&part);
+    }
+    data.truncate(len);
+    Ok(data)
+}
+
+/// What a decoder found out about a file.
+struct Facts {
+    /// Pairs of samples per second.
+    rate: u32,
+    /// Number of pairs, if known; may be an estimate.
+    length: Option<u64>,
+}
+
+enum Decoder {
+    Mp3(mp3::Mp3),
+    Wav(wav::Wav),
+}
+
+pub struct Sound<S> {
+    source: S,
+    decoder: Decoder,
+    facts: Facts,
+    /// In pairs of the file.
+    position: u64,
+    converter: Converter,
+    decoded: Vec<Pair>,
+}
+
+impl<S: Source> Sound<S> {
+    pub fn open(mut source: S) -> Result<Self, String> {
+        let start = read_exactly(&mut source, 0, 12)?;
+        let is_wav = start.starts_with(b"RIFF") && start.ends_with(b"WAVE");
+        let (decoder, facts) = if is_wav {
+            let (d, f) = wav::Wav::open(&mut source)?;
+            (Decoder::Wav(d), f)
+        } else {
+            let (d, f) = mp3::Mp3::open(&mut source)?;
+            (Decoder::Mp3(d), f)
+        };
+        Ok(Self {
+            source,
+            decoder,
+            converter: Converter::new(facts.rate),
+            facts,
+            position: 0,
+            decoded: Vec::new(),
+        })
+    }
+
+    fn converted(&self, pairs: u64) -> u64 {
+        (pairs as u128 * RATE as u128 / self.facts.rate as u128) as u64
+    }
+
+    /// In pairs of samples at [`RATE`]; may be an estimate.
+    pub fn length(&self) -> Option<u64> {
+        self.facts.length.map(|l| self.converted(l))
+    }
+
+    pub fn position(&self) -> u64 {
+        self.converted(self.position)
+    }
+
+    /// Goes on near this place, as exactly as the file allows.
+    pub fn seek(&mut self, to: u64) {
+        let Some(length) = self.facts.length else { return };
+        let to = ((to as u128 * self.facts.rate as u128 / RATE as u128) as u64).min(length);
+        self.position = match &mut self.decoder {
+            Decoder::Mp3(d) => d.seek(to, length),
+            Decoder::Wav(d) => d.seek(to),
+        };
+        self.converter = Converter::new(self.facts.rate);
+    }
+
+    /// Adds some more sound to `out`. `false` at the end. Adding nothing does not mean the
+    /// end: files can have long parts without sound.
+    pub fn read(&mut self, out: &mut Vec<Pair>) -> Result<bool, String> {
+        self.decoded.clear();
+        let (more, rate) = match &mut self.decoder {
+            Decoder::Mp3(d) => d.read(&mut self.source, &mut self.decoded)?,
+            Decoder::Wav(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
+        };
+        self.position += self.decoded.len() as u64;
+        if rate != self.converter.from {
+            self.converter = Converter::new(rate); // A radio recording, perhaps.
+        }
+        self.converter.convert(&self.decoded, out);
+        if !more {
+            self.converter.finish(out);
+        }
+        Ok(more)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,12 +1,14 @@
 //! Style sheets: which rules there are, and to which elements they apply.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
 use crate::html::Document;
 
-const MAX_RULES: usize = 20_000;
+const MAX_RULES: usize = 60_000;
 
 #[derive(Debug, Default, Clone)]
 struct Simple {
@@ -96,14 +98,38 @@ const TAG: usize = 0;
 const CLASS: usize = 1;
 const ID: usize = 2;
 
+/// A piece of the text of a sheet, and what it means once somebody asked. Large sites have
+/// ten thousands of rules, of which a page uses a few hundred.
+struct Lazy<T> {
+    from: u32,
+    to: u32,
+    ready: OnceCell<T>,
+}
+
+impl<T> Lazy<T> {
+    /// Keeps `piece` at the end of `all`.
+    fn new(all: &mut String, piece: &str) -> Self {
+        let from = all.len() as u32;
+        all.push_str(piece);
+        Self { from, to: all.len() as u32, ready: OnceCell::new() }
+    }
+
+    fn get(&self, all: &str, read: impl FnOnce(&str) -> T) -> &T {
+        self.ready.get_or_init(|| read(&all[self.from as usize..self.to as usize]))
+    }
+}
+
 #[derive(Default)]
 pub struct Sheet {
-    selectors: Vec<(Selector, usize)>,
-    blocks: Vec<Vec<Declaration>>,
+    /// Of all rules that can apply.
+    all: String,
+    /// Each with its block.
+    selectors: Vec<(Lazy<Option<Box<Selector>>>, u32)>,
+    blocks: Vec<Lazy<Vec<Declaration>>>,
     /// Selectors by the id, class or tag that their last part needs.
-    index: [BTreeMap<String, Vec<usize>>; 3],
+    index: [BTreeMap<String, Vec<u32>>; 3],
     /// The same for those that add text.
-    text_index: [BTreeMap<String, Vec<usize>>; 3],
+    text_index: [BTreeMap<String, Vec<u32>>; 3],
     /// `--name: value`, as far as they are for the whole page.
     pub variables: BTreeMap<String, String>,
 }
@@ -263,7 +289,8 @@ impl Sheet {
             if declared.iter().all(|d| d.0.starts_with("--")) {
                 continue;
             }
-            self.blocks.push(declared);
+            drop(declared);
+            self.blocks.push(Lazy::new(&mut self.all, content));
             let mut heads = head;
             while !heads.is_empty() {
                 let end = find_outside(heads, b",").unwrap_or(heads.len());
@@ -271,8 +298,11 @@ impl Sheet {
                     let first = &s.parts[0].1;
                     let index = if first.text.is_some() { &mut self.text_index } else { &mut self.index };
                     let (which, name) = key(first);
-                    index[which].entry(name.into()).or_default().push(self.selectors.len());
-                    self.selectors.push((s, self.blocks.len() - 1));
+                    match index[which].get_mut(name) {
+                        Some(list) => list.push(self.selectors.len() as u32),
+                        None => drop(index[which].insert(name.into(), Vec::from([self.selectors.len() as u32]))),
+                    }
+                    self.selectors.push((Lazy::new(&mut self.all, &heads[..end]), self.blocks.len() as u32 - 1));
                 }
                 heads = heads.get(end + 1..).unwrap_or("");
             }
@@ -282,6 +312,16 @@ impl Sheet {
     /// All declarations for an element, the strongest last. Important ones follow the rest.
     pub fn matching(&self, doc: &Document, n: usize, around: &Around) -> Vec<&Declaration> {
         self.matching_for(doc, n, around, None)
+    }
+
+    /// Whether an empty box after what is in an element goes below its floats. Pages make
+    /// a box reach around its floats that way.
+    pub fn clears_after(&self, doc: &Document, n: usize, around: &Around) -> bool {
+        let all = self.matching_for(doc, n, around, Some(true));
+        let last = |name: &str| all.iter().filter(|d| d.0 == name).max_by_key(|d| d.2).map(|d| d.1.as_str());
+        last("content").is_some_and(|c| !matches!(c, "none" | "normal"))
+            && matches!(last("clear"), Some("both" | "left" | "right"))
+            && matches!(last("display"), Some("block" | "table" | "flex" | "grid"))
     }
 
     /// Text that rules add before or after what is in an element.
@@ -316,11 +356,12 @@ impl Sheet {
     }
 
     fn matching_for(&self, doc: &Document, n: usize, around: &Around, text: Option<bool>) -> Vec<&Declaration> {
-        let mut found: Vec<(u32, usize, usize)> = Vec::new();
+        let mut found: Vec<(u32, u32, u32)> = Vec::new();
         let index = if text.is_some() { &self.text_index } else { &self.index };
         let mut look = |which: usize, key: &str| {
             for i in index[which].get(key).into_iter().flatten() {
-                let (s, block) = &self.selectors[*i];
+                let (s, block) = &self.selectors[*i as usize];
+                let Some(s) = s.get(&self.all, |text| selector(text).map(Box::new)) else { continue };
                 if s.parts[0].1.text != text {
                     continue;
                 }
@@ -338,7 +379,7 @@ impl Sheet {
             look(CLASS, c);
         }
         found.sort_unstable();
-        found.iter().flat_map(|f| &self.blocks[f.2]).collect()
+        found.iter().flat_map(|f| self.blocks[f.2 as usize].get(&self.all, declarations)).collect()
     }
 }
 

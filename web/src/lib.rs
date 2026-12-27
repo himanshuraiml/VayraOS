@@ -8,13 +8,14 @@ extern crate alloc;
 pub mod css;
 pub mod html;
 pub mod layout;
+mod records;
 pub mod style;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use html::Document;
-pub use layout::{layout, Item, Page};
+pub use html::{Document, Submission};
+pub use layout::{layout, layout_with, Item, Page};
 
 /// How a piece of text looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,6 +67,24 @@ pub fn encode_form(fields: &[(String, String)]) -> String {
         encode_part(value, &mut out);
     }
     out
+}
+
+/// The other way in which forms send data; content type and data.
+pub fn encode_parts(fields: &[(String, String)]) -> (String, String) {
+    // The line between the parts must not occur in them.
+    let mut number = 1u64;
+    let mut line = String::from("----VayraOSForm");
+    while fields.iter().any(|(n, v)| n.contains(&line) || v.contains(&line)) {
+        line = alloc::format!("----VayraOSForm{number}");
+        number += 1;
+    }
+    let mut out = String::new();
+    for (name, value) in fields {
+        let name = name.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
+        out += &alloc::format!("--{line}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n");
+    }
+    out += &alloc::format!("--{line}--\r\n");
+    (alloc::format!("multipart/form-data; boundary={line}"), out)
 }
 
 fn encode_part(text: &str, out: &mut String) {

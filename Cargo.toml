@@ -7,12 +7,14 @@ members = [
     "vault",
     "link",
     "web",
+    "media",
+    "script",
 ]
 # User programs are built by kernel/build.rs and embedded in the kernel image.
 exclude = ["user"]
 
 # Host tests run cleanly on `abi`, `hal` and `vault`; `kernel` targets `aarch64-unknown-none`.
-default-members = ["abi", "hal", "vault", "link", "web"]
+default-members = ["abi", "hal", "vault", "link", "web", "media", "script"]
 
 [profile.dev]
 panic = "abort"

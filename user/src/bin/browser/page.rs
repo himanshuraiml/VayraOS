@@ -1,7 +1,8 @@
 //! A page that is shown: what was loaded, and where everything is.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -9,7 +10,7 @@ use vayra_user::http::Url;
 use vayra_user::ui::Field;
 use vayra_web::css::Sheet;
 use vayra_web::style::Styles;
-use vayra_web::{decode, encode_address, layout, style_sheets, Document, Item, Page};
+use vayra_web::{decode, encode_address, layout_with, style_sheets, Document, Item, Page};
 
 use crate::letters::Letters;
 
@@ -27,25 +28,37 @@ pub struct Picture {
 /// Something that the page needs.
 pub enum Need {
     Sheet(usize),
-    /// For these elements; the size on the page if that is known.
-    Picture(Vec<usize>, (i32, i32)),
+    /// For the elements with these numbers; the size on the page if that is known.
+    Picture(Vec<u32>, (i32, i32)),
 }
 
 pub struct View {
     pub url: Option<Url>,
     pub doc: Document,
     pub page: Page,
-    /// Those that have arrived, in the order of the page: elements and texts.
-    sheets: Vec<(usize, Option<String>)>,
+    /// The text from which the page was made, for its scripts.
+    pub html: String,
+    /// The number of each element. It stays the same when scripts change the page.
+    pub keys: Vec<u32>,
+    /// Whether it is to be known where each element is.
+    pub live: bool,
+    /// Those that have arrived: numbers of the elements, their addresses and texts.
+    sheets: Vec<(u32, String, Option<String>)>,
+    /// All of them, with a number that says of which texts.
+    sheet: Option<(u64, Sheet)>,
     styles: Option<Styles>,
-    /// Number of the picture for each element.
-    shown: BTreeMap<usize, usize>,
+    /// Number of the picture for each address.
+    shown: BTreeMap<String, usize>,
     pictures: Vec<Picture>,
-    natural: BTreeMap<usize, (i32, i32)>,
+    natural: Vec<(i32, i32)>,
+    /// Addresses of pictures that were asked for.
+    asked: BTreeSet<String>,
     /// What the user entered.
     pub fields: BTreeMap<usize, Field>,
     /// The size for which everything has its place.
     size: (i32, i32),
+    /// Everything has got its place again.
+    pub moved: bool,
 }
 
 pub fn escape(text: &str) -> String {
@@ -62,17 +75,24 @@ impl View {
         } else {
             alloc::format!("<pre style='white-space:pre-wrap'>\n{}</pre>", escape(&text))
         };
+        let doc = Document::parse(&html);
         Self {
             url,
-            doc: Document::parse(&html),
+            keys: (0..doc.nodes.len() as u32).collect(),
+            doc,
+            html,
+            live: false,
+            asked: BTreeSet::new(),
             page: Page::default(),
             sheets: Vec::new(),
+            sheet: None,
             styles: None,
             shown: BTreeMap::new(),
             pictures: Vec::new(),
-            natural: BTreeMap::new(),
+            natural: Vec::new(),
             fields: BTreeMap::new(),
             size: (0, 0),
+            moved: false,
         }
     }
 
@@ -80,8 +100,21 @@ impl View {
     pub fn of_picture(url: Option<Url>, picture: Picture, natural: (i32, i32)) -> Self {
         let mut view = Self::new(url, b"<body style='background:#f2f2f4;text-align:center'><img>", "text/html");
         let img = view.doc.find("img").unwrap_or(0);
-        view.add_picture(&[img], picture, natural);
+        view.doc.nodes[img].attrs.push(("src".into(), "it".into()));
+        view.shown.insert("it".into(), 0);
+        view.pictures.push(picture);
+        view.natural.push(natural);
         view
+    }
+
+    /// The page as it came, without what scripts made of it.
+    pub fn restore(&mut self) {
+        self.doc = Document::parse(&self.html);
+        self.doc.with_scripts(false);
+        self.keys = (0..self.doc.nodes.len() as u32).collect();
+        self.fields.clear();
+        self.live = false;
+        self.changed();
     }
 
     /// The full address of something that the page names. `None` if it is not on the web.
@@ -105,20 +138,26 @@ impl View {
     }
 
     /// For what is part of the page: never less secure than the page itself.
-    fn resolve_part(&self, address: &str) -> Option<Url> {
+    pub fn resolve_part(&self, address: &str) -> Option<Url> {
         let mut url = self.resolve(address)?;
         if self.url.as_ref().is_some_and(|u| u.secure) && !url.secure && url.port == 80 {
             (url.secure, url.port) = (true, 443);
         }
-        Some(url)
+        let exposed = self.url.as_ref().is_some_and(|u| u.secure) && !url.secure;
+        (!exposed).then_some(url)
     }
 
+    /// Style sheets that are needed and were not asked for yet.
     pub fn wanted_sheets(&mut self) -> Vec<(Url, Need)> {
         let mut out = Vec::new();
-        for w in style_sheets(&self.doc).into_iter().take(MAX_SHEETS) {
+        for w in style_sheets(&self.doc) {
+            let key = self.keys[w.node];
+            if self.sheets.iter().any(|s| (s.0, &s.1) == (key, &w.address)) || self.sheets.len() >= MAX_SHEETS {
+                continue;
+            }
             if let Some(url) = self.resolve_part(&w.address) {
                 out.push((url, Need::Sheet(self.sheets.len())));
-                self.sheets.push((w.node, None));
+                self.sheets.push((key, w.address, None));
             }
         }
         out
@@ -126,24 +165,30 @@ impl View {
 
     pub fn add_sheet(&mut self, i: usize, data: &[u8], kind: &str) {
         if let Some(sheet) = self.sheets.get_mut(i) {
-            sheet.1 = Some(decode(data, kind));
+            sheet.2 = Some(decode(data, kind));
             self.styles = None;
         }
     }
 
-    /// The pictures that have a place on the page; the first ones first.
-    pub fn wanted_pictures(&self) -> Vec<(Url, Need)> {
+    /// Where the picture of an element is, as the page says it.
+    fn picture_address(&self, n: usize) -> Option<String> {
+        let attr = |name| self.doc.attr(n, name).map(str::trim).filter(|a| !a.is_empty() && !a.starts_with("data:"));
+        let first = |set: &str| set.split_ascii_whitespace().next().map(String::from);
+        // Many pages load pictures with scripts and keep the address elsewhere.
+        let address = ["data-src", "src", "data-original"].into_iter().find_map(attr).map(String::from);
+        address.or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first))
+    }
+
+    /// The pictures that have a place on the page and were not asked for yet; the first
+    /// ones first.
+    pub fn wanted_pictures(&mut self) -> Vec<(Url, Need)> {
         let mut out: Vec<(Url, Need)> = Vec::new();
         for n in 0..self.doc.nodes.len() {
             if self.doc.tag(n) != "img" || self.styles.as_ref().is_some_and(|s| s.of(&self.doc, n).display == vayra_web::style::Display::None) {
                 continue;
             }
-            let attr = |name| self.doc.attr(n, name).map(str::trim).filter(|a| !a.is_empty() && !a.starts_with("data:"));
-            let first = |set: &str| set.split_ascii_whitespace().next().map(String::from);
-            // Many pages load pictures with scripts and keep the address elsewhere.
-            let address = ["data-src", "src", "data-original"].into_iter().find_map(attr).map(String::from);
-            let address = address.or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first));
-            let Some(url) = address.and_then(|a| self.resolve_part(&a)) else { continue };
+            let Some(address) = self.picture_address(n).filter(|a| !self.asked.contains(a)) else { continue };
+            let Some(url) = self.resolve_part(&address) else { continue };
             let name = url.path.split('?').next().unwrap_or("").to_ascii_lowercase();
             if [".svg", ".webp", ".gif", ".avif", ".ico"].iter().any(|end| name.ends_with(end)) {
                 continue; // These cannot be shown.
@@ -155,32 +200,72 @@ impl View {
             let size = size.unwrap_or((0, 0));
             let known = out.iter().position(|o| o.0 == url);
             if let Some(Need::Picture(nodes, largest)) = known.map(|i| &mut out[i].1) {
-                nodes.push(n);
+                nodes.push(self.keys[n]);
                 // One without a size needs all of it.
                 let any = *largest == (0, 0) || size == (0, 0);
                 *largest = if any { (0, 0) } else { (largest.0.max(size.0), largest.1.max(size.1)) };
-            } else if out.len() < MAX_PICTURES {
-                out.push((url, Need::Picture(Vec::from([n]), size)));
+            } else if self.asked.len() + out.len() < MAX_PICTURES {
+                out.push((url, Need::Picture(Vec::from([self.keys[n]]), size)));
+            }
+        }
+        for (_, need) in &out {
+            if let Need::Picture(keys, _) = need {
+                let addresses: Vec<String> = keys.iter().filter_map(|k| self.picture_address(self.node(*k)?)).collect();
+                self.asked.extend(addresses);
             }
         }
         out
     }
 
-    pub fn add_picture(&mut self, nodes: &[usize], picture: Picture, natural: (i32, i32)) {
+    pub fn add_picture(&mut self, keys: &[u32], picture: Picture, natural: (i32, i32)) {
         let used: usize = self.pictures.iter().map(|p| p.pixels.len()).sum();
         if used + picture.pixels.len() > MAX_PIXELS {
             return;
         }
-        for n in nodes {
-            self.shown.insert(*n, self.pictures.len());
-            self.natural.insert(*n, natural);
+        for address in keys.iter().filter_map(|k| self.picture_address(self.node(*k)?)).collect::<Vec<_>>() {
+            self.shown.insert(address, self.pictures.len());
         }
         self.pictures.push(picture);
+        self.natural.push(natural);
         self.size.1 = 0;
     }
 
     pub fn picture(&self, node: usize) -> Option<&Picture> {
-        self.pictures.get(*self.shown.get(&node)?)
+        self.pictures.get(*self.shown.get(&self.picture_address(node)?)?)
+    }
+
+    /// The element with this number.
+    pub fn node(&self, key: u32) -> Option<usize> {
+        if self.keys.get(key as usize) == Some(&key) {
+            return Some(key as usize);
+        }
+        self.keys.iter().position(|k| *k == key)
+    }
+
+    /// Takes over what scripts have made of the page. `values`: also what they say is in
+    /// the fields; in `active` only if nothing was typed since.
+    pub fn replace(&mut self, doc: Document, keys: Vec<u32>, values: bool, active: Option<u32>) {
+        let mut old: BTreeMap<u32, Field> = core::mem::take(&mut self.fields).into_iter().filter_map(|(n, f)| Some((*self.keys.get(n)?, f))).collect();
+        (self.doc, self.keys) = (doc, keys);
+        for n in 0..self.keys.len() {
+            let key = self.keys[n];
+            let field = old.remove(&key);
+            let Some(value) = self.doc.attr(n, "vayra-value").filter(|_| values || active != Some(key)) else {
+                self.fields.extend(field.map(|f| (n, f)));
+                continue;
+            };
+            let secret = self.doc.field_kind(n) == "password";
+            let field = field.filter(|f| f.text == value).unwrap_or_else(|| Field::holding(value, secret));
+            self.fields.insert(n, field);
+        }
+        self.styles = None;
+    }
+
+    /// Where each element is, for scripts.
+    pub fn boxes(&self) -> String {
+        let all = self.page.boxes(&self.doc).into_iter();
+        let all = all.map(|(n, r)| alloc::format!("{} {} {} {} {}", self.keys[n], r.x, r.y, r.w, r.h));
+        all.collect::<Vec<_>>().join(";")
     }
 
     /// Something in the document changed.
@@ -191,22 +276,35 @@ impl View {
     /// Gives everything its place, if something changed since the last time.
     pub fn arrange(&mut self, letters: &Letters, size: (i32, i32)) {
         if self.styles.is_none() || self.size.0 != size.0 {
-            let mut sheet = Sheet::default();
             // In the order of the page: what comes later counts more.
+            let mut texts: Vec<Cow<str>> = Vec::new();
             for n in 0..self.doc.nodes.len() {
                 if self.doc.tag(n) == "style" {
-                    sheet.add(&self.doc.text(n), size.0);
-                } else if let Some((_, Some(text))) = self.sheets.iter().find(|s| s.0 == n && self.doc.tag(n) == "link") {
-                    sheet.add(text, size.0);
+                    texts.push(self.doc.text(n).into());
+                } else if let Some((_, _, Some(text))) = self.sheets.iter().rev().find(|s| s.0 == self.keys[n] && self.doc.tag(n) == "link") {
+                    texts.push(text.as_str().into());
                 }
             }
-            self.styles = Some(Styles::new(&self.doc, &sheet, size.0, size.1));
+            // Scripts change the page often, but its styles seldom.
+            let mark = texts.iter().flat_map(|t| t.bytes().chain([0])).fold(size.0 as u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+            if self.sheet.as_ref().is_none_or(|s| s.0 != mark) {
+                self.sheet = None; // Not two at once: they can be large.
+                let mut sheet = Sheet::default();
+                texts.iter().for_each(|t| sheet.add(t, size.0));
+                self.sheet = Some((mark, sheet));
+            }
+            if let Some((_, sheet)) = &self.sheet {
+                self.styles = Some(Styles::new(&self.doc, sheet, size.0, size.1));
+            }
         } else if self.size == size {
             return;
         }
         self.size = size;
+        self.moved = true;
         if let Some(styles) = &self.styles {
-            self.page = *Box::new(layout(&self.doc, styles, &self.natural, letters, size.0));
+            let sizes = (0..self.doc.nodes.len()).filter(|n| self.doc.tag(*n) == "img");
+            let sizes = sizes.filter_map(|n| Some((n, *self.natural.get(*self.shown.get(&self.picture_address(n)?)?)?))).collect();
+            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size.0, self.live));
         }
     }
 }

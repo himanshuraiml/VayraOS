@@ -143,8 +143,11 @@ impl Files {
         let Some(path) = self.current_path() else { return };
         if self.current().is_some_and(|e| e.stat.kind == Kind::Dir) {
             self.open_folder(&path);
-        } else if windows::launch("edit", &[&path]).is_err() {
-            self.status = Err("Cannot open the editor".into());
+        } else {
+            let app = if sound::is_sound(&path) { "music" } else { "edit" };
+            if windows::launch(app, &[&path]).is_err() {
+                self.status = Err("Cannot open an app for this".into());
+            }
         }
     }
 

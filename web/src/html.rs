@@ -3,7 +3,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-const MAX_NODES: usize = 60_000;
+pub const MAX_NODES: usize = 60_000;
 /// What is deeper is put at this depth. Layout calls itself for each level.
 pub const MAX_DEPTH: usize = 100;
 
@@ -17,6 +17,14 @@ pub struct Node {
     pub tag: String,
     pub attrs: Vec<(String, String)>,
     pub text: String,
+}
+
+/// What a form sends, and where.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub address: String,
+    /// Content type and data; without, everything is in the address.
+    pub post: Option<(String, String)>,
 }
 
 /// More are not kept open: every new tag looks through them.
@@ -110,6 +118,9 @@ pub fn is_void(tag: &str) -> bool {
     )
 }
 
+/// See [`Document::parse_with_comments`].
+pub const COMMENT: &str = "!--";
+
 /// Their content is text, not HTML.
 fn is_raw(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes")
@@ -153,6 +164,16 @@ fn is_wall(tag: &str, new: &str) -> bool {
 
 impl Document {
     pub fn parse(text: &str) -> Self {
+        Self::read(text, false)
+    }
+
+    /// With the comments, which scripts use to find places: elements called [`COMMENT`] with
+    /// their text as the only attribute.
+    pub fn parse_with_comments(text: &str) -> Self {
+        Self::read(text, true)
+    }
+
+    fn read(text: &str, comments: bool) -> Self {
         let html = Node { tag: "html".into(), ..Node::default() };
         let mut doc = Self { nodes: Vec::from([Node { children: Vec::from([HTML]), ..Node::default() }, html]) };
         let mut open = Vec::from([0, HTML]);
@@ -172,9 +193,19 @@ impl Document {
             }
             rest = &rest[at..];
             if let Some(comment) = rest.strip_prefix("<!--") {
-                rest = comment.find("-->").map_or("", |i| &comment[i + 3..]);
+                // `<!-->` is a whole one.
+                let short = comment.strip_prefix('>').or(comment.strip_prefix("->"));
+                let (text, after) = short.map_or_else(|| comment.split_once("-->").unwrap_or((comment, "")), |after| ("", after));
+                rest = after;
+                if comments {
+                    doc.add_comment(&open, text);
+                }
             } else if rest.starts_with("<!") || rest.starts_with("<?") {
-                rest = rest.find('>').map_or("", |i| &rest[i + 1..]);
+                let (text, after) = rest[1..].split_once('>').unwrap_or((&rest[1..], ""));
+                rest = after;
+                if comments && !text.get(..8).is_some_and(|t| t.eq_ignore_ascii_case("!doctype")) {
+                    doc.add_comment(&open, text.strip_prefix('!').unwrap_or(text));
+                }
             } else if let Some(end) = rest.strip_prefix("</") {
                 let (tag, _, _, after) = read_tag(end);
                 rest = after;
@@ -214,7 +245,7 @@ impl Document {
         if is_raw(tag) {
             let (content, rest) = raw_content(after, tag);
             let text = if matches!(tag.as_str(), "title" | "textarea") { unescape(content) } else { content.to_string() };
-            if !matches!(tag.as_str(), "script" | "iframe") {
+            if tag != "iframe" && !(tag == "script" && text.is_empty()) {
                 self.add(&[node], Node { text, ..Node::default() });
             }
             return rest;
@@ -268,6 +299,10 @@ impl Document {
         n
     }
 
+    fn add_comment(&mut self, open: &[usize], text: &str) {
+        self.add(open, Node { tag: COMMENT.into(), attrs: Vec::from([(String::from("text"), text.into())]), ..Node::default() });
+    }
+
     fn add_text(&mut self, open: &mut Vec<usize>, text: &str) {
         if open.len() < 3 || self.nodes[open[2]].tag != "body" {
             if text.trim().is_empty() {
@@ -312,6 +347,21 @@ impl Document {
         out
     }
 
+    /// Hides what is only for browsers without scripts, or shows it again.
+    pub fn with_scripts(&mut self, on: bool) {
+        for n in self.nodes.iter_mut().filter(|n| n.tag == "noscript") {
+            n.attrs.retain(|a| a.0 != "hidden");
+            if on {
+                n.attrs.push(("hidden".into(), String::new()));
+            }
+        }
+    }
+
+    /// Whether anything in it needs scripts.
+    pub fn has_scripts(&self) -> bool {
+        self.nodes.iter().any(|n| n.tag == "script" || n.attrs.iter().any(|a| a.0.starts_with("on") || a.1.starts_with("javascript:")))
+    }
+
     pub fn title(&self) -> String {
         let title = self.find("title").map_or(String::new(), |n| self.text(n));
         title.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -329,15 +379,27 @@ impl Document {
 
     /// Where the form of a button or field leads: address with the fields. `values` has what
     /// the user entered. `Err`: the reason why not.
-    pub fn submit(&self, from: usize, values: &dyn Fn(usize) -> Option<String>) -> Result<String, &'static str> {
-        let form = self.is_inside(from, "form").ok_or("this button needs scripts")?;
-        if !self.attr(form, "method").unwrap_or("get").trim().eq_ignore_ascii_case("get") {
-            return Err("this kind of form does not work yet");
-        }
+    pub fn submit(&self, from: usize, values: &dyn Fn(usize) -> Option<String>) -> Result<Submission, &'static str> {
+        // A script can send a form without a button.
+        let alone = self.tag(from) == "form";
+        let form = if alone { from } else { self.form_of(from).ok_or("this button needs scripts")? };
+        // The Enter key in a field is like pressing the first button.
+        let is_button = |n: usize| matches!((self.tag(n), self.field_kind(n).to_ascii_lowercase().as_str()), ("input", "submit" | "image") | ("button", "submit"));
+        let from = match alone || is_button(from) {
+            true => from,
+            false => (0..self.nodes.len()).find(|n| is_button(*n) && self.form_of(*n) == Some(form)).unwrap_or(from),
+        };
+        // The button can say something else than the form.
+        let said = |name: &str| self.attr(from, &alloc::format!("form{name}")).or_else(|| self.attr(form, name)).map(str::trim);
+        let post = match said("method").unwrap_or("get").to_ascii_lowercase().as_str() {
+            "post" => true,
+            "dialog" => return Err("this button needs scripts"),
+            _ => false,
+        };
         let mut fields = Vec::new();
         for n in 0..self.nodes.len() {
             let Some(name) = self.attr(n, "name").filter(|n| !n.is_empty()) else { continue };
-            if self.is_inside(n, "form") != Some(form) || self.attr(n, "disabled").is_some() {
+            if self.form_of(n) != Some(form) || self.attr(n, "disabled").is_some() {
                 continue;
             }
             let own = || values(n).unwrap_or_else(|| self.attr(n, "value").unwrap_or("").into());
@@ -354,11 +416,26 @@ impl Document {
                 },
                 _ => continue,
             };
-            fields.push((name.to_string(), value));
+            let value: String = value;
+            fields.push((name.to_string(), value.replace("\r\n", "\n").replace('\n', "\r\n")));
         }
-        let action = self.attr(form, "action").unwrap_or("").split('#').next().unwrap_or("");
-        let action = action.split('?').next().unwrap_or("");
-        Ok(alloc::format!("{action}?{}", crate::encode_form(&fields)))
+        let action = said("action").unwrap_or("").split('#').next().unwrap_or("");
+        if !post {
+            let action = action.split('?').next().unwrap_or("");
+            return Ok(Submission { address: alloc::format!("{action}?{}", crate::encode_form(&fields)), post: None });
+        }
+        let parts = said("enctype").is_some_and(|e| e.eq_ignore_ascii_case("multipart/form-data"));
+        let post = match parts {
+            true => crate::encode_parts(&fields),
+            false => ("application/x-www-form-urlencoded".into(), crate::encode_form(&fields)),
+        };
+        Ok(Submission { address: action.into(), post: Some(post) })
+    }
+
+    /// The form that a field or button belongs to.
+    fn form_of(&self, n: usize) -> Option<usize> {
+        let Some(id) = self.attr(n, "form") else { return self.is_inside(n, "form") };
+        (0..self.nodes.len()).find(|f| self.tag(*f) == "form" && self.attr(*f, "id") == Some(id))
     }
 
     /// The type of an input field or button, `text` if it is not a special one.

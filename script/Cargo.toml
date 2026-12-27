@@ -1,0 +1,15 @@
+[package]
+name = "vayra_script"
+version = "0.1.0"
+edition = "2021"
+description = "Runs the scripts of web pages: the engine QuickJS-ng, and the objects of a page for it."
+
+[dependencies]
+vayra_web = { path = "../web" }
+
+# Other systems have a C library.
+[target.'cfg(target_os = "none")'.dependencies]
+libm = "0.2"
+
+[build-dependencies]
+cc = "1"

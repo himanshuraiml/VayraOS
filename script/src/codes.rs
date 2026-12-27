@@ -1,0 +1,67 @@
+//! The numbers of what `dom.js` asks and is told.
+
+pub mod ask {
+    /// HTML to the text of a document (see `vayra_web`).
+    pub const PARSE: i32 = 1;
+    /// Such a text: the page as it is now.
+    pub const SHOW: i32 = 2;
+    /// An address, and whether it takes the place of this one.
+    pub const OPEN: i32 = 3;
+    pub const COOKIES: i32 = 4;
+    pub const SET_COOKIE: i32 = 5;
+    /// Number, method, address, credentials, count of headers, headers, data.
+    pub const FETCH: i32 = 6;
+    /// The text of a script; waits for it.
+    pub const SCRIPT: i32 = 7;
+    /// A script that will soon be asked for.
+    pub const WANT: i32 = 8;
+    /// Form and button.
+    pub const SUBMIT: i32 = 9;
+    /// The address changes, but the page stays: address, number, whether it takes the
+    /// place of the last one.
+    pub const STEP: i32 = 10;
+    /// So many pages forward, or back if negative.
+    pub const GO: i32 = 11;
+    /// To an element, or so far down.
+    pub const SCROLL: i32 = 12;
+    pub const LOG: i32 = 13;
+    /// For the user.
+    pub const SAY: i32 = 14;
+    /// So many random bytes, as hexadecimal numbers.
+    pub const RANDOM: i32 = 15;
+    /// All that the page wants to keep: names and values.
+    pub const STORE: i32 = 16;
+    /// A piece of the text that ends with the next `SHOW`.
+    pub const PART: i32 = 18;
+    /// Short names for modules: names and addresses.
+    pub const NAMES: i32 = 17;
+    /// From the engine: the address of a module, and its text.
+    pub const RESOLVE: i32 = 100;
+    pub const MODULE: i32 = 101;
+}
+
+pub mod tell {
+    pub const START: i32 = 1;
+    pub const LOADED: i32 = 2;
+    /// An element, and where on the page. The answer is `1` if what usually follows is
+    /// still to be done.
+    pub const CLICK: i32 = 3;
+    pub const INPUT: i32 = 4;
+    pub const ENTER: i32 = 5;
+    pub const KEY: i32 = 6;
+    pub const FOCUS: i32 = 7;
+    pub const CHOICE: i32 = 8;
+    /// To [`super::ask::FETCH`]: number, status, content type, address, text.
+    pub const ANSWER: i32 = 9;
+    /// Where everything is: scroll position, size of the window, height, elements.
+    pub const BOXES: i32 = 10;
+    pub const SCROLLED: i32 = 11;
+    pub const STEP: i32 = 12;
+    /// Runs what is due. The answer is when there is more, in milliseconds.
+    pub const TIMERS: i32 = 13;
+    pub const NEXT: i32 = 14;
+    /// Sends the page if it has changed.
+    pub const FLUSH: i32 = 15;
+    /// Once after START: runs the scripts of the page.
+    pub const RUN: i32 = 16;
+}

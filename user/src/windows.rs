@@ -39,6 +39,8 @@ pub mod request {
     /// Answer to `CONTINUE`. Length in bytes; attached: shared memory with what the app is
     /// doing.
     pub const STATE: u8 = 13;
+    /// 0 to 100. From Settings.
+    pub const VOLUME: u8 = 14;
 }
 
 /// From the server to an app.
@@ -78,6 +80,14 @@ pub struct AppInfo {
     pub access: Access,
     /// Whether another device can go on with what it is doing (see `App::state`).
     pub continues: bool,
+    /// Whether it has a folder of its own, which no other app can use.
+    pub keeps_data: bool,
+}
+
+impl AppInfo {
+    pub fn own_folder(&self) -> String {
+        alloc::format!("{}/{}", new_os_hal::access::PRIVATE, self.name)
+    }
 }
 
 const fn access(files: FileAccess, internet: bool) -> Access {
@@ -85,12 +95,13 @@ const fn access(files: FileAccess, internet: bool) -> Access {
 }
 
 /// Programs with windows.
-pub const APPS: [AppInfo; 7] = [
+pub const APPS: [AppInfo; 8] = [
     AppInfo {
         name: "files",
         title: "Files",
         icon: Icon::Files,
         continues: false,
+        keeps_data: false,
         access: access(FileAccess::All, false),
     },
     AppInfo {
@@ -98,6 +109,7 @@ pub const APPS: [AppInfo; 7] = [
         title: "Editor",
         icon: Icon::Editor,
         continues: true,
+        keeps_data: false,
         access: access(FileAccess::Documents, false),
     },
     AppInfo {
@@ -105,6 +117,7 @@ pub const APPS: [AppInfo; 7] = [
         title: "Terminal",
         icon: Icon::Terminal,
         continues: false,
+        keeps_data: false,
         access: access(FileAccess::All, true),
     },
     AppInfo {
@@ -112,6 +125,7 @@ pub const APPS: [AppInfo; 7] = [
         title: "Calculator",
         icon: Icon::Calculator,
         continues: true,
+        keeps_data: false,
         access: access(FileAccess::Opened, false),
     },
     AppInfo {
@@ -119,6 +133,7 @@ pub const APPS: [AppInfo; 7] = [
         title: "Activity",
         icon: Icon::Activity,
         continues: false,
+        keeps_data: false,
         access: access(FileAccess::Opened, false),
     },
     AppInfo {
@@ -126,6 +141,7 @@ pub const APPS: [AppInfo; 7] = [
         title: "Settings",
         icon: Icon::Settings,
         continues: false,
+        keeps_data: false,
         access: access(FileAccess::Settings, false),
     },
     AppInfo {
@@ -133,7 +149,16 @@ pub const APPS: [AppInfo; 7] = [
         title: "Browser",
         icon: Icon::Browser,
         continues: true,
+        keeps_data: true,
         access: access(FileAccess::Opened, true),
+    },
+    AppInfo {
+        name: "music",
+        title: "Music",
+        icon: Icon::Music,
+        continues: false,
+        keeps_data: false,
+        access: access(FileAccess::Documents, false),
     },
 ];
 
