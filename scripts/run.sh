@@ -5,7 +5,7 @@
 #   vayraos_data.img   your files; created on first use
 #   vayraos_phone.img  those of the phone
 #   vayraos_disk.img   note and theme of the first version; only read, if it exists
-# Override with DATA=path, STATE=path, DISPLAY_TYPE=none, SOUND=none, MEMORY=128M.
+# Override with DATA=path, STATE=path, DISPLAY_TYPE=none, SOUND=none, MEMORY=512M.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -47,7 +47,7 @@ offset=$(date +%z)
 zone=$((${offset:0:1}(10#${offset:1:2} * 60 + 10#${offset:3:2})))
 
 exec qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy=false \
-    -rtc base=utc -append "tz=$zone" -cpu cortex-a57 -smp 4 -m "${MEMORY:-512M}" -display "${DISPLAY_TYPE:-cocoa}" -serial stdio \
+    -rtc base=utc -append "tz=$zone" -cpu cortex-a57 -smp 4 -m "${MEMORY:-4G}" -display "${DISPLAY_TYPE:-cocoa}" -serial stdio \
     -device "virtio-gpu-device,$size" -device virtio-keyboard-device -device virtio-tablet-device \
     -drive "file=$DATA,if=none,format=raw,id=data" -device virtio-blk-device,drive=data \
     ${state_disk[@]+"${state_disk[@]}"} \

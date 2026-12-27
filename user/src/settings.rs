@@ -69,6 +69,11 @@ pub fn save_zone(offset: i32) -> Outcome {
     set("utc_offset", &format!("{offset}"))
 }
 
+/// After how many seconds out of sight a window gives back its memory (`sleep_after`).
+pub fn load_sleep_after() -> u64 {
+    get("sleep_after").and_then(|v| v.parse().ok()).map_or(300, |v: u64| v.clamp(1, 1_000_000))
+}
+
 /// From 0 to 100.
 pub fn load_volume() -> i32 {
     get("volume").and_then(|v| v.parse().ok()).map_or(50, |v: i32| v.clamp(0, 100))

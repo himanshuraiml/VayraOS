@@ -149,6 +149,18 @@ only passes unit tests does not count.
 - [x] Scripts (JavaScript) with QuickJS-ng, in a program without access to files. Sites made with React,
       Vue, Svelte, Angular, Lit and jQuery work. Scripts can be switched off on the start page
 
+- [x] Pages that nobody sees take no memory: they sleep, and come back at the same place
+
+### Memory of pages
+
+- A Browser window that is minimized or fully covered for 5 minutes sleeps: its programs end, and only
+  about 80 KiB are left. With little free memory it takes 10 seconds. When the window is seen again, its
+  page is loaded anew, at the same place and with the pages before it.
+- It stays awake while it loads something, if the user wrote something in the page or the address bar, or
+  if the page is the answer to a form.
+- `sleep_after=60` in `/System/settings` changes the time, in seconds, from the next start on.
+- The scripts of one page may use up to 448 MiB, but at most half of what is free.
+
 ### How the Browser is kept safe
 
 - Every download runs in a program of its own (`webload`) without files, windows or the link. What it
@@ -201,8 +213,10 @@ only passes unit tests does not count.
   something. Questions of a page (`confirm`) are answered with no. `Content-Security-Policy` is not
   read, and requests to other sites that would need to ask first (CORS preflight) are refused. Dates and
   numbers are written in English. Checks against robots (Cloudflare, for example) do not let us in.
-- Large sites need more memory with scripts: with 128 MB some are shown without them, 512 MB is enough
-  for all that were tried. They are slow in QEMU.
+- Large sites need more memory with scripts: with 128 MB some are shown without them. `scripts/run.sh`
+  gives the machine 4 GB. They are slow in QEMU.
+- What a page keeps only in its memory, such as a game, is lost when it sleeps. The Browser has no tabs yet:
+  each window shows one page.
 - No saved passwords, no passkeys and no sending of files.
 - Letters outside the Latin, Greek and Cyrillic scripts are mostly missing: no Hindi, Chinese or emoji.
 
@@ -239,7 +253,7 @@ brew install qemu openssl    # once; rustup reads the rest from rust-toolchain.t
 cargo test                                                    # portable logic, on the host
 python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
 python3 scripts/boot_test.py power-cut files                  # only some of the tests
-scripts/run.sh                                                # starts VayraOS in a window (MEMORY=128M for less)
+scripts/run.sh                                                # starts VayraOS in a window (MEMORY=512M for less)
 LAYOUT=phone scripts/run.sh                                   # the phone, also next to the laptop
 ```
 

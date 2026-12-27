@@ -174,6 +174,9 @@ struct Browser {
     status: String,
     /// Where the mouse went down in the page, the scroll position then, and whether it moved.
     held: Option<((i32, i32), (i32, i32), bool)>,
+    /// The page would be lost if it had to be loaded again: the user wrote something in it,
+    /// or it is the answer to a form.
+    unique: bool,
     /// The scroll position that the scripts know.
     told_scroll: i32,
     reports: Cap,
@@ -207,12 +210,15 @@ fn main(_: u64) -> u32 {
         resume: 0,
         status: String::new(),
         held: None,
+        unique: false,
         told_scroll: 0,
         reports,
     };
     // From another device: how far down, then the address.
     let state = env::take_state().and_then(|s| String::from_utf8(s).ok());
-    if let Some((scroll, address)) = state.as_deref().and_then(|s| s.split_once(' ')) {
+    if let Some(visits) = state.as_deref().and_then(|s| s.strip_prefix(SLEPT)) {
+        app.wake(visits);
+    } else if let Some((scroll, address)) = state.as_deref().and_then(|s| s.split_once(' ')) {
         app.open(address, How::New);
         app.resume = scroll.parse().unwrap_or(0);
     } else if let Some(address) = env::args().get(1) {
@@ -220,6 +226,10 @@ fn main(_: u64) -> u32 {
     }
     ui::run("browser", (900, 560), Some(reports), &mut app)
 }
+
+/// Begins what [`App::rest`] returns: the place in the history, then for each page on a line
+/// how far it was scrolled and its address.
+const SLEPT: &str = "slept ";
 
 /// The page on which the user can begin.
 fn start_page(jar: &Jar, scripts: bool) -> View {
@@ -298,6 +308,28 @@ impl Browser {
     }
 
     /// Opens an address for the user.
+    /// Goes on where [`App::rest`] ended.
+    fn wake(&mut self, visits: &str) {
+        let (at, visits) = visits.split_once('\n').unwrap_or(("0", ""));
+        let read = |line: &str| {
+            let (scroll, address) = line.split_once(' ')?;
+            Some(Visit { address: address.into(), scroll: scroll.parse().ok()?, step: None })
+        };
+        let history: Vec<Visit> = visits.lines().filter_map(read).take(MAX_HISTORY).collect();
+        if history.is_empty() {
+            return;
+        }
+        self.at = at.parse().unwrap_or(0).min(history.len() - 1);
+        self.history = history;
+        let Visit { address, scroll, .. } = &self.history[self.at];
+        let address = address.clone();
+        self.resume = *scroll;
+        if !address.is_empty() {
+            self.view = View::new(None, b"", "text/html");
+        }
+        self.open(&address, How::To(self.at));
+    }
+
     fn open(&mut self, address: &str, how: How) {
         self.open_for(None, address, None, how);
     }
@@ -387,7 +419,9 @@ impl Browser {
         match self.how {
             How::To(at) if at < self.history.len() => {
                 self.at = at;
-                self.scroll.1 = self.history[at].scroll;
+                if self.scroll.1 == 0 {
+                    self.scroll.1 = self.history[at].scroll;
+                }
                 self.history[at] = Visit { address: address.clone(), scroll: self.scroll.1, step: None };
             }
             _ => {
@@ -401,6 +435,7 @@ impl Browser {
         }
         self.address = Field::new(&address);
         self.view = view;
+        self.unique = false;
         self.held = None;
         self.focus = if address.is_empty() { Focus::Address } else { Focus::Page };
         if !self.status.starts_with("Loading") {
@@ -431,6 +466,7 @@ impl Browser {
             other => other,
         };
         let address = url.to_string();
+        let is_answer = form.is_some();
         match (job, what) {
             (Job::Page(part), Some(Loaded::Content(data, kind, ..))) => {
                 let shown = if part.is_empty() { address } else { format!("{address}#{part}") };
@@ -457,6 +493,7 @@ impl Browser {
                 ui.wake_in(SHEETS_MS);
                 self.waiting.extend(sheets.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), view.url.clone())));
                 self.show(view, shown);
+                self.unique = is_answer;
                 if scripts {
                     self.start_scripts(ui);
                 }
@@ -837,6 +874,7 @@ impl Browser {
                     }
                     if field.text != before {
                         typed = Some((node, field.text.clone()));
+                        self.unique = true;
                     }
                 } else {
                     ui.draw_field(r, field, false);
@@ -1257,6 +1295,16 @@ impl App for Browser {
     fn state(&self) -> Option<Vec<u8>> {
         let address = &self.history[self.at].address;
         (!address.is_empty()).then(|| format!("{} {address}", self.scroll.1).into_bytes())
+    }
+
+    fn rest(&mut self) -> Option<Vec<u8>> {
+        let is_writing = self.address.text != self.history[self.at].address;
+        if self.unique || is_writing || !self.loading.is_empty() || !self.waiting.is_empty() {
+            return None;
+        }
+        self.history[self.at].scroll = self.scroll.1;
+        let visits = self.history.iter().map(|v| format!("\n{} {}", v.scroll, v.address.replace('\n', "")));
+        Some(format!("{SLEPT}{}{}", self.at, visits.collect::<String>()).into_bytes())
     }
 
     fn close(&mut self, _: &mut Ui) -> bool {
