@@ -85,7 +85,7 @@ const fn access(files: FileAccess, internet: bool) -> Access {
 }
 
 /// Programs with windows.
-pub const APPS: [AppInfo; 6] = [
+pub const APPS: [AppInfo; 7] = [
     AppInfo {
         name: "files",
         title: "Files",
@@ -127,6 +127,13 @@ pub const APPS: [AppInfo; 6] = [
         icon: Icon::Settings,
         continues: false,
         access: access(FileAccess::Settings, false),
+    },
+    AppInfo {
+        name: "browser",
+        title: "Browser",
+        icon: Icon::Browser,
+        continues: true,
+        access: access(FileAccess::Opened, true),
     },
 ];
 

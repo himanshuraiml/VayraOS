@@ -13,7 +13,7 @@ use vayra_user::*;
 
 entry!(main);
 
-const USAGE: &str = "usage: link [show | stop | enter CODE [ADDRESS] | send FILE... | clipboard on|off | forget]";
+const USAGE: &str = "Sutra Link connects your phone and your laptop.\nusage: link [show | stop | enter CODE [ADDRESS] | send FILE... | clipboard on|off | forget]";
 
 fn main(_: u64) -> u32 {
     let args: Vec<&str> = env::args().iter().skip(1).map(String::as_str).collect();

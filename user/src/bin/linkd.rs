@@ -965,7 +965,13 @@ impl Server {
                 return;
             }
             (request::STATE, Some(to)) => {
-                let _ = to.try_send(self.state().encode().as_bytes());
+                let mut state = self.state();
+                if !owner {
+                    // Whoever has the code can pair, which others may not.
+                    state.code.clear();
+                    state.found.clear();
+                }
+                let _ = to.try_send(state.encode().as_bytes());
                 let _ = to.close();
                 return;
             }

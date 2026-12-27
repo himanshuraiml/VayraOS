@@ -29,14 +29,14 @@ This document tracks the critical architecture and low-level edge cases identifi
 
 ---
 
-## 3. Distributed Soft Bus (Phone ↔ Laptop)
+## 3. Sutra Link (Phone ↔ Laptop)
 
 | Edge Case | Risk | Decided Policy |
 | :--- | :--- | :--- |
 | **Mid-handoff / mid-AI offload disconnect** | Hung app or lost user prompt when walking out of range | **Graceful local fallback**: AI Daemon retries on local CPU/SLM; app handoff rolls back cleanly to local state |
 | **Unpaired or compromised peer device** | Revoked laptop/phone keeps calling remote camera/NPU | **Epoch-based revocable tokens**: every `CrossDeviceCapability` carries a `pairing_epoch`; bumping the device epoch invalidates all old tokens instantly |
 | **Idle radio battery drain** | Always-on Wi-Fi Direct drains mobile battery in hours | **Two-stage discovery**: low-power BLE advertisement/wake first; bring up Wi-Fi Direct / high-bandwidth link only when a service session opens |
-| **Untrusted AI output** | Prompt injection tries to invoke privileged Soft Bus APIs | AI Daemon never holds ambient privileges; cross-device actions require explicit, user-granted capability tokens |
+| **Untrusted AI output** | Prompt injection tries to invoke privileged Sutra Link APIs | AI Daemon never holds ambient privileges; cross-device actions require explicit, user-granted capability tokens |
 
 ---
 

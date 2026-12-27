@@ -11,8 +11,8 @@ only passes unit tests does not count.
 | **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | **Done** in QEMU |
 | **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | **Done** in QEMU |
 | **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | **Done** in QEMU |
-| **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | **Done** in QEMU |
-| **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | Not started |
+| **5. Sutra Link (phone and laptop)** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | **Done** in QEMU |
+| **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | In progress: pages, pictures and search work |
 | **7. Product** | App installer, updates, crash reports, one real laptop, then one real phone | A new user can install it and use it daily | Not started |
 
 ## Stage 1 checklist
@@ -134,7 +134,39 @@ only passes unit tests does not count.
 - Only Files may send, only Settings may pair. An app's state leaves the device only after a click
   on "Continue".
 
+## Stage 6 checklist
+
+- [x] Browser app: address bar that also searches, Back, Forward, Reload, Stop, laptop and phone layout
+- [x] Page engine of our own (`web/`): HTML, a useful part of CSS (floats, flex, simple grids, tables,
+      media queries, variables), links, PNG and JPEG pictures, compressed pages
+- [x] Forms that ask for something, such as a search
+- [x] "Continue" opens the page on the other device at the same place
+- [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
+- [ ] Sound
+- [ ] Logging in to websites: cookies and forms that send data
+- [ ] Scripts (JavaScript): needs a decision between our own small engine and porting a large one
+
+### How the Browser is kept safe
+
+- Every download runs in a program of its own (`webload`) without files, windows or the link. What it
+  sends to the Browser is checked again. Pages, pictures, nesting and numbers of elements have limits.
+- Pages are HTTPS unless the user says otherwise; "Not secure" is shown for the others. A server
+  that nobody trustworthy vouches for is refused. Secure pages load no parts without encryption.
+- No scripts and no cookies.
+
+### Fonts
+
+- Windows and menus use Liberation Sans, too: `scripts/bake_font` draws its letters into
+  `user/src/gfx/aa_font.rs`. The Terminal and the Editor use DejaVu Sans Mono.
+- Web pages use Liberation Sans and Mono (SIL Open Font License) and DejaVu Sans. The licences are
+  in `user/fonts/`.
+
 ## Known limits
+
+- Browser: no scripts, cookies, logins, video, or WebP, GIF and SVG pictures. No background pictures.
+  Elements placed by hand (`position`) and grids with named areas are shown one below the other, so
+  some pages look different. No text selection, no search in a page, no saved bookmarks.
+- Letters outside the Latin, Greek and Cyrillic scripts are mostly missing: no Hindi, Chinese or emoji.
 
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
@@ -175,6 +207,7 @@ LAYOUT=phone scripts/run.sh                                   # the phone, also 
 # Historical milestones
 
 The table below predates this roadmap. "Done" there means a logic prototype, not a finished feature.
+"Distributed Soft Bus" was the working name of Sutra Link.
 
 | Milestone | Scope | Exit Criteria |
 | :--- | :--- | :--- |

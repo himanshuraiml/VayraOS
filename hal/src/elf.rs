@@ -3,6 +3,8 @@
 //! Every field is treated as untrusted: a malformed file yields `Err`, never a panic.
 
 const PT_LOAD: u32 = 1;
+/// Its size says how much stack the program wants.
+const PT_GNU_STACK: u32 = 0x6474_E551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const EHDR_LEN: usize = 64;
@@ -96,6 +98,15 @@ impl<'a> Elf<'a> {
         (0..self.phnum).filter_map(|i| self.segment(i).transpose())
     }
 
+    /// How much stack the program asks for, if it does.
+    pub fn stack_size(&self) -> Option<u64> {
+        (0..self.phnum).find_map(|i| {
+            let tail = self.bytes.get(self.phoff.checked_add(i * PHDR_LEN)?..)?;
+            let is_stack = u32_at(tail, 0).ok()? == PT_GNU_STACK;
+            is_stack.then(|| u64_at(tail, 40).ok())?.filter(|size| *size != 0)
+        })
+    }
+
     fn segment(&self, i: usize) -> Result<Option<Segment<'a>>, ElfError> {
         let b = self.bytes;
         let ph = self
@@ -167,6 +178,18 @@ mod tests {
         let seg = elf.segments().next().unwrap().unwrap();
         assert_eq!((seg.data.len(), seg.mem_size), (16, 5000));
         assert!(seg.exec && !seg.write);
+    }
+
+    #[test]
+    fn stack_size() {
+        let mut img = image(5, LO, 16, 16);
+        assert_eq!(Elf::parse(&img, LO, HI).unwrap().stack_size(), None);
+        img.resize(400, 0);
+        img[56] = 2;
+        img[120..124].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
+        assert_eq!(Elf::parse(&img, LO, HI).unwrap().stack_size(), None);
+        img[160..168].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(Elf::parse(&img, LO, HI).unwrap().stack_size(), Some(u64::MAX));
     }
 
     #[test]

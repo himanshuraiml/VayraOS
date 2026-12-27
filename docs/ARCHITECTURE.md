@@ -2,11 +2,12 @@
 
 > **Tagline**: *Light. Connected. Local-First.*  
 > **Name Origin**: Inspired by Sanskrit *Vāyu* (wind/lightness) + *aura* — symbolizing a fast, lightweight, effortlessly connected operating system.  
+> **Sutra Link**: the name of the technology that connects phone and laptop. *Sūtra* is Sanskrit for thread.  
 > **Native App Package**: `.apx` (Adaptive Package)
 
 ## 1. Vision & Goals
 
-**VayraOS** is a **HarmonyOS-style native, distributed microkernel operating system** built specifically for **mobile phones and laptops** (and tablets in between). Like **HarmonyOS NEXT**, it uses a single unified native OS core, drops legacy Android/JVM compatibility layers for speed and battery life, and connects nearby devices over a low-latency **Distributed Soft Bus**.
+**VayraOS** is a **HarmonyOS-style native, distributed microkernel operating system** built specifically for **mobile phones and laptops** (and tablets in between). Like **HarmonyOS NEXT**, it uses a single unified native OS core, drops legacy Android/JVM compatibility layers for speed and battery life, and connects nearby devices over the low-latency **Sutra Link**.
 
 ### Core Design Decisions
 
@@ -15,11 +16,11 @@
 | **OS Model** | HarmonyOS-style native distributed microkernel | Single unified OS core across phone & laptop; zero JVM/legacy runtime bloat |
 | **Language Stack** | Rust (`no_std` kernel) + minimal Assembly | Memory safety without GC pauses; zero need to invent a new programming language |
 | **Primary Target** | `aarch64` (ARM64) first, `x86_64` secondary | Matches modern mobile phones & ARM laptops natively; `x86_64` for traditional laptops |
-| **Cross-Device Layer** | **Distributed Soft Bus** (device discovery & continuity) | Phone & laptop seamlessly share screen, camera, keyboard, files, and NPU/AI compute |
-| **AI Integration** | Userspace AI Daemon + distributed NPU/GPU/CPU pooling | Local-first, sleep-on-idle; phone can offload heavy prompts to laptop NPU over Soft Bus |
+| **Cross-Device Layer** | **Sutra Link** (device discovery & continuity) | Phone & laptop seamlessly share screen, camera, keyboard, files, and NPU/AI compute |
+| **AI Integration** | Userspace AI Daemon + distributed NPU/GPU/CPU pooling | Local-first, sleep-on-idle; phone can offload heavy prompts to laptop NPU over Sutra Link |
 | **Scheduling & Power** | Tickless, energy-aware scheduler + background freezing | Deterministic low-latency UI + strict mobile battery budgets on battery, boost on AC |
 | **Security & Apps** | Capability-based security + pure native app packages | No ambient root authority; declarative adaptive UI compiled AOT + optional Wasm sandbox |
-| **First Milestone** | Design spec + bootable microkernel skeleton | Validated core ABI, HAL, Soft Bus descriptors, memory, interrupts & tickless scheduler |
+| **First Milestone** | Design spec + bootable microkernel skeleton | Validated core ABI, HAL, Sutra Link descriptors, memory, interrupts & tickless scheduler |
 
 ---
 
@@ -44,8 +45,8 @@ flowchart TB
         Wasm["Optional Wasm/WASI Portable Plugins"]
     end
 
-    subgraph Continuity["Distributed Soft Bus & Adaptive Shell"]
-        SoftBus["Distributed Soft Bus (Discovery, Virtual Hardware, Continuity)"]
+    subgraph Continuity["Sutra Link & Adaptive Shell"]
+        SoftBus["Sutra Link (Discovery, Virtual Hardware, Continuity)"]
         MobileUI["Mobile UI (Touch, Single-Task, Fold-Aware)"]
         LaptopUI["Laptop UI (Multi-Window, Trackpad/KB, Multi-Screen)"]
     end

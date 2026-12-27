@@ -14,11 +14,18 @@ new_os_abi = { path = "../abi" }
 new_os_hal = { path = "../hal" }
 vayra_vault = { path = "../vault" }
 vayra_link = { path = "../link" }
+vayra_web = { path = "../web" }
 # Network and cryptography come from established projects.
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dns", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 ring = { version = "0.17", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
 webpki-roots = "1"
+# Letters and pictures of web pages.
+ab_glyph = { version = "0.2", default-features = false, features = ["libm"] }
+zune-core = { version = "0.5", default-features = false }
+zune-jpeg = { version = "0.5", default-features = false }
+zune-png = { version = "0.5", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 getrandom = { version = "0.2", features = ["custom"] }
 
 [build-dependencies]

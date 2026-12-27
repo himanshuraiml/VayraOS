@@ -382,7 +382,8 @@ impl Desktop {
             return self.work_area();
         }
         let s = self.screen.area;
-        Rect::new((s.w - 400) / 2, s.h - DOCK - 262, 400, 252)
+        let h = APPS.len().div_ceil(3) as i32 * 112 + 28;
+        Rect::new((s.w - 400) / 2, s.h - DOCK - 10 - h, 400, h)
     }
 
     fn launcher_cell(&self, i: usize) -> Rect {
@@ -1146,7 +1147,7 @@ impl Desktop {
     /// Asks the app in front what it is doing, to go on with it on the other device.
     fn continue_elsewhere(&mut self) {
         let Some(link) = self.link.as_ref().filter(|l| l.partner.is_some()) else {
-            return self.show_notice("No other device is connected".into());
+            return self.show_notice("Sutra Link: no other device is connected".into());
         };
         let name = link.partner.clone().unwrap_or_default();
         if !self.top_continues() {

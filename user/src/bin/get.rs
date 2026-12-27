@@ -37,7 +37,7 @@ fn run() -> Result<(), String> {
         return Err(USAGE.into());
     };
     let url = Url::parse(address).ok_or_else(|| format!("{address}: not a valid address"))?;
-    let mut download = http::get(&url, authority.as_deref())?;
+    let mut download = http::get(&url, authority.as_deref(), false)?;
     if !download.url.secure {
         eprintln!("Not encrypted: others could have read or changed this.");
     }

@@ -10,6 +10,7 @@ pub mod gfx;
 mod heap;
 pub mod http;
 pub mod link;
+pub mod load;
 pub mod net;
 pub mod tls;
 pub mod settings;

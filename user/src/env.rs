@@ -343,6 +343,7 @@ pub struct Command<'a> {
     pub files: Option<Cap>,
     pub network: Option<Cap>,
     pub link: Option<Cap>,
+    pub windows: Option<Cap>,
     /// Shared memory and its length, for [`take_state`].
     pub state: Option<(Cap, u32)>,
 }
@@ -361,6 +362,7 @@ impl<'a> Command<'a> {
             files: files(),
             network: network(),
             link: link(),
+            windows: windows(),
             state: None,
         }
     }
@@ -383,7 +385,7 @@ impl<'a> Command<'a> {
                 (startup::FILES, self.files),
                 (startup::DISK, self.disk),
                 (startup::READY, self.ready),
-                (startup::WINDOWS, windows()),
+                (startup::WINDOWS, self.windows),
                 (startup::NETWORK, self.network),
                 (startup::LINK, self.link),
                 (startup::NETWORK_DEVICE, self.network_device),

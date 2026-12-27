@@ -11,7 +11,7 @@
 | **Phone Minimum** | 2–4 GB RAM (**<350 MB OS idle RAM**), **2-day standby** |
 | **Laptop Minimum** | 8 GB+ RAM, desktop-class multitasking when plugged in |
 | **Background Policy** | **Battery**: Unified Push Daemon + instant suspend-to-compressed-RAM (`zRAM`)<br>**AC / Docked**: Full persistent multitasking |
-| **AI Residency** | On-demand **mmap'd INT4 quantized SLM**, evicted first under memory pressure, offloaded to laptop NPU over Soft Bus when paired |
+| **AI Residency** | On-demand **mmap'd INT4 quantized SLM**, evicted first under memory pressure, offloaded to laptop NPU over Sutra Link when paired |
 | **Storage & Security** | Hardware-accelerated file-based encryption + verified boot + A/B atomic updates |
 
 ---
@@ -36,7 +36,7 @@ flowchart LR
     UI --> UI3["Laptop: MultiWindow + KB/Trackpad"]
     UI --> UI4["Damage-Tracked Variable Refresh"]
 
-    P0 --> SB["Distributed Soft Bus"]
+    P0 --> SB["Sutra Link"]
     SB --> SB1["Two-Stage Discovery (BLE -> Wi-Fi Direct)"]
     SB --> SB2["Epoch-Revocable Peer Tokens"]
     SB --> SB3["App Handoff & Shared Clipboard"]
@@ -92,7 +92,7 @@ flowchart LR
 | **Memory Manager & zRAM** | Aggressive LZ4 compression for frozen apps | Larger page cache, lower swap pressure | Bitmap/buddy frame allocator + compressed in-RAM swap pool (`zRAM`) | Evict clean page cache & idle AI weights **before** touching user apps |
 | **Adaptive UI Compositor** | Single-pane touch, gesture nav, fold-aware | Multi-window, trackpad/KB, multi-monitor | Native AOT declarative layout tree (`SingleTaskTouch` / `SplitPane` / `MultiWindow`) | **Damage tracking**: redraw only dirty rectangles; drop idle refresh rate (120→10–30 Hz LTPO) |
 | **Unified Push & Suspend** | Single coalesced socket; apps frozen in zRAM | Full persistent multitasking on AC power | One always-on low-power push daemon waking apps strictly on message/alarm | **Wakeup coalescing**: group background network syncs into shared radio windows |
-| **Distributed Soft Bus** | BLE beacon advertising; shares camera/audio | Discovers phone; shares display, KB, NPU | Two-stage link (`BleWake` → `WifiDirectSession` on demand) + epoch revocation | Keep Wi-Fi Direct **off** until a continuity session opens; local fallback on disconnect |
+| **Sutra Link** | BLE beacon advertising; shares camera/audio | Discovers phone; shares display, KB, NPU | Two-stage link (`BleWake` → `WifiDirectSession` on demand) + epoch revocation | Keep Wi-Fi Direct **off** until a continuity session opens; local fallback on disconnect |
 | **Security & Keystore** | Verified boot, biometrics, no ambient root | Same + TPM/secure-enclave key wrapping | Hardware-accelerated AES-XTS file-based encryption + `CapabilityTable` | Enforce per-app revocable handles (`READ`, `CAMERA`, `INVOKE_AI`, `NET_OUT`) |
 
 ---
@@ -101,13 +101,13 @@ flowchart LR
 
 | Feature | Phone Behavior | Laptop Behavior | Efficient Low-RAM / Low-Power Implementation | Key Optimization |
 | :--- | :--- | :--- | :--- | :--- |
-| **Wi-Fi / BLE / Cellular** | Dual-SIM / 5G modem + Wi-Fi power save | Wi-Fi + BLE (phone hotspot tether via Soft Bus) | Isolated userspace radio server; DTIM/power-save sleep enabled by default | Batch DNS/TLS keepalives; hand off laptop internet to phone seamlessly |
-| **Calls, SMS & Emergency** | Native high-priority telephony stack | Answer/send via Soft Bus from laptop | Real-time priority class exempt from `BatterySaver` freeze | Hardware audio routing directly from modem to speaker/mic without waking main CPU |
+| **Wi-Fi / BLE / Cellular** | Dual-SIM / 5G modem + Wi-Fi power save | Wi-Fi + BLE (phone hotspot tether via Sutra Link) | Isolated userspace radio server; DTIM/power-save sleep enabled by default | Batch DNS/TLS keepalives; hand off laptop internet to phone seamlessly |
+| **Calls, SMS & Emergency** | Native high-priority telephony stack | Answer/send via Sutra Link from laptop | Real-time priority class exempt from `BatterySaver` freeze | Hardware audio routing directly from modem to speaker/mic without waking main CPU |
 | **Location / GPS** | On-demand coarse (cell/Wi-Fi) → fine GPS | Coarse IP/Wi-Fi or paired phone GPS | Sensor fusion daemon; apps subscribe to distance/geofence events | Shut down GPS radio automatically when screen off unless navigation cap is held |
-| **Camera & ISP Pipeline** | Full camera/video capture, portrait, QR | Webcam or **use phone camera over Soft Bus** | Zero-copy DMA buffers shared directly between ISP, GPU, and encoder | Clean cache/IOMMU mappings only on buffer handoff; power-gate ISP when closed |
+| **Camera & ISP Pipeline** | Full camera/video capture, portrait, QR | Webcam or **use phone camera over Sutra Link** | Zero-copy DMA buffers shared directly between ISP, GPU, and encoder | Clean cache/IOMMU mappings only on buffer handoff; power-gate ISP when closed |
 | **Hardware Media & Audio** | Screen-off music playback, low latency | Multi-stream mixer + Bluetooth codecs | Offload MP3/AAC/H.264/HEVC/AV1 decode to dedicated DSP/VPU blocks | Never software-decode video on CPU when HW block exists (5–10× lower watts) |
 | **Encrypted Filesystem** | Flash-friendly CoW FS (UFS/eMMC) | Same on NVMe + **Distributed File View** | Crash-safe journaled/CoW FS with inline hardware encryption | Async writeback coalescing reduces flash wear and keeps SSD/UFS asleep longer |
-| **Notifications & Control Center** | Grouped shade, lockscreen glance | Banner toasts, synced from phone via Soft Bus | Central daemon holds text/icon payloads; **app process stays frozen** | User taps notification → lazy-thaw app straight into target route |
+| **Notifications & Control Center** | Grouped shade, lockscreen glance | Banner toasts, synced from phone via Sutra Link | Central daemon holds text/icon payloads; **app process stays frozen** | User taps notification → lazy-thaw app straight into target route |
 | **Core Productivity Apps** | Dialer, Messages, Camera, Notes, Files | Files, Notes, Terminal, Multi-tab Settings | Single-codebase native AOT binaries (zero JVM/Electron bloat) | Suspend inactive tabs/apps after idle timeout on battery |
 | **Lightweight Web Engine** | Single active tab in RAM; suspend others | Multi-tab with shared GPU/network process | Sandboxed renderer process per site + shared read-only font/shader cache | Discard off-screen decoded images & freeze JS timers in hidden tabs |
 
@@ -118,7 +118,7 @@ flowchart LR
 | Feature | Phone Behavior | Laptop Behavior | Efficient Low-RAM / Low-Power Implementation | Key Optimization |
 | :--- | :--- | :--- | :--- | :--- |
 | **Local-First AI Daemon** | On-demand **mmap INT4 SLM** (zero idle copy) | Larger local SLM/LLM + acts as NPU server | `mmap()` weights directly from flash; kernel reclaims pages automatically on pressure | **Sleep-on-idle** unload; thermal step-down (`NPU → GPU → E-core CPU → Pause`) |
-| **Distributed NPU Offload** | Sends heavy prompts to paired laptop NPU | Serves queued requests on AC / idle NPU | Encrypted Soft Bus stream over zero-copy rings + `pairing_epoch` gate | Automatic fallback to local phone CPU/SLM if laptop sleeps or disconnects |
+| **Distributed NPU Offload** | Sends heavy prompts to paired laptop NPU | Serves queued requests on AC / idle NPU | Encrypted Sutra Link stream over zero-copy rings + `pairing_epoch` gate | Automatic fallback to local phone CPU/SLM if laptop sleeps or disconnects |
 | **Capability-Gated AI Agents** | Summarize notifications, draft replies | Code/doc assistance, cross-app workflows | Structured tool calls checked against explicit user-granted capability tokens | AI never holds ambient root; destructive actions require user confirmation |
 | **Native App Package Store** | Signed delta updates, A/B atomic installs | Same binary format with adaptive layout | Content-addressed shared runtime libs + binary diff updates | Only download changed blocks on cellular; schedule updates while charging |
 | **Cloud Backup & Sync** | Nightly/Wi-Fi/charging-only encrypted sync | Continuous delta sync on AC | End-to-end encrypted chunks; deduplicated against local CoW snapshots | Never wake cellular radio for background backup unless user taps "Sync now" |
@@ -133,7 +133,7 @@ flowchart LR
 | Microkernel (text, page tables, caps, IPC) | **~18 MB** | Zero runtime bloat, static fixed-size pools |
 | Core Driver Servers (Display, Input, Radio, Storage, Audio) | **~45 MB** | Isolated minimal Rust `no_std`/thin servers |
 | Adaptive Compositor & Shell (Home / Lockscreen) | **~65 MB** | Shared shader/font cache, damage-tracked 1× active buffer |
-| Unified Push, Soft Bus (BLE), Keystore, Notifications | **~22 MB** | Single event-driven daemon per role; sleep in `WFI` |
+| Unified Push, Sutra Link (BLE), Keystore, Notifications | **~22 MB** | Single event-driven daemon per role; sleep in `WFI` |
 | AI Daemon (Idle / Sleeping) | **0 MB** *(weights mmap'd, unloaded)* | Evicted on idle; **no always-warm LLM on battery** |
 | Page Cache / zRAM Headroom | **~90–140 MB** | Dynamically shrinks first under app launch |
 | **Total OS Idle Footprint** | **~240–290 MB** | **Comfortably under the 350 MB target** |

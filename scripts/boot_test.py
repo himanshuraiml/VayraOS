@@ -5,7 +5,7 @@ Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarc
 Independent virtual machines run at the same time.
 Uses temporary disks only; never touches vayraos_disk.img.
 """
-import http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
+import gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
 import tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -401,8 +401,9 @@ def power_cuts(tmp, start, seed):
 class Desktop(Shell):
     """A machine with display, keyboard and mouse. Its console is still on the serial port."""
 
-    KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "/": "slash", ".": "dot", "-": "minus"}
-    SHIFTED = {">": "dot", "*": "8", ":": "semicolon"}
+    KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "/": "slash", ".": "dot", "-": "minus", "=": "equal"}
+    SHIFTED = {">": "dot", "*": "8", ":": "semicolon", "?": "slash", "&": "7", "#": "3", "_": "minus",
+               "+": "equal", "%": "5"}
 
     def __init__(self, files, tmp, state=None, size=(1280, 720), network=NETWORK,
                  **options):
@@ -491,7 +492,7 @@ class Desktop(Shell):
 
     def open(self, app):
         """Starts an app from the dock and waits for its window."""
-        self.click(480 + 54 * APPS.index(app), 681)
+        self.click(453 + 54 * APPS.index(app), 681)
         self.running(app)
         self.settle()
 
@@ -504,7 +505,7 @@ class Desktop(Shell):
             time.sleep(0.1)
 
 
-APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings"]
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser"]
 
 
 def pixel(rows, x, y):
@@ -530,6 +531,8 @@ class Site:
 
     def __init__(self, tmp):
         self.tmp = tmp
+        self.asked = []
+        self.pages = {}
         ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
         with open(f"{tmp}/openssl.cnf", "w") as f:  # The usual one makes everybody an authority.
             f.write("[req]\ndistinguished_name=name\n[name]\n")
@@ -583,7 +586,14 @@ class Site:
 
             def do_GET(self):
                 self.close_connection = True
-                if self.path == "/text":
+                site.asked.append(self.path)
+                if self.path == "/slow":
+                    time.sleep(6)
+                if self.path in site.pages:
+                    kind, body = site.pages[self.path]
+                    self.answer(200, body, **{"Content-Type": kind.split()[0]},
+                                **({"Content-Encoding": "gzip"} if "gzip" in kind else {}))
+                elif self.path == "/text":
                     self.answer(200, site.TEXT)
                 elif self.path == "/large":
                     self.answer(200, random.Random(1).randbytes(site.LARGE))
@@ -813,13 +823,16 @@ def link_strangers(tmp, start):
     yield f"a third device is refused: {said}", "Wrong code" in said
 
     def refused(data):
+        """Whether the connection was ended without an answer; what came or how long it took if not."""
+        begin = time.time()
         try:
             with socket.create_connection(("127.0.0.1", network.port), 10) as stranger:
-                stranger.settimeout(12)
+                # One that says nothing is dropped after 10 s, and may have to wait for its turn.
+                stranger.settimeout(30)
                 stranger.sendall(data)
-                return stranger.recv(100) == b""
+                return stranger.recv(100) or True
         except TimeoutError:
-            return False
+            return f"open for {time.time() - begin:.0f} s"
         except ConnectionError:
             return True
 
@@ -828,7 +841,7 @@ def link_strangers(tmp, start):
             b"GET / HTTP/1.1\r\n\r\n"] * 3
     with ThreadPoolExecutor(5) as pool:
         results = list(pool.map(refused, data))
-    yield f"strangers get no answer: {results}", all(results)
+    yield f"strangers get no answer: {results}", all(r is True for r in results)
     a.run("touch /empty")
     yield "and do no harm", CONNECTED in a.run("link") and "Sent" in a.run("link send /empty")
     network.close()
@@ -950,6 +963,21 @@ def link_desktops(tmp, start):
         lambda: "pasted.txt" in phone.run("ls /Documents/Received"))
     laptop.settle("link-files")
     phone.settle("link-received")
+    with Site(tmp) as site:
+        site.pages["/long"] = ("text/html", b"<body style='margin:0;background:#00f'><div style='height:3000px'></div>"
+                               b"<div style='height:3000px;background:#008000'></div>")
+        green = lambda x: lambda p: pixel(p, x, 400) == (0, 128, 0)
+        laptop.open("browser")
+        laptop.keyboard(f"{site.plain}/long\n")
+        laptop.see(lambda p: pixel(p, 500, 400) == (0, 0, 255), 15)
+        laptop.running("webload", 0)
+        laptop.press("end")
+        laptop.see(green(500))
+        laptop.press("meta_l", "c")
+        yield "a page goes on, at the same place", phone.see(green(200), 20)
+        laptop.press("alt", "f4")
+        laptop.running("browser", 0)
+        laptop.settle()
     phone.cut_power()
     yield "both off", eventually(lambda: "Looking for" in laptop.run("link"), 40)
     laptop.click(902, 191)
@@ -1100,7 +1128,7 @@ def login(tmp, start):
         s.screenshot("wrong-password")
         yield "a wrong password is refused", pixel(wrong, 502, 681) == pixel(locked, 502, 681)
         # Nothing behind the lock screen can be used.
-        s.click(480 + 54 * APPS.index("term"), 681)
+        s.click(453 + 54 * APPS.index("term"), 681)
         s.press("meta_l")
         s.press("esc")
         after = enter(s, "first pass")
@@ -1387,7 +1415,7 @@ def window_handling(tmp, start):
         yield "double click maximizes", all(big[y][:30] != empty[y][:30] for y in range(100, 600, 50))
         s.click(20 + 22, 50)
         yield "a window can be minimized", s.see(lambda p: p[100:600] == empty[100:600])
-        s.click(480 + 54 * 4, 681)
+        s.click(453 + 54 * 4, 681)
         s.move(5, 5)
         yield "the dock brings it back", s.see(lambda p: p[200:600] == big[200:600])
         s.open("activity")
@@ -1407,6 +1435,92 @@ def window_handling(tmp, start):
         s.running("edit", 0)
         s.move(5, 5)
         yield "all windows are gone", s.see(lambda p: p[100:600] == empty[100:600])
+
+
+def png(w, h, color):
+    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = zlib.compress((b"\0" + bytes(color) * w) * h)
+    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + part(b"IDAT", rows) + part(b"IEND", b""))
+
+
+def browser(tmp, start):
+    """The window is at (0, 34) once maximized, and the page in it begins at y = 114."""
+    GREEN, PINK, BLUE = (0, 128, 0), (255, 0, 255), (0, 0, 255)
+    middle = lambda p: pixel(p, 900, 500)
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        page = b"""<!DOCTYPE html><title>First</title><link rel=stylesheet href=../a/x/../style.css>
+            <a class=big href='second?a=1&amp;b=2#there'>link</a><img src=/a/pink.png>
+            <form action=/find><input name=q><input type=hidden name=h value=1></form><script>bad()</script>"""
+        style = b"body{margin:0;background:green} .big{display:block;height:100px;background:#00f} form{margin:0}"
+        site.pages = {
+            "/a/page": ("text/html;charset=utf-8 gzip", gzip.compress(page)),
+            "/a/style.css": ("text/css", style),
+            "/a/pink.png": ("image/png", png(300, 100, PINK)),
+            "/a/second?a=1&b=2": ("text/html", b"<body bgcolor=#0000ff>second"),
+            "/find?q=two+words%26&h=1": ("text/html", b"<body bgcolor=#ff00ff>found"),
+            "/leave": ("text/html", b"<body bgcolor=#008000><a href=/slow><div style='height:300px'>slow</div></a>"),
+            "/slow": ("text/html", b"<body bgcolor=#0000ff>"),
+            "/deep": ("text/html", b"<body bgcolor=#0000ff>" + b"<div><table><td><b style='display:inline-block'>" * 50000),
+            "/bomb": ("text/html gzip", gzip.compress(bytes(200 << 20), 9)),
+            "/huge.png": ("image/png", png(1, 1, PINK).replace(struct.pack(">II", 1, 1), b"\0\0\x30\0" * 2)),
+            "/bad.png": ("image/png", png(300, 100, PINK)[:60]),
+        }
+        go = lambda address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        idle = lambda: s.running("webload", 0, timeout=20)
+        s.until("Desktop ready.")
+        s.open("browser")
+        s.click(640, 60, times=2)
+        s.settle("browser-start")
+        go(f"{site.plain}/a/page")
+        yield "a page with its style sheet", s.see(lambda p: middle(p) == GREEN, 15)
+        idle()
+        yield "a picture", s.see(lambda p: pixel(p, 150, 250) == PINK)
+        shown = s.settle("browser-page")
+        yield "warns that it is not encrypted", any(pixel(shown, x, 82) == (0xDC, 0x26, 0x26) for x in range(200, 300))
+        s.click(500, 150)
+        yield "a link", s.see(lambda p: middle(p) == BLUE, 15)
+        s.press("alt", "left")
+        yield "back", s.see(lambda p: middle(p) == GREEN, 15)
+        idle()
+        s.press("alt", "right")
+        yield "forward", s.see(lambda p: middle(p) == BLUE, 15)
+        s.press("alt", "left")
+        s.see(lambda p: middle(p) == GREEN, 15)
+        idle()
+        s.settle()
+        s.click(80, 328)
+        s.keyboard("two words&")
+        s.settle("browser-form")
+        s.press("ret")
+        yield "a form", s.see(lambda p: middle(p) == PINK, 15)
+        go(f"{site.plain}/leave")
+        s.see(lambda p: middle(p) == GREEN, 15)
+        idle()
+        bar = lambda p: [row[3 * 320:3 * 1270] for row in p[76:106]]
+        old = bar(s.settle())
+        s.click(500, 250)
+        s.running("webload")
+        now = s.settle("browser-leaving")
+        yield "the address changes only together with the page", bar(now) == old and middle(now) == GREEN
+        yield "and then it does", s.see(lambda p: middle(p) == BLUE and bar(p) != old, 15)
+        before = len(site.asked)
+        go(f"{site.url}/a/page")
+        idle()
+        s.settle("browser-refused")
+        yield "no page from a server that nobody vouches for", (
+            not s.see(lambda p: middle(p) == GREEN, 1) and len(site.asked) == before)
+        go(f"{site.plain}/deep")
+        yield "a page that is nested far too deep", s.see(lambda p: middle(p) == BLUE, 25)
+        for name in "bomb", "huge.png", "bad.png":
+            go(f"{site.plain}/{name}")
+            time.sleep(0.5)
+            idle()
+        s.settle("browser-hostile")
+        go(f"{site.plain}/a/page")
+        yield "and works after hostile files", s.see(lambda p: middle(p) == GREEN, 15)
+        idle()
+        yield "nothing crashed", "browser" in s.run("ps") and s.run("uname") != ""
 
 
 def bad_apps(tmp, start):
@@ -1639,6 +1753,7 @@ if __name__ == "__main__":
         "link": (storage, "pairing two devices and sending files", link_devices, 3),
         "link-strangers": (storage, "strangers on the network", link_strangers, 3),
         "link-restarts": (storage, "finding the other device again", link_restarts, 2),
+        "browser": (storage, "web pages", browser),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
         "transfers": (storage, "large files between two devices", link_transfers, 2),

@@ -4,3 +4,4 @@
 *.img
 /user/target/
 __pycache__/
+/scripts/bake_font/target/

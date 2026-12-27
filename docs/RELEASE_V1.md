@@ -27,7 +27,7 @@
 - **AI Idle RAM on Battery**: `0 MB` (mmap'd INT4 weights unloaded on idle/pressure)
 - **Background Wakeups (Battery)**: `≤1/sec` via `EnergyScheduler` + `UnifiedPushDaemon`
 - **Hardware W^X**: RX-only code vs. RW+NX data, EL1-only Device MMIO
-- **No Ambient Authority**: capability-gated local IPC, Soft Bus, virtual camera, and AI agents
+- **No Ambient Authority**: capability-gated local IPC, Sutra Link, virtual camera, and AI agents
 
 ---
 
