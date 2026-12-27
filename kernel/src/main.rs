@@ -10,16 +10,22 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod aa_font;
 mod blk;
 mod gic;
 mod gpu;
 mod input;
 mod interrupts;
+mod kalloc;
+mod lock;
 mod mmu;
 mod proc;
 mod serial;
 mod shell;
+mod smp;
+mod syscall;
 mod timer;
 mod virtio;
 mod virtqueue;
@@ -39,7 +45,7 @@ use new_os_hal::audio::{AudioPath, AudioSession};
 use new_os_hal::buddy::BuddyArena;
 use new_os_hal::camera::permit_virtual_camera;
 use new_os_hal::compositor::{DamageRect, DamageTracker};
-use new_os_hal::dtb::{dtb_total_size, parse_memory_region, DtbError, MemoryRegion};
+use new_os_hal::dtb::{dtb_total_size, parse_cpus, parse_memory_region, psci_uses_smc, DtbError};
 use new_os_hal::fs::{CowFs, BLOCK_SIZE};
 use new_os_hal::image_hdr::{Arm64ImageHeader, IMAGE_HEADER_LEN};
 use new_os_hal::keystore::{SessionKey, TAG_LEN};
@@ -65,8 +71,16 @@ use crate::timer::ArmGenericTimer;
 
 core::arch::global_asm!(include_str!("boot.S"));
 
-/// Finds the device tree and returns the RAM it describes plus its own location.
-fn discover_ram(boot_ptr: usize) -> Result<(MemoryRegion, (usize, usize)), DtbError> {
+/// What the device tree tells us about the machine.
+struct Machine {
+    ram_end: usize,
+    dtb: (usize, usize),
+    cpus: [u64; smp::MAX_CPUS],
+    cpu_count: usize,
+    psci_smc: Option<bool>,
+}
+
+fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
     const MAX_DTB: usize = 2 * 1024 * 1024;
     // QEMU leaves `x0` empty for ELF kernels but still places the DTB at the start of RAM.
     let addr = if boot_ptr == 0 { mmu::RAM_BASE } else { boot_ptr };
@@ -79,11 +93,21 @@ fn discover_ram(boot_ptr: usize) -> Result<(MemoryRegion, (usize, usize)), DtbEr
         return Err(DtbError::Truncated);
     }
     let dtb = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
-    Ok((parse_memory_region(dtb)?, (addr, addr + size)))
+    let ram = parse_memory_region(dtb)?;
+    kprintln!("[boot] DTB memory: base={:#x} size={:#x}", ram.base, ram.size);
+    let mut cpus = [0; smp::MAX_CPUS];
+    Ok(Machine {
+        ram_end: ram.base.saturating_add(ram.size) as usize,
+        dtb: (addr, addr + size),
+        cpu_count: parse_cpus(dtb, &mut cpus)?,
+        cpus,
+        psci_smc: psci_uses_smc(dtb)?,
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
+    unsafe { smp::init_boot_cpu() };
     // 1. Initialize PL011 debug serial output (QEMU `virt` UART0 @ 0x0900_0000).
     let mut serial = unsafe { Pl011Serial::init() };
     serial.write_str("VayraOS v0.1.0 — Light. Connected. Local-First. (aarch64)\n");
@@ -104,19 +128,19 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_hex_u64(dtb_ptr as u64);
     serial.write_str("\n");
     let alloc_base = (mmu::kernel_end() + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let (ram_end, dtb_range) = match discover_ram(dtb_ptr) {
-        Ok((region, range)) => {
-            kprintln!("[boot] DTB memory: base={:#x} size={:#x}", region.base, region.size);
-            let end = region.base.saturating_add(region.size) as usize;
-            (end.min(mmu::RAM_LIMIT), range)
+    let machine = discover_machine(dtb_ptr).unwrap_or_else(|e| {
+        kprintln!("[boot] DTB unusable ({:?}); assuming one CPU and 16 MiB of free RAM", e);
+        Machine {
+            ram_end: alloc_base + 16 * 1024 * 1024,
+            dtb: (0, 0),
+            cpus: [0; smp::MAX_CPUS],
+            cpu_count: 0,
+            psci_smc: None,
         }
-        Err(e) => {
-            kprintln!("[boot] DTB unusable ({:?}); falling back to 16 MiB of free RAM", e);
-            (alloc_base + 16 * 1024 * 1024, (0, 0))
-        }
-    };
+    });
+    let ram_end = machine.ram_end.min(mmu::RAM_LIMIT) & !(mmu::BLOCK - 1);
     mmu::map_ram(alloc_base, ram_end);
-    proc::init_memory(alloc_base, ram_end, dtb_range);
+    unsafe { proc::init_memory(alloc_base, ram_end, machine.dtb) };
     let (free, total) = proc::memory();
     kprintln!("[boot] kernel_end={:#x} free={} KiB of {} KiB", alloc_base, free / 1024, total / 1024);
 
@@ -313,7 +337,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let mut net_mac = [0u8; 6];
     let mut gpu_base: Option<usize> = None;
     let mut blk_base: Option<usize> = None;
-    let mut input_ready = false;
+    let mut input_irqs = 0;
 
     let virtio_count = unsafe {
         virtio::scan(|dev| {
@@ -324,6 +348,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             serial.write_str(" @ ");
             serial.write_hex_u64(dev.base as u64);
             serial.write_str("\n");
+            virtio::enable_irq(dev.base);
             if dev.kind == virtio::VirtioDeviceKind::Blk && dev.version == 2 {
                 if blk::init_blk_v2(dev.base) {
                     blk_base = Some(dev.base);
@@ -356,7 +381,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             }
             if dev.kind == virtio::VirtioDeviceKind::Input && dev.version == 2 {
                 if let Some(slot) = input::init_input_v2(dev.base) {
-                    input_ready = true;
+                    input_irqs |= virtio::irq_bit(dev.base);
                     serial.write_str("[virtio-input] device ready slot=");
                     serial.write_dec_u64(slot as u64);
                     serial.write_str("\n");
@@ -530,6 +555,10 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     // From here on this boot context is the "desktop" task, sharing the CPU with programs.
     proc::start();
     let first = if cfg!(feature = "selftest") { "selftest" } else { "hello" };
+    if let Some(use_smc) = machine.psci_smc {
+        smp::start_secondaries(&machine.cpus[..machine.cpu_count], use_smc);
+    }
+    kprintln!("[smp] {} CPU(s) running", proc::cpu_count());
     match proc::spawn(first) {
         Ok(pid) => kprintln!("[proc] started {} (pid {})", first, pid),
         Err(e) => kprintln!("[proc] could not start {}: {:?}", first, e),
@@ -587,116 +616,87 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             serial.write_str(if ok { "OK\n" } else { "FAIL\n" });
         }
 
-        // Wait briefly for an incoming Soft Bus handoff frame (non-fatal when standalone).
         serial.write_str("[softbus-net] Laptop listening for ENCRYPTED EtherType=0x88b5...\n");
-        let deadline = timer.now_ns().saturating_add(500_000_000);
+        let wake_on = input_irqs | net_base.map_or(0, virtio::irq_bit);
         let mut rx = [0u8; virtio::NET_BUF_SIZE];
-        while timer.now_ns() < deadline {
-            let received = net_base.and_then(|nb| unsafe { virtio::net_poll_rx(nb, &mut rx) });
-            if let Some(frame) = received.map(|n| &rx[..n]) {
-                if frame.len() >= 14 + 12 + TAG_LEN && frame[12..14] == SOFTBUS_ETHERTYPE {
-                    let mut plain = [0u8; 12];
-                    if session_key
-                        .open(&frame[14..14 + 12 + TAG_LEN], &mut plain)
-                        .is_some()
-                    {
-                        let app_id =
-                            u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
-                        let route_id = u16::from_le_bytes([plain[4], plain[5]]);
-                        let draft_len = u16::from_le_bytes([plain[6], plain[7]]);
-                        let scroll =
-                            u32::from_le_bytes([plain[8], plain[9], plain[10], plain[11]]);
-                        serial.write_str("[softbus-net] Laptop RX AUTH+DECRYPT ok app_id=");
-                        serial.write_dec_u64(app_id as u64);
-                        serial.write_str(" route=");
-                        serial.write_dec_u64(route_id as u64);
-                        serial.write_str(" draft=");
-                        serial.write_dec_u64(draft_len as u64);
-                        serial.write_str(" scroll=");
-                        serial.write_dec_u64(scroll as u64);
-                        serial.write_str("\n");
-                        break;
-                    }
-                }
-            }
-            core::hint::spin_loop();
-        }
 
         // Live interactive Desktop Shell mouse + keyboard event loop!
         if let Some(gb) = gpu_base {
-            if input_ready {
-                serial.write_str("[virtio-input] interactive mouse + keyboard active!\n");
-                let mut cx: i32 = (gpu::FB_WIDTH / 2) as i32;
-                let mut cy: i32 = (gpu::FB_HEIGHT / 2) as i32;
-                let mut clicked = false;
-                let mut shift = false;
-                loop {
-                    let mut cursor_changed = false;
-                    let mut ui_changed = false;
-                    while let Some(ev) = unsafe { input::poll_any_event() } {
-                        match ev.event_type {
-                            input::EV_ABS => {
-                                if ev.code == input::ABS_X {
-                                    cx = ((ev.value as u64 * gpu::FB_WIDTH as u64) / 32768) as i32;
-                                    cursor_changed = true;
-                                } else if ev.code == input::ABS_Y {
-                                    cy = ((ev.value as u64 * gpu::FB_HEIGHT as u64) / 32768) as i32;
-                                    cursor_changed = true;
-                                }
+            serial.write_str("[virtio-input] interactive mouse + keyboard active!\n");
+            let mut cx: i32 = (gpu::FB_WIDTH / 2) as i32;
+            let mut cy: i32 = (gpu::FB_HEIGHT / 2) as i32;
+            let mut clicked = false;
+            let mut shift = false;
+            loop {
+                let mut cursor_changed = false;
+                let mut ui_changed = false;
+                while let Some(n) =
+                    net_base.and_then(|nb| unsafe { virtio::net_poll_rx(nb, &mut rx) })
+                {
+                    receive_handoff(&session_key, &rx[..n]);
+                }
+                while let Some(ev) = unsafe { input::poll_any_event() } {
+                    match ev.event_type {
+                        input::EV_ABS => {
+                            if ev.code == input::ABS_X {
+                                cx = ((ev.value as u64 * gpu::FB_WIDTH as u64) / 32768) as i32;
+                                cursor_changed = true;
+                            } else if ev.code == input::ABS_Y {
+                                cy = ((ev.value as u64 * gpu::FB_HEIGHT as u64) / 32768) as i32;
+                                cursor_changed = true;
                             }
-                            input::EV_REL => {
-                                let delta = ev.value as i32;
-                                if ev.code == input::REL_X {
-                                    cx = (cx + delta).clamp(0, (gpu::FB_WIDTH - 1) as i32);
-                                    cursor_changed = true;
-                                } else if ev.code == input::REL_Y {
-                                    cy = (cy + delta).clamp(0, (gpu::FB_HEIGHT - 1) as i32);
-                                    cursor_changed = true;
-                                }
+                        }
+                        input::EV_REL => {
+                            let delta = ev.value as i32;
+                            if ev.code == input::REL_X {
+                                cx = (cx + delta).clamp(0, (gpu::FB_WIDTH - 1) as i32);
+                                cursor_changed = true;
+                            } else if ev.code == input::REL_Y {
+                                cy = (cy + delta).clamp(0, (gpu::FB_HEIGHT - 1) as i32);
+                                cursor_changed = true;
                             }
-                            input::EV_KEY => {
-                                if ev.code == input::BTN_LEFT {
-                                    let down = ev.value != 0;
-                                    if down && !clicked && desktop.on_click(cx as u32, cy as u32) {
+                        }
+                        input::EV_KEY => {
+                            if ev.code == input::BTN_LEFT {
+                                let down = ev.value != 0;
+                                if down && !clicked && desktop.on_click(cx as u32, cy as u32) {
+                                    ui_changed = true;
+                                }
+                                clicked = down;
+                                cursor_changed = true;
+                            } else if ev.code == input::KEY_LSHIFT || ev.code == input::KEY_RSHIFT {
+                                shift = ev.value != 0;
+                            } else if ev.value == 1 {
+                                let key = match ev.code {
+                                    input::KEY_BACKSPACE => Some(8u8),
+                                    input::KEY_ENTER => Some(10u8),
+                                    input::KEY_ESC => Some(27u8),
+                                    other => input::keycode_to_ascii(other, shift),
+                                };
+                                if let Some(ch) = key {
+                                    if desktop.on_key(ch) {
                                         ui_changed = true;
                                     }
-                                    clicked = down;
-                                    cursor_changed = true;
-                                } else if ev.code == input::KEY_LSHIFT || ev.code == input::KEY_RSHIFT {
-                                    shift = ev.value != 0;
-                                } else if ev.value == 1 {
-                                    let key = match ev.code {
-                                        input::KEY_BACKSPACE => Some(8u8),
-                                        input::KEY_ENTER => Some(10u8),
-                                        input::KEY_ESC => Some(27u8),
-                                        other => input::keycode_to_ascii(other, shift),
-                                    };
-                                    if let Some(ch) = key {
-                                        if desktop.on_key(ch) {
-                                            ui_changed = true;
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if ui_changed {
-                        if desktop.state_dirty {
-                            if let Some(bb) = blk_base {
-                                if !unsafe { save_state(&mut desktop, bb) } {
-                                    kprintln!("[disk] saving desktop state FAILED");
                                 }
                             }
                         }
-                        let _ = unsafe { desktop.render(gb) };
-                        unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
-                    } else if cursor_changed {
-                        unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
-                    } else {
-                        // Input is still polled, but the CPU is free between polls.
-                        proc::sleep_ns(INPUT_POLL_NS);
+                        _ => {}
                     }
+                }
+                if ui_changed {
+                    if desktop.state_dirty {
+                        if let Some(bb) = blk_base {
+                            if !unsafe { save_state(&mut desktop, bb) } {
+                                kprintln!("[disk] saving desktop state FAILED");
+                            }
+                        }
+                    }
+                    let _ = unsafe { desktop.render(gb) };
+                    unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
+                } else if cursor_changed {
+                    unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
+                } else {
+                    proc::wait_devices(wake_on, u64::MAX);
                 }
             }
         }
@@ -708,7 +708,23 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     }
 }
 
-const INPUT_POLL_NS: u64 = 4_000_000;
+/// Logs an app handoff sent by the phone; ignores every other frame.
+fn receive_handoff(key: &SessionKey, frame: &[u8]) {
+    let mut plain = [0u8; 12];
+    if frame.len() < 14 + 12 + TAG_LEN
+        || frame[12..14] != ETHERTYPE_SOFTBUS.to_be_bytes()
+        || key.open(&frame[14..14 + 12 + TAG_LEN], &mut plain).is_none()
+    {
+        return;
+    }
+    kprintln!(
+        "[softbus-net] Laptop RX AUTH+DECRYPT ok app_id={} route={} draft={} scroll={}",
+        u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]),
+        u16::from_le_bytes([plain[4], plain[5]]),
+        u16::from_le_bytes([plain[6], plain[7]]),
+        u32::from_le_bytes([plain[8], plain[9], plain[10], plain[11]]),
+    );
+}
 
 /// Writes the desktop state to the older of the two disk slots, so a failed write
 /// never destroys the last good copy.
@@ -725,6 +741,8 @@ unsafe fn save_state(desktop: &mut shell::DesktopShell, blk_base: usize) -> bool
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
+    serial::enter_panic();
+    proc::halt_other_cpus();
     kprintln!("\n[PANIC] {}", info);
     loop {
         unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };

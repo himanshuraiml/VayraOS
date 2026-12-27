@@ -140,17 +140,14 @@ unsafe fn submit_request(base: usize, req_type: u32, sector: u64) -> bool {
     q.avail.ring[(avail_idx as usize) % BLK_QSIZE] = 0;
     fence(Ordering::Release);
     q.avail.idx = avail_idx.wrapping_add(1);
+    fence(Ordering::SeqCst);
     write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
 
-    for _ in 0..5_000_000 {
-        fence(Ordering::Acquire);
-        if read_volatile(&q.used.idx as *const u16) != BLK_LAST_USED {
-            BLK_LAST_USED = BLK_LAST_USED.wrapping_add(1);
-            return read_volatile(st as *const u8) == 0;
-        }
-        core::hint::spin_loop();
+    if !crate::virtio::wait_used(base, &q.used.idx, BLK_LAST_USED) {
+        return false;
     }
-    false
+    BLK_LAST_USED = BLK_LAST_USED.wrapping_add(1);
+    read_volatile(st as *const u8) == 0
 }
 
 /// Reads one 512-byte sector from `sector` into `out`.

@@ -6,9 +6,10 @@ _start:
     /* Preserve incoming Device Tree Blob (DTB) pointer passed in x0. */
     mov     x19, x0
 
-    /* Park secondary cores; only core 0 proceeds through early boot. */
+    /* Firmware normally starts one core and `smp.rs` starts the rest. If it started
+       all of them, park everything but core 0. */
     mrs     x1, mpidr_el1
-    and     x1, x1, #3
+    and     x1, x1, #0xffffff
     cbz     x1, .Lcheck_el
 
 .Lpark:
@@ -25,6 +26,14 @@ _start:
     /* Configure EL1 execution state as AArch64 (HCR_EL2.RW = 1). */
     mov     x1, #(1 << 31)
     msr     hcr_el2, x1
+
+    /* Give EL1 the interrupt controller registers and the timers. */
+    mov     x1, #0xf
+    msr     S3_4_C12_C9_5, x1       /* ICC_SRE_EL2 */
+    isb
+    mov     x1, #3
+    msr     cnthctl_el2, x1
+    msr     cntvoff_el2, xzr
 
     /* Return to EL1h with DAIF interrupts masked (0x3c5). */
     mov     x1, #0x3c5

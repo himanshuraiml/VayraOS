@@ -277,18 +277,14 @@ unsafe fn send_cmd<T>(base: usize, req: &T) -> bool {
     q.avail.ring[(avail_idx as usize) % GPU_QSIZE] = 0;
     fence(Ordering::Release);
     q.avail.idx = avail_idx.wrapping_add(1);
+    fence(Ordering::SeqCst);
     write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
 
-    // Wait briefly for host GPU response on the used ring.
-    for _ in 0..5_000_000 {
-        fence(Ordering::Acquire);
-        if read_volatile(&q.used.idx as *const u16) != GPU_LAST_USED {
-            GPU_LAST_USED = GPU_LAST_USED.wrapping_add(1);
-            return read_volatile(&resp.cmd_type as *const u32) == RESP_OK_NODATA;
-        }
-        core::hint::spin_loop();
+    if !crate::virtio::wait_used(base, &q.used.idx, GPU_LAST_USED) {
+        return false;
     }
-    false
+    GPU_LAST_USED = GPU_LAST_USED.wrapping_add(1);
+    read_volatile(&resp.cmd_type as *const u32) == RESP_OK_NODATA
 }
 
 /// Initializes VirtIO-GPU v2 control queue and binds the `640x480` framebuffer scanout.

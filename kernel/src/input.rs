@@ -130,6 +130,7 @@ pub unsafe fn init_input_v2(base: usize) -> Option<usize> {
     }
     fence(Ordering::Release);
     q.avail.idx = INPUT_QSIZE as u16;
+    fence(Ordering::SeqCst);
     write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
 
     INPUT_BASES[slot] = base;
@@ -158,6 +159,7 @@ pub unsafe fn poll_any_event() -> Option<VirtioInputEvent> {
             q.avail.ring[(avail_idx as usize) % INPUT_QSIZE] = desc_id as u16;
             fence(Ordering::Release);
             q.avail.idx = avail_idx.wrapping_add(1);
+            fence(Ordering::SeqCst);
             write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
             return Some(ev);
         }

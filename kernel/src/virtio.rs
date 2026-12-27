@@ -34,7 +34,11 @@ const REG_QUEUE_AVAIL_HIGH: usize = 0x094;
 const REG_QUEUE_USED_LOW: usize = 0x0A0;
 const REG_QUEUE_USED_HIGH: usize = 0x0A4;
 const REG_QUEUE_NOTIFY: usize = 0x050;
+const REG_INTERRUPT_STATUS: usize = 0x060;
+const REG_INTERRUPT_ACK: usize = 0x064;
 const REG_CONFIG: usize = 0x100;
+/// Slot 0's interrupt on QEMU `virt`; the other slots follow in order.
+const FIRST_IRQ: u32 = 48;
 
 const STATUS_ACKNOWLEDGE: u32 = 1;
 const STATUS_DRIVER: u32 = 2;
@@ -191,6 +195,7 @@ pub unsafe fn net_post_rx(base: usize) {
     rx_q.avail.ring[(avail_idx as usize) % NET_QUEUE_SIZE] = 0;
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     rx_q.avail.idx = avail_idx.wrapping_add(1);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
 }
 
@@ -220,6 +225,7 @@ pub unsafe fn net_send_frame(base: usize, frame: &[u8]) -> bool {
     tx_q.avail.ring[(avail_idx as usize) % NET_QUEUE_SIZE] = 0;
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     tx_q.avail.idx = avail_idx.wrapping_add(1);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 1);
     true
 }
@@ -278,4 +284,54 @@ where
         found += 1;
     }
     found
+}
+
+fn slot_of(base: usize) -> usize {
+    (base - VIRTIO_MMIO_BASE) / VIRTIO_MMIO_STRIDE
+}
+
+/// The bit that stands for this device in [`crate::proc::wait_devices`].
+pub fn irq_bit(base: usize) -> u32 {
+    1 << slot_of(base)
+}
+
+/// Lets the device at `base` interrupt this CPU.
+///
+/// # Safety
+/// `base` must be a device found by [`scan`].
+pub unsafe fn enable_irq(base: usize) {
+    crate::gic::enable_device_irq(FIRST_IRQ + slot_of(base) as u32);
+}
+
+/// Quiets the device behind `irq` and returns its bit, or `None` for other interrupts.
+pub fn acknowledge_irq(irq: u32) -> Option<u32> {
+    let slot = irq.checked_sub(FIRST_IRQ)? as usize;
+    if slot >= VIRTIO_MMIO_SLOTS {
+        return None;
+    }
+    let base = VIRTIO_MMIO_BASE + slot * VIRTIO_MMIO_STRIDE;
+    unsafe {
+        let status = read_volatile((base + REG_INTERRUPT_STATUS) as *const u32);
+        write_volatile((base + REG_INTERRUPT_ACK) as *mut u32, status);
+    }
+    Some(1 << slot)
+}
+
+/// Sleeps until the device has used another buffer. `false` after two seconds.
+///
+/// # Safety
+/// `used_idx` must point into the live virtqueue of the device at `base`.
+pub unsafe fn wait_used(base: usize, used_idx: *const u16, last: u16) -> bool {
+    let deadline = crate::timer::now_ns() + 2_000_000_000;
+    loop {
+        if read_volatile(used_idx) != last {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            return true;
+        }
+        let now = crate::timer::now_ns();
+        if now >= deadline {
+            return false;
+        }
+        crate::proc::wait_devices(irq_bit(base), deadline - now);
+    }
 }

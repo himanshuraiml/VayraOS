@@ -47,7 +47,7 @@ cargo build -p new_os_kernel --target aarch64-unknown-none --release
 **Terminal 1 — Laptop (`mac=...:02`, 3-pane UI):**
 ```bash
 qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy=false \
-  -cpu cortex-a57 -m 128M -display cocoa -serial stdio \
+  -cpu cortex-a57 -smp 4 -m 128M -display cocoa -serial stdio \
   -device virtio-gpu-device \
   -device virtio-net-device,netdev=n0,mac=52:54:00:00:00:02 \
   -netdev socket,id=n0,listen=127.0.0.1:12346 \
@@ -56,7 +56,7 @@ qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy
 **Terminal 2 — Phone (`mac=...:01`, 1-pane UI):**
 ```bash
 qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy=false \
-  -cpu cortex-a57 -m 128M -display cocoa -serial stdio \
+  -cpu cortex-a57 -smp 4 -m 128M -display cocoa -serial stdio \
   -device virtio-gpu-device \
   -device virtio-net-device,netdev=n0,mac=52:54:00:00:00:01 \
   -netdev socket,id=n0,connect=127.0.0.1:12346 \

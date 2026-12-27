@@ -3,10 +3,14 @@
 //! Every exception saves the **complete** CPU state (general registers, FP/SIMD,
 //! return state) into a [`TrapFrame`] on the current kernel stack. The handler
 //! returns the frame to resume, which is how the kernel switches tasks.
+//!
+//! The handler takes the kernel lock and the assembly releases it only after moving
+//! to the resumed task's stack. Otherwise another CPU could start running the old
+//! task while this CPU is still using its stack.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{gic, proc, timer};
+use crate::{gic, proc, timer, virtio};
 
 #[repr(C, align(16))]
 pub struct TrapFrame {
@@ -16,11 +20,13 @@ pub struct TrapFrame {
     pub spsr: u64,
     pub fpsr: u64,
     pub fpcr: u64,
+    pub tpidr_el0: u64,
+    _pad: u64,
     pub q: [u128; 32],
 }
 
 // The assembly below hard-codes this size.
-const _: () = assert!(core::mem::size_of::<TrapFrame>() == 800);
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 816);
 
 const KERNEL_SYNC: u64 = 4;
 const KERNEL_IRQ: u64 = 5;
@@ -50,6 +56,7 @@ pub unsafe fn init_vectors() {
     );
 }
 
+/// Returns with the kernel lock held on every path; see the module docs.
 #[no_mangle]
 unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
     let (esr, far): (u64, u64);
@@ -58,15 +65,21 @@ unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> *mut TrapFra
     match kind {
         KERNEL_IRQ | USER_IRQ => {
             let irq = gic::ack_irq();
-            if irq >= 1020 {
-                return frame; // Spurious
+            let mut device = None;
+            match irq {
+                gic::TIMER_PPI_IRQ => {
+                    timer::disarm();
+                    TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+                }
+                gic::SGI_HALT => loop {
+                    core::arch::asm!("wfe", options(nomem, nostack));
+                },
+                _ => device = virtio::acknowledge_irq(irq),
             }
-            if irq == gic::TIMER_PPI_IRQ {
-                timer::disarm();
-                TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+            if irq < 1020 {
+                gic::eoi(irq); // 1020 and up are spurious
             }
-            gic::eoi(irq);
-            proc::reschedule(frame)
+            proc::on_interrupt(frame, device)
         }
         KERNEL_SYNC | USER_SYNC if class == EC_SVC => proc::syscall(frame),
         USER_SYNC => proc::fault(frame, class, far),
@@ -84,7 +97,7 @@ core::arch::global_asm!(
     r#"
 .macro VECTOR kind
     .balign 128
-    sub sp, sp, #800
+    sub sp, sp, #816
     stp x0, x1, [sp]
     mov x1, #\kind
     b   __trap_common
@@ -135,43 +148,52 @@ __trap_common:
     mrs x2, fpsr
     mrs x3, fpcr
     stp x2,  x3,  [sp, #272]
-    stp q0,  q1,  [sp, #288]
-    stp q2,  q3,  [sp, #320]
-    stp q4,  q5,  [sp, #352]
-    stp q6,  q7,  [sp, #384]
-    stp q8,  q9,  [sp, #416]
-    stp q10, q11, [sp, #448]
-    stp q12, q13, [sp, #480]
-    stp q14, q15, [sp, #512]
-    stp q16, q17, [sp, #544]
-    stp q18, q19, [sp, #576]
-    stp q20, q21, [sp, #608]
-    stp q22, q23, [sp, #640]
-    stp q24, q25, [sp, #672]
-    stp q26, q27, [sp, #704]
-    stp q28, q29, [sp, #736]
-    stp q30, q31, [sp, #768]
+    mrs x2, tpidr_el0
+    str x2,       [sp, #288]
+    stp q0,  q1,  [sp, #304]
+    stp q2,  q3,  [sp, #336]
+    stp q4,  q5,  [sp, #368]
+    stp q6,  q7,  [sp, #400]
+    stp q8,  q9,  [sp, #432]
+    stp q10, q11, [sp, #464]
+    stp q12, q13, [sp, #496]
+    stp q14, q15, [sp, #528]
+    stp q16, q17, [sp, #560]
+    stp q18, q19, [sp, #592]
+    stp q20, q21, [sp, #624]
+    stp q22, q23, [sp, #656]
+    stp q24, q25, [sp, #688]
+    stp q26, q27, [sp, #720]
+    stp q28, q29, [sp, #752]
+    stp q30, q31, [sp, #784]
 
     mov x0, sp
     bl  rust_trap
     mov sp, x0          /* resume whichever task the kernel chose */
+    adrp x9, {lock}     /* now off the old stack: release the kernel lock */
+    add  x9, x9, :lo12:{lock}
+    ldr  w10, [x9, #4]!
+    add  w10, w10, #1
+    stlr w10, [x9]
 
-    ldp q0,  q1,  [sp, #288]
-    ldp q2,  q3,  [sp, #320]
-    ldp q4,  q5,  [sp, #352]
-    ldp q6,  q7,  [sp, #384]
-    ldp q8,  q9,  [sp, #416]
-    ldp q10, q11, [sp, #448]
-    ldp q12, q13, [sp, #480]
-    ldp q14, q15, [sp, #512]
-    ldp q16, q17, [sp, #544]
-    ldp q18, q19, [sp, #576]
-    ldp q20, q21, [sp, #608]
-    ldp q22, q23, [sp, #640]
-    ldp q24, q25, [sp, #672]
-    ldp q26, q27, [sp, #704]
-    ldp q28, q29, [sp, #736]
-    ldp q30, q31, [sp, #768]
+    ldp q0,  q1,  [sp, #304]
+    ldp q2,  q3,  [sp, #336]
+    ldp q4,  q5,  [sp, #368]
+    ldp q6,  q7,  [sp, #400]
+    ldp q8,  q9,  [sp, #432]
+    ldp q10, q11, [sp, #464]
+    ldp q12, q13, [sp, #496]
+    ldp q14, q15, [sp, #528]
+    ldp q16, q17, [sp, #560]
+    ldp q18, q19, [sp, #592]
+    ldp q20, q21, [sp, #624]
+    ldp q22, q23, [sp, #656]
+    ldp q24, q25, [sp, #688]
+    ldp q26, q27, [sp, #720]
+    ldp q28, q29, [sp, #752]
+    ldp q30, q31, [sp, #784]
+    ldr x2,       [sp, #288]
+    msr tpidr_el0, x2
     ldp x2,  x3,  [sp, #272]
     msr fpsr, x2
     msr fpcr, x3
@@ -195,7 +217,8 @@ __trap_common:
     ldp x4,  x5,  [sp, #32]
     ldp x2,  x3,  [sp, #16]
     ldp x0,  x1,  [sp]
-    add sp, sp, #800
+    add sp, sp, #816
     eret
-"#
+"#,
+    lock = sym proc::KERNEL_LOCK,
 );

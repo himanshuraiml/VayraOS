@@ -64,9 +64,20 @@ pub fn dtb_total_size(bytes: &[u8]) -> Result<usize, DtbError> {
     Ok(read_be_u32(bytes, 4)? as usize)
 }
 
-/// Finds the first `/memory` (or `/memory@...`) node and returns its `(base, size)` `reg`.
-/// Assumes standard 64-bit `#address-cells = 2`, `#size-cells = 2` (16-byte `reg` entry).
-pub fn parse_memory_region(dtb: &[u8]) -> Result<MemoryRegion, DtbError> {
+/// One property seen while walking the tree.
+struct Prop<'a> {
+    /// Root is depth 1, its children depth 2, and so on.
+    depth: usize,
+    parent: &'a [u8],
+    node: &'a [u8],
+    name: &'a [u8],
+    data: &'a [u8],
+}
+
+const MAX_DEPTH: usize = 16;
+
+/// Calls `visit` for every property until it returns `true`.
+fn walk<'a>(dtb: &'a [u8], mut visit: impl FnMut(Prop<'a>) -> bool) -> Result<(), DtbError> {
     if read_be_u32(dtb, 0)? != FDT_MAGIC {
         return Err(DtbError::InvalidMagic);
     }
@@ -74,16 +85,14 @@ pub fn parse_memory_region(dtb: &[u8]) -> Result<MemoryRegion, DtbError> {
     let off_struct = read_be_u32(dtb, 8)? as usize;
     let off_strings = read_be_u32(dtb, 12)? as usize;
     let size_struct = read_be_u32(dtb, 36)? as usize;
-
     if total_size > dtb.len() || off_struct.saturating_add(size_struct) > dtb.len() {
         return Err(DtbError::Truncated);
     }
 
     let mut pos = off_struct;
     let end = off_struct + size_struct;
-    let mut depth: usize = 0;
-    let mut in_memory_node = false;
-
+    let mut names: [&[u8]; MAX_DEPTH] = [b""; MAX_DEPTH];
+    let mut depth = 0;
     while pos < end {
         let token = read_be_u32(dtb, pos)?;
         pos += 4;
@@ -91,31 +100,25 @@ pub fn parse_memory_region(dtb: &[u8]) -> Result<MemoryRegion, DtbError> {
             FDT_BEGIN_NODE => {
                 let name = read_cstr(dtb, pos)?;
                 pos += align4(name.len() + 1);
+                *names.get_mut(depth).ok_or(DtbError::Truncated)? = name;
                 depth += 1;
-                if depth == 2 && (name == b"memory" || name.starts_with(b"memory@")) {
-                    in_memory_node = true;
-                }
             }
-            FDT_END_NODE => {
-                if depth == 2 && in_memory_node {
-                    in_memory_node = false;
-                }
-                depth = depth.saturating_sub(1);
-            }
+            FDT_END_NODE => depth = depth.checked_sub(1).ok_or(DtbError::Truncated)?,
             FDT_PROP => {
-                let prop_len = read_be_u32(dtb, pos)? as usize;
+                let len = read_be_u32(dtb, pos)? as usize;
                 let name_off = read_be_u32(dtb, pos + 4)? as usize;
                 pos += 8;
-                let prop_data = dtb.get(pos..pos + prop_len).ok_or(DtbError::Truncated)?;
-                pos += align4(prop_len);
-
-                if in_memory_node && prop_len >= 16 {
-                    let prop_name = read_cstr(dtb, off_strings + name_off)?;
-                    if prop_name == b"reg" {
-                        let base = read_be_u64(prop_data, 0)?;
-                        let size = read_be_u64(prop_data, 8)?;
-                        return Ok(MemoryRegion { base, size });
-                    }
+                let data = dtb.get(pos..pos + len).ok_or(DtbError::Truncated)?;
+                pos += align4(len);
+                let prop = Prop {
+                    depth,
+                    parent: if depth >= 2 { names[depth - 2] } else { b"" },
+                    node: if depth >= 1 { names[depth - 1] } else { b"" },
+                    name: read_cstr(dtb, off_strings + name_off)?,
+                    data,
+                };
+                if visit(prop) {
+                    return Ok(());
                 }
             }
             FDT_NOP => {}
@@ -123,8 +126,57 @@ pub fn parse_memory_region(dtb: &[u8]) -> Result<MemoryRegion, DtbError> {
             _ => return Err(DtbError::Truncated),
         }
     }
+    Ok(())
+}
 
-    Err(DtbError::MemoryNodeNotFound)
+/// Finds the first `/memory` (or `/memory@...`) node and returns its `(base, size)` `reg`.
+/// Assumes standard 64-bit `#address-cells = 2`, `#size-cells = 2` (16-byte `reg` entry).
+pub fn parse_memory_region(dtb: &[u8]) -> Result<MemoryRegion, DtbError> {
+    let mut found = None;
+    walk(dtb, |p| {
+        if p.depth == 2
+            && (p.node == b"memory" || p.node.starts_with(b"memory@"))
+            && p.name == b"reg"
+        {
+            if let (Ok(base), Ok(size)) = (read_be_u64(p.data, 0), read_be_u64(p.data, 8)) {
+                found = Some(MemoryRegion { base, size });
+            }
+        }
+        found.is_some()
+    })?;
+    found.ok_or(DtbError::MemoryNodeNotFound)
+}
+
+/// Fills `out` with each CPU's hardware id (`MPIDR` affinity) and returns how many fit.
+pub fn parse_cpus(dtb: &[u8], out: &mut [u64]) -> Result<usize, DtbError> {
+    let mut n = 0;
+    walk(dtb, |p| {
+        if p.depth == 3 && p.parent == b"cpus" && p.node.starts_with(b"cpu@") && p.name == b"reg" {
+            let id = match p.data.len() {
+                4 => read_be_u32(p.data, 0).map(u64::from),
+                _ => read_be_u64(p.data, 0),
+            };
+            if let (Ok(id), Some(slot)) = (id, out.get_mut(n)) {
+                *slot = id;
+                n += 1;
+            }
+        }
+        n == out.len()
+    })?;
+    Ok(n)
+}
+
+/// How firmware expects power calls: `Some(true)` for `smc`, `Some(false)` for `hvc`,
+/// `None` if the device tree has no PSCI node.
+pub fn psci_uses_smc(dtb: &[u8]) -> Result<Option<bool>, DtbError> {
+    let mut found = None;
+    walk(dtb, |p| {
+        if p.depth == 2 && p.node.starts_with(b"psci") && p.name == b"method" {
+            found = Some(p.data.starts_with(b"smc"));
+        }
+        found.is_some()
+    })?;
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -210,5 +262,65 @@ mod tests {
         let mut dtb = build_test_dtb(0x4000_0000, 0x0800_0000);
         dtb.truncate(20);
         assert_eq!(parse_memory_region(&dtb), Err(DtbError::Truncated));
+    }
+
+    #[test]
+    fn finds_cpus_and_psci_method() {
+        let mut st = Vec::new();
+        let node = |st: &mut Vec<u8>, name: &[u8]| {
+            push_be_u32(st, FDT_BEGIN_NODE);
+            st.extend_from_slice(name);
+            st.push(0);
+            pad4(st);
+        };
+        let prop = |st: &mut Vec<u8>, name_off: u32, data: &[u8]| {
+            push_be_u32(st, FDT_PROP);
+            push_be_u32(st, data.len() as u32);
+            push_be_u32(st, name_off);
+            st.extend_from_slice(data);
+            pad4(st);
+        };
+        node(&mut st, b"");
+        node(&mut st, b"psci");
+        prop(&mut st, 4, b"hvc\0");
+        push_be_u32(&mut st, FDT_END_NODE);
+        node(&mut st, b"cpus");
+        for id in [0u32, 1, 0x100] {
+            node(&mut st, format!("cpu@{id:x}").as_bytes());
+            prop(&mut st, 0, &id.to_be_bytes());
+            push_be_u32(&mut st, FDT_END_NODE);
+        }
+        push_be_u32(&mut st, FDT_END_NODE);
+        push_be_u32(&mut st, FDT_END_NODE);
+        push_be_u32(&mut st, FDT_END);
+        let mut dtb = Vec::new();
+        let strings = b"reg\0method\0";
+        let off_strings = 40 + st.len() as u32;
+        for v in [
+            FDT_MAGIC,
+            off_strings + strings.len() as u32,
+            40,
+            off_strings,
+            0,
+            17,
+            16,
+            0,
+            strings.len() as u32,
+            st.len() as u32,
+        ] {
+            push_be_u32(&mut dtb, v);
+        }
+        dtb.extend_from_slice(&st);
+        dtb.extend_from_slice(strings);
+
+        let mut ids = [0; 8];
+        assert_eq!(parse_cpus(&dtb, &mut ids), Ok(3));
+        assert_eq!(ids[..3], [0, 1, 0x100]);
+        assert_eq!(parse_cpus(&dtb, &mut ids[..2]), Ok(2));
+        assert_eq!(psci_uses_smc(&dtb), Ok(Some(false)));
+        for len in 0..dtb.len() {
+            let _ = parse_cpus(&dtb[..len], &mut ids);
+            let _ = psci_uses_smc(&dtb[..len]);
+        }
     }
 }

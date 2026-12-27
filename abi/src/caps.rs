@@ -78,6 +78,21 @@ impl<const N: usize> CapabilityTable<N> {
         }
     }
 
+    /// Looks up a live handle.
+    pub fn get(&self, handle: CapabilityHandle) -> Option<CapEntry> {
+        let (idx, gen) = Self::decode(handle);
+        (*self.slots.get(idx)?).filter(|e| e.generation == gen)
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.slots.iter().all(Option::is_some)
+    }
+
+    /// Every live entry, for releasing objects when the owner exits.
+    pub fn entries(&self) -> impl Iterator<Item = CapEntry> + '_ {
+        self.slots.iter().flatten().copied()
+    }
+
     /// Revokes a capability handle immediately (bumping generation prevents reuse).
     pub fn revoke(&mut self, handle: CapabilityHandle) -> bool {
         let (idx, gen) = Self::decode(handle);

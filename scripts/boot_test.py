@@ -5,7 +5,7 @@ Usage: scripts/boot_test.py        (needs qemu-system-aarch64)
 Independent virtual machines run at the same time.
 Uses temporary disks only; never touches vayraos_disk.img.
 """
-import os, re, struct, subprocess, sys, tempfile, time, zlib
+import os, re, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,11 +28,50 @@ def build(target_dir, *extra):
     return os.path.join(ROOT, target_dir, TARGET, "release", "new_os_kernel")
 
 
-def boot(kernel, until, timeout=60, memory="128M", disk=None, keys=(), settle=0.0):
+class CpuBudget:
+    """Limits busy virtual CPUs, so timing checks stay reliable and the Mac responsive."""
+
+    def __init__(self):
+        self.free = max(4, (os.cpu_count() or 4) - 2)
+        self.cond = threading.Condition()
+
+    def take(self, n):
+        with self.cond:
+            self.cond.wait_for(lambda: self.free >= n)
+            self.free -= n
+
+    def give(self, n):
+        with self.cond:
+            self.free += n
+            self.cond.notify_all()
+
+
+budget = CpuBudget()
+
+
+def boot(kernel, until, cpus=1, **options):
+    budget.take(cpus)
+    try:
+        return run_vm(kernel, until, cpus, **options)
+    finally:
+        budget.give(cpus)
+
+
+def cpu_seconds(pid):
+    text = subprocess.run(["ps", "-o", "cputime=", "-p", str(pid)],
+                          capture_output=True, text=True).stdout.strip()
+    total = 0.0
+    for part in text.replace("-", ":").split(":"):
+        total = total * 60 + float(part)
+    return total
+
+
+def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), settle=0.0,
+           machine="virt,gic-version=3", net="user,id=n", mac="02", idle=None):
     """Boots, waits for `until` in the serial log, types `keys`, returns the log."""
     with tempfile.TemporaryDirectory() as tmp:
         log_path = os.path.join(tmp, "serial.log")
-        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3",
+        cmd = ["qemu-system-aarch64", "-machine", machine, "-smp", str(cpus),
                "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57",
                "-m", memory, "-display", "none", "-monitor", "stdio",
                "-serial", "file:" + log_path, "-kernel", kernel]
@@ -41,8 +80,8 @@ def boot(kernel, until, timeout=60, memory="128M", disk=None, keys=(), settle=0.
                     "-device", "virtio-tablet-device",
                     "-drive", f"file={disk},if=none,format=raw,id=h",
                     "-device", "virtio-blk-device,drive=h",
-                    "-device", "virtio-net-device,netdev=n,mac=52:54:00:00:00:02",
-                    "-netdev", "user,id=n"]
+                    "-device", f"virtio-net-device,netdev=n,mac=52:54:00:00:00:{mac}",
+                    "-netdev", net]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         read = lambda: open(log_path, errors="replace").read() if os.path.exists(log_path) else ""
         try:
@@ -54,6 +93,11 @@ def boot(kernel, until, timeout=60, memory="128M", disk=None, keys=(), settle=0.
                 p.stdin.flush()
                 time.sleep(0.3)
             time.sleep(settle)
+            if idle is not None:
+                time.sleep(1)
+                before = cpu_seconds(p.pid)
+                time.sleep(5)
+                idle.append(cpu_seconds(p.pid) - before)
             return read()
         finally:
             p.kill()
@@ -76,16 +120,41 @@ DONE = r"selftest\] (ALL PASSED|FAILED)|PANIC"
 ACTIVE = r"interactive mouse"
 
 
-def selftest_bare():
-    log = boot(test_kernel, DONE)
-    print("\n".join(l for l in log.splitlines() if "[selftest]" in l))
-    check("self-test, no desktop", "ALL PASSED" in log and "PANIC" not in log, log)
-    check("RAM size read from device tree", "size=0x8000000" in log, log)
+def selftest(cpus, verbose=False, expect=(), **options):
+    log = boot(test_kernel, DONE, cpus=cpus, **options)
+    if verbose:
+        print("\n".join(l for l in log.splitlines() if "[selftest]" in l))
+    ok = "ALL PASSED" in log and "PANIC" not in log and f"[smp] {cpus} CPU(s)" in log
+    check(f"self-test, {cpus} CPU(s) {options or ''}", ok and all(e in log for e in expect), log)
 
 
 def memory_size(mem, want):
     log = boot(kernel, r"\[hello\].*goodbye|PANIC", memory=mem)
     check(f"boots with {mem}", want in log and "goodbye" in log and "PANIC" not in log, log)
+
+
+def idle_desktop():
+    with tempfile.TemporaryDirectory() as tmp:
+        used = []
+        log = boot(kernel, ACTIVE, cpus=2, disk=new_disk(tmp), idle=used)
+        check(f"idle desktop lets the CPU sleep ({used[0] / 5:.1%} of one CPU)",
+              used[0] < 0.025 and ACTIVE in log, log)  # Polling every 4 ms costs 0.05 s.
+
+
+def phone_to_laptop():
+    """The phone may show up long after the laptop has started."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, \
+            ThreadPoolExecutor(2) as pool:
+        laptop = pool.submit(boot, kernel, r"RX AUTH\+DECRYPT ok|PANIC", timeout=15, disk=new_disk(a),
+                             net=f"socket,id=n,listen=127.0.0.1:{port}")
+        time.sleep(3)
+        phone = pool.submit(boot, kernel, r"sent=OK|PANIC", timeout=15, disk=new_disk(b), mac="01",
+                            settle=1, net=f"socket,id=n,connect=127.0.0.1:{port}")
+        log = laptop.result() + phone.result()
+        check("laptop receives from a phone started 3 s later", "RX AUTH+DECRYPT ok" in log, log)
 
 
 def new_disk(tmp):
@@ -97,7 +166,7 @@ def new_disk(tmp):
 
 def selftest_desktop():
     with tempfile.TemporaryDirectory() as tmp:
-        log = boot(test_kernel, DONE, disk=new_disk(tmp))
+        log = boot(test_kernel, DONE, cpus=4, disk=new_disk(tmp))
         check("self-test while the desktop runs",
               "ALL PASSED" in log and "keyboard active" in log and "PANIC" not in log, log)
 
@@ -128,12 +197,24 @@ with ThreadPoolExecutor(2) as pool:
     kernel = build("target")
     test_kernel = test_build.result()
 
-# Each VM keeps one core busy, so leave some free for reliable timing checks.
-with ThreadPoolExecutor(max(1, min(4, (os.cpu_count() or 2) // 2))) as pool:
-    jobs = [pool.submit(f) for f in (selftest_bare, selftest_desktop, saved_state)]
-    jobs += [pool.submit(memory_size, *a) for a in (("512M", "size=0x20000000"), ("2G", "size=0x80000000"))]
-    for j in jobs:
-        j.result()
+jobs = [
+    (selftest, 4, True),
+    (selftest, 1),
+    (selftest, 2),
+    (selftest, 8),
+    (selftest_desktop,),
+    (saved_state,),
+    (idle_desktop,),
+    (phone_to_laptop,),
+    (memory_size, "512M", "size=0x20000000"),
+    (memory_size, "6G", "size=0x180000000"),
+]
+with ThreadPoolExecutor(len(jobs) + 2) as pool:
+    results = [pool.submit(*job) for job in jobs]
+    results.append(pool.submit(selftest, 4, memory="3G", expect=["ok   more than 1 GiB"]))
+    results.append(pool.submit(selftest, 2, machine="virt,gic-version=3,virtualization=on"))
+    for r in results:
+        r.result()
 
 print("\nPASSED" if failures == 0 else f"\n{failures} FAILED")
 sys.exit(failures != 0)

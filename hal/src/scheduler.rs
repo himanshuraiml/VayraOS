@@ -228,15 +228,16 @@ impl EnergyScheduler {
         }
     }
 
-    pub fn runnable_count(&self) -> usize {
+    /// Tasks waiting for a CPU (not counting those already running on one).
+    pub fn ready_count(&self) -> usize {
         self.tasks
             .iter()
             .flatten()
-            .filter(|t| matches!(t.state, TaskState::Ready | TaskState::Running))
+            .filter(|t| t.state == TaskState::Ready)
             .count()
     }
 
-    /// Highest-priority runnable task, rotating fairly among equals: the search
+    /// Highest-priority `Ready` task (never one already running on another CPU), rotating fairly among equals: the search
     /// starts just after `current`, which is therefore chosen last.
     pub fn pick_next_after(&self, current: u32) -> Option<u32> {
         let start = self
@@ -247,7 +248,7 @@ impl EnergyScheduler {
         let mut best: Option<&TaskEntry> = None;
         for i in 0..MAX_TASKS {
             if let Some(t) = &self.tasks[(start + i) % MAX_TASKS] {
-                if matches!(t.state, TaskState::Ready | TaskState::Running)
+                if t.state == TaskState::Ready
                     && best.map_or(true, |b| t.class.priority() > b.class.priority())
                 {
                     best = Some(t);
@@ -358,6 +359,8 @@ mod tests {
         assert_eq!(s.pick_next_after(1), Some(3));
         assert!(s.remove(1) && s.remove(3) && s.remove(2));
         assert_eq!(s.pick_next_after(1), Some(4));
-        assert_eq!(s.runnable_count(), 1);
+        assert_eq!(s.ready_count(), 1);
+        s.set_state(4, TaskState::Running);
+        assert_eq!(s.pick_next_after(0), None);
     }
 }

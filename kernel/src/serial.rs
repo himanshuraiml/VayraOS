@@ -3,7 +3,23 @@
 //! Implements `new_os_hal::SerialPort` for architecture-independent logging.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 use new_os_hal::SerialPort;
+
+use crate::lock::{IrqGuard, IrqLock};
+
+static SERIAL: IrqLock<()> = IrqLock::new(());
+static PANICKING: AtomicBool = AtomicBool::new(false);
+
+/// Keeps other CPUs from writing in the middle of a line. `None` after a panic, when
+/// the lock may never be released again.
+pub fn exclusive() -> Option<IrqGuard<'static, ()>> {
+    (!PANICKING.load(Ordering::Acquire)).then(|| SERIAL.lock())
+}
+
+pub fn enter_panic() {
+    PANICKING.store(true, Ordering::Release);
+}
 
 /// Default MMIO base address of PL011 UART0 on QEMU `virt` machine.
 const PL011_BASE: usize = 0x0900_0000;
@@ -64,11 +80,21 @@ impl SerialPort for Pl011Serial {
             write_volatile((self.base + UART_DR) as *mut u32, byte as u32);
         }
     }
+
+    fn write_str(&mut self, s: &str) {
+        let _lock = exclusive();
+        let _ = core::fmt::Write::write_str(self, s);
+    }
 }
 
 impl core::fmt::Write for Pl011Serial {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        SerialPort::write_str(self, s);
+        for b in s.bytes() {
+            if b == b'\n' {
+                self.write_byte(b'\r');
+            }
+            self.write_byte(b);
+        }
         Ok(())
     }
 }
@@ -77,6 +103,7 @@ impl core::fmt::Write for Pl011Serial {
 macro_rules! kprintln {
     ($($arg:tt)*) => {{
         use core::fmt::Write as _;
+        let _lock = $crate::serial::exclusive();
         let _ = writeln!($crate::serial::Pl011Serial::attach(), $($arg)*);
     }};
 }

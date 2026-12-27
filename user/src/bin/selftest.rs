@@ -15,7 +15,15 @@ const EXIT_7: u64 = 2;
 const SLEEPER: u64 = 3;
 const HOG: u64 = 4;
 const ORPHANER: u64 = 5;
+const ECHO: u64 = 6;
+const SLOW_READER: u64 = 7;
+const SHARED_WRITER: u64 = 8;
+const SHARED_READER: u64 = 9;
+const PING: u64 = 10;
+const STRESS: u64 = 11;
+const BIG: u64 = 12;
 const FAULT: u64 = 100;
+const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
 
 const DATA_ABORT: u64 = 0x24;
@@ -61,10 +69,30 @@ fn main(arg: u64) -> u32 {
             sleep_ms(30);
             0
         }
+        ECHO => echo().is_err() as u32,
+        SLOW_READER => slow_reader(),
+        SHARED_WRITER => shared_writer().is_err() as u32,
+        SHARED_READER => shared_reader(),
+        PING => ping(1),
+        STRESS => stress().is_err() as u32,
+        BIG => big().is_err() as u32,
         n if n >= ISOLATE => isolate(n),
+        n if n >= GROUP => (GROUPS[(n - GROUP) as usize].1() != Ok(true)) as u32,
         n => do_fault(n - FAULT),
     }
 }
+
+type Group = fn() -> Result<bool, SysError>;
+
+/// Each runs in its own process, so whatever it leaves behind must be cleaned up.
+const GROUPS: [(&str, Group); 6] = [
+    ("messages and replies between programs", || echo_rounds(200)),
+    ("sender waits for a slow reader; order kept", backpressure),
+    ("shared memory; read-only copy cannot write", sharing),
+    ("capability rules", cap_rules),
+    ("child of a busy parent gets CPU time", child_of_busy_parent),
+    ("programs run on several CPUs at once", parallel),
+];
 
 fn read(addr: u64) {
     black_box(unsafe { (addr as *const u32).read_volatile() });
@@ -157,6 +185,229 @@ fn isolate(value: u64) -> u32 {
     (SHARED_ADDRESS.load(Ordering::Relaxed) != value) as u32
 }
 
+/// Starts a program and hands `cap` over without keeping a copy.
+fn give(name: &str, arg: u64, cap: Cap) -> Result<u64, SysError> {
+    let pid = spawn_with(name, arg, cap)?;
+    cap.close()?;
+    Ok(pid)
+}
+
+/// The first message carries the endpoint to answer on; then doubles every number.
+fn echo() -> Result<(), SysError> {
+    let requests = startup_cap().ok_or(SysError::Invalid)?;
+    let mut buf = [0; 8];
+    let reply = requests.receive(&mut buf)?.cap.ok_or(SysError::Invalid)?;
+    loop {
+        match requests.receive(&mut buf) {
+            Ok(_) => reply.send(&(u64::from_ne_bytes(buf) * 2).to_ne_bytes())?,
+            Err(SysError::Closed) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Runs an echo server and talks to it for `rounds` messages.
+fn echo_rounds(rounds: u64) -> Result<bool, SysError> {
+    let (requests, replies) = (endpoint()?, endpoint()?);
+    let server = give("selftest", ECHO, requests.restrict(Rights::READ)?)?;
+    let to_server = requests.restrict(Rights::WRITE)?;
+    let answer_here = replies.restrict(Rights::WRITE)?;
+    to_server.send_with(&[], answer_here)?;
+    answer_here.close()?;
+    let mut ok = true;
+    let mut buf = [0; MAX_MESSAGE];
+    for i in 0..rounds {
+        to_server.send(&i.to_ne_bytes())?;
+        let r = replies.receive(&mut buf)?;
+        ok &= r.len == 8 && r.sender == server && buf[..8] == (i * 2).to_ne_bytes();
+    }
+    // The server ends when the last sender is gone.
+    requests.close()?;
+    to_server.close()?;
+    replies.close()?;
+    Ok(wait(server)? == 0 && ok)
+}
+
+fn slow_reader() -> u32 {
+    let Some(from) = startup_cap() else { return 1 };
+    sleep_ms(50);
+    let mut buf = [0; 8];
+    for expected in 0..100u64 {
+        if from.receive(&mut buf).is_err() || u64::from_ne_bytes(buf) != expected {
+            return 1;
+        }
+    }
+    (from.receive(&mut buf).err() != Some(SysError::Closed)) as u32
+}
+
+fn backpressure() -> Result<bool, SysError> {
+    let e = endpoint()?;
+    let reader = give("selftest", SLOW_READER, e.restrict(Rights::READ)?)?;
+    let start = time_ms();
+    for i in 0..100u64 {
+        e.send(&i.to_ne_bytes())?;
+    }
+    let waited = time_ms() - start;
+    // With our copy gone nobody can send, so the reader sees "closed".
+    e.close()?;
+    Ok(wait(reader)? == 0 && waited >= 40)
+}
+
+fn shared_writer() -> Result<(), SysError> {
+    let words = startup_cap().ok_or(SysError::Invalid)?.map(true)?;
+    for (i, w) in words.iter().enumerate() {
+        w.store(i as u64 * 3, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Holds a read-only capability: may look, may not map writable, dies on a write.
+fn shared_reader() -> u32 {
+    let Some(cap) = startup_cap() else { return 1 };
+    if cap.map(true).err() != Some(SysError::Denied) {
+        return 2;
+    }
+    let Ok(words) = cap.map(false) else { return 3 };
+    if words[5].load(Ordering::Relaxed) != 15 {
+        return 4;
+    }
+    words[5].store(0, Ordering::Relaxed);
+    5
+}
+
+fn sharing() -> Result<bool, SysError> {
+    let cap = shared_memory(20_000)?;
+    let words = cap.map(true)?;
+    let zeroed = words.iter().all(|w| w.load(Ordering::Relaxed) == 0);
+    let wrote = wait(spawn_with("selftest", SHARED_WRITER, cap)?)? == 0;
+    let seen = (0..words.len()).all(|i| words[i].load(Ordering::Relaxed) == i as u64 * 3);
+    let read_only = cap.restrict(Rights::READ)?;
+    let reader = wait(spawn_with("selftest", SHARED_READER, read_only)?)?;
+    Ok(zeroed && wrote && seen && words.len() == 2560 && fault_class(reader) == Some(DATA_ABORT))
+}
+
+/// Takes turns with a partner through shared memory, never yielding.
+fn ping(me: u64) -> u32 {
+    let Some(words) = startup_cap().and_then(|c| c.map(true).ok()) else { return 1 };
+    take_turns(words, me)
+}
+
+const TURNS: u64 = 2000;
+
+fn take_turns(words: &[AtomicU64], me: u64) -> u32 {
+    let give_up = time_ms() + 5000;
+    for turn in (me..TURNS).step_by(2) {
+        let mut spins = 0u32;
+        while words[0].load(Ordering::Acquire) != turn {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins % 100_000 == 0 && time_ms() > give_up {
+                return 1;
+            }
+        }
+        words[0].store(turn + 1, Ordering::Release);
+    }
+    0
+}
+
+/// Two programs passing a turn 2000 times: with one CPU each hand-over costs a time
+/// slice (10 ms), so finishing quickly proves both really run at once.
+fn parallel() -> Result<bool, SysError> {
+    let cap = shared_memory(8)?;
+    let words = cap.map(true)?;
+    let partner = spawn_with("selftest", PING, cap)?;
+    let start = time_ms();
+    let mine = take_turns(words, 0);
+    let took = time_ms() - start;
+    println!("[selftest]      {} hand-overs between CPUs took {} ms", TURNS, took);
+    Ok(mine == 0 && wait(partner)? == 0 && took < 2000)
+}
+
+/// A parent that never yields must still let its new child run.
+fn child_of_busy_parent() -> Result<bool, SysError> {
+    let cap = shared_memory(8)?;
+    let words = cap.map(true)?;
+    // Keep every CPU busy, so the child has to share one.
+    let mut busy = [None; 8];
+    for b in busy.iter_mut().take(cpu_count() as usize) {
+        *b = Some(spawn("selftest", SPIN)?);
+    }
+    let child = spawn_with("selftest", SHARED_WRITER, cap)?;
+    let give_up = time_ms() + 3000;
+    let mut ran = false;
+    while !ran && time_ms() < give_up {
+        ran = words[1].load(Ordering::Relaxed) == 3;
+    }
+    let mut ok = wait(child)? == 0 && ran;
+    for b in busy.into_iter().flatten() {
+        ok &= wait(b)? == 0;
+    }
+    Ok(ok)
+}
+
+/// Everything at once; many copies run in parallel.
+fn stress() -> Result<(), SysError> {
+    for round in 0..15 {
+        let cap = shared_memory(4096 * (1 + round % 3))?;
+        let child = spawn_with("selftest", SHARED_WRITER, cap)?;
+        let echoed = echo_rounds(20)?;
+        let crashed = fault_class(run(FAULT)?) == Some(DATA_ABORT);
+        let words = cap.map(false)?;
+        if wait(child)? != 0 || !echoed || !crashed || words[7].load(Ordering::Relaxed) != 21 {
+            return Err(SysError::Invalid);
+        }
+        cap.close()?;
+    }
+    Ok(())
+}
+
+const BIG_BYTES: usize = 480 << 20;
+
+/// Fills 480 MiB, waits until all partners have done the same, then checks it.
+fn big() -> Result<(), SysError> {
+    let words = startup_cap().ok_or(SysError::Invalid)?.map(true)?;
+    let mem = map_mem(BIG_BYTES)?;
+    let tag = |page: usize| (page as u64) << 16 | pid();
+    for (page, bytes) in mem.chunks_exact_mut(4096).enumerate() {
+        bytes[4088..].copy_from_slice(&tag(page).to_ne_bytes());
+    }
+    words[0].fetch_add(1, Ordering::AcqRel);
+    while words[0].load(Ordering::Acquire) < words[1].load(Ordering::Acquire) {
+        if words[2].load(Ordering::Acquire) != 0 {
+            return Err(SysError::NoMemory);
+        }
+        sleep_ms(5);
+    }
+    let ok = mem.chunks_exact(4096).enumerate().all(|(p, b)| b[4088..] == tag(p).to_ne_bytes());
+    if ok { Ok(()) } else { Err(SysError::Invalid) }
+}
+
+fn lots_of_ram(copies: u64) -> Result<bool, SysError> {
+    let cap = shared_memory(24)?;
+    let words = cap.map(true)?;
+    words[1].store(copies, Ordering::Release);
+    let mut pids = [None; 8];
+    for p in pids.iter_mut().take(copies as usize) {
+        *p = Some(spawn_with("selftest", BIG, cap)?);
+    }
+    let mut ok = true;
+    for p in pids.into_iter().flatten() {
+        let one = wait(p)? == 0;
+        if !one {
+            words[2].store(1, Ordering::Release); // Release the others.
+        }
+        ok &= one;
+    }
+    Ok(ok)
+}
+
+/// Runs `f` twice; the first run may grow kernel pools, the second must cost nothing.
+fn no_leak(mut f: impl FnMut() -> bool) -> bool {
+    let first = f();
+    let free = free_memory();
+    first && f() && free_memory() == free
+}
+
 struct Report {
     failed: u32,
 }
@@ -172,26 +423,68 @@ fn run(role: u64) -> Result<u64, SysError> {
     wait(spawn("selftest", role)?)
 }
 
+fn cap_rules() -> Result<bool, SysError> {
+    let mut ok = true;
+    let mut buf = [0; 8];
+    let e = endpoint()?;
+    let (tx, rx) = (e.restrict(Rights::WRITE)?, e.restrict(Rights::READ)?);
+    let denied = Some(SysError::Denied);
+    ok &= tx.receive(&mut buf).err() == denied && rx.send(b"x").err() == denied;
+    // Restricting never adds rights.
+    ok &= tx.restrict(Rights::READ.union(Rights::WRITE))?.receive(&mut buf).err() == denied;
+    ok &= Cap(e.0 + 1000).send(b"x").err() == denied && Cap(12345).send(b"x").err() == denied;
+    ok &= tx.send_with(b"x", rx).err() == denied; // Receiving ends must not travel.
+    ok &= tx.send(&[0; MAX_MESSAGE + 1]).err() == Some(SysError::Invalid);
+    ok &= tx.map(false).err() == denied && rx.map(false).err() == Some(SysError::Invalid);
+    // A failed receive keeps the message.
+    tx.send(b"12345678")?;
+    let into_kernel = syscall(6, [rx.0, KERNEL_DATA, 8, 0]);
+    let into_code = syscall(6, [rx.0, main as *const () as u64, 8, 0]);
+    ok &= into_kernel == Err(SysError::Fault) && into_code == Err(SysError::Fault);
+    ok &= rx.receive(&mut buf[..4]).err() == Some(SysError::Invalid);
+    ok &= rx.receive(&mut buf)?.len == 8 && &buf == b"12345678";
+    // Closed capabilities stop working, and closing twice is an error.
+    tx.close()?;
+    ok &= tx.send(b"x").err() == denied && tx.close().err() == denied;
+    // The table is limited but recovers.
+    let mut extra = [Cap(0); 40];
+    let mut n = 0;
+    while let Ok(c) = e.restrict(Rights::NONE) {
+        extra[n] = c;
+        n += 1;
+    }
+    ok &= n > 0 && endpoint().err() == Some(SysError::NoMemory);
+    for c in &extra[..n] {
+        c.close()?;
+    }
+    Ok(ok && endpoint().is_ok())
+}
+
 fn run_all() -> u32 {
     let mut r = Report { failed: 0 };
 
     const WRITE: u64 = 1;
     let bad = Err(SysError::Fault);
-    r.check("write() rejects kernel pointer", syscall(WRITE, KERNEL_DATA, 8, 0) == bad);
-    r.check("write() rejects null", syscall(WRITE, 0, 8, 0) == bad);
-    r.check("write() rejects wrapping pointer", syscall(WRITE, u64::MAX - 3, 8, 0) == bad);
+    let write = |ptr: u64, len: u64| syscall(WRITE, [ptr, len, 0, 0]);
+    r.check("write() rejects kernel pointer", write(KERNEL_DATA, 8) == bad);
+    r.check("write() rejects null", write(0, 8) == bad);
+    r.check("write() rejects wrapping pointer", write(u64::MAX - 3, 8) == bad);
     r.check(
         "write() rejects buffer running off the stack",
-        syscall(WRITE, layout::STACK_TOP - 4, 8, 0) == bad,
+        write(layout::STACK_TOP - 4, 8) == bad,
     );
-    r.check("unknown system call is an error", syscall(999, 0, 0, 0) == Err(SysError::Invalid));
+    r.check("unknown system call is an error", syscall(999, [0; 4]) == Err(SysError::Invalid));
     r.check("unknown program is an error", spawn("nope", 0) == Err(SysError::NotFound));
     r.check("cannot wait for a stranger", wait(1) == Err(SysError::NotFound));
     r.check("exit code reaches parent", run(EXIT_7) == Ok(7));
 
-    // Two programs that never yield must not stop this one from waking on time.
+    // More programs that never yield than CPUs must not stop this one from waking.
     let start = time_ms();
-    let spinners = [spawn("selftest", SPIN), spawn("selftest", SPIN)];
+    let count = cpu_count() as usize + 1;
+    let mut spinners = [Ok(0); 9];
+    for s in &mut spinners[..count] {
+        *s = spawn("selftest", SPIN);
+    }
     let mut worst = 0;
     for _ in 0..5 {
         let before = time_ms();
@@ -199,11 +492,14 @@ fn run_all() -> u32 {
         worst = worst.max(time_ms() - before);
     }
     let woke = time_ms() - start;
-    let statuses = spinners.map(|p| p.and_then(wait));
+    let mut intact = true;
+    for s in &spinners[..count] {
+        intact &= s.and_then(wait) == Ok(0);
+    }
     let spun = time_ms() - start;
     println!("[selftest]      20 ms sleep took at most {} ms; spinners ran {} ms", worst, spun);
     r.check("busy programs are preempted", woke < 350 && spun >= 400 && worst < 150);
-    r.check("FP registers survive preemption", statuses == [Ok(0), Ok(0)]);
+    r.check("FP registers survive preemption", intact);
 
     let twins = [spawn("selftest", ISOLATE + 1), spawn("selftest", ISOLATE + 2)];
     r.check("processes have private memory", twins.map(|p| p.and_then(wait)) == [Ok(0), Ok(0)]);
@@ -221,8 +517,27 @@ fn run_all() -> u32 {
     r.check("map_mem gives zeroed, usable memory", mem_ok);
     r.check(
         "impossible map_mem fails cleanly",
-        syscall(11, u64::MAX, 0, 0) == Err(SysError::NoMemory),
+        syscall(11, [u64::MAX, 0, 0, 0]) == Err(SysError::NoMemory),
     );
+
+    for (i, (what, _)) in GROUPS.iter().enumerate() {
+        if i < GROUPS.len() - 1 || cpu_count() > 1 {
+            r.check(what, no_leak(|| run(GROUP + i as u64) == Ok(0)));
+        }
+    }
+    let start = time_ms();
+    let storm = || {
+        let workers = [0; 6].map(|_| spawn("selftest", STRESS));
+        workers.map(|p| p.and_then(wait)) == [Ok(0); 6]
+    };
+    r.check("stress: 6 programs using everything, no leak", no_leak(storm));
+    println!("[selftest]      stress took {} ms", time_ms() - start);
+
+    let copies = (free_memory() / BIG_BYTES as u64).min(5);
+    if copies >= 3 {
+        println!("[selftest]      filling {} x 480 MiB", copies);
+        r.check("more than 1 GiB of RAM in use at once", lots_of_ram(copies) == Ok(true));
+    }
 
     let free = free_memory();
     let churn = (0..100).all(|_| run(EXIT_7) == Ok(7));

@@ -1,6 +1,6 @@
 //! Canonical `SVC #0` syscall ABI shared between the VayraOS microkernel and EL0 tasks.
 //!
-//! Number in `x8`, arguments in `x0..x2`, result in `x0`. Results at or above
+//! Number in `x8`, arguments in `x0..x3`, results in `x0..x2`. Results at or above
 //! [`SysError::MIN_RAW`] are errors.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,23 +13,36 @@ pub enum SyscallNumber {
     Yield = 3,
     /// `(duration_ns)`
     SleepNs = 4,
-    /// Reserved: returns `Unsupported`.
+    /// `(endpoint, ptr, len, cap_or_0)`: queues a message of up to [`MAX_MESSAGE`] bytes,
+    /// optionally handing over a copy of a capability. Blocks while the queue is full.
     SendIpc = 5,
-    /// Reserved: returns `Unsupported`.
+    /// `(endpoint, ptr, len)` -> `(message_len, cap_or_0, sender_pid)`. Blocks while empty.
     RecvIpc = 6,
-    /// Reserved: returns `Unsupported`.
+    /// `(shared_memory, writable)` -> `(address, bytes)`.
     MapShmem = 7,
-    /// `(name_ptr, name_len, arg)` -> pid. `arg` arrives in the new task's `x0`.
+    /// `(name_ptr, name_len, arg, cap_or_0)` -> pid. The new task starts with `arg` in `x0`
+    /// and its own copy of the capability in `x1`.
     Spawn = 8,
     /// `(pid)` -> exit status of a direct child (see [`fault_class`]).
     Wait = 9,
     GetPid = 10,
-    /// `(bytes)` -> address of new zeroed read/write memory.
+    /// `(bytes)` -> address of new zeroed read/write memory, at most [`MAX_MAP`] per call.
+    /// Consecutive calls return adjacent memory.
     MapMem = 11,
     /// Nanoseconds since boot.
     TimeNs = 12,
     /// Free physical memory in bytes.
     MemFree = 13,
+    /// -> endpoint capability that can send (`WRITE`) and receive (`READ`).
+    EndpointCreate = 14,
+    /// `(bytes)` -> capability for zeroed shared memory, at most [`MAX_MAP`].
+    ShmCreate = 15,
+    /// `(cap, rights_mask)` -> new capability with at most those rights.
+    CapDerive = 16,
+    /// `(cap)`
+    CapClose = 17,
+    /// -> number of CPUs running.
+    CpuCount = 18,
 }
 
 impl SyscallNumber {
@@ -48,10 +61,20 @@ impl SyscallNumber {
             11 => Some(Self::MapMem),
             12 => Some(Self::TimeNs),
             13 => Some(Self::MemFree),
+            14 => Some(Self::EndpointCreate),
+            15 => Some(Self::ShmCreate),
+            16 => Some(Self::CapDerive),
+            17 => Some(Self::CapClose),
+            18 => Some(Self::CpuCount),
             _ => None,
         }
     }
 }
+
+/// Largest message; use shared memory for more.
+pub const MAX_MESSAGE: usize = 256;
+/// Largest single memory request, so one call never holds up other CPUs for long.
+pub const MAX_MAP: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
@@ -62,6 +85,10 @@ pub enum SysError {
     NoMemory = u64::MAX - 2,
     NotFound = u64::MAX - 3,
     Unsupported = u64::MAX - 4,
+    /// Nobody is left at the other end of the endpoint.
+    Closed = u64::MAX - 5,
+    /// The capability is missing, or lacks the needed right.
+    Denied = u64::MAX - 6,
 }
 
 impl SysError {
@@ -77,6 +104,8 @@ impl SysError {
             2 => Self::NoMemory,
             3 => Self::NotFound,
             4 => Self::Unsupported,
+            5 => Self::Closed,
+            6 => Self::Denied,
             _ => Self::Invalid,
         })
     }
@@ -118,7 +147,7 @@ mod tests {
                 assert_eq!(n as u64, raw);
             }
         }
-        assert_eq!(SyscallNumber::from_raw(13), Some(SyscallNumber::MemFree));
+        assert_eq!(SyscallNumber::from_raw(18), Some(SyscallNumber::CpuCount));
         assert_eq!(SyscallNumber::from_raw(0), None);
         assert_eq!(SyscallNumber::from_raw(99), None);
     }
@@ -131,6 +160,8 @@ mod tests {
             SysError::NoMemory,
             SysError::NotFound,
             SysError::Unsupported,
+            SysError::Closed,
+            SysError::Denied,
         ] {
             assert_eq!(SysError::decode(e as u64), Err(e));
         }

@@ -1,0 +1,175 @@
+//! First-fit free-list heap with coalescing (`no_std`, host-testable).
+//!
+//! Free blocks form an address-ordered list stored inside the free memory itself.
+
+use core::alloc::Layout;
+use core::ptr::null_mut;
+
+const UNIT: usize = 16;
+
+#[repr(C)]
+struct Free {
+    size: usize,
+    next: *mut Free,
+}
+
+pub struct Heap {
+    head: *mut Free,
+    free_bytes: usize,
+}
+
+// The heap owns its regions exclusively; callers provide locking.
+unsafe impl Send for Heap {}
+
+fn rounded(layout: Layout) -> usize {
+    layout.size().max(1).next_multiple_of(UNIT)
+}
+
+impl Heap {
+    pub const fn new() -> Self {
+        Self {
+            head: null_mut(),
+            free_bytes: 0,
+        }
+    }
+
+    pub fn free_bytes(&self) -> usize {
+        self.free_bytes
+    }
+
+    /// Adds memory to the heap. Adjacent regions merge.
+    ///
+    /// # Safety
+    /// `[start, start + size)` must be unused, writable, 16-byte aligned, and given
+    /// to the heap for good.
+    pub unsafe fn add_region(&mut self, start: *mut u8, size: usize) {
+        self.insert(start as *mut Free, size & !(UNIT - 1));
+    }
+
+    /// Returns null when no block fits.
+    pub fn alloc(&mut self, layout: Layout) -> *mut u8 {
+        let size = rounded(layout);
+        let align = layout.align().max(UNIT);
+        let mut link: *mut *mut Free = &mut self.head;
+        unsafe {
+            while !(*link).is_null() {
+                let block = *link;
+                let start = block as usize;
+                let end = start + (*block).size;
+                let at = start.next_multiple_of(align);
+                if at.checked_add(size).is_some_and(|e| e <= end) {
+                    let mut rest = (*block).next;
+                    if at + size < end {
+                        let tail = (at + size) as *mut Free;
+                        tail.write(Free {
+                            size: end - at - size,
+                            next: rest,
+                        });
+                        rest = tail;
+                    }
+                    if at > start {
+                        (*block).size = at - start;
+                        (*block).next = rest;
+                    } else {
+                        *link = rest;
+                    }
+                    self.free_bytes -= size;
+                    return at as *mut u8;
+                }
+                link = &mut (*block).next;
+            }
+        }
+        null_mut()
+    }
+
+    /// # Safety
+    /// `ptr` must come from [`Self::alloc`] on this heap with the same `layout`.
+    pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
+        self.insert(ptr as *mut Free, rounded(layout));
+    }
+
+    unsafe fn insert(&mut self, block: *mut Free, size: usize) {
+        if size == 0 {
+            return;
+        }
+        self.free_bytes += size;
+        let mut prev: *mut Free = null_mut();
+        let mut next = self.head;
+        while !next.is_null() && next < block {
+            prev = next;
+            next = (*next).next;
+        }
+        block.write(Free { size, next });
+        if block as usize + size == next as usize {
+            (*block).size += (*next).size;
+            (*block).next = (*next).next;
+        }
+        if prev.is_null() {
+            self.head = block;
+        } else if prev as usize + (*prev).size == block as usize {
+            (*prev).size += (*block).size;
+            (*prev).next = (*block).next;
+        } else {
+            (*prev).next = block;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(align(4096))]
+    struct Arena([u8; 65536]);
+
+    #[test]
+    fn random_use_never_overlaps_and_fully_coalesces() {
+        let mut arena = Box::new(Arena([0; 65536]));
+        let base = arena.0.as_mut_ptr();
+        let mut heap = Heap::new();
+        // Two adjacent halves, added in reverse order, must merge.
+        unsafe {
+            heap.add_region(base.add(32768), 32768);
+            heap.add_region(base, 32768);
+        }
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
+        for step in 0..20_000u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if rng % 5 < 3 {
+                let layout =
+                    Layout::from_size_align((rng >> 8) as usize % 900, 1 << ((rng >> 20) % 9))
+                        .unwrap();
+                let p = heap.alloc(layout);
+                if p.is_null() {
+                    continue;
+                }
+                assert_eq!(p as usize % layout.align(), 0);
+                let end = p as usize + layout.size();
+                assert!(p >= base && end <= base as usize + 65536);
+                unsafe { p.write_bytes(step as u8, layout.size()) };
+                live.push((p, layout, step as u8));
+            } else if !live.is_empty() {
+                let (p, layout, tag) = live.swap_remove((rng >> 8) as usize % live.len());
+                let bytes = unsafe { core::slice::from_raw_parts(p, layout.size()) };
+                assert!(bytes.iter().all(|b| *b == tag), "block was overwritten");
+                unsafe { heap.dealloc(p, layout) };
+            }
+        }
+        for (p, layout, _) in live {
+            unsafe { heap.dealloc(p, layout) };
+        }
+        assert_eq!(heap.free_bytes(), 65536);
+        let whole = Layout::from_size_align(65536, 4096).unwrap();
+        assert_eq!(heap.alloc(whole), base);
+        assert!(heap.alloc(Layout::new::<u8>()).is_null());
+    }
+
+    #[test]
+    fn impossible_sizes_return_null() {
+        let mut heap = Heap::new();
+        assert!(heap.alloc(Layout::from_size_align(isize::MAX as usize - 4096, 16).unwrap()).is_null());
+    }
+}

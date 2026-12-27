@@ -73,3 +73,8 @@ impl TicklessTimer for ArmGenericTimer {
         }
     }
 }
+
+/// Nanoseconds since the counter started.
+pub fn now_ns() -> u64 {
+    ArmGenericTimer::init().now_ns()
+}

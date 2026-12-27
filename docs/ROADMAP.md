@@ -7,7 +7,7 @@ only passes unit tests does not count.
 
 | Stage | Build | Finished when | Status |
 | :--- | :--- | :--- | :--- |
-| **1. Real kernel** | Process memory, multitasking, program loader, system calls | Two separate apps run together; one crashes and the other continues | **In progress** (test passes; items below remain) |
+| **1. Real kernel** | Process memory, multitasking, program loader, system calls | Two separate apps run together; one crashes and the other continues | **Done** in QEMU |
 | **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | Not started |
 | **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | Not started (current desktop runs inside the kernel) |
 | **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | Not started |
@@ -22,18 +22,29 @@ only passes unit tests does not count.
 - [x] Preemptive multitasking with full register save
 - [x] A crashing program is killed and cleaned up; the rest keeps running
 - [x] System calls: write, exit, yield, sleep, spawn, wait, getpid, map memory, time, free memory
-- [x] RAM size read from the device tree (up to 1 GiB used)
+- [x] RAM size read from the device tree, up to 255 GiB (tested with 6 GiB)
 - [x] Panic messages; checksummed desktop state with fallback
-- [ ] Message passing (IPC) and shared memory, checked by capabilities
-- [ ] Kernel heap
-- [ ] Interrupt-driven drivers (input is polled every 4 ms)
-- [ ] Multi-core, and RAM above 1 GiB
+- [x] Message passing and shared memory, checked by capabilities
+- [x] Kernel heap, grown on demand
+- [x] Interrupt-driven disk, display, network and input; an idle desktop lets the CPU sleep
+- [x] Up to 8 CPUs, started through PSCI firmware calls
+
+### How programs share things
+
+- A program can only use objects it holds a **capability** for: ones it created, was given at
+  start, or received in a message. A copy can be restricted, never widened.
+- **Endpoints** queue up to 8 messages of 256 bytes. Senders wait when the queue is full; both
+  sides are told when the other end is gone. The receiving side can only be handed over at start.
+- **Shared memory** is for anything larger. Everything is freed when its last holder exits.
 
 ## Known limits
 
 - Soft Bus "encryption", `.apx` "signatures" and the filesystem cipher are placeholders with **no real
   security**, and the session key is in the source. Do not rely on them. Replaced in Stage 4.
-- The phone-to-laptop demo sends one frame, and the laptop only listens for 0.5 s after boot.
+- The phone sends its demo frame once, at start, so the laptop must already be running.
+- One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
+- Programs cannot return memory before they exit, use at most 512 MiB each, and have one thread.
+- Only the first RAM bank in the device tree is used.
 
 ## Test
 

@@ -2,19 +2,19 @@
 
 pub const PAGE_SIZE: usize = 4096;
 
-/// Tracks up to `WORDS * 64` frames starting at `base`.
-pub struct FrameAllocator<const WORDS: usize> {
-    bitmap: [u64; WORDS],
+/// One bit per frame, in a bitmap supplied by the caller so it can match the RAM size.
+pub struct FrameAllocator<'a> {
+    bitmap: &'a mut [u64],
     base: usize,
     total: usize,
     used: usize,
     hint: usize,
 }
 
-impl<const WORDS: usize> FrameAllocator<WORDS> {
+impl<'a> FrameAllocator<'a> {
     pub const fn empty() -> Self {
         Self {
-            bitmap: [0; WORDS],
+            bitmap: &mut [],
             base: 0,
             total: 0,
             used: 0,
@@ -22,11 +22,17 @@ impl<const WORDS: usize> FrameAllocator<WORDS> {
         }
     }
 
+    /// Bitmap words needed to track `[base, end)`.
+    pub const fn words_for(base: usize, end: usize) -> usize {
+        (end.saturating_sub(base) / PAGE_SIZE).div_ceil(64)
+    }
+
     /// Manages `[base, end)`. Memory beyond the bitmap's capacity is ignored.
-    pub fn init(&mut self, base: usize, end: usize) {
-        self.bitmap = [0; WORDS];
+    pub fn init(&mut self, base: usize, end: usize, bitmap: &'a mut [u64]) {
+        bitmap.fill(0);
         self.base = (base + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        self.total = (end.saturating_sub(self.base) / PAGE_SIZE).min(WORDS * 64);
+        self.total = (end.saturating_sub(self.base) / PAGE_SIZE).min(bitmap.len() * 64);
+        self.bitmap = bitmap;
         self.used = 0;
         self.hint = 0;
     }
@@ -75,6 +81,28 @@ impl<const WORDS: usize> FrameAllocator<WORDS> {
         None
     }
 
+    /// Allocates `count` physically adjacent frames.
+    pub fn alloc_contiguous(&mut self, count: usize) -> Option<usize> {
+        let mut run = 0;
+        let mut idx = 0;
+        while count > 0 && idx < self.total {
+            let word = self.bitmap[idx / 64];
+            if idx % 64 == 0 && word == u64::MAX {
+                run = 0;
+                idx += 64;
+                continue;
+            }
+            run = if word & (1 << (idx % 64)) == 0 { run + 1 } else { 0 };
+            idx += 1;
+            if run == count {
+                let start = self.base + (idx - count) * PAGE_SIZE;
+                self.reserve(start, start + count * PAGE_SIZE);
+                return Some(start);
+            }
+        }
+        None
+    }
+
     /// Returns `false` for addresses that were not allocated (including double frees).
     pub fn free(&mut self, addr: usize) -> bool {
         if addr < self.base || addr % PAGE_SIZE != 0 {
@@ -96,8 +124,9 @@ mod tests {
 
     #[test]
     fn allocates_every_frame_once_then_reuses_freed() {
-        let mut f: FrameAllocator<2> = FrameAllocator::empty();
-        f.init(0x1000, 0x1000 + 100 * PAGE_SIZE);
+        let mut bits = [u64::MAX; 2];
+        let mut f = FrameAllocator::empty();
+        f.init(0x1000, 0x1000 + 100 * PAGE_SIZE, &mut bits);
         let mut seen = std::collections::HashSet::new();
         while let Some(a) = f.alloc() {
             assert!((0x1000..0x1000 + 100 * PAGE_SIZE).contains(&a));
@@ -112,13 +141,27 @@ mod tests {
 
     #[test]
     fn reserved_and_foreign_frames_are_never_handed_out() {
-        let mut f: FrameAllocator<1> = FrameAllocator::empty();
-        f.init(0x1000, 0x5000);
+        let mut bits = [0; 1];
+        let mut f = FrameAllocator::empty();
+        f.init(0x1000, 0x5000, &mut bits);
         f.reserve(0x0, 0x2800);
         assert_eq!(f.free_frames(), 2);
         assert_eq!(f.alloc(), Some(0x3000));
         assert_eq!(f.alloc(), Some(0x4000));
         assert_eq!(f.alloc(), None);
         assert!(!f.free(0x9000));
+    }
+
+    #[test]
+    fn contiguous_runs_skip_used_frames() {
+        let mut bits = [0; 4];
+        let mut f = FrameAllocator::empty();
+        f.init(0, 200 * PAGE_SIZE, &mut bits);
+        f.reserve(0, 64 * PAGE_SIZE);
+        f.reserve(70 * PAGE_SIZE, 71 * PAGE_SIZE);
+        assert_eq!(f.alloc_contiguous(6), Some(64 * PAGE_SIZE));
+        assert_eq!(f.alloc_contiguous(129), Some(71 * PAGE_SIZE));
+        assert_eq!(f.alloc_contiguous(1), None);
+        assert_eq!(f.free_frames(), 0);
     }
 }

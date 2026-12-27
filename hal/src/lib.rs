@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 pub mod agent;
 pub mod ai_daemon;
 pub mod apps;
@@ -20,10 +22,12 @@ pub mod elf;
 pub mod frames;
 pub mod fs;
 pub mod fuzz;
+pub mod heap;
 pub mod image_hdr;
 pub mod keystore;
 pub mod net;
 pub mod notif;
+pub mod objects;
 pub mod ota;
 pub mod psci;
 pub mod push;
