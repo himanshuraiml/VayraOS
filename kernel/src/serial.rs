@@ -29,10 +29,64 @@ const UART_FR: usize = 0x18; // Flag register
 const UART_CR: usize = 0x30; // Control register
 const UART_LCR_H: usize = 0x2C; // Line control register
 const UART_IMSC: usize = 0x38; // Interrupt mask set/clear
+const UART_ICR: usize = 0x44; // Interrupt clear
+
+pub const IRQ: u32 = 33;
+const INT_RECEIVE: u32 = 1 << 4 | 1 << 6; // Data, and data waiting below the FIFO level
+const FR_RXFE: u32 = 1 << 4; // Receive FIFO empty
 
 const FR_TXFF: u32 = 1 << 5; // Transmit FIFO full
 const LCR_H_8N1_FIFO: u32 = (0b11 << 5) | (1 << 4); // 8-bit word, FIFO enabled
 const CR_UARTEN_TXE_RXE: u32 = (1 << 0) | (1 << 8) | (1 << 9);
+
+/// Typed characters nobody has read yet.
+struct Input {
+    buf: [u8; 1024],
+    start: usize,
+    len: usize,
+}
+
+static INPUT: IrqLock<Input> = IrqLock::new(Input {
+    buf: [0; 1024],
+    start: 0,
+    len: 0,
+});
+
+/// Interrupt handler: empties the receive FIFO. Characters beyond the buffer are lost.
+pub fn receive() {
+    let mut input = INPUT.lock();
+    unsafe {
+        write_volatile((PL011_BASE + UART_ICR) as *mut u32, INT_RECEIVE);
+        while read_volatile((PL011_BASE + UART_FR) as *const u32) & FR_RXFE == 0 {
+            let byte = read_volatile((PL011_BASE + UART_DR) as *const u32) as u8;
+            if input.len < input.buf.len() {
+                let at = (input.start + input.len) % input.buf.len();
+                input.buf[at] = byte;
+                input.len += 1;
+            }
+        }
+    }
+}
+
+pub fn read_byte() -> Option<u8> {
+    let mut input = INPUT.lock();
+    if input.len == 0 {
+        return None;
+    }
+    let byte = input.buf[input.start];
+    input.start = (input.start + 1) % input.buf.len();
+    input.len -= 1;
+    Some(byte)
+}
+
+/// Starts delivering typed characters.
+///
+/// # Safety
+/// The interrupt controller must be running.
+pub unsafe fn enable_input() {
+    crate::gic::enable_device_irq(IRQ, false);
+    write_volatile((PL011_BASE + UART_IMSC) as *mut u32, INT_RECEIVE);
+}
 
 pub struct Pl011Serial {
     base: usize,

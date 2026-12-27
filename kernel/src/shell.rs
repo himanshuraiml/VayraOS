@@ -3,16 +3,17 @@
 //! Full real interactivity (zero showcase-only buttons):
 //! - Working **Red (Close)**, **Yellow (Minimize)**, **Green (Maximize)** window controls
 //! - **9 interactive apps**: Notes (live keyboard editing), Files (opens real apps),
-//!   Terminal (real CLI parser), Music (Play/Pause/Next/Prev), Browser (bookmarks),
+//!   Terminal (the system console), Music (Play/Pause/Next/Prev), Browser (bookmarks),
 //!   Calculator (working math), Activity, Settings (live themes), and Soft Bus
 //! - **Real keyboard typing** via VirtIO-Input v2 + **mouse click handling**
 //! - **App Launcher overlay** (`3x3` frosted glass grid, closes on `Esc` or outside click)
 
 use crate::gpu::{
-    draw_circle, draw_rect, draw_round_border, draw_round_rect, draw_round_rect_alpha,
+    draw_circle, draw_mono, draw_rect, draw_round_border, draw_round_rect, draw_round_rect_alpha,
     draw_round_rect_gradient, draw_specular_top, draw_text, fill_aurora_wallpaper, flush_rect,
-    reset_cursor_cache, text_width, FB_HEIGHT, FB_WIDTH,
+    reset_cursor_cache, text_width, FB_HEIGHT, FB_WIDTH, MONO_H, MONO_W,
 };
+use crate::console::Console;
 use crate::proc;
 use new_os_abi::PowerProfile;
 use new_os_hal::crc::crc32;
@@ -279,10 +280,8 @@ pub struct DesktopShell {
     // Real interactive app states:
     note_buf: [u8; 160],
     note_len: usize,
-    term_in: [u8; 48],
-    term_in_len: usize,
-    term_out: [u8; 64],
-    term_out_len: usize,
+    /// Terminal rows hidden below the window.
+    term_scroll: usize,
     music_track: usize,
     music_playing: bool,
     music_progress: u32,
@@ -306,13 +305,6 @@ impl DesktopShell {
             note_buf[i] = seed[i];
             i += 1;
         }
-        let seed_out = b"Type help, uname, free, ls, softbus, ota, theme nord";
-        let mut term_out = [0u8; 64];
-        let mut j = 0;
-        while j < seed_out.len() {
-            term_out[j] = seed_out[j];
-            j += 1;
-        }
         Self {
             active_app: ShellApp::Notes,
             window_open: true,
@@ -325,10 +317,7 @@ impl DesktopShell {
             launcher_open: false,
             note_buf,
             note_len: seed.len(),
-            term_in: [0; 48],
-            term_in_len: 0,
-            term_out,
-            term_out_len: seed_out.len(),
+            term_scroll: 0,
             music_track: 0,
             music_playing: true,
             music_progress: 38,
@@ -417,76 +406,24 @@ impl DesktopShell {
         true
     }
 
-    fn set_term_out(&mut self, msg: &str) {
-        let bytes = msg.as_bytes();
-        let n = bytes.len().min(self.term_out.len());
-        self.term_out[..n].copy_from_slice(&bytes[..n]);
-        self.term_out_len = n;
+    pub fn is_state_sector(sector: &[u8; 512]) -> bool {
+        [Self::DISK_MAGIC, Self::DISK_MAGIC_V1].iter().any(|m| sector.starts_with(m))
     }
 
-    fn term_print(&mut self, args: core::fmt::Arguments) {
-        let mut line = Line::<64>::new();
-        let _ = core::fmt::write(&mut line, args);
-        self.set_term_out(line.as_str());
+    /// Whether key presses go to the console.
+    pub fn terminal_focused(&self) -> bool {
+        self.active_app == ShellApp::Terminal
+            && self.window_open
+            && !self.window_minimized
+            && !self.launcher_open
     }
 
-    fn exec_term_cmd(&mut self) {
-        let input = self.term_in;
-        let cmd = core::str::from_utf8(&input[..self.term_in_len]).unwrap_or("");
-        match cmd {
-            "ps" => {
-                let mut line = Line::<64>::new();
-                proc::for_each(|pid, name| {
-                    let _ = core::fmt::write(&mut line, format_args!("{pid}:{name}  "));
-                });
-                self.set_term_out(line.as_str());
-            }
-            _ if cmd.starts_with("run ") => match proc::spawn(cmd[4..].trim()) {
-                Ok(pid) => self.term_print(format_args!("Started pid {pid} (output: serial log)")),
-                Err(e) => self.term_print(format_args!("Cannot run it: {e:?}. Try: run hello")),
-            },
-            "help" => self.set_term_out("help uname free ls ps softbus ota ai clear | run hello"),
-            "uname" => self.set_term_out("VayraOS v1.0 aarch64 microkernel (W^X MMU, GICv3)"),
-            "free" => {
-                let (free, total) = proc::memory();
-                self.term_print(format_args!("RAM free: {} KB of {} KB", free / 1024, total / 1024));
-            }
-            "ls" => self.set_term_out("notes.apx  settings.apx  model-q4.bin  keys.vault"),
-            "softbus" => self.set_term_out("Laptop :02 <-> Phone :01 [0x88B5 ENC, Epoch 1]"),
-            "ota" => self.set_term_out("Slot A: HEALTHY (active) | Slot B: standby"),
-            "ai" => {
-                self.ai_active = !self.ai_active;
-                self.set_term_out(if self.ai_active {
-                    "Vayra AI woken (mmap INT4 active)"
-                } else {
-                    "Vayra AI sleeping (0 MB idle)"
-                });
-            }
-            "theme midnight" => {
-                self.theme = ThemeId::Midnight;
-                self.state_dirty = true;
-                self.set_term_out("Theme set to Midnight");
-            }
-            "theme daylight" => {
-                self.theme = ThemeId::Daylight;
-                self.state_dirty = true;
-                self.set_term_out("Theme set to Daylight");
-            }
-            "theme nord" => {
-                self.theme = ThemeId::Nord;
-                self.state_dirty = true;
-                self.set_term_out("Theme set to Nord");
-            }
-            "theme solar" => {
-                self.theme = ThemeId::Solar;
-                self.state_dirty = true;
-                self.set_term_out("Theme set to Solar");
-            }
-            "clear" => self.set_term_out(""),
-            "" => {}
-            _ => self.set_term_out("Unknown cmd. Try: help, uname, free, ls, theme nord"),
-        }
-        self.term_in_len = 0;
+    /// Scrolls the Terminal; `0` returns to the newest line.
+    pub fn scroll_terminal(&mut self, rows: isize) {
+        self.term_scroll = match rows {
+            0 => 0,
+            n => self.term_scroll.saturating_add_signed(n),
+        };
     }
 
     /// Handles a printable ASCII key press, Backspace (`8`), Enter (`10`), or Escape (`27`).
@@ -510,21 +447,6 @@ impl DesktopShell {
                     self.note_buf[self.note_len] = ch;
                     self.note_len += 1;
                     self.state_dirty = true;
-                    return true;
-                }
-            }
-            ShellApp::Terminal => {
-                if ch == 8 {
-                    if self.term_in_len > 0 {
-                        self.term_in_len -= 1;
-                        return true;
-                    }
-                } else if ch == 10 {
-                    self.exec_term_cmd();
-                    return true;
-                } else if (32..=126).contains(&ch) && self.term_in_len < self.term_in.len() {
-                    self.term_in[self.term_in_len] = ch;
-                    self.term_in_len += 1;
                     return true;
                 }
             }
@@ -867,7 +789,7 @@ impl DesktopShell {
     ///
     /// # Safety
     /// Must be called after `gpu::init_gpu_v2(base)` succeeds.
-    pub unsafe fn render(&self, gpu_base: usize) -> bool {
+    pub unsafe fn render(&mut self, gpu_base: usize, console: &Console) -> bool {
         let p = self.theme.palette();
         fill_aurora_wallpaper(p.wall_top, p.wall_bot, p.glow1, p.glow2);
 
@@ -971,7 +893,7 @@ impl DesktopShell {
                     draw_text(cx + 18, wy + 128, txt, p.text, 1);
                     let tw = text_width(txt, 1);
                     draw_rect(cx + 20 + tw, wy + 128, 2, 18, p.accent);
-                    draw_text(cx, wy + 344, "Click Backspace or type any text. Saved to CoW FS.", p.muted, 1);
+                    draw_text(cx, wy + 344, "Type any text. It is saved automatically.", p.muted, 1);
                 }
                 ShellApp::Files => {
                     draw_text(cx, wy + 72, "Click any file to open its app", p.accent, 1);
@@ -992,17 +914,21 @@ impl DesktopShell {
                     }
                 }
                 ShellApp::Terminal => {
-                    draw_text(cx, wy + 72, "Interactive EL0 Shell (type + press Enter)", p.accent, 1);
-                    draw_round_rect(cx, wy + 104, cw, 290, 12, p.bar);
-                    draw_round_border(cx, wy + 104, cw, 290, 12, p.border, 190);
-                    let out_str = core::str::from_utf8(&self.term_out[..self.term_out_len]).unwrap_or("");
-                    draw_text(cx + 20, wy + 130, out_str, p.green, 1);
-                    let in_str = core::str::from_utf8(&self.term_in[..self.term_in_len]).unwrap_or("");
-                    draw_text(cx + 20, wy + 178, "vayra@laptop:~$ ", p.accent, 1);
-                    let pw = text_width("vayra@laptop:~$ ", 1);
-                    draw_text(cx + 20 + pw, wy + 178, in_str, p.text, 1);
-                    let iw = text_width(in_str, 1);
-                    draw_rect(cx + 22 + pw + iw, wy + 178, 8, 16, p.green);
+                    let (top, height) = (wy + 64, win_h - 64 - 20);
+                    draw_round_rect(cx, top, cw, height, 12, p.bar);
+                    draw_round_border(cx, top, cw, height, 12, p.border, 190);
+                    let columns = ((cw - 24) / MONO_W) as usize;
+                    let rows = ((height - 20) / MONO_H) as usize;
+                    let scroll = self.term_scroll;
+                    let draw = |row: usize, text: &[u8], last: bool| {
+                        let y = top + 10 + row as u32 * MONO_H;
+                        draw_mono(cx + 12, y, text, p.text);
+                        if last {
+                            let x = cx + 12 + text.len() as u32 * MONO_W;
+                            draw_rect(x, y + 1, MONO_W - 1, MONO_H - 2, p.green);
+                        }
+                    };
+                    self.term_scroll = console.rows(columns, rows, scroll, draw);
                 }
                 ShellApp::Music => {
                     let (title, artist, _dur) = TRACKS[self.music_track];

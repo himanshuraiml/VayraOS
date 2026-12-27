@@ -16,7 +16,8 @@ pub enum SyscallNumber {
     /// `(endpoint, ptr, len, cap_or_0)`: queues a message of up to [`MAX_MESSAGE`] bytes,
     /// optionally handing over a copy of a capability. Blocks while the queue is full.
     SendIpc = 5,
-    /// `(endpoint, ptr, len)` -> `(message_len, cap_or_0, sender_pid)`. Blocks while empty.
+    /// `(endpoint, ptr, len, timeout_ns)` -> `(message_len, cap_or_0, sender_pid)`.
+    /// Blocks while empty; a timeout of 0 means forever.
     RecvIpc = 6,
     /// `(shared_memory, writable)` -> `(address, bytes)`.
     MapShmem = 7,
@@ -31,7 +32,7 @@ pub enum SyscallNumber {
     MapMem = 11,
     /// Nanoseconds since boot.
     TimeNs = 12,
-    /// Free physical memory in bytes.
+    /// -> `(free, total)` physical memory in bytes.
     MemFree = 13,
     /// -> endpoint capability that can send (`WRITE`) and receive (`READ`).
     EndpointCreate = 14,
@@ -43,6 +44,21 @@ pub enum SyscallNumber {
     CapClose = 17,
     /// -> number of CPUs running.
     CpuCount = 18,
+    /// Like [`Self::SendIpc`], but fails with [`SysError::WouldBlock`] when the queue is
+    /// full, so a server cannot be held up by its clients.
+    TrySend = 19,
+    /// `(pid)`: ends a direct child, which then reports [`STATUS_KILLED`].
+    Kill = 20,
+    /// `(ptr, len)` -> number of [`ProcInfo`] records written.
+    ProcList = 21,
+    /// `(disk)` -> size in [`DISK_BLOCK`]-byte blocks.
+    DiskSize = 22,
+    /// `(disk, block, ptr, count)`, at most [`MAX_DISK_RUN`] blocks.
+    DiskRead = 23,
+    /// `(disk, block, ptr, count)`. Durable only after [`Self::DiskFlush`].
+    DiskWrite = 24,
+    /// `(disk)`: returns once all earlier writes would survive a power cut.
+    DiskFlush = 25,
 }
 
 impl SyscallNumber {
@@ -66,13 +82,22 @@ impl SyscallNumber {
             16 => Some(Self::CapDerive),
             17 => Some(Self::CapClose),
             18 => Some(Self::CpuCount),
+            19 => Some(Self::TrySend),
+            20 => Some(Self::Kill),
+            21 => Some(Self::ProcList),
+            22 => Some(Self::DiskSize),
+            23 => Some(Self::DiskRead),
+            24 => Some(Self::DiskWrite),
+            25 => Some(Self::DiskFlush),
             _ => None,
         }
     }
 }
 
-/// Largest message; use shared memory for more.
-pub const MAX_MESSAGE: usize = 256;
+/// Largest message: one disk block plus room for a header and a path.
+pub const MAX_MESSAGE: usize = 4096 + 1024;
+pub const DISK_BLOCK: usize = 4096;
+pub const MAX_DISK_RUN: usize = 16;
 /// Largest single memory request, so one call never holds up other CPUs for long.
 pub const MAX_MAP: u64 = 4 << 20;
 
@@ -89,6 +114,10 @@ pub enum SysError {
     Closed = u64::MAX - 5,
     /// The capability is missing, or lacks the needed right.
     Denied = u64::MAX - 6,
+    TimedOut = u64::MAX - 7,
+    WouldBlock = u64::MAX - 8,
+    /// The disk reported an error.
+    Io = u64::MAX - 9,
 }
 
 impl SysError {
@@ -106,6 +135,9 @@ impl SysError {
             4 => Self::Unsupported,
             5 => Self::Closed,
             6 => Self::Denied,
+            7 => Self::TimedOut,
+            8 => Self::WouldBlock,
+            9 => Self::Io,
             _ => Self::Invalid,
         })
     }
@@ -113,6 +145,53 @@ impl SysError {
 
 /// Set in a `Wait` status when the kernel killed the task for a CPU fault.
 pub const STATUS_FAULT: u64 = 1 << 32;
+
+/// The `Wait` status of a task ended by [`SyscallNumber::Kill`].
+pub const STATUS_KILLED: u64 = 1 << 33;
+
+pub const NAME_LEN: usize = 16;
+
+/// One running program, as reported by [`SyscallNumber::ProcList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub parent: u32,
+    /// Memory held, in KiB (shared memory not included).
+    pub memory_kib: u32,
+    /// 1 = running or ready, 0 = waiting for something.
+    pub active: u32,
+    pub name: [u8; NAME_LEN],
+}
+
+/// Messages understood by the console endpoint. The first byte selects the operation.
+pub mod console {
+    /// The rest is text to show.
+    pub const WRITE: u8 = 1;
+    /// The attached endpoint receives one line including its newline, or an empty
+    /// message for end of input (Ctrl-D).
+    pub const READ: u8 = 2;
+    /// Followed by a pid (`u32`, little endian): a child of the sender to end on Ctrl-C.
+    pub const FOREGROUND: u8 = 3;
+}
+
+/// Messages found in a program's startup endpoint. The first byte says what it is.
+pub mod startup {
+    /// Value of `arg` when the startup capability is such an endpoint.
+    pub const ARG: u64 = u64::MAX;
+    /// Working directory and arguments, each followed by a zero byte.
+    pub const ARGS: u8 = 1;
+    /// Attached: the console endpoint.
+    pub const CONSOLE: u8 = 2;
+    /// Attached: the filesystem server.
+    pub const FILES: u8 = 3;
+    /// Attached: the raw disk.
+    pub const DISK: u8 = 4;
+    /// Attached: where a server announces that it is ready.
+    pub const READY: u8 = 5;
+    /// Followed by a path: write output to this file.
+    pub const OUTPUT: u8 = 6;
+}
 
 /// The ARM exception class that killed the task, or `None` for a normal exit.
 pub const fn fault_class(status: u64) -> Option<u64> {
@@ -147,7 +226,7 @@ mod tests {
                 assert_eq!(n as u64, raw);
             }
         }
-        assert_eq!(SyscallNumber::from_raw(18), Some(SyscallNumber::CpuCount));
+        assert_eq!(SyscallNumber::from_raw(25), Some(SyscallNumber::DiskFlush));
         assert_eq!(SyscallNumber::from_raw(0), None);
         assert_eq!(SyscallNumber::from_raw(99), None);
     }
@@ -162,6 +241,9 @@ mod tests {
             SysError::Unsupported,
             SysError::Closed,
             SysError::Denied,
+            SysError::TimedOut,
+            SysError::WouldBlock,
+            SysError::Io,
         ] {
             assert_eq!(SysError::decode(e as u64), Err(e));
         }

@@ -42,18 +42,20 @@ unsafe fn redistributor() -> usize {
     }
 }
 
-/// Enables a device interrupt (edge-triggered) and routes it to the calling CPU.
+/// Enables a device interrupt and routes it to the calling CPU.
 ///
 /// # Safety
 /// `irq` must be a shared interrupt (32..1020) whose handler is ready.
-pub unsafe fn enable_device_irq(irq: u32) {
+pub unsafe fn enable_device_irq(irq: u32, edge_triggered: bool) {
     let n = irq as usize;
     let (word, bit) = (n / 32 * 4, 1u32 << (n % 32));
     let group = (GICD_IGROUPR + word) as *mut u32;
     write_volatile(group, read_volatile(group) | bit);
     write_volatile((GICD_IPRIORITYR + n) as *mut u8, 0x80);
     let config = (GICD_ICFGR + n / 16 * 4) as *mut u32;
-    write_volatile(config, read_volatile(config) | 0b10 << (n % 16 * 2));
+    let edge = 0b10 << (n % 16 * 2);
+    let others = read_volatile(config) & !edge;
+    write_volatile(config, others | if edge_triggered { edge } else { 0 });
     write_volatile((GICD_IROUTER + n * 8) as *mut u64, crate::smp::affinity());
     write_volatile((GICD_ISENABLER + word) as *mut u32, bit);
 }

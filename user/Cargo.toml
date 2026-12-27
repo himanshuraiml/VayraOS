@@ -11,6 +11,7 @@ test = false
 
 [dependencies]
 new_os_abi = { path = "../abi" }
+new_os_hal = { path = "../hal" }
 
 [profile.release]
 panic = "abort"

@@ -5,7 +5,12 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 3] = ["hello", "crash", "selftest"];
+const APPS: [&str; 7] = ["hello", "crash", "selftest", "init", "fsd", "sh", "fstest"];
+/// Small commands that share one program, which looks at the name it was started with.
+const TOOLS: [&str; 14] = [
+    "ls", "cat", "cp", "mv", "rm", "mkdir", "touch", "echo", "ps", "free", "df", "sync", "check",
+    "uname",
+];
 const TARGET: &str = "aarch64-unknown-none";
 
 fn main() {
@@ -16,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/boot.S");
     println!("cargo:rerun-if-changed=../user");
     println!("cargo:rerun-if-changed=../abi/src");
+    println!("cargo:rerun-if-changed=../hal/src");
 
     let target_dir = Path::new(&out).join("user-target");
     let status = Command::new(env::var("CARGO").unwrap())
@@ -34,6 +40,11 @@ fn main() {
         let path = target_dir.join(TARGET).join("release").join(app);
         table += &format!("    ({app:?}, include_bytes!({path:?})),\n");
     }
+    let tools = target_dir.join(TARGET).join("release").join("tools");
+    for tool in TOOLS {
+        table += &format!("    ({tool:?}, TOOLS),\n");
+    }
     table += "];\n";
+    table += &format!("static TOOLS: &[u8] = include_bytes!({tools:?});\n");
     fs::write(Path::new(&out).join("apps.rs"), table).unwrap();
 }

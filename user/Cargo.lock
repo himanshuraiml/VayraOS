@@ -7,8 +7,16 @@ name = "new_os_abi"
 version = "0.1.0"
 
 [[package]]
+name = "new_os_hal"
+version = "0.1.0"
+dependencies = [
+ "new_os_abi",
+]
+
+[[package]]
 name = "vayra_user"
 version = "0.1.0"
 dependencies = [
  "new_os_abi",
+ "new_os_hal",
 ]

@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{gic, proc, timer, virtio};
+use crate::{gic, proc, serial, timer, virtio};
 
 #[repr(C, align(16))]
 pub struct TrapFrame {
@@ -74,6 +74,10 @@ unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> *mut TrapFra
                 gic::SGI_HALT => loop {
                     core::arch::asm!("wfe", options(nomem, nostack));
                 },
+                serial::IRQ => {
+                    serial::receive();
+                    device = Some(proc::EVENT_SERIAL);
+                }
                 _ => device = virtio::acknowledge_irq(irq),
             }
             if irq < 1020 {

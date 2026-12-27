@@ -726,6 +726,28 @@ pub unsafe fn draw_text(x: u32, y: u32, text: &str, color: u32, scale: u32) {
     }
 }
 
+/// Cell size of [`draw_mono`].
+pub const MONO_W: u32 = 9;
+pub const MONO_H: u32 = 18;
+/// Coverage of ASCII 32..127, one byte per pixel. Rendered from DejaVu Sans Mono, which
+/// is free to use and redistribute (Bitstream Vera license).
+static MONO_FONT: &[u8; 95 * (MONO_W * MONO_H) as usize] = include_bytes!("mono_font.bin");
+
+/// Draws monospaced text for the Terminal. Bytes outside ASCII show as `?`.
+pub unsafe fn draw_mono(x: u32, y: u32, text: &[u8], color: u32) {
+    let size = (MONO_W * MONO_H) as usize;
+    for (i, &b) in text.iter().enumerate() {
+        let index = if (32..127).contains(&b) { b } else { b'?' } as usize - 32;
+        let left = x + i as u32 * MONO_W;
+        for (n, &a) in MONO_FONT[index * size..][..size].iter().enumerate() {
+            if a > 0 {
+                let n = n as u32;
+                blend_pixel(left + n % MONO_W, y + n / MONO_W, color, a as u32);
+            }
+        }
+    }
+}
+
 /// Measures pixel width of a string rendered by `draw_text`.
 pub fn text_width(text: &str, scale: u32) -> u32 {
     let glyphs = if scale >= 2 {

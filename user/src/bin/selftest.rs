@@ -1,4 +1,4 @@
-//! Boot-time proof of the Stage 1 kernel guarantees. `scripts/boot_test.py` runs it.
+//! Boot-time proof of the kernel's guarantees. `scripts/boot_test.py` runs it.
 //!
 //! The same program plays every role; `arg` selects one.
 #![no_std]
@@ -22,6 +22,11 @@ const SHARED_READER: u64 = 9;
 const PING: u64 = 10;
 const STRESS: u64 = 11;
 const BIG: u64 = 12;
+const DISK_USER: u64 = 13;
+const BLOCKED: u64 = 14;
+const BUSY: u64 = 15;
+const LATE_SENDER: u64 = 16;
+const DISK_HAMMER: u64 = 17;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -76,6 +81,16 @@ fn main(arg: u64) -> u32 {
         PING => ping(1),
         STRESS => stress().is_err() as u32,
         BIG => big().is_err() as u32,
+        DISK_USER => disk_user().is_err() as u32,
+        BLOCKED => endpoint().and_then(|e| e.receive(&mut [])).is_err() as u32,
+        LATE_SENDER => {
+            sleep_ms(30);
+            startup_cap().map_or(1, |c| c.send(b"late").is_err() as u32)
+        }
+        DISK_HAMMER => disk_hammer().is_err() as u32,
+        BUSY => loop {
+            core::hint::spin_loop();
+        },
         n if n >= ISOLATE => isolate(n),
         n if n >= GROUP => (GROUPS[(n - GROUP) as usize].1() != Ok(true)) as u32,
         n => do_fault(n - FAULT),
@@ -85,7 +100,9 @@ fn main(arg: u64) -> u32 {
 type Group = fn() -> Result<bool, SysError>;
 
 /// Each runs in its own process, so whatever it leaves behind must be cleaned up.
-const GROUPS: [(&str, Group); 6] = [
+const GROUPS: [(&str, Group); 8] = [
+    ("receive with a time limit; send without waiting", time_limits),
+    ("a parent can end its children, nobody else", killing),
     ("messages and replies between programs", || echo_rounds(200)),
     ("sender waits for a slow reader; order kept", backpressure),
     ("shared memory; read-only copy cannot write", sharing),
@@ -345,6 +362,123 @@ fn child_of_busy_parent() -> Result<bool, SysError> {
     Ok(ok)
 }
 
+fn time_limits() -> Result<bool, SysError> {
+    let e = endpoint()?;
+    let mut buf = [0; MAX_MESSAGE];
+    let start = time_ms();
+    let timed_out = e.receive_within(&mut buf, 60).err() == Some(SysError::TimedOut);
+    let waited = time_ms() - start;
+    let mut ok = timed_out && (60..500).contains(&waited);
+    // The largest message arrives complete.
+    let big: [u8; MAX_MESSAGE] = core::array::from_fn(|i| (i * 7) as u8);
+    e.send(&big)?;
+    ok &= e.receive_within(&mut buf, 1000)?.len == MAX_MESSAGE && buf == big;
+    let mut sent = 0;
+    while e.try_send(b"x").is_ok() {
+        sent += 1;
+    }
+    ok &= sent == 8 && e.try_send(b"x").err() == Some(SysError::WouldBlock);
+    // A message that comes in time beats the limit.
+    let answer = endpoint()?;
+    let late = give("selftest", LATE_SENDER, answer.restrict(Rights::WRITE)?)?;
+    ok &= answer.receive_within(&mut buf, 5000)?.len == 4;
+    Ok(ok && wait(late)? == 0)
+}
+
+/// Ends children that are busy, asleep, waiting for a message, or barely started.
+fn killing() -> Result<bool, SysError> {
+    let mut ok = true;
+    for role in [BUSY, SLEEPER, BLOCKED] {
+        for delay in [0, 1, 25] {
+            let child = spawn("selftest", role)?;
+            if delay > 0 {
+                sleep_ms(delay);
+            }
+            kill(child)?;
+            ok &= wait(child)? == STATUS_KILLED && kill(child).err() == Some(SysError::NotFound);
+        }
+    }
+    // One that has already ended keeps its own status.
+    let child = spawn("selftest", EXIT_7)?;
+    sleep_ms(50);
+    kill(child)?;
+    ok &= wait(child)? == 7;
+    let not_mine = [1, 2, pid(), 9999, u64::MAX];
+    Ok(ok && not_mine.iter().all(|p| kill(*p).err() == Some(SysError::NotFound)))
+}
+
+/// Writes and checks its own part of the disk while others do the same.
+fn disk_user() -> Result<(), SysError> {
+    let disk = startup_cap().ok_or(SysError::Invalid)?;
+    let first = 64 + pid() % 128 * 16;
+    let mut data = alloc::vec![0u8; MAX_DISK_RUN * DISK_BLOCK];
+    let mut back = data.clone();
+    for round in 0..20u64 {
+        let len = (1 + round as usize % MAX_DISK_RUN) * DISK_BLOCK;
+        for (i, b) in data[..len].iter_mut().enumerate() {
+            *b = (i as u64 * 13 + round + pid()) as u8;
+        }
+        disk.disk_write(first, &data[..len])?;
+        disk.disk_flush()?;
+        disk.disk_read(first, &mut back[..len])?;
+        if back[..len] != data[..len] {
+            return Err(SysError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Writes without a pause, so it is nearly always in the middle of a request.
+fn disk_hammer() -> Result<(), SysError> {
+    let disk = startup_cap().ok_or(SysError::Invalid)?;
+    let data = alloc::vec![0xAA; MAX_DISK_RUN * DISK_BLOCK];
+    loop {
+        disk.disk_write(3000, &data)?;
+    }
+}
+
+fn disk_rules(disk: Cap) -> Result<bool, SysError> {
+    let blocks = disk.disk_blocks()?;
+    let mut block = [0u8; DISK_BLOCK];
+    let raw = |n: u64, at: u64, ptr: u64, count: u64| syscall(n, [disk.0, at, ptr, count]).err();
+    let here = block.as_mut_ptr() as u64;
+    let (invalid, fault) = (Some(SysError::Invalid), Some(SysError::Fault));
+    let mut ok = blocks >= 4096;
+    for n in [23, 24] {
+        ok &= raw(n, blocks, here, 1) == invalid && raw(n, u64::MAX, here, 1) == invalid;
+        ok &= raw(n, blocks - 1, here, 2) == invalid && raw(n, 0, here, 0) == invalid;
+        ok &= raw(n, 0, here, 17) == invalid && raw(n, 0, here, u64::MAX) == invalid;
+        ok &= raw(n, 0, KERNEL_DATA, 1) == fault && raw(n, 0, layout::STACK_TOP - 8, 1) == fault;
+    }
+    ok &= raw(23, 0, main as *const () as u64, 1) == fault; // Reading into program code.
+    let read_only = disk.restrict(Rights::READ)?;
+    ok &= read_only.disk_write(0, &block).err() == Some(SysError::Denied);
+    ok &= read_only.disk_read(blocks - 1, &mut block).is_ok();
+    ok &= endpoint()?.disk_read(0, &mut block).err() == invalid;
+    Ok(ok)
+}
+
+/// Several programs use the disk while others are ended in the middle of a request.
+fn disk_storm(disk: Cap) -> Result<bool, SysError> {
+    let users = [spawn_with("selftest", DISK_USER, disk)?, spawn_with("selftest", DISK_USER, disk)?];
+    let mut ok = true;
+    for i in 0..40 {
+        let victim = spawn_with("selftest", DISK_HAMMER, disk)?;
+        sleep_ms(2 + i % 5);
+        kill(victim)?;
+        ok &= wait(victim)? == STATUS_KILLED;
+    }
+    for pid in users {
+        ok &= wait(pid)? == 0;
+    }
+    ok &= run_with(DISK_USER, disk)? == 0;
+    Ok(ok)
+}
+
+fn run_with(role: u64, cap: Cap) -> Result<u64, SysError> {
+    wait(spawn_with("selftest", role, cap)?)
+}
+
 /// Everything at once; many copies run in parallel.
 fn stress() -> Result<(), SysError> {
     for round in 0..15 {
@@ -525,6 +659,18 @@ fn run_all() -> u32 {
             r.check(what, no_leak(|| run(GROUP + i as u64) == Ok(0)));
         }
     }
+    let list = syscall(21, [KERNEL_DATA, 4096, 0, 0]);
+    r.check("process list rejects kernel pointer", list == Err(SysError::Fault));
+    let me = processes().is_ok_and(|l| {
+        l.iter().any(|p| p.pid as u64 == pid() && p.name.starts_with(b"selftest\0") && p.active == 1)
+    });
+    r.check("process list shows this program", me);
+    if let Some(disk) = startup_cap() {
+        r.check("disk access rules", disk_rules(disk) == Ok(true));
+        let storm = || disk_storm(disk) == Ok(true);
+        r.check("programs share the disk, some ended mid-request", no_leak(storm));
+    }
+
     let start = time_ms();
     let storm = || {
         let workers = [0; 6].map(|_| spawn("selftest", STRESS));

@@ -1,4 +1,5 @@
-//! Kernel objects reached through capabilities: message endpoints and shared memory.
+//! Kernel objects reached through capabilities: message endpoints, shared memory and
+//! the disk.
 //!
 //! Objects are reference-counted and disappear with their last capability. Rights on
 //! an endpoint are `WRITE` = send and `READ` = receive. A capability that can receive
@@ -6,7 +7,6 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use new_os_abi::syscall::MAX_MESSAGE;
 use new_os_abi::Rights;
 
 pub const QUEUE_LEN: usize = 8;
@@ -19,8 +19,7 @@ pub struct Cap {
 
 pub struct Message {
     pub sender: u32,
-    pub len: usize,
-    pub data: [u8; MAX_MESSAGE],
+    pub data: Vec<u8>,
     /// Owns one reference to the object.
     pub cap: Option<Cap>,
 }
@@ -34,6 +33,9 @@ enum Object {
     },
     Shared {
         pages: Vec<usize>,
+        refs: u32,
+    },
+    Disk {
         refs: u32,
     },
 }
@@ -110,6 +112,19 @@ impl ObjectStore {
         }
     }
 
+    /// Creates the object that stands for the disk; the driver lives elsewhere.
+    pub fn create_disk(&mut self) -> Option<Cap> {
+        let object = self.insert(Object::Disk { refs: 1 }).ok()?;
+        Some(Cap {
+            object,
+            rights: Rights::READ.union(Rights::WRITE),
+        })
+    }
+
+    pub fn is_disk(&mut self, id: u32) -> bool {
+        matches!(self.get(id), Some(Object::Disk { .. }))
+    }
+
     pub fn shared_pages(&mut self, id: u32) -> Option<&[usize]> {
         match self.get(id)? {
             Object::Shared { pages, .. } => Some(pages),
@@ -120,7 +135,7 @@ impl ObjectStore {
     pub fn may_travel(&mut self, cap: Cap) -> bool {
         match self.get(cap.object) {
             Some(Object::Endpoint { .. }) => !cap.rights.contains(Rights::READ),
-            Some(Object::Shared { .. }) => true,
+            Some(_) => true,
             None => false,
         }
     }
@@ -138,7 +153,7 @@ impl ObjectStore {
                 *senders += cap.rights.contains(Rights::WRITE) as u32;
                 *receivers += cap.rights.contains(Rights::READ) as u32;
             }
-            Object::Shared { refs, .. } => *refs += 1,
+            Object::Shared { refs, .. } | Object::Disk { refs } => *refs += 1,
         }
     }
 
@@ -168,6 +183,10 @@ impl ObjectStore {
                 if *refs == 0 {
                     pages.iter().for_each(|p| free_page(*p));
                 }
+                *refs
+            }
+            Object::Disk { refs } => {
+                *refs -= 1;
                 *refs
             }
         };
@@ -204,7 +223,7 @@ impl ObjectStore {
     pub fn peek(&mut self, id: u32) -> Result<(usize, bool), IpcError> {
         match self.get(id) {
             Some(Object::Endpoint { queue, senders, .. }) => match queue.front() {
-                Some(m) => Ok((m.len, m.cap.is_some())),
+                Some(m) => Ok((m.data.len(), m.cap.is_some())),
                 None if *senders == 0 => Err(IpcError::Closed),
                 None => Err(IpcError::WouldBlock),
             },
@@ -227,8 +246,7 @@ mod tests {
     fn msg(n: u8, cap: Option<Cap>) -> Message {
         Message {
             sender: 1,
-            len: 1,
-            data: [n; MAX_MESSAGE],
+            data: vec![n],
             cap,
         }
     }
@@ -288,5 +306,8 @@ mod tests {
         assert_eq!(s.can_send(tx.object), Err(IpcError::Closed));
         let shm = s.create_shared(vec![]).unwrap();
         assert_eq!(s.can_send(shm.object), Err(IpcError::WrongKind));
+        let disk = s.create_disk().unwrap();
+        assert!(s.is_disk(disk.object) && !s.is_disk(shm.object) && s.may_travel(disk));
+        assert_eq!(s.can_send(disk.object), Err(IpcError::WrongKind));
     }
 }

@@ -9,14 +9,17 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use new_os_abi::caps::CapabilityTable;
-use new_os_abi::syscall::{layout, SysError, SyscallNumber, STATUS_FAULT};
+use new_os_abi::syscall::{
+    layout, startup, SysError, SyscallNumber, STATUS_FAULT, STATUS_KILLED,
+};
 use new_os_abi::{CapabilityHandle, PowerProfile, Rights};
 use new_os_hal::elf::Elf;
 use new_os_hal::frames::PAGE_SIZE;
-use new_os_hal::objects::{Cap, ObjectStore};
+use new_os_hal::objects::{Cap, Message, ObjectStore};
 use new_os_hal::scheduler::{EnergyScheduler, TaskClass, TaskState};
 use new_os_hal::TicklessTimer;
 
+use crate::blk::Disk;
 use crate::interrupts::TrapFrame;
 use crate::kalloc::{self, FRAMES};
 use crate::lock::{irq_restore, irq_save, TicketLock};
@@ -37,6 +40,9 @@ const DESKTOP_SLOT: usize = 0;
 const DESKTOP_PID: u32 = 1;
 /// Kernel-only call used by [`wait_devices`]; rejected when it comes from a program.
 const WAIT_DEVICES: u64 = 0x1000;
+/// Events for [`wait_devices`] besides device interrupts (see `virtio::irq_bit`).
+pub const EVENT_SERIAL: u64 = 1 << 32;
+pub const EVENT_CONSOLE: u64 = 1 << 33;
 
 #[repr(C, align(16))]
 struct KernelStacks(UnsafeCell<[[u8; KSTACK_SIZE]; MAX_PROCS]>);
@@ -60,8 +66,12 @@ pub(crate) struct Proc {
     pub mapped: Vec<u32>,
     /// Endpoint this task is blocked on.
     pub blocked_on: Option<u32>,
-    /// Device interrupts this kernel task is sleeping for.
-    wait_mask: u32,
+    /// When the blocked call gives up. Survives retries of the same call.
+    pub deadline: Option<u64>,
+    /// Killed while running on another CPU; ends at its next trap.
+    killed: bool,
+    /// Events this kernel task is sleeping for.
+    wait_mask: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -82,9 +92,18 @@ pub(crate) struct Kernel {
     cpus: [Cpu; MAX_CPUS],
     next_pid: u32,
     running: bool,
-    /// Device interrupts nobody has collected yet.
-    device_events: u32,
+    /// Events nobody has collected yet.
+    device_events: u64,
+    /// The disk programs can use, and the object that stands for it.
+    pub disk: Option<Disk>,
+    disk_cap: Option<Cap>,
+    /// Whose request the disk is working on; [`NOBODY`] if that program is gone.
+    pub disk_owner: Option<u32>,
+    /// Where programs send text. The desktop task receives it.
+    console: Option<Cap>,
 }
+
+pub const NOBODY: u32 = 0;
 
 /// Guards `KERNEL`. Released from assembly at the end of every trap.
 pub static KERNEL_LOCK: TicketLock = TicketLock::new();
@@ -104,6 +123,10 @@ static KERNEL: KernelCell = KernelCell(UnsafeCell::new(Kernel {
     next_pid: DESKTOP_PID + 1,
     running: false,
     device_events: 0,
+    disk: None,
+    disk_cap: None,
+    disk_owner: None,
+    console: None,
 }));
 
 static RAM_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -206,33 +229,93 @@ pub fn halt_other_cpus() {
     }
 }
 
-/// Starts an embedded program from the kernel.
-pub fn spawn(name: &str) -> Result<u32, SysError> {
-    with_kernel(|k| k.spawn(name, 0, 0, None))
-}
-
-/// Calls `f(pid, name)` for every live process.
-pub fn for_each(mut f: impl FnMut(u32, &str)) {
+/// Starts the self-test, which gets the raw disk if there is one.
+pub fn spawn_selftest(disk: Option<Disk>) -> Result<u32, SysError> {
     with_kernel(|k| {
-        for p in k.procs.iter().flatten().filter(|p| p.exit_status.is_none()) {
-            f(p.pid, p.name);
-        }
-    });
+        let cap = k.attach_disk(disk)?;
+        k.spawn("selftest", 0, 0, cap)
+    })
 }
 
-/// Blocks the calling kernel task, letting other tasks run or the CPU sleep.
-pub fn sleep_ns(ns: u64) {
-    kernel_call(SyscallNumber::SleepNs as u64, ns, 0);
+/// Starts `init` with access to the console and, if there is one, the disk.
+pub fn spawn_init(disk: Option<Disk>) -> Result<u32, SysError> {
+    with_kernel(|k| {
+        let console = k.objects.create_endpoint().ok_or(SysError::NoMemory)?;
+        k.console = Some(console);
+        let start = k.objects.create_endpoint().ok_or(SysError::NoMemory)?;
+        let write_only = Cap {
+            rights: Rights::WRITE,
+            ..console
+        };
+        k.objects.retain(write_only);
+        let disk = k.attach_disk(disk)?;
+        disk.into_iter().for_each(|cap| k.objects.retain(cap));
+        for (tag, cap) in [(startup::CONSOLE, Some(write_only)), (startup::DISK, disk)] {
+            if cap.is_none() {
+                continue;
+            }
+            let message = Message {
+                sender: DESKTOP_PID,
+                data: alloc::vec![tag],
+                cap,
+            };
+            k.objects.send(start.object, message);
+        }
+        let read_only = Cap {
+            rights: Rights::READ,
+            ..start
+        };
+        let pid = k.spawn("init", startup::ARG, 0, Some(read_only));
+        k.release(start);
+        pid
+    })
+}
+
+/// The next message to the console. The caller takes over the attached capability.
+pub fn console_receive() -> Option<Message> {
+    with_kernel(|k| {
+        let id = k.console?.object;
+        let message = k.objects.receive(id)?;
+        k.wake_blocked(Some(id));
+        Some(message)
+    })
+}
+
+/// Sends `data` to `to` and drops that capability. `false` if nobody can receive it.
+pub fn reply(to: Cap, data: Vec<u8>) -> bool {
+    with_kernel(|k| {
+        let ok = to.rights.contains(Rights::WRITE) && k.objects.can_send(to.object).is_ok();
+        if ok {
+            let message = Message {
+                sender: DESKTOP_PID,
+                data,
+                cap: None,
+            };
+            k.objects.send(to.object, message);
+            k.wake_blocked(Some(to.object));
+        }
+        k.release(to);
+        ok
+    })
+}
+
+pub fn drop_cap(cap: Cap) {
+    with_kernel(|k| k.release(cap));
+}
+
+/// Ends `pid`, provided it is a child of `parent`.
+pub fn kill(parent: u32, pid: u32) -> Result<(), SysError> {
+    with_kernel(|k| k.kill(parent, pid))
 }
 
 /// Sleeps until a device in `mask` (see `virtio::irq_bit`) has interrupted since the
 /// last call, or `timeout_ns` passes. May return early; callers re-check their device.
-pub fn wait_devices(mask: u32, timeout_ns: u64) {
+pub fn wait_devices(mask: u64, timeout_ns: u64) {
     if AFFINITY[0].load(Ordering::Acquire) == u64::MAX {
         core::hint::spin_loop(); // Still booting: no scheduler yet.
         return;
     }
-    kernel_call(WAIT_DEVICES, mask as u64, timeout_ns);
+    kernel_call(WAIT_DEVICES, mask, timeout_ns);
 }
 
 fn kernel_call(number: u64, a0: u64, a1: u64) {
@@ -252,7 +335,7 @@ fn frame_below(stack_top: usize) -> *mut TrapFrame {
 
 /// Timer, device or reschedule interrupt: wakes tasks and resumes the next one.
 /// Returns with the kernel lock held, like every trap entry below.
-pub fn on_interrupt(frame: *mut TrapFrame, device: Option<u32>) -> *mut TrapFrame {
+pub fn on_interrupt(frame: *mut TrapFrame, device: Option<u64>) -> *mut TrapFrame {
     let k = lock_for_trap();
     k.device_events |= device.unwrap_or(0);
     if !k.running {
@@ -260,7 +343,9 @@ pub fn on_interrupt(frame: *mut TrapFrame, device: Option<u32>) -> *mut TrapFram
     }
     if device.is_some() {
         k.deliver_device_events();
+        k.settle_disk();
     }
+    k.end_if_killed();
     k.switch(frame)
 }
 
@@ -286,6 +371,9 @@ pub fn syscall(frame: *mut TrapFrame) -> *mut TrapFrame {
     if k.cpus[cpu_id()].current.is_none() {
         return k.switch(frame); // An idle CPU asking for work.
     }
+    if k.end_if_killed() {
+        return k.switch(frame);
+    }
     if f.x[8] == WAIT_DEVICES && k.current_proc().space.is_none() {
         return k.wait_for_devices(f);
     }
@@ -306,6 +394,8 @@ impl Proc {
             caps: CapabilityTable::new(),
             mapped: Vec::new(),
             blocked_on: None,
+            deadline: None,
+            killed: false,
             wait_mask: 0,
         }
     }
@@ -360,6 +450,7 @@ impl Kernel {
             Some(slot) => {
                 let p = self.procs[slot].as_mut().expect("scheduled task");
                 p.wait_mask = 0;
+                p.blocked_on = None; // Its timeout may have expired.
                 self.sched.set_state(p.pid, TaskState::Running);
                 let ttbr0 = p.space.as_ref().map(|s| s.ttbr0());
                 (ttbr0.unwrap_or_else(mmu::kernel_ttbr0), p.frame)
@@ -415,7 +506,7 @@ impl Kernel {
     }
 
     fn wait_for_devices(&mut self, f: &mut TrapFrame) -> *mut TrapFrame {
-        let (mask, timeout) = (f.x[0] as u32, f.x[1]);
+        let (mask, timeout) = (f.x[0], f.x[1]);
         if self.device_events & mask != 0 {
             self.device_events &= !mask;
             return f;
@@ -522,16 +613,89 @@ impl Kernel {
         }
     }
 
-    /// Frees everything the current process owns and reports `status` to its parent.
-    /// The caller must follow with [`Self::switch`].
+    /// Makes `disk` available to programs. The kernel keeps the returned capability.
+    fn attach_disk(&mut self, disk: Option<Disk>) -> Result<Option<Cap>, SysError> {
+        if disk.is_some() {
+            self.disk_cap = Some(self.objects.create_disk().ok_or(SysError::NoMemory)?);
+            self.disk = disk;
+        }
+        Ok(self.disk_cap)
+    }
+
+    /// Tells the console task that a message is waiting for it.
+    pub fn note_sent(&mut self, endpoint: u32) {
+        if self.console.is_some_and(|c| c.object == endpoint) {
+            self.device_events |= EVENT_CONSOLE;
+            self.deliver_device_events();
+        }
+    }
+
+    /// Lets waiting programs look at the disk again, and collects requests of programs
+    /// that ended meanwhile.
+    pub fn settle_disk(&mut self) {
+        self.collect_abandoned_request();
+        if let Some(cap) = self.disk_cap {
+            self.wake_blocked(Some(cap.object));
+        }
+    }
+
+    /// Ends child `pid` of `parent`. A child running on another CPU ends as soon as
+    /// that CPU has taken the signal.
+    pub fn kill(&mut self, parent: u32, pid: u32) -> Result<(), SysError> {
+        let slot = self.slot_of(pid).ok_or(SysError::NotFound)?;
+        let p = self.procs[slot].as_mut().expect("found");
+        if p.parent != parent || parent == NOBODY {
+            return Err(SysError::NotFound);
+        }
+        if p.space.is_none() {
+            return Ok(()); // Already ended.
+        }
+        match self.cpus.iter().position(|c| c.current == Some(slot)) {
+            None => self.terminate(slot, STATUS_KILLED),
+            Some(cpu) => {
+                p.killed = true;
+                gic::send_sgi(gic::SGI_RESCHEDULE, AFFINITY[cpu].load(Ordering::Relaxed));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if the current task ended; the caller must then switch.
+    fn end_if_killed(&mut self) -> bool {
+        let slot = self.cpus[cpu_id()].current;
+        match slot.filter(|s| self.procs[*s].as_ref().is_some_and(|p| p.killed)) {
+            None => false,
+            Some(slot) => {
+                self.terminate(slot, STATUS_KILLED);
+                true
+            }
+        }
+    }
+
+    /// Ends the current process. The caller must follow with [`Self::switch`].
     pub fn terminate_current(&mut self, status: u64) {
-        let slot = self.current_slot();
-        let p = self.procs[slot].as_mut().expect("current task");
+        self.terminate(self.current_slot(), status);
+    }
+
+    /// Frees everything a process owns and reports `status` to its parent. The process
+    /// must not be running on another CPU.
+    fn terminate(&mut self, slot: usize, status: u64) {
+        let is_current = self.cpus[cpu_id()].current == Some(slot);
+        let p = self.procs[slot].as_mut().expect("live task");
         let (pid, parent) = (p.pid, p.parent);
+        p.killed = false;
+        p.blocked_on = None;
         if let Some(space) = p.space.take() {
-            unsafe { mmu::activate(mmu::kernel_ttbr0()) };
+            if is_current {
+                unsafe { mmu::activate(mmu::kernel_ttbr0()) };
+            }
             space.destroy(&mut FRAMES.lock());
         }
+        if self.disk_owner == Some(pid) {
+            self.disk_owner = Some(NOBODY);
+            self.settle_disk();
+        }
+        let p = self.procs[slot].as_mut().expect("live task");
         p.exit_status = Some(status);
         let caps = core::mem::take(&mut p.caps);
         let mapped = core::mem::take(&mut p.mapped);

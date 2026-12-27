@@ -47,6 +47,10 @@ pub const KEY_ENTER: u16 = 28;
 pub const KEY_LSHIFT: u16 = 42;
 pub const KEY_RSHIFT: u16 = 54;
 pub const KEY_ESC: u16 = 1;
+pub const KEY_LCTRL: u16 = 29;
+pub const KEY_RCTRL: u16 = 97;
+pub const KEY_PAGE_UP: u16 = 104;
+pub const KEY_PAGE_DOWN: u16 = 109;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]

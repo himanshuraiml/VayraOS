@@ -195,6 +195,8 @@ pub enum Access {
 pub struct AddressSpace {
     l1: usize,
     asid: u16,
+    /// Private pages mapped.
+    pub pages: usize,
 }
 
 unsafe fn table(phys: usize) -> &'static mut [u64; 512] {
@@ -223,7 +225,7 @@ impl AddressSpace {
             let kernel = &*core::ptr::addr_of!(KERNEL_L1);
             table(l1)[..USER_L1].copy_from_slice(&kernel.0[..USER_L1]);
         }
-        Some(Self { l1, asid })
+        Some(Self { l1, asid, pages: 0 })
     }
 
     pub fn ttbr0(&self) -> u64 {
@@ -237,6 +239,7 @@ impl AddressSpace {
         let page = alloc_zeroed(frames)?;
         *entry = page as u64 | user_page(access);
         publish();
+        self.pages += 1;
         Some(page)
     }
 

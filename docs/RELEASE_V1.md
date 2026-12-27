@@ -43,6 +43,12 @@ cargo test --workspace --exclude new_os_kernel
 cargo build -p new_os_kernel --target aarch64-unknown-none --release
 ```
 
+### Run it (macOS)
+```bash
+scripts/run.sh
+```
+Builds, creates `vayraos_data.img` for your files on first use, and opens VayraOS in a window.
+
 ### 3. Boot Dual-VM Encrypted Soft Bus + Graphical UI (macOS Cocoa)
 **Terminal 1 — Laptop (`mac=...:02`, 3-pane UI):**
 ```bash

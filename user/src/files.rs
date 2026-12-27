@@ -1,0 +1,298 @@
+//! Files: the client side of the filesystem server, and the message format both share.
+//!
+//! Request: operation, 7 zero bytes, two `u64` numbers, path length (`u16`), path, data.
+//! Reply: 0 followed by the result, or an error code. Numbers are little endian.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+pub use new_os_hal::fs::{Entry, FsError, Kind, Stat, Usage};
+
+use crate::{env, SysError, MAX_MESSAGE};
+
+/// Largest amount of file data in one message.
+pub const CHUNK: usize = 4096;
+pub const MAX_PATH: usize = 480;
+const HEADER: usize = 26;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Op {
+    Stat = 1,
+    MakeFolder = 2,
+    Create = 3,
+    /// Numbers: offset, length.
+    Read = 4,
+    /// Numbers: offset.
+    Write = 5,
+    Remove = 6,
+    /// Data: the new path.
+    Rename = 7,
+    /// Numbers: position to continue from.
+    List = 8,
+    Usage = 9,
+    Sync = 10,
+    Check = 11,
+}
+
+impl Op {
+    fn from_code(code: u8) -> Option<Self> {
+        use Op::*;
+        [Stat, MakeFolder, Create, Read, Write, Remove, Rename, List, Usage, Sync, Check]
+            .into_iter()
+            .find(|op| *op as u8 == code)
+    }
+}
+
+pub struct Request<'a> {
+    pub op: Op,
+    pub a: u64,
+    pub b: u64,
+    pub path: &'a str,
+    pub data: &'a [u8],
+}
+
+impl<'a> Request<'a> {
+    fn encode(&self) -> Vec<u8> {
+        let mut m = Vec::with_capacity(HEADER + self.path.len() + self.data.len());
+        m.extend_from_slice(&[self.op as u8, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&self.a.to_le_bytes());
+        m.extend_from_slice(&self.b.to_le_bytes());
+        m.extend_from_slice(&(self.path.len() as u16).to_le_bytes());
+        m.extend_from_slice(self.path.as_bytes());
+        m.extend_from_slice(self.data);
+        m
+    }
+
+    pub fn decode(m: &'a [u8]) -> Option<Self> {
+        let number = |at: usize| Some(u64::from_le_bytes(m.get(at..at + 8)?.try_into().ok()?));
+        let path_len = u16::from_le_bytes(m.get(24..HEADER)?.try_into().ok()?) as usize;
+        let (path, data) = m[HEADER..].split_at_checked(path_len)?;
+        Some(Self {
+            op: Op::from_code(m[0])?,
+            a: number(8)?,
+            b: number(16)?,
+            path: core::str::from_utf8(path).ok()?,
+            data,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileError {
+    Fs(FsError),
+    /// There is no filesystem, or it stopped.
+    NoFiles,
+    PathTooLong,
+    System(SysError),
+}
+
+impl From<SysError> for FileError {
+    fn from(e: SysError) -> Self {
+        match e {
+            SysError::Closed => Self::NoFiles,
+            e => Self::System(e),
+        }
+    }
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fs(e) => match e {
+                FsError::NotFound => "no such file or folder",
+                FsError::Exists => "already exists",
+                FsError::NotADirectory => "not a folder",
+                FsError::IsADirectory => "is a folder",
+                FsError::NotEmpty => "folder is not empty",
+                FsError::InvalidName => "invalid name",
+                FsError::NoSpace => "disk is full",
+                FsError::TooBig => "file too big",
+                FsError::Io => "disk error",
+                FsError::Corrupt => "data on disk is damaged",
+                FsError::Blank | FsError::Foreign => "not a VayraOS disk",
+            },
+            Self::NoFiles => "no storage available",
+            Self::PathTooLong => "path too long",
+            Self::System(e) => return write!(f, "system error {e:?}"),
+        })
+    }
+}
+
+type Result<T> = core::result::Result<T, FileError>;
+
+fn call(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<Vec<u8>> {
+    let to = env::files().ok_or(FileError::NoFiles)?;
+    if path.len() > MAX_PATH || data.len() > CHUNK {
+        return Err(FileError::PathTooLong);
+    }
+    let message = Request { op, a, b, path, data }.encode();
+    let mut answer = [0; MAX_MESSAGE];
+    let n = env::request(to, &message, &mut answer)?;
+    match answer[..n].split_first() {
+        Some((0, result)) => Ok(result.to_vec()),
+        Some((code, _)) => Err(FileError::Fs(FsError::from_code(*code))),
+        None => Err(FileError::NoFiles),
+    }
+}
+
+fn number(b: &[u8], at: usize) -> u64 {
+    b.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+}
+
+pub fn encode_stat(s: Stat, out: &mut Vec<u8>) {
+    out.push((s.kind == Kind::Dir) as u8);
+    out.extend_from_slice(&s.size.to_le_bytes());
+}
+
+fn decode_stat(b: &[u8]) -> Stat {
+    Stat {
+        kind: if b.first() == Some(&1) { Kind::Dir } else { Kind::File },
+        size: number(b, 1),
+    }
+}
+
+pub fn encode_entry(e: &Entry, out: &mut Vec<u8>) {
+    encode_stat(e.stat, out);
+    out.extend_from_slice(&e.next.to_le_bytes());
+    out.push(e.name.len() as u8);
+    out.extend_from_slice(e.name.as_bytes());
+}
+
+pub fn encode_usage(u: Usage) -> Vec<u8> {
+    let numbers = [u.total_blocks, u.free_blocks, u.files, u.dirs];
+    numbers.into_iter().flat_map(u64::to_le_bytes).collect()
+}
+
+fn decode_usage(b: &[u8]) -> Usage {
+    Usage {
+        total_blocks: number(b, 0),
+        free_blocks: number(b, 8),
+        files: number(b, 16),
+        dirs: number(b, 24),
+    }
+}
+
+pub fn stat(path: &str) -> Result<Stat> {
+    call(Op::Stat, path, 0, 0, &[]).map(|b| decode_stat(&b))
+}
+
+pub fn make_folder(path: &str) -> Result<()> {
+    call(Op::MakeFolder, path, 0, 0, &[]).map(drop)
+}
+
+/// Creates an empty file, or empties an existing one.
+pub fn create(path: &str) -> Result<()> {
+    call(Op::Create, path, 0, 0, &[]).map(drop)
+}
+
+/// Up to [`CHUNK`] bytes; empty at the end of the file.
+pub fn read(path: &str, offset: u64) -> Result<Vec<u8>> {
+    call(Op::Read, path, offset, CHUNK as u64, &[])
+}
+
+pub fn read_all(path: &str) -> Result<Vec<u8>> {
+    let mut all = Vec::new();
+    loop {
+        let part = read(path, all.len() as u64)?;
+        if part.is_empty() {
+            return Ok(all);
+        }
+        all.extend_from_slice(&part);
+    }
+}
+
+/// Writes to an existing file, growing it as needed.
+pub fn write(path: &str, offset: u64, data: &[u8]) -> Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        let at = offset + done as u64;
+        // Whole blocks after the first piece, which the filesystem handles best.
+        let n = (CHUNK - at as usize % CHUNK).min(data.len() - done);
+        call(Op::Write, path, at, 0, &data[done..done + n])?;
+        done += n;
+    }
+    Ok(())
+}
+
+pub fn remove(path: &str) -> Result<()> {
+    call(Op::Remove, path, 0, 0, &[]).map(drop)
+}
+
+pub fn rename(from: &str, to: &str) -> Result<()> {
+    if to.len() > MAX_PATH {
+        return Err(FileError::PathTooLong);
+    }
+    call(Op::Rename, from, 0, 0, to.as_bytes()).map(drop)
+}
+
+/// Everything in a folder, sorted by name.
+pub fn list(path: &str) -> Result<Vec<Entry>> {
+    let mut entries: Vec<Entry> = Vec::new();
+    loop {
+        let from = entries.last().map_or(0, |e| e.next);
+        let answer = call(Op::List, path, from, 0, &[])?;
+        let mut rest = &answer[..];
+        while let Some((name, after)) =
+            rest.get(18..).and_then(|r| r.split_at_checked(rest[17] as usize))
+        {
+            entries.push(Entry {
+                name: String::from_utf8_lossy(name).into_owned(),
+                stat: decode_stat(rest),
+                next: number(rest, 9),
+            });
+            rest = after;
+        }
+        if answer.is_empty() {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok(entries);
+        }
+    }
+}
+
+pub fn usage() -> Result<Usage> {
+    call(Op::Usage, "/", 0, 0, &[]).map(|b| decode_usage(&b))
+}
+
+/// Returns once every change so far would survive a power cut.
+pub fn sync() -> Result<()> {
+    call(Op::Sync, "/", 0, 0, &[]).map(drop)
+}
+
+/// Re-reads the whole disk and verifies it.
+pub fn check() -> Result<Usage> {
+    call(Op::Check, "/", 0, 0, &[]).map(|b| decode_usage(&b))
+}
+
+/// Turns what the user typed into a full path: relative to the current folder, with `.`
+/// and `..` resolved.
+pub fn full_path(typed: &str) -> String {
+    let base = if typed.starts_with('/') { "" } else { env::folder() };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(typed.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            p => parts.push(p),
+        }
+    }
+    let mut path = String::new();
+    for p in &parts {
+        path.push('/');
+        path.push_str(p);
+    }
+    if parts.is_empty() {
+        path.push('/');
+    }
+    path
+}
+
+/// The last part of a path.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("/")
+}
+
+pub fn join(folder: &str, name: &str) -> String {
+    alloc::format!("{}/{}", folder.trim_end_matches('/'), name)
+}

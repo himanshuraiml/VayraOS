@@ -291,7 +291,7 @@ fn slot_of(base: usize) -> usize {
 }
 
 /// The bit that stands for this device in [`crate::proc::wait_devices`].
-pub fn irq_bit(base: usize) -> u32 {
+pub fn irq_bit(base: usize) -> u64 {
     1 << slot_of(base)
 }
 
@@ -300,11 +300,11 @@ pub fn irq_bit(base: usize) -> u32 {
 /// # Safety
 /// `base` must be a device found by [`scan`].
 pub unsafe fn enable_irq(base: usize) {
-    crate::gic::enable_device_irq(FIRST_IRQ + slot_of(base) as u32);
+    crate::gic::enable_device_irq(FIRST_IRQ + slot_of(base) as u32, true);
 }
 
 /// Quiets the device behind `irq` and returns its bit, or `None` for other interrupts.
-pub fn acknowledge_irq(irq: u32) -> Option<u32> {
+pub fn acknowledge_irq(irq: u32) -> Option<u64> {
     let slot = irq.checked_sub(FIRST_IRQ)? as usize;
     if slot >= VIRTIO_MMIO_SLOTS {
         return None;

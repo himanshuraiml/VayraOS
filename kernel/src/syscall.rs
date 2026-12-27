@@ -2,29 +2,36 @@
 
 use alloc::vec::Vec;
 
-use new_os_abi::syscall::{layout, SysError, SyscallNumber, MAX_MAP, MAX_MESSAGE};
+use new_os_abi::syscall::{
+    layout, ProcInfo, SysError, SyscallNumber, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_MESSAGE,
+    NAME_LEN,
+};
 use new_os_abi::{CapabilityHandle, Rights};
 use new_os_hal::frames::PAGE_SIZE;
 use new_os_hal::objects::{Cap, IpcError, Message};
 use new_os_hal::scheduler::TaskState;
 use new_os_hal::SerialPort;
 
+use crate::blk::{Op, SECTORS_PER_BLOCK};
 use crate::interrupts::TrapFrame;
 use crate::kalloc::FRAMES;
 use crate::mmu::{alloc_zeroed, Access};
-use crate::proc::{cpu_count, Kernel};
+use crate::proc::{self, cpu_count, Kernel, NOBODY};
 use crate::serial::{self, Pl011Serial};
 use crate::timer;
 
-const NAME_LEN: usize = 16;
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
+/// Messages may use half of it, so full memory does not stop programs from talking.
+const MESSAGE_RESERVE: usize = KERNEL_RESERVE / 2;
 
 /// Why a call did not produce a result right away.
 enum Stop {
     Error(SysError),
-    /// Block until something changes on this endpoint, then run the call again.
+    /// Block until something changes on this object, then run the call again.
     RetryOn(u32),
+    /// The same, but at most this many nanoseconds in total.
+    RetryWithin(u32, u64),
 }
 
 impl From<SysError> for Stop {
@@ -67,7 +74,17 @@ impl Kernel {
                 Err(e) => Err(e.into()),
             },
             Some(SyscallNumber::SendIpc) => self.send(a0, a1, a2, a3).map(|_| one(0)),
-            Some(SyscallNumber::RecvIpc) => self.receive(a0, a1, a2),
+            Some(SyscallNumber::TrySend) => match self.send(a0, a1, a2, a3) {
+                Err(Stop::RetryOn(_)) => Err(SysError::WouldBlock.into()),
+                other => other.map(|_| one(0)),
+            },
+            Some(SyscallNumber::RecvIpc) => self.receive(a0, a1, a2).map_err(|e| match e {
+                Stop::RetryOn(endpoint) if a3 != 0 => Stop::RetryWithin(endpoint, a3),
+                e => e,
+            }),
+            Some(SyscallNumber::DiskRead) => self.disk_io(Op::Read, a0, a1, a2, a3),
+            Some(SyscallNumber::DiskWrite) => self.disk_io(Op::Write, a0, a1, a2, a3),
+            Some(SyscallNumber::DiskFlush) => self.disk_io(Op::Flush, a0, 0, 0, 0),
             other => match other {
                 Some(SyscallNumber::Write) => self.write(a0, a1).map(one),
                 Some(SyscallNumber::Spawn) => self.spawn_from_user(a0, a1, a2, a3).map(one),
@@ -75,8 +92,16 @@ impl Kernel {
                 Some(SyscallNumber::MapMem) => self.map_memory(a0).map(one),
                 Some(SyscallNumber::TimeNs) => Ok(one(timer::now_ns())),
                 Some(SyscallNumber::MemFree) => {
-                    Ok(one((FRAMES.lock().free_frames() * PAGE_SIZE) as u64))
+                    let (free, total) = proc::memory();
+                    Ok([free as u64, total as u64, 0])
                 }
+                Some(SyscallNumber::Kill) => {
+                    let me = self.current_proc().pid;
+                    let pid = u32::try_from(a0).map_err(|_| SysError::NotFound);
+                    pid.and_then(|pid| self.kill(me, pid)).map(|_| one(0))
+                }
+                Some(SyscallNumber::ProcList) => self.list(a0, a1).map(one),
+                Some(SyscallNumber::DiskSize) => self.disk_size(a0).map(one),
                 Some(SyscallNumber::CpuCount) => Ok(one(cpu_count() as u64)),
                 Some(SyscallNumber::EndpointCreate) => self.create_endpoint().map(one),
                 Some(SyscallNumber::ShmCreate) => self.create_shared(a0).map(one),
@@ -87,20 +112,149 @@ impl Kernel {
             }
             .map_err(Stop::Error),
         };
-        match result {
-            Ok(values) => f.x[..3].copy_from_slice(&values),
-            Err(Stop::Error(e)) => f.x[0] = e as u64,
-            Err(Stop::RetryOn(endpoint)) => {
-                f.elr -= 4; // Back to the `svc` instruction, arguments untouched.
-                let p = self.current_proc();
-                p.blocked_on = Some(endpoint);
-                let pid = p.pid;
-                self.sched.set_state(pid, TaskState::Blocked);
-                return self.switch(f);
+        let mut deadline = None;
+        let object = match result {
+            Ok(values) => {
+                f.x[..3].copy_from_slice(&values);
+                None
+            }
+            Err(Stop::Error(e)) => {
+                f.x[0] = e as u64;
+                None
+            }
+            Err(Stop::RetryOn(object)) => Some(object),
+            Err(Stop::RetryWithin(object, ns)) => {
+                let now = timer::now_ns();
+                let end = self.current_proc().deadline.unwrap_or(now.saturating_add(ns));
+                deadline = Some(end);
+                if now < end {
+                    Some(object)
+                } else {
+                    f.x[0] = SysError::TimedOut as u64;
+                    deadline = None;
+                    None
+                }
+            }
+        };
+        let p = self.current_proc();
+        p.deadline = deadline;
+        if object.is_none() {
+            self.dispatch();
+            return f;
+        }
+        f.elr -= 4; // Back to the `svc` instruction, arguments untouched.
+        p.blocked_on = object;
+        let pid = p.pid;
+        let state = match deadline {
+            Some(wake_at_ns) => TaskState::Sleeping { wake_at_ns },
+            None => TaskState::Blocked,
+        };
+        self.sched.set_state(pid, state);
+        self.switch(f)
+    }
+
+    fn list(&mut self, ptr: u64, len: u64) -> Result<u64, SysError> {
+        const SIZE: usize = core::mem::size_of::<ProcInfo>();
+        let mut count = 0;
+        for i in 0..self.procs.len() {
+            let Some(p) = self.procs[i].as_ref().filter(|p| p.exit_status.is_none()) else {
+                continue;
+            };
+            if (count + 1) * SIZE as u64 > len {
+                break;
+            }
+            let state = self.sched.task_state(p.pid);
+            let mut info = ProcInfo {
+                pid: p.pid,
+                parent: p.parent,
+                memory_kib: p.space.as_ref().map_or(0, |s| s.pages * PAGE_SIZE / 1024) as u32,
+                active: matches!(state, Some(TaskState::Running | TaskState::Ready)) as u32,
+                name: [0; NAME_LEN],
+            };
+            info.name[..p.name.len()].copy_from_slice(p.name.as_bytes());
+            // Plain integers and bytes without padding.
+            let bytes: [u8; SIZE] = unsafe { core::mem::transmute(info) };
+            let at = ptr.checked_add(count * SIZE as u64).ok_or(SysError::Fault)?;
+            let space = self.current_proc().space.as_ref();
+            if !space.is_some_and(|s| s.copy_out(at, &bytes)) {
+                return Err(SysError::Fault);
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn disk_size(&mut self, handle: u64) -> Result<u64, SysError> {
+        let id = self.cap(handle, Rights::NONE)?.object;
+        match &self.disk {
+            Some(disk) if self.objects.is_disk(id) => Ok(disk.sectors / SECTORS_PER_BLOCK),
+            _ => Err(SysError::Invalid),
+        }
+    }
+
+    /// Runs once to start the request and again, after the interrupt, to collect it.
+    fn disk_io(
+        &mut self,
+        op: Op,
+        handle: u64,
+        block: u64,
+        ptr: u64,
+        count: u64,
+    ) -> Result<[u64; 3], Stop> {
+        let needed = if op == Op::Read { Rights::READ } else { Rights::WRITE };
+        let id = self.cap(handle, needed)?.object;
+        let blocks = self.disk_size(handle)?;
+        let me = self.current_proc().pid;
+        self.collect_abandoned_request();
+        let slot = self.slot_of(me).expect("current task");
+        let space = self.procs[slot].as_ref().and_then(|p| p.space.as_ref());
+        let (Some(disk), Some(space)) = (self.disk.as_mut(), space) else {
+            return Err(SysError::Unsupported.into());
+        };
+        let len = (count.min(MAX_DISK_RUN as u64) as usize) * DISK_BLOCK;
+
+        if self.disk_owner == Some(me) {
+            let Some(ok) = disk.finished() else {
+                return Err(Stop::RetryOn(id));
+            };
+            let copied = op != Op::Read || !ok || space.copy_out(ptr, &disk.buffer[..len]);
+            self.disk_owner = None;
+            self.wake_blocked(Some(id));
+            return match (ok, copied) {
+                (false, _) => Err(SysError::Io.into()),
+                (_, false) => Err(SysError::Fault.into()),
+                _ => Ok([0; 3]),
+            };
+        }
+        if op != Op::Flush {
+            let end = block.checked_add(count).ok_or(SysError::Invalid)?;
+            if count == 0 || count > MAX_DISK_RUN as u64 || end > blocks {
+                return Err(SysError::Invalid.into());
             }
         }
-        self.dispatch();
-        f
+        if self.disk_owner.is_some() {
+            return Err(Stop::RetryOn(id));
+        }
+        let accessible = match op {
+            Op::Read => space.is_writable(ptr, len),
+            Op::Write => space.copy_in(ptr, &mut disk.buffer[..len]),
+            Op::Flush => true,
+        };
+        if !accessible {
+            return Err(SysError::Fault.into());
+        }
+        disk.start(op, block * SECTORS_PER_BLOCK, len);
+        self.disk_owner = Some(me);
+        Err(Stop::RetryOn(id))
+    }
+
+    /// Frees the disk if it finished the request of a program that has ended.
+    pub fn collect_abandoned_request(&mut self) {
+        if let Some(disk) = self.disk.as_mut() {
+            if self.disk_owner == Some(NOBODY) && disk.finished().is_some() {
+                self.disk_owner = None;
+            }
+        }
     }
 
     fn copy_in(&mut self, ptr: u64, out: &mut [u8]) -> Result<(), SysError> {
@@ -314,26 +468,30 @@ impl Kernel {
         if len > MAX_MESSAGE as u64 {
             return Err(SysError::Invalid.into());
         }
-        let mut message = Message {
-            sender: self.current_proc().pid,
-            len: len as usize,
-            data: [0; MAX_MESSAGE],
-            cap: None,
+        let cap = match attach {
+            0 => None,
+            handle => Some(self.cap(handle, Rights::NONE)?),
         };
-        self.copy_in(ptr, &mut message.data[..len as usize])?;
-        if attach != 0 {
-            let cap = self.cap(attach, Rights::NONE)?;
-            if !self.objects.may_travel(cap) {
-                return Err(SysError::Denied.into());
-            }
-            message.cap = Some(cap);
+        if cap.is_some_and(|c| !self.objects.may_travel(c)) {
+            return Err(SysError::Denied.into());
         }
         self.objects.can_send(to).map_err(|e| blocked(e, to))?;
-        if let Some(cap) = message.cap {
+
+        let mut data = Vec::new();
+        if FRAMES.lock().free_frames() < MESSAGE_RESERVE
+            || data.try_reserve_exact(len as usize).is_err()
+        {
+            return Err(SysError::NoMemory.into());
+        }
+        data.resize(len as usize, 0);
+        self.copy_in(ptr, &mut data)?;
+        if let Some(cap) = cap {
             self.objects.retain(cap);
         }
-        self.objects.send(to, message);
+        let sender = self.current_proc().pid;
+        self.objects.send(to, Message { sender, data, cap });
         self.wake_blocked(Some(to));
+        self.note_sent(to);
         Ok(())
     }
 
@@ -359,7 +517,7 @@ impl Kernel {
             None => 0,
         };
         if let Some(space) = &self.current_proc().space {
-            space.copy_out(ptr, &message.data[..size]);
+            space.copy_out(ptr, &message.data);
         }
         self.wake_blocked(Some(from));
         Ok([size as u64, cap, message.sender as u64])

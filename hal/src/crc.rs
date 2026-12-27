@@ -1,14 +1,25 @@
 //! CRC-32 (IEEE) for detecting torn or corrupted disk writes. Not a security check.
 
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
+const TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+};
+
+pub fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(u32::MAX, |crc, b| {
+        (crc >> 8) ^ TABLE[((crc ^ *b as u32) & 0xFF) as usize]
+    })
 }
 
 #[cfg(test)]

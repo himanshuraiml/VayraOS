@@ -8,7 +8,7 @@ only passes unit tests does not count.
 | Stage | Build | Finished when | Status |
 | :--- | :--- | :--- | :--- |
 | **1. Real kernel** | Process memory, multitasking, program loader, system calls | Two separate apps run together; one crashes and the other continues | **Done** in QEMU |
-| **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | Not started |
+| **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | **Done** in QEMU |
 | **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | Not started (current desktop runs inside the kernel) |
 | **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | Not started |
 | **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | Not started |
@@ -33,11 +33,38 @@ only passes unit tests does not count.
 
 - A program can only use objects it holds a **capability** for: ones it created, was given at
   start, or received in a message. A copy can be restricted, never widened.
-- **Endpoints** queue up to 8 messages of 256 bytes. Senders wait when the queue is full; both
+- **Endpoints** queue up to 8 messages of 5 KiB. Senders wait when the queue is full; both
   sides are told when the other end is gone. The receiving side can only be handed over at start.
 - **Shared memory** is for anything larger. Everything is freed when its last holder exits.
 
+## Stage 2 checklist
+
+- [x] VayraFS: folders, copy-on-write, checksums on everything, all-or-nothing saves
+- [x] Disk driver with flush; one program (`fsd`) owns the disk, others send it messages
+- [x] User library: heap, arguments, console, files, starting programs
+- [x] Shell and commands (`ls cat cp mv rm mkdir touch echo ps free df sync check uname`)
+- [x] Terminal window and serial port share one real console, with Ctrl-C and scrolling
+- [x] Tests replay power cuts from a log of every disk write and flush
+
+### How files are kept safe
+
+- Used blocks are never overwritten. New data goes to free blocks; writing one checksummed
+  superblock then switches to it. A power cut leaves either the old or the new state.
+- `sync` returns once everything is safe. Without it, changes are saved about half a second
+  later, so a power cut can lose the last moment of work but never damages files.
+- Only a blank disk (first 8 KiB all zero) is formatted. Unknown or damaged disks are left alone.
+
+### Two disks
+
+A disk that holds saved desktop state (note, theme) stays that. Any other disk of 4 MiB or more
+holds files. Stage 3 moves the desktop state into files and ends this split.
+
 ## Known limits
+
+- The Files, Notes, Music, Browser and other desktop apps do not use the filesystem yet (Stage 3).
+- No users or file permissions yet: every program started from the shell can use all files (Stage 4).
+- If `fsd` itself stops, files are unavailable until a restart.
+- The shell has no pipes, no `*` patterns and no command history.
 
 - Soft Bus "encryption", `.apx` "signatures" and the filesystem cipher are placeholders with **no real
   security**, and the session key is in the source. Do not rely on them. Replaced in Stage 4.
@@ -52,6 +79,8 @@ only passes unit tests does not count.
 rustup target add aarch64-unknown-none && brew install qemu   # once
 cargo test                                                    # portable logic, on the host
 python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
+python3 scripts/boot_test.py power-cut files                  # only some of the tests
+scripts/run.sh                                                # starts VayraOS in a window
 ```
 
 ---

@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod aa_font;
 mod blk;
+mod console;
 mod gic;
 mod gpu;
 mod input;
@@ -46,7 +47,6 @@ use new_os_hal::buddy::BuddyArena;
 use new_os_hal::camera::permit_virtual_camera;
 use new_os_hal::compositor::{DamageRect, DamageTracker};
 use new_os_hal::dtb::{dtb_total_size, parse_cpus, parse_memory_region, psci_uses_smc, DtbError};
-use new_os_hal::fs::{CowFs, BLOCK_SIZE};
 use new_os_hal::image_hdr::{Arm64ImageHeader, IMAGE_HEADER_LEN};
 use new_os_hal::keystore::{SessionKey, TAG_LEN};
 use new_os_hal::net::{DnsCache, EthHeader, ETHERTYPE_SOFTBUS};
@@ -66,6 +66,7 @@ use new_os_hal::{SerialPort, TicklessTimer};
 
 use new_os_hal::frames::PAGE_SIZE;
 
+use crate::console::Console;
 use crate::serial::{kprintln, Pl011Serial};
 use crate::timer::ArmGenericTimer;
 
@@ -336,7 +337,8 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let mut net_base: Option<usize> = None;
     let mut net_mac = [0u8; 6];
     let mut gpu_base: Option<usize> = None;
-    let mut blk_base: Option<usize> = None;
+    let mut state_disk: Option<blk::Disk> = None;
+    let mut file_disk: Option<blk::Disk> = None;
     let mut input_irqs = 0;
 
     let virtio_count = unsafe {
@@ -350,9 +352,16 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             serial.write_str("\n");
             virtio::enable_irq(dev.base);
             if dev.kind == virtio::VirtioDeviceKind::Blk && dev.version == 2 {
-                if blk::init_blk_v2(dev.base) {
-                    blk_base = Some(dev.base);
-                    serial.write_str("[virtio-blk] persistent disk DRIVER_OK\n");
+                if let Some(mut disk) = blk::Disk::init(dev.base) {
+                    let for_files = holds_files(&mut disk);
+                    let role = if for_files { "files" } else { "desktop state" };
+                    kprintln!("[virtio-blk] {} KiB disk for {}", disk.sectors / 2, role);
+                    let slot = if for_files { &mut file_disk } else { &mut state_disk };
+                    if slot.is_none() {
+                        *slot = Some(disk);
+                    } else {
+                        kprintln!("[virtio-blk] ignored: only one disk for {}", role);
+                    }
                 }
             }
             if dev.kind == virtio::VirtioDeviceKind::Net && dev.version == 2 {
@@ -442,12 +451,6 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_str(if dmg_ok { "OK\n" } else { "FAIL\n" });
 
     // Phase 2 (Sprints 7–14) live kernel verification summary.
-    let mut fs = CowFs::new(0xA7);
-    let _ = fs.write_atomic(1, b"VayraOS", false);
-    let _ = fs.write_atomic(1, b"POWERCT", true); // must roll back
-    let mut fs_out = [0u8; BLOCK_SIZE];
-    let fs_ok = fs.read(1, &mut fs_out).is_some() && &fs_out[..7] == b"VayraOS";
-
     let mut dns: DnsCache<2> = DnsCache::new();
     dns.insert(1, [10, 0, 2, 2], 10, 60);
     let mut eth_buf = [0u8; 20];
@@ -489,9 +492,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     }
     let web_ok = web.background_ram_kb() <= 25 * 1024;
 
-    serial.write_str("[phase2] fs=");
-    serial.write_str(if fs_ok { "OK" } else { "FAIL" });
-    serial.write_str(" net=");
+    serial.write_str("[phase2] net=");
     serial.write_str(if net_ok { "OK" } else { "FAIL" });
     serial.write_str(" call=");
     serial.write_str(if call_ok { "OK" } else { "FAIL" });
@@ -554,15 +555,20 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 
     // From here on this boot context is the "desktop" task, sharing the CPU with programs.
     proc::start();
-    let first = if cfg!(feature = "selftest") { "selftest" } else { "hello" };
     if let Some(use_smc) = machine.psci_smc {
         smp::start_secondaries(&machine.cpus[..machine.cpu_count], use_smc);
     }
     kprintln!("[smp] {} CPU(s) running", proc::cpu_count());
-    match proc::spawn(first) {
-        Ok(pid) => kprintln!("[proc] started {} (pid {})", first, pid),
-        Err(e) => kprintln!("[proc] could not start {}: {:?}", first, e),
+    unsafe { serial::enable_input() };
+    let started = if cfg!(feature = "selftest") {
+        proc::spawn_selftest(file_disk)
+    } else {
+        proc::spawn_init(file_disk)
+    };
+    if let Err(e) = started {
+        kprintln!("[proc] could not start the first program: {:?}", e);
     }
+    let mut console = Console::new();
 
     if net_mac[5] == 0x01 {
         // Phone VM: render 1-pane Phone UI on GPU, then broadcast ENCRYPTED handoff frame.
@@ -594,30 +600,29 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     } else if net_mac[5] == 0x02 {
         // Laptop VM: render the minimal interactive VayraOS Desktop Shell immediately!
         let mut desktop = shell::DesktopShell::new();
-        if let Some(bb) = blk_base {
+        if let Some(disk) = &mut state_disk {
             let mut s0 = [0u8; blk::SECTOR_SIZE];
             let mut s1 = [0u8; blk::SECTOR_SIZE];
-            let r0 = unsafe { blk::read_sector(bb, 0, &mut s0) };
-            let r1 = unsafe { blk::read_sector(bb, 1, &mut s1) };
-            if r0 && r1 && desktop.decode_state_sector(&s0, &s1) {
+            let read = disk.read_sector(0, &mut s0) && disk.read_sector(1, &mut s1);
+            if read && desktop.decode_state_sector(&s0, &s1) {
                 serial.write_str("[disk] restored persistent state gen=");
                 serial.write_dec_u64(desktop.disk_gen);
                 serial.write_str("\n");
             } else {
-                let saved = unsafe { save_state(&mut desktop, bb) };
+                let saved = save_state(&mut desktop, disk);
                 serial.write_str("[disk] formatted new A/B state=");
                 serial.write_str(if saved { "OK\n" } else { "FAIL\n" });
             }
         }
         if let Some(gb) = gpu_base {
-            let ok = unsafe { desktop.render(gb) };
+            let ok = unsafe { desktop.render(gb, &console) };
             unsafe { gpu::update_cursor(gb, gpu::FB_WIDTH / 2, gpu::FB_HEIGHT / 2, false) };
             serial.write_str("[shell] VayraOS Desktop Shell rendered=");
             serial.write_str(if ok { "OK\n" } else { "FAIL\n" });
         }
 
         serial.write_str("[softbus-net] Laptop listening for ENCRYPTED EtherType=0x88b5...\n");
-        let wake_on = input_irqs | net_base.map_or(0, virtio::irq_bit);
+        let wake_on = input_irqs | net_base.map_or(0, virtio::irq_bit) | CONSOLE_EVENTS;
         let mut rx = [0u8; virtio::NET_BUF_SIZE];
 
         // Live interactive Desktop Shell mouse + keyboard event loop!
@@ -627,9 +632,12 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             let mut cy: i32 = (gpu::FB_HEIGHT / 2) as i32;
             let mut clicked = false;
             let mut shift = false;
+            let mut ctrl = false;
+            let mut last_render = 0;
+            let mut ui_changed = false;
             loop {
                 let mut cursor_changed = false;
-                let mut ui_changed = false;
+                let more_output = console.poll();
                 while let Some(n) =
                     net_base.and_then(|nb| unsafe { virtio::net_poll_rx(nb, &mut rx) })
                 {
@@ -666,46 +674,83 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                                 cursor_changed = true;
                             } else if ev.code == input::KEY_LSHIFT || ev.code == input::KEY_RSHIFT {
                                 shift = ev.value != 0;
-                            } else if ev.value == 1 {
+                            } else if ev.code == input::KEY_LCTRL || ev.code == input::KEY_RCTRL {
+                                ctrl = ev.value != 0;
+                            } else if ev.value != 0 {
+                                let terminal = desktop.terminal_focused();
                                 let key = match ev.code {
                                     input::KEY_BACKSPACE => Some(8u8),
                                     input::KEY_ENTER => Some(10u8),
                                     input::KEY_ESC => Some(27u8),
+                                    input::KEY_PAGE_UP | input::KEY_PAGE_DOWN if terminal => {
+                                        let up = ev.code == input::KEY_PAGE_UP;
+                                        desktop.scroll_terminal(if up { 12 } else { -12 });
+                                        ui_changed = true;
+                                        None
+                                    }
                                     other => input::keycode_to_ascii(other, shift),
                                 };
-                                if let Some(ch) = key {
-                                    if desktop.on_key(ch) {
-                                        ui_changed = true;
+                                match key {
+                                    Some(ch) if terminal => {
+                                        desktop.scroll_terminal(0);
+                                        // Ctrl-A is 1, Ctrl-B is 2, and so on.
+                                        let letter = ch.is_ascii_alphabetic();
+                                        console.key(if ctrl && letter { ch & 0x1F } else { ch });
                                     }
+                                    Some(ch) if !ctrl => ui_changed |= desktop.on_key(ch),
+                                    _ => {}
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
-                if ui_changed {
-                    if desktop.state_dirty {
-                        if let Some(bb) = blk_base {
-                            if !unsafe { save_state(&mut desktop, bb) } {
-                                kprintln!("[disk] saving desktop state FAILED");
-                            }
+                if ui_changed && desktop.state_dirty {
+                    if let Some(disk) = &mut state_disk {
+                        if !save_state(&mut desktop, disk) {
+                            kprintln!("[disk] saving desktop state FAILED");
                         }
                     }
-                    let _ = unsafe { desktop.render(gb) };
+                }
+                if core::mem::take(&mut console.changed) {
+                    ui_changed |= desktop.terminal_focused();
+                }
+                // Drawing is slow, so fast output only shows up every few frames.
+                let since_render = timer.now_ns().saturating_sub(last_render);
+                if ui_changed && since_render >= FRAME_NS {
+                    let _ = unsafe { desktop.render(gb, &console) };
                     unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
+                    last_render = timer.now_ns();
+                    ui_changed = false;
                 } else if cursor_changed {
                     unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
-                } else {
+                } else if ui_changed && !more_output {
+                    proc::wait_devices(wake_on, FRAME_NS - since_render);
+                } else if !more_output {
                     proc::wait_devices(wake_on, u64::MAX);
                 }
             }
         }
     }
 
-    kprintln!("[boot] no interactive desktop; idling");
+    kprintln!("[boot] no interactive desktop; console on the serial port");
     loop {
-        proc::sleep_ns(u64::MAX);
+        if !console.poll() {
+            proc::wait_devices(CONSOLE_EVENTS, u64::MAX);
+        }
     }
+}
+
+const CONSOLE_EVENTS: u64 = proc::EVENT_SERIAL | proc::EVENT_CONSOLE;
+/// Shortest time between two full redraws.
+const FRAME_NS: u64 = 40_000_000;
+
+/// Decides what a disk is for. One that holds saved desktop state always stays that.
+fn holds_files(disk: &mut blk::Disk) -> bool {
+    let mut first = [0; blk::SECTOR_SIZE];
+    let readable = disk.read_sector(0, &mut first);
+    let has_state = shell::DesktopShell::is_state_sector(&first);
+    readable && !has_state && disk.sectors >= blk::MIN_FS_SECTORS
 }
 
 /// Logs an app handoff sent by the phone; ignores every other frame.
@@ -728,10 +773,10 @@ fn receive_handoff(key: &SessionKey, frame: &[u8]) {
 
 /// Writes the desktop state to the older of the two disk slots, so a failed write
 /// never destroys the last good copy.
-unsafe fn save_state(desktop: &mut shell::DesktopShell, blk_base: usize) -> bool {
+fn save_state(desktop: &mut shell::DesktopShell, disk: &mut blk::Disk) -> bool {
     let mut sector = [0u8; blk::SECTOR_SIZE];
     let slot = desktop.encode_state_sector(&mut sector);
-    let ok = blk::write_sector(blk_base, slot, &sector);
+    let ok = disk.write_sector(slot, &sector);
     if ok {
         desktop.mark_saved(slot);
     }

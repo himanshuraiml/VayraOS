@@ -2,9 +2,18 @@
 
 #![no_std]
 
+pub extern crate alloc;
+
+pub mod env;
+pub mod files;
+mod heap;
+
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
-pub use new_os_abi::syscall::{fault_class, layout, SysError, MAX_MAP, MAX_MESSAGE};
+pub use new_os_abi::syscall::{
+    fault_class, layout, ProcInfo, SysError, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_MESSAGE,
+    STATUS_KILLED,
+};
 pub use new_os_abi::Rights;
 use new_os_abi::syscall::SyscallNumber;
 
@@ -35,6 +44,7 @@ pub fn write(bytes: &[u8]) -> Result<usize, SysError> {
 }
 
 pub fn exit(code: u32) -> ! {
+    let code = if env::finish_output() { code } else { code.max(1) };
     let _ = call(SyscallNumber::Exit, code as u64, 0, 0);
     unreachable!()
 }
@@ -89,11 +99,6 @@ pub struct Cap(pub u64);
 
 static STARTUP_CAP: AtomicU64 = AtomicU64::new(0);
 
-#[doc(hidden)]
-pub fn set_startup_cap(raw: u64) {
-    STARTUP_CAP.store(raw, Ordering::Relaxed);
-}
-
 /// The capability given by whoever started this program, if any.
 pub fn startup_cap() -> Option<Cap> {
     match STARTUP_CAP.load(Ordering::Relaxed) {
@@ -140,9 +145,21 @@ impl Cap {
         syscall(SyscallNumber::SendIpc as u64, args).map(drop)
     }
 
+    /// Like [`Self::send_with`], but `WouldBlock` instead of waiting while the queue is full.
+    pub fn try_send(self, data: &[u8]) -> Result<(), SysError> {
+        let args = [self.0, data.as_ptr() as u64, data.len() as u64, 0];
+        syscall(SyscallNumber::TrySend as u64, args).map(drop)
+    }
+
     /// Waits for a message. `Closed` once the queue is empty and nobody can send.
     pub fn receive(self, buf: &mut [u8]) -> Result<Received, SysError> {
-        let args = [self.0, buf.as_mut_ptr() as u64, buf.len() as u64, 0];
+        self.receive_within(buf, 0)
+    }
+
+    /// Fails with `TimedOut` after `timeout_ms` (0 = wait forever).
+    pub fn receive_within(self, buf: &mut [u8], timeout_ms: u64) -> Result<Received, SysError> {
+        let timeout = timeout_ms.saturating_mul(1_000_000);
+        let args = [self.0, buf.as_mut_ptr() as u64, buf.len() as u64, timeout];
         let [len, cap, sender] = syscall(SyscallNumber::RecvIpc as u64, args)?;
         Ok(Received {
             len: len as usize,
@@ -157,6 +174,48 @@ impl Cap {
         let [addr, bytes, _] = syscall(SyscallNumber::MapShmem as u64, args)?;
         Ok(unsafe { core::slice::from_raw_parts(addr as *const AtomicU64, bytes as usize / 8) })
     }
+}
+
+/// The raw disk, addressed in [`DISK_BLOCK`]-byte blocks.
+impl Cap {
+    pub fn disk_blocks(self) -> Result<u64, SysError> {
+        call(SyscallNumber::DiskSize, self.0, 0, 0)
+    }
+
+    /// Reads whole blocks, at most [`MAX_DISK_RUN`] at once.
+    pub fn disk_read(self, block: u64, out: &mut [u8]) -> Result<(), SysError> {
+        let args = [self.0, block, out.as_mut_ptr() as u64, (out.len() / DISK_BLOCK) as u64];
+        syscall(SyscallNumber::DiskRead as u64, args).map(drop)
+    }
+
+    pub fn disk_write(self, block: u64, data: &[u8]) -> Result<(), SysError> {
+        let args = [self.0, block, data.as_ptr() as u64, (data.len() / DISK_BLOCK) as u64];
+        syscall(SyscallNumber::DiskWrite as u64, args).map(drop)
+    }
+
+    pub fn disk_flush(self) -> Result<(), SysError> {
+        call(SyscallNumber::DiskFlush, self.0, 0, 0).map(drop)
+    }
+}
+
+/// Ends a child; [`wait`] then returns [`STATUS_KILLED`].
+pub fn kill(pid: u64) -> Result<(), SysError> {
+    call(SyscallNumber::Kill, pid, 0, 0).map(drop)
+}
+
+/// Every running program.
+pub fn processes() -> Result<alloc::vec::Vec<ProcInfo>, SysError> {
+    let mut list = alloc::vec![ProcInfo::default(); 64];
+    let bytes = core::mem::size_of_val(&list[..]) as u64;
+    let n = call(SyscallNumber::ProcList, list.as_mut_ptr() as u64, bytes, 0)?;
+    list.truncate(n as usize);
+    Ok(list)
+}
+
+/// `(free, total)` physical memory in bytes.
+pub fn memory() -> (u64, u64) {
+    let r = syscall(SyscallNumber::MemFree as u64, [0; 4]).unwrap_or([0; 3]);
+    (r[0], r[1])
 }
 
 pub fn cpu_count() -> u64 {
@@ -179,13 +238,7 @@ impl LineBuffer {
     }
 
     pub fn flush(&mut self) {
-        let mut rest = &self.buf[..self.len];
-        while !rest.is_empty() {
-            match write(rest) {
-                Ok(n) if n > 0 => rest = &rest[n..],
-                _ => break,
-            }
-        }
+        env::output(&self.buf[..self.len]);
         self.len = 0;
     }
 }
@@ -203,6 +256,7 @@ impl fmt::Write for LineBuffer {
     }
 }
 
+/// Prints a line to the program's output: the console, a file, or the system log.
 #[macro_export]
 macro_rules! println {
     ($($arg:tt)*) => {{
@@ -213,21 +267,33 @@ macro_rules! println {
     }};
 }
 
+/// Prints an error line; always visible, even when output goes to a file.
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::env::error(&$crate::alloc::format!($($arg)*))
+    };
+}
+
 /// Declares the program's entry point: `fn main(arg: u64) -> u32`.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         #[no_mangle]
         extern "C" fn _start(arg: u64, cap: u64) -> ! {
-            $crate::set_startup_cap(cap);
             let main: fn(u64) -> u32 = $main;
-            $crate::exit(main(arg))
+            $crate::exit(main($crate::env::start(arg, cap)))
         }
     };
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("[pid {}] {}", pid(), info);
-    exit(101)
+    // Without the heap, which may be the reason for the panic.
+    use fmt::Write as _;
+    let mut line = LineBuffer::new();
+    let _ = write!(line, "[pid {}] {}", pid(), info);
+    env::raw_error(&line.buf[..line.len]);
+    let _ = call(SyscallNumber::Exit, 101, 0, 0);
+    unreachable!()
 }
