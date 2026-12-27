@@ -26,6 +26,12 @@ impl Rect {
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+
+    /// The smallest one around both.
+    pub fn around(&self, o: Self) -> Self {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Self { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+    }
 }
 
 /// Something to draw, in this order. Colours are `0xAARRGGBB`.
@@ -42,6 +48,8 @@ pub enum Item {
     Link { node: usize, rect: Rect },
     /// Not drawn: the place of something with a name.
     Anchor { node: usize, y: i32 },
+    /// Not drawn: where an element is, or a part of its text. Only for pages with scripts.
+    Box { node: usize, rect: Rect },
 }
 
 #[derive(Debug, Default)]
@@ -58,6 +66,38 @@ impl Page {
             Item::Link { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) => Some(*node),
             _ => None,
         })
+    }
+
+    /// The innermost element there, if the page was laid out with boxes.
+    pub fn node_at(&self, x: i32, y: i32) -> Option<usize> {
+        let mut best: Option<(i64, usize)> = None;
+        for item in &self.items {
+            let (Item::Box { node, rect } | Item::Image { node, rect } | Item::Field { node, rect, .. }) = item else { continue };
+            let size = rect.w as i64 * rect.h as i64;
+            if rect.contains(x, y) && best.is_none_or(|b| size <= b.0) {
+                best = Some((size, *node));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// The place of each element that has one: around all its parts.
+    pub fn boxes(&self, doc: &Document) -> BTreeMap<usize, Rect> {
+        let mut out: BTreeMap<usize, Rect> = BTreeMap::new();
+        for item in &self.items {
+            if let Item::Box { node, rect } | Item::Image { node, rect } | Item::Field { node, rect, .. } = item {
+                out.entry(*node).and_modify(|r| *r = r.around(*rect)).or_insert(*rect);
+            }
+        }
+        // Those within a line have no box of their own around what is in them.
+        let own: Vec<bool> = (0..doc.nodes.len()).map(|n| n == 0 || out.contains_key(&n)).collect();
+        for n in (1..doc.nodes.len()).rev() {
+            let above = doc.nodes[n].parent;
+            if let Some(r) = out.get(&n).copied().filter(|_| !own[above]) {
+                out.entry(above).and_modify(|o| *o = o.around(r)).or_insert(r);
+            }
+        }
+        out
     }
 
     /// Where `#name` is.
@@ -210,6 +250,7 @@ struct Layout<'a> {
     page_width: i32,
     /// Least and best outer width of elements, once known.
     extents: BTreeMap<usize, (i32, i32)>,
+    boxes: bool,
 }
 
 /// Widths of content while adding it up.
@@ -243,9 +284,14 @@ impl Run {
 
 /// `images` has the sizes of those that have arrived.
 pub fn layout(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i32, i32)>, measure: &dyn Measure, width: i32) -> Page {
+    layout_with(doc, styles, images, measure, width, false)
+}
+
+/// `boxes`: also says where each element is.
+pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i32, i32)>, measure: &dyn Measure, width: i32, boxes: bool) -> Page {
     let flow = Flow::new(0, 0, width, 0);
     let (items, extents) = (Vec::new(), BTreeMap::new());
-    let mut l = Layout { doc, styles, images, measure, items, flow, link: None, forced: None, page_width: width, extents };
+    let mut l = Layout { doc, styles, images, measure, items, flow, link: None, forced: None, page_width: width, extents, boxes };
     l.children(0);
     l.finish();
     let mut page = Page { width, height: l.flow.y, background: 0, items: l.items };
@@ -280,7 +326,8 @@ fn shift(items: &mut [Item], dx: i32, dy: i32) {
             | Item::Outline { rect, .. }
             | Item::Image { rect, .. }
             | Item::Field { rect, .. }
-            | Item::Link { rect, .. } => (rect.x, rect.y) = (rect.x + dx, rect.y + dy),
+            | Item::Link { rect, .. }
+            | Item::Box { rect, .. } => (rect.x, rect.y) = (rect.x + dx, rect.y + dy),
             Item::Text { x, y, .. } => (*x, *y) = (*x + dx, *y + dy),
             Item::Anchor { y, .. } => *y += dy,
         }
@@ -796,6 +843,10 @@ impl<'a> Layout<'a> {
         for (p, up) in line.pieces.into_iter().zip(places) {
             let s = self.style(p.node);
             let mut area = Rect { x, y: stand - up - ascent(s.font), w: p.w, h: ascent(s.font) + descent(s.font) };
+            if let (true, Kind::Text { .. }) = (self.boxes, &p.kind) {
+                let node = if self.doc.is_text(p.node) { self.doc.nodes[p.node].parent } else { p.node };
+                self.items.push(Item::Box { node, rect: area });
+            }
             match p.kind {
                 Kind::Text { text, .. } if !s.hidden && !text.is_empty() => {
                     let (underline, strike) = (s.underline, s.strike);
@@ -981,6 +1032,9 @@ impl<'a> Layout<'a> {
             // All of the box can be pressed, not only the text; see `decorate`.
             self.items.push(Item::Link { node, rect: Rect::default() });
         }
+        if self.boxes {
+            self.items.push(Item::Box { node: n, rect: Rect::default() });
+        }
         let outer_first = self.flow.first.take();
         if edges[0] > 0 {
             self.flow.commit();
@@ -993,8 +1047,7 @@ impl<'a> Layout<'a> {
         self.finish_line();
         (self.flow.x, self.flow.width, self.flow.node) = around;
 
-        if s.clips {
-            // It reaches around the floats in it.
+        if s.holds_floats {
             let ends = self.flow.floats.iter().filter(|f| f.0.y >= inside_top && f.0.x >= x && f.0.x < x + w);
             if let Some(end) = ends.map(|f| f.0.y + f.0.h).max().filter(|e| *e > self.flow.y) {
                 self.flow.commit();
@@ -1026,6 +1079,10 @@ impl<'a> Layout<'a> {
                 at += 1;
             }
             if let Some(Item::Link { rect, .. }) = self.items.get_mut(at).filter(|_| p.pressed) {
+                *rect = p.rect;
+                at += 1;
+            }
+            if let Some(Item::Box { rect, .. }) = self.items.get_mut(at).filter(|_| self.boxes) {
                 *rect = p.rect;
             }
         }

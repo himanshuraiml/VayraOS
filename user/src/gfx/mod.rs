@@ -408,6 +408,13 @@ impl Canvas {
                 self.round(at(23, 16, 6, 20), 3 * r.w / 52, bottom);
                 self.fill(at(15, 25, 22, 2), WHITE);
             }
+            Icon::Music => {
+                self.fill(at(20, 14, 16, 5), WHITE);
+                self.fill(at(20, 14, 3, 20), WHITE);
+                self.fill(at(33, 14, 3, 17), WHITE);
+                self.round(at(14, 30, 9, 8), 4 * r.w / 52, WHITE);
+                self.round(at(27, 27, 9, 8), 4 * r.w / 52, WHITE);
+            }
             Icon::Terminal => {
                 for i in 0..6 {
                     self.fill(at(14 + i, 18 + i, 3, 2), 0x34_D399);
@@ -445,6 +452,7 @@ pub enum Icon {
     Activity,
     Settings,
     Browser,
+    Music,
 }
 
 impl Icon {
@@ -457,6 +465,7 @@ impl Icon {
             Icon::Calculator => (0xFB_923C, 0xEA_580C),
             Icon::Activity => (0x34_D399, 0x05_9669),
             Icon::Browser => (0x2D_D4BF, 0x0D_9488),
+            Icon::Music => (0xF4_72B6, 0xDB_2777),
             Icon::Settings => (0x64_748B, 0x47_5569),
         }
     }

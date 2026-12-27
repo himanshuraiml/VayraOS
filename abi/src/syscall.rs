@@ -88,6 +88,10 @@ pub enum SyscallNumber {
     /// `(network, endpoint)` -> MAC address in the low 48 bits. Received frames go to the
     /// endpoint from now on, as [`notice::FRAMES`].
     NetListen = 35,
+    /// `(sound, ptr, len)`: plays [`SOUND_PART`] bytes after those before them. `WouldBlock`
+    /// while the device has enough. A length of 0 turns it off, or fails with `WouldBlock`
+    /// while it still plays.
+    SoundPlay = 36,
 }
 
 impl SyscallNumber {
@@ -128,6 +132,7 @@ impl SyscallNumber {
             33 => Some(Self::Random),
             34 => Some(Self::NetSend),
             35 => Some(Self::NetListen),
+            36 => Some(Self::SoundPlay),
             _ => None,
         }
     }
@@ -139,6 +144,8 @@ pub const MAX_LABEL: u64 = (1 << 30) - 1; // Shifted by 33 it must not look like
 pub const MAX_RANDOM: usize = 64;
 /// Largest Ethernet frame, without checksum.
 pub const MAX_FRAME: usize = 1514;
+/// 20 ms of sound: 48 kHz, left and right, 16 bits each.
+pub const SOUND_PART: usize = 960 * 4;
 pub const DISK_BLOCK: usize = 4096;
 pub const MAX_DISK_RUN: usize = 16;
 /// Largest single memory request, so one call never holds up other CPUs for long.
@@ -235,7 +242,8 @@ pub mod console {
 pub mod startup {
     /// Value of `arg` when the startup capability is such an endpoint.
     pub const ARG: u64 = u64::MAX;
-    /// Working directory and arguments, each followed by a zero byte.
+    /// Working directory and arguments, each followed by a zero byte. Attached, if there
+    /// is one: the console endpoint.
     pub const ARGS: u8 = 1;
     /// Attached: the console endpoint.
     pub const CONSOLE: u8 = 2;
@@ -266,6 +274,10 @@ pub mod startup {
     /// Followed by a length (`u32`). Attached: shared memory with what the app was doing on
     /// the other device.
     pub const STATE: u8 = 15;
+    /// Attached: the raw sound device.
+    pub const SOUND_DEVICE: u8 = 16;
+    /// Attached: the sound server.
+    pub const SOUND: u8 = 17;
 }
 
 /// The ARM exception class that killed the task, or `None` for a normal exit.

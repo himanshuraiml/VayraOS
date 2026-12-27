@@ -22,6 +22,7 @@ mod kalloc;
 mod lock;
 mod mmu;
 mod net;
+mod sound;
 mod proc;
 mod random;
 mod serial;
@@ -346,6 +347,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let mut state_disk: Option<blk::Disk> = None;
     let mut file_disk: Option<blk::Disk> = None;
     let mut input_irqs = 0;
+    let mut has_sound = false;
 
     let virtio_count = unsafe {
         virtio::scan(|dev| {
@@ -375,6 +377,10 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                 if let Some(n) = &network {
                     kprintln!("[virtio-net] ready, address {:02x?}", n.mac);
                 }
+            }
+            if dev.kind == virtio::VirtioDeviceKind::Sound && dev.version == 2 && !has_sound {
+                has_sound = sound::start(dev.base);
+                kprintln!("[virtio-sound] ready={}", has_sound);
             }
             if dev.kind == virtio::VirtioDeviceKind::Rng && dev.version == 2 {
                 kprintln!("[virtio-rng] ready={}", random::start(dev.base));
@@ -554,6 +560,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             display.as_ref(),
             old_state.as_ref().map(|s| &s[..]),
             network.as_ref().map(|n| n.mac),
+            has_sound,
             machine.options,
         )
     };

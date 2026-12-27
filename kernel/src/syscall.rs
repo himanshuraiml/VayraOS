@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use new_os_abi::syscall::{
     layout, ProcInfo, SysError, SyscallNumber, DISK_BLOCK, MAX_DISK_RUN, MAX_FRAME, MAX_LABEL,
-    MAX_MAP, MAX_MESSAGE, MAX_RANDOM, NAME_LEN,
+    MAX_MAP, MAX_MESSAGE, MAX_RANDOM, NAME_LEN, SOUND_PART,
 };
 use new_os_abi::{CapabilityHandle, Rights};
 use new_os_hal::frames::PAGE_SIZE;
@@ -18,7 +18,7 @@ use crate::kalloc::FRAMES;
 use crate::mmu::{alloc_zeroed, Access};
 use crate::proc::{self, cpu_count, Kernel, Mapping, MAX_PROCS, NOBODY};
 use crate::serial::{self, Pl011Serial};
-use crate::{net, random, timer};
+use crate::{net, random, sound, timer};
 
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
@@ -134,6 +134,7 @@ impl Kernel {
                     self.listen_to_network(to);
                     Ok(one(self.mac))
                 }),
+                Some(SyscallNumber::SoundPlay) => self.play_sound(a0, a1, a2).map(|_| one(0)),
                 Some(SyscallNumber::CapDerive) => self.derive(a0, a1).map(one),
                 Some(SyscallNumber::CapClose) => self.close(a0).map(|_| one(0)),
                 _ => Err(SysError::Invalid),
@@ -278,6 +279,23 @@ impl Kernel {
         let frame = frame.get_mut(..len as usize).ok_or(SysError::Invalid)?;
         self.copy_in(ptr, frame)?;
         net::send(frame).then_some(()).ok_or(SysError::WouldBlock)
+    }
+
+    fn play_sound(&mut self, handle: u64, ptr: u64, len: u64) -> Result<(), SysError> {
+        let id = self.cap(handle, Rights::WRITE)?.object;
+        if !self.objects.is_device(id, Device::Sound) {
+            return Err(SysError::Invalid);
+        }
+        let done = match len as usize {
+            0 => sound::stop(),
+            SOUND_PART => {
+                let mut part = [0; SOUND_PART];
+                self.copy_in(ptr, &mut part)?;
+                sound::play(&part)
+            }
+            _ => return Err(SysError::Invalid),
+        };
+        done.then_some(()).ok_or(SysError::WouldBlock)
     }
 
     fn watch_children(&mut self, handle: u64) -> Result<(), SysError> {

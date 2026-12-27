@@ -11,13 +11,61 @@ entry!(main);
 
 fn main(_: u64) -> u32 {
     let how = env::args().get(1).map_or("", |a| a.as_str());
-    match if how == "reach" { reach() } else { run(how) } {
+    let result = match how {
+        "reach" => reach(),
+        "noise" => noise(),
+        _ => run(how),
+    };
+    match result {
         Ok(()) => 0,
         Err(e) => {
             println!("badapp: {e:?}");
             1
         }
     }
+}
+
+/// Lies to the sound server in every number of the shared memory.
+fn noise() -> Result<(), SysError> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use vayra_user::sound::{memory, request as sound};
+    let server = env::sound().ok_or(SysError::Closed)?;
+    let mut memories = alloc::vec::Vec::<&[AtomicU64]>::new();
+    for _ in 0..40 {
+        let both = endpoint()?;
+        let theirs = both.restrict(Rights::WRITE)?;
+        server.send_with(&[sound::OPEN], theirs)?;
+        theirs.close()?;
+        if let Ok(r) = both.receive_within(&mut [0; 8], 200) {
+            let memory = r.cap.ok_or(SysError::Invalid)?;
+            memories.push(memory.map(true)?);
+            memory.close()?;
+            both.receive(&mut [0; 8])?; // Keeps what it brings.
+        }
+        both.close()?;
+    }
+    println!("{} opened", memories.len());
+    server.send(&[sound::VOLUME, 100])?; // Must not count.
+    server.send_with(&[sound::VOLUME, 100], endpoint()?.restrict(Rights::WRITE)?)?;
+    let big = u64::MAX;
+    for round in 0..40u64 {
+        for (i, m) in memories.iter().enumerate() {
+            let values = [0, 1, big, big - 1, 24_000, 24_001, 1 << 63, round];
+            let value = |n: u64| values[((round + i as u64) * n) as usize % values.len()];
+            m[memory::WRITTEN].store(value(1), Ordering::Relaxed);
+            m[memory::TAKEN].store(value(3), Ordering::Relaxed);
+            m[memory::SKIP].store(value(5), Ordering::Relaxed);
+            m[memory::PLAYING].store(value(7), Ordering::Relaxed);
+        }
+        for op in 0..=255 {
+            let _ = server.try_send(&[op]);
+        }
+        sleep_ms(5);
+    }
+    for m in memories {
+        m[memory::PLAYING].store(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Opens a window and shows one color in it.

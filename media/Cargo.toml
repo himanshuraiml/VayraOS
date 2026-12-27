@@ -1,0 +1,9 @@
+[package]
+name = "vayra_media"
+version = "0.1.0"
+edition = "2021"
+description = "Reads sound files (MP3 and WAV) and brings them to the format of the sound server."
+
+[dependencies]
+nanomp3 = { version = "0.2", default-features = false }
+libm = "0.2"

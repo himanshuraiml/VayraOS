@@ -5,8 +5,8 @@ Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarc
 Independent virtual machines run at the same time.
 Uses temporary disks only; never touches vayraos_disk.img.
 """
-import gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
-import tempfile, threading, time, zlib
+import cmath, gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
+import shutil, tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 from switch import Switch, cables
@@ -151,11 +151,11 @@ def new_disk(tmp, mib=1):
 class Shell:
     """A machine without display, driven through the shell on its serial port."""
 
-    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True, reserved=False):
+    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True, reserved=False, memory="128M"):
         self.cpus = 0 if reserved else cpus
         budget.take(self.cpus)
         cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-smp", str(cpus),
-               "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57", "-m", "128M",
+               "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57", "-m", memory,
                "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
                *(RANDOM if random else []), *extra]
         if files:
@@ -492,7 +492,7 @@ class Desktop(Shell):
 
     def open(self, app):
         """Starts an app from the dock and waits for its window."""
-        self.click(453 + 54 * APPS.index(app), 681)
+        self.click(426 + 54 * APPS.index(app), 681)
         self.running(app)
         self.settle()
 
@@ -505,7 +505,7 @@ class Desktop(Shell):
             time.sleep(0.1)
 
 
-APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser"]
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music"]
 
 
 def pixel(rows, x, y):
@@ -584,15 +584,38 @@ class Site:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_POST(self):
+                self.close_connection = True
+                data = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                site.asked.append(f"{self.path} {data}")
+                if self.path == "/again":
+                    return self.answer(307, Location="/login")
+                cookies = self.headers.get("Cookie", "")
+                fine = ("before=tok" in cookies and "token=tok&" in data and "password=s3%26cret" in data
+                        and self.headers["Origin"] == site.plain)
+                if not fine:
+                    return self.answer(403, b"<body bgcolor=#ff00ff>wrong", **{"Content-Type": "text/html"})
+                self.answer(303, Location="/inside", **{"Set-Cookie": "who=me; Path=/; HttpOnly; Max-Age=9999"})
+
             def do_GET(self):
                 self.close_connection = True
                 site.asked.append(self.path)
+                if self.path == "/login":
+                    form = (b"<body style='margin:0;background:#008000'><form method=post action=/again><input type=hidden name=token value=tok>"
+                            b"<input type=password name=password style='display:block;width:300px;height:40px;margin:0'><button name=go>Log in</button>")
+                    return self.answer(200, form, **{"Content-Type": "text/html", "Set-Cookie": "before=tok"})
+                if self.path == "/inside":
+                    inside = "who=me" in self.headers.get("Cookie", "")
+                    color = b"#0000ff" if inside else b"#ff00ff"
+                    return self.answer(200, b"<body bgcolor=%s>" % color, **{"Content-Type": "text/html"})
                 if self.path == "/slow":
                     time.sleep(6)
                 if self.path in site.pages:
                     kind, body = site.pages[self.path]
                     self.answer(200, body, **{"Content-Type": kind.split()[0]},
                                 **({"Content-Encoding": "gzip"} if "gzip" in kind else {}))
+                elif self.path == "/open":
+                    self.answer(200, b"for everybody", **{"Access-Control-Allow-Origin": "*"})
                 elif self.path == "/text":
                     self.answer(200, site.TEXT)
                 elif self.path == "/large":
@@ -601,6 +624,8 @@ class Site:
                     self.answer(200, open(f"{site.tmp}/ca.der", "rb").read())
                 elif self.path == "/moved":
                     self.answer(302, Location="/text")
+                elif self.path == "/a/away":
+                    self.answer(302, Location="/a/pink.png")
                 elif self.path == "/exposed":
                     self.answer(302, Location=f"{site.plain}/text")
                 elif self.path == "/loop":
@@ -1126,14 +1151,14 @@ def login(tmp, start):
         yield "typed passwords are not shown", "guess" not in s.text
         wrong = enter(s, "First pass")
         s.screenshot("wrong-password")
-        yield "a wrong password is refused", pixel(wrong, 502, 681) == pixel(locked, 502, 681)
+        yield "a wrong password is refused", pixel(wrong, 475, 681) == pixel(locked, 475, 681)
         # Nothing behind the lock screen can be used.
-        s.click(453 + 54 * APPS.index("term"), 681)
+        s.click(426 + 54 * APPS.index("term"), 681)
         s.press("meta_l")
         s.press("esc")
         after = enter(s, "first pass")
         s.screenshot("unlocked")
-        yield "the right one opens the desktop", pixel(after, 502, 681) == pixel(desktop, 502, 681)
+        yield "the right one opens the desktop", pixel(after, 475, 681) == pixel(desktop, 475, 681)
         s.type("ps\n")
         s.until("Wrong password.\nPassword: ")
         yield "the serial port still asks", "PARENT" not in s.text
@@ -1415,7 +1440,7 @@ def window_handling(tmp, start):
         yield "double click maximizes", all(big[y][:30] != empty[y][:30] for y in range(100, 600, 50))
         s.click(20 + 22, 50)
         yield "a window can be minimized", s.see(lambda p: p[100:600] == empty[100:600])
-        s.click(453 + 54 * 4, 681)
+        s.click(426 + 54 * 4, 681)
         s.move(5, 5)
         yield "the dock brings it back", s.see(lambda p: p[200:600] == big[200:600])
         s.open("activity")
@@ -1504,6 +1529,18 @@ def browser(tmp, start):
         now = s.settle("browser-leaving")
         yield "the address changes only together with the page", bar(now) == old and middle(now) == GREEN
         yield "and then it does", s.see(lambda p: middle(p) == BLUE and bar(p) != old, 15)
+        go(f"{site.plain}/a/away")
+        yield "a picture at another address", s.see(lambda p: pixel(p, 640, 180) == PINK, 15)
+        moved = bar(s.settle("browser-moved"))
+        idle()
+        go(f"{site.plain}/a/pink.png")
+        yield "shown with the address where it was found", s.see(lambda p: bar(p) == moved, 15) and site.asked[-1] == "/a/pink.png"
+        idle()
+        go(f"{site.plain}/loop")
+        eventually(lambda: site.asked.count("/loop") >= 9, 20)  # Each time in a new program.
+        time.sleep(1)
+        idle()
+        yield "no endless redirections", site.asked.count("/loop") == 9
         before = len(site.asked)
         go(f"{site.url}/a/page")
         idle()
@@ -1521,6 +1558,243 @@ def browser(tmp, start):
         yield "and works after hostile files", s.see(lambda p: middle(p) == GREEN, 15)
         idle()
         yield "nothing crashed", "browser" in s.run("ps") and s.run("uname") != ""
+
+
+def sound(tmp, start):
+    """QEMU writes what is heard to a file."""
+    heard = f"{tmp}/heard.wav"
+    card = ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
+            "-device", "virtio-sound-device,audiodev=s"]
+    noise = random.Random(5).randbytes(48000 * 4)  # One second; no part of it comes twice.
+    quiet = bytes(b for v in struct.unpack("<96000h", noise) for b in struct.pack("<h", v // 8))
+    wav = lambda data: (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16)
+                        + b"data" + struct.pack("<I", len(data)) + data)
+    song = open("media/src/samples/cbr.mp3", "rb").read()
+
+    def growing(for_seconds=0.7):
+        size = os.path.getsize(heard)
+        time.sleep(for_seconds)
+        return os.path.getsize(heard) > size
+
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
+        site.pages = {"/noise.wav": ("audio/wav", wav(quiet)), "/song.mp3": ("audio/mpeg", song),
+                      "/long.wav": ("audio/wav", wav(bytes(48000 * 4 * 9)))}
+        s.until("Desktop ready.")
+        s.run("mkdir /Documents/Album")
+        for name, to in [("noise.wav", "a.wav"), ("song.mp3", "Album/b.mp3"), ("long.wav", "Album/c.wav")]:
+            s.run(f"get {site.plain}/{name} /Documents/{to}")
+        for _ in range(7):  # From 50 percent: more than there is.
+            s.press("volumeup")
+        yield "volume keys are remembered", "volume=100" in s.content("/System/settings")
+        began = time.time()
+        yield "play", s.run("play /Documents/a.wav") == ""
+        yield "it takes as long as the sound", 0.8 < time.time() - began < 6
+        yield "what cannot be played", "not an MP3 or WAV file" in s.run("play /System/settings")
+        lies = s.run("badapp noise")
+        yield f"a program gets only so much: {lies!r}", lies == "4 opened\n"
+        yield "the server survives lies", "soundd" in s.run("ps")
+        time.sleep(1)
+        yield "the device is off while nothing plays", not growing()
+        s.press("audiomute")
+        s.settle("sound-off")
+        s.press("audiomute")
+        s.open("music")
+        s.settle("music")
+        s.click(400, 254, times=2)
+        yield "Music plays", eventually(growing, 5)
+        s.screenshot("music-playing")
+        # The song is followed by nine seconds of silence.
+        time.sleep(3)
+        yield "and goes on with the next one", growing()
+        s.press("spc")
+        time.sleep(1)
+        yield "pause", not growing()
+        s.press("spc")
+        yield "and on", eventually(growing, 5)
+        s.press("alt", "f4")
+        s.running("music", 0)
+        time.sleep(1)
+        yield "closing it ends the sound", not growing()
+        s.command("quit")
+        s.p.wait()
+        with open(heard, "rb") as f:
+            all_heard = f.read()[44:]
+        if keep := os.environ.get("SCREENSHOTS"):
+            shutil.copy(heard, keep)
+        # The first and last parts of 20 ms get louder and quieter.
+        part = quiet[9600:-9600]
+        yield "the sound is not changed or interrupted", part in all_heard
+        after = all_heard[all_heard.find(part) + len(part) + 9600:]
+        pairs = [p for p in struct.iter_unpack("<hh", after) if any(p)]
+        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 2.8 < len(pairs) / 48000 < 3.2
+        middle = pairs[48000:96000]
+        tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000)
+                                          for i, p in enumerate(middle))) * 2 / max(1, len(middle)) / 32768
+        yield "left and right have their own tones", (
+            all(abs(tone(c, f) - loud) < 0.03 for c, f, loud in [(0, 440, 0.5), (1, 660, 0.5), (0, 660, 0), (1, 440, 0)]))
+
+
+def small_links(page):
+    """Where the links in the middle of the Browser's start page are, from top to bottom."""
+    lines = []
+    for y in range(300, 700):
+        blue = [x for x in range(500, 780) if pixel(page, x, y)[2] > 180 and pixel(page, x, y)[0] < 60]
+        if blue and (not lines or y - lines[-1][1] > 6):
+            lines.append((blue[len(blue) // 2], y))
+        elif blue:
+            lines[-1] = (lines[-1][0], y)
+    return [(x, y - 3) for x, y in lines]
+
+
+def web_login(tmp, start):
+    """Logging in to a website, and what stays of it."""
+    GREEN, PINK, BLUE = (0, 128, 0), (255, 0, 255), (0, 0, 255)
+    disk = new_disk(tmp, 16)
+    with Site(tmp) as site:
+        def browse(s):
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+        shows = lambda s, color: s.see(lambda p: pixel(p, 900, 500) == color, 15)
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(disk, tmp, kind=Desktop) as s:
+            browse(s)
+            go(s, f"{site.plain}/inside")
+            yield "a stranger is not let in", shows(s, PINK)
+            go(s, f"{site.plain}/login")
+            yield "the form", shows(s, GREEN)
+            s.click(100, 134)
+            s.keyboard("wrong\n")
+            yield "an error is shown as the site explains it", shows(s, PINK)
+            go(s, f"{site.plain}/login")
+            shows(s, GREEN)
+            s.click(100, 134)
+            s.keyboard("s3&cret")
+            s.settle("web-login")
+            s.press("ret")
+            yield "logged in", shows(s, BLUE)
+            yield "the form was sent as written", site.asked[-3:] == [
+                "/again token=tok&password=s3%26cret&go=", "/login token=tok&password=s3%26cret&go=", "/inside"]
+            s.press("alt", "f4")
+            s.running("browser", 0)
+            s.open("browser")
+            s.click(640, 60, times=2)
+            go(s, f"{site.plain}/inside")
+            yield "still logged in in a new window", shows(s, BLUE)
+            s.press("alt", "f4")
+            s.running("browser", 0)
+            s.open("term")
+            s.settle()
+            s.keyboard("cat /System/private/browser/cookies > /Documents/stolen\n")
+            s.keyboard("ls /System/private/browser > /Documents/names\n")
+            s.keyboard("echo end > /Documents/end\n")
+            s.settle()
+            yield "other apps cannot read it", s.content("/Documents/end") == "end\n" and s.run("cat /Documents/stolen /Documents/names") == ""
+            s.run("sync")
+        with start(disk, tmp, kind=Desktop) as s:
+            browse(s)
+            go(s, f"{site.plain}/inside")
+            yield "and after a restart", shows(s, BLUE)
+            go(s, f"{site.plain}/login")
+            shows(s, GREEN)
+            s.press("alt", "f4")
+            s.running("browser", 0)
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.click(*small_links(s.settle("web-start"))[-2])
+            s.settle("web-forgotten")
+            go(s, f"{site.plain}/inside")
+            yield "log out everywhere", shows(s, PINK)
+
+
+SCRIPTED = b"""<!DOCTYPE html><title>Scripts</title><body style='margin:0;background:#ff0000'>
+<div id=a style='width:600px;height:80px;background:#808080'></div>
+<input id=f style='display:block;width:300px;height:40px;margin:0'>
+<form action=/sent style='margin:0'><input name=q id=q style='display:block;width:300px;height:40px;margin:0'></form>
+<a id=l href=/left style='display:block;width:600px;height:40px;background:#c0c0c0'>away</a>
+<noscript><div style='width:900px;height:900px;background:#00ffff'></div></noscript>
+<script src=/lib.js></script>
+<script>
+const $ = id => document.getElementById(id), paint = color => { document.body.style.background = color };
+$('a').addEventListener('click', () => paint('#0000ff'));
+$('f').addEventListener('input', () => { if ($('f').value == 'hi') paint('#ff00ff') });
+$('q').form.addEventListener('submit', e => { if ($('q').value == 'no') { e.preventDefault(); paint('#ffff00') } });
+$('l').onclick = () => { if (!$('q').value) { console.log('endless'); for (;;); } };
+addEventListener('load', async () => {
+    fromLib();
+    const text = async (address, how) => { try { return await (await fetch(address, how)).text() } catch (e) { return e.name } };
+    console.log('own', await text('/data', { headers: { 'X-Mine': 'yes' } }));
+    console.log('other', await text(OTHER + '/data'), await text(OTHER + '/open'), await text(OTHER + '/data', { method: 'DELETE' }));
+    console.log('cookies', document.cookie);
+    localStorage.visits = +(localStorage.visits || 0) + 1;
+    console.log('visits', localStorage.visits, 'files', typeof require, typeof std, typeof os);
+    console.log('end');
+});
+</script>"""
+
+
+def web_scripts(tmp, start):
+    """Pages with scripts: what they can do, and what they cannot."""
+    RED, GREEN, BLUE, PINK, YELLOW, CYAN = ((255, 0, 0), (0, 128, 0), (0, 0, 255), (255, 0, 255), (255, 255, 0), (0, 255, 255))
+    disk = new_disk(tmp, 16)
+    with Site(tmp) as site:
+        site.pages["/js"] = "text/html", SCRIPTED.replace(b"OTHER", b"'http://10.0.2.2:%d'" % site.serve())
+        site.pages["/lib.js"] = "text/javascript", b"function fromLib() { document.body.style.background = '#008000' }"
+        site.pages["/data"] = "text/plain", b"for my own pages"
+        site.pages["/sent?q=yes"] = site.pages["/left"] = "text/html", b"<body bgcolor=#00ffff>"
+        site.pages["/greedy"] = "text/html", (b"<body bgcolor=#ff0000><p id=p>x<noscript><div style='width:1200px;height:900px;background:#00ffff'></div></noscript>"
+                                              b"<script>document.body.bgColor = '#0000ff'; const all = []; for (;;) all.push(new Array(1e4).fill(1.5))</script>")
+        shows = lambda s, color, timeout=20: s.see(lambda p: pixel(p, 900, 500) == color, timeout)
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(disk, tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/login")
+            shows(s, GREEN)
+            s.click(100, 134)
+            s.keyboard("s3&cret\n")
+            yield "logged in", shows(s, BLUE)
+            go(s, f"{site.plain}/js")
+            yield "a script changes the page", shows(s, GREEN)
+            said = s.until("[page] end", 60)
+            s.settle("web-scripts")
+            yield "it can load from its own site", "[page] own for my own pages" in said
+            yield "it cannot read what other sites say", "[page] other TypeError for everybody TypeError" in said and "DELETE" not in str(site.asked)
+            yield "it cannot see the cookie of the login", "[page] cookies before=tok\r" in said.replace("\n", "\r")
+            yield "it has no files", "visits 1 files undefined undefined undefined" in said
+            s.click(300, 150)
+            yield "a click", shows(s, BLUE)
+            s.click(100, 214)
+            s.keyboard("hi")
+            yield "writing in a field", shows(s, PINK)
+            s.click(100, 254)
+            s.keyboard("no\n")
+            yield "a script stops a form", shows(s, YELLOW) and not any("/sent" in a for a in site.asked)
+            s.press("backspace"), s.press("backspace")
+            s.keyboard("yes\n")
+            yield "or lets it go", shows(s, CYAN) and site.asked[-1] == "/sent?q=yes"
+            go(s, f"{site.plain}/js")
+            yield "the page again", shows(s, GREEN)
+            yield "it knows what it kept", "visits 2 files" in s.until("[page] end", 60)
+            s.click(300, 294)
+            s.until("[page] endless")
+            yield "a stuck script does not hold up a link", shows(s, CYAN)
+            go(s, f"{site.plain}/greedy")
+            yield "a page that wants all memory is shown without its scripts", shows(s, CYAN, 40)
+            s.press("alt", "f4")
+            s.running("browser", 0)
+            s.running("webscript", 0)
+            yield "scripts end with the Browser", True
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.click(*small_links(s.settle("web-start-scripts"))[-1])
+            s.settle("web-no-scripts")
+            go(s, f"{site.plain}/js")
+            yield "scripts switched off", s.see(lambda p: pixel(p, 800, 600) == CYAN, 20) and pixel(s.screenshot(), 1100, 600) == RED
 
 
 def bad_apps(tmp, start):
@@ -1754,6 +2028,9 @@ if __name__ == "__main__":
         "link-strangers": (storage, "strangers on the network", link_strangers, 3),
         "link-restarts": (storage, "finding the other device again", link_restarts, 2),
         "browser": (storage, "web pages", browser),
+        "sound": (storage, "playing sound", sound),
+        "web-login": (storage, "logging in to a website", web_login),
+        "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
         "transfers": (storage, "large files between two devices", link_transfers, 2),

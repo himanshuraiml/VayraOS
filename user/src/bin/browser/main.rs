@@ -1,11 +1,12 @@
-//! Browser: shows pages from the web. No scripts and no cookies: a page can show things and
-//! lead to others, nothing else.
+//! Browser: shows pages from the web. Their scripts run in a program of their own
+//! (`webscript`, see `live.rs`), and every download in another (`webload`).
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 mod letters;
+mod live;
 mod page;
 
 use alloc::collections::VecDeque;
@@ -14,15 +15,18 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use letters::Letters;
+use live::{After, Live};
 use page::{escape, Need, Picture, View};
 use vayra_user::gfx::theme::THEMES;
 use vayra_user::gfx::{Canvas, Font, Rect, WHITE};
-use vayra_user::http::Url;
+use new_os_hal::cookies::{self, From, Jar};
+use vayra_user::http::{Extras, Form, Url};
 use vayra_user::load::{self, Loaded};
 use vayra_user::ui::{self, key, App, Event, Field, Key, Ui};
 use vayra_user::windows::{ALT, SHIFT};
 use vayra_user::*;
-use vayra_web::Item;
+use vayra_script::codes::{ask, tell};
+use vayra_web::{Document, Item};
 
 entry!(main);
 
@@ -41,7 +45,25 @@ h1{color:#0d9488;margin-bottom:4px}p{line-height:1.5}</style><h1>Browser</h1>
 <p>Type an address or words to search for at the top.</p>
 <p><a href='https://en.wikipedia.org/'>Wikipedia</a> &middot; <a href='https://html.duckduckgo.com/html/'>Search</a>
 &middot; <a href='https://news.ycombinator.com/'>Hacker News</a> &middot; <a href='https://www.gutenberg.org/'>Free books</a></p>
-<p><small>This Browser runs no scripts and keeps no cookies. Pages that need them, for example to log in, do not work yet.</small></p>";
+";
+/// A link that only works on that page.
+const FORGET: &str = "vayra:forget";
+const COOKIES: &str = "cookies";
+/// Changes whether pages may run scripts.
+const SCRIPTS: &str = "vayra:scripts";
+/// A file with this name says that they may not.
+const NO_SCRIPTS: &str = "no-scripts";
+/// A folder with what scripts keep, a file for each site.
+const STORE: &str = "storage";
+const MAX_STORE: usize = 2_000_000;
+/// It is written at most this often.
+const STORE_MS: u64 = 3000;
+/// With less free memory than this, a page does without scripts and more pictures and styles.
+const LEAST_FREE: u64 = 14 << 20;
+/// Of so many sites.
+const MAX_STORES: usize = 300;
+/// Downloads that may wait.
+const MAX_WISHES: usize = 300;
 
 const SEARCH: &str = "https://html.duckduckgo.com/html/?q=";
 
@@ -52,10 +74,55 @@ enum Focus {
     Field(usize),
 }
 
+/// A download.
+struct Fetch {
+    url: Url,
+    job: Job,
+    /// How often servers sent it to another address.
+    moved: usize,
+    form: Option<Form>,
+    /// The page that wants it; `None` if the user does.
+    from: Option<Url>,
+    /// For a script: what else the request says.
+    extras: Extras,
+    /// It came by another site, so that must allow the page to read it.
+    crossed: bool,
+}
+
+impl Fetch {
+    fn new(url: Url, job: Job, from: Option<Url>) -> Self {
+        let mut fetch = Self { url, job, moved: 0, form: None, from, extras: Extras::default(), crossed: false };
+        fetch.crossed = fetch.is_from_other_origin();
+        fetch
+    }
+
+    fn is_from_other_origin(&self) -> bool {
+        self.from.as_ref().is_some_and(|f| f.origin() != self.url.origin())
+    }
+
+    fn is_from_other_site(&self) -> bool {
+        self.from.as_ref().is_some_and(|f| cookies::site(&f.host) != cookies::site(&self.url.host))
+    }
+
+    /// Whether the server may get and set cookies. What a page contains from other sites
+    /// may not: it could follow the user from site to site.
+    fn has_cookies(&self) -> bool {
+        match self.job {
+            Job::Page(_) => true,
+            Job::Answer(_, none) => !none && !self.crossed,
+            _ => !self.is_from_other_site(),
+        }
+    }
+}
+
 enum Job {
     /// With the part of the address after `#`.
     Page(String),
     Part(Need),
+    /// A script file of the page.
+    Script,
+    /// For a script: the number of its request, and whether it wants no cookies.
+    Answer(u32, bool),
 }
 
 /// How the history changes when a page arrives.
@@ -66,14 +133,23 @@ enum How {
     To(usize),
 }
 
+#[derive(Default)]
 struct Visit {
     address: String,
     scroll: i32,
+    /// If scripts made it: of which page ([`Live::serial`]), and their number for it.
+    step: Option<(u64, u32)>,
 }
 
 struct Browser {
     letters: Letters,
+    jar: Jar,
     view: View,
+    /// The scripts of the page.
+    live: Option<Live>,
+    pages: u64,
+    /// Whether pages may run scripts.
+    scripts: bool,
     /// Of the page that is shown, unless the user is typing.
     address: Field,
     /// What is being opened. Not in the address bar yet: until it is there, the page of
@@ -84,8 +160,9 @@ struct Browser {
     at: usize,
     how: How,
     scroll: (i32, i32),
-    waiting: VecDeque<(Url, Job)>,
-    loading: Vec<(u64, Job)>,
+    waiting: VecDeque<Fetch>,
+    /// With the pid of the program that does it.
+    loading: Vec<(u64, Fetch)>,
     /// Until when the page waits for style sheets.
     styles_until: Option<u64>,
     /// Style sheets that are still missing.
@@ -97,19 +174,28 @@ struct Browser {
     status: String,
     /// Where the mouse went down in the page, the scroll position then, and whether it moved.
     held: Option<((i32, i32), (i32, i32), bool)>,
+    /// The scroll position that the scripts know.
+    told_scroll: i32,
     reports: Cap,
 }
 
 fn main(_: u64) -> u32 {
     let Ok(reports) = endpoint() else { return 1 };
     let Some(letters) = Letters::new().filter(|_| watch_children(reports).is_ok()) else { return 1 };
+    let mut jar = Jar::default();
+    load_cookies(&mut jar);
+    let scripts = files::stat(&own_file(NO_SCRIPTS)).is_err();
     let mut app = Browser {
         letters,
-        view: View::new(None, START.as_bytes(), "text/html"),
+        view: start_page(&jar, scripts),
+        jar,
+        live: None,
+        pages: 0,
+        scripts,
         address: Field::new(""),
         pending: String::new(),
         focus: Focus::Address,
-        history: Vec::from([Visit { address: String::new(), scroll: 0 }]),
+        history: Vec::from([Visit::default()]),
         at: 0,
         how: How::New,
         scroll: (0, 0),
@@ -121,6 +207,7 @@ fn main(_: u64) -> u32 {
         resume: 0,
         status: String::new(),
         held: None,
+        told_scroll: 0,
         reports,
     };
     // From another device: how far down, then the address.
@@ -132,6 +219,53 @@ fn main(_: u64) -> u32 {
         app.enter(address);
     }
     ui::run("browser", (900, 560), Some(reports), &mut app)
+}
+
+/// The page on which the user can begin.
+fn start_page(jar: &Jar, scripts: bool) -> View {
+    let mut text = String::from(START);
+    let sites = jar.sites(unix_time());
+    if !sites.is_empty() {
+        let names: Vec<String> = sites.iter().take(20).map(|s| escape(s)).collect();
+        let more = if sites.len() > 20 { format!(" and {} more", sites.len() - 20) } else { String::new() };
+        text += &format!("<p><small>These sites can know you again: {}{more}.<br><a href='{FORGET}'>Log out everywhere</a></small></p>", names.join(", "));
+    }
+    let (now, other) = if scripts { ("Pages may run scripts.", "Do not run scripts") } else { ("Pages may not run scripts. Many then work only in part.", "Run scripts") };
+    text += &format!("<p><small>{now}<br><a href='{SCRIPTS}'>{other}</a></small></p>");
+    View::new(None, text.as_bytes(), "text/html")
+}
+
+/// In the folder that only the Browser can use.
+fn own_file(name: &str) -> String {
+    windows::app("browser").map_or(String::new(), |a| files::join(&a.own_folder(), name))
+}
+
+fn cookie_file() -> String {
+    own_file(COOKIES)
+}
+
+/// Where the scripts of a site keep things.
+fn store_file(url: &Url) -> String {
+    let name: String = url.origin().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    files::join(&own_file(STORE), &name)
+}
+
+/// When the computer was started.
+fn started() -> u64 {
+    unix_time().saturating_sub(time_ms() / 1000)
+}
+
+/// Other windows of the Browser may have changed them.
+fn load_cookies(jar: &mut Jar) {
+    if let Ok(text) = files::read_all(&cookie_file()) {
+        jar.load(&String::from_utf8_lossy(&text), started(), unix_time());
+    }
+}
+
+fn save_cookies(jar: &mut Jar) {
+    load_cookies(jar);
+    // Without a disk they last as long as the window.
+    let _ = trees::save(&cookie_file(), jar.encode(started()).as_bytes());
 }
 
 /// What a text in the address field means.
@@ -163,14 +297,20 @@ impl Browser {
         (self.sheets, self.styles_until) = (0, None);
     }
 
-    /// Opens an address. The old page stays until the new one is there.
+    /// Opens an address for the user.
     fn open(&mut self, address: &str, how: How) {
+        self.open_for(None, address, None, how);
+    }
+
+    /// Opens an address, perhaps for a page. The old page stays until the new one is there.
+    fn open_for(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How) {
         self.stop();
         self.how = how;
         self.focus = Focus::Page;
         self.target = None;
         if address.is_empty() {
-            return self.show(View::new(None, START.as_bytes(), "text/html"), String::new());
+            load_cookies(&mut self.jar);
+            return self.show(start_page(&self.jar, self.scripts), String::new());
         }
         self.address = Field::new(&self.history[self.at].address);
         self.pending = address.into();
@@ -179,26 +319,38 @@ impl Browser {
             return self.fail(None, address, "this is not an address that can be opened");
         };
         self.status = format!("Loading {} ...", url.host);
-        self.waiting.push_back((url, Job::Page(part.into())));
+        load_cookies(&mut self.jar);
+        self.waiting.push_back(Fetch { form, ..Fetch::new(url, Job::Page(part.into()), from) });
         self.load_more();
     }
 
     fn load_more(&mut self) {
         while self.loading.len() < MAX_LOADING {
-            let Some((url, job)) = self.waiting.pop_front() else { break };
-            let size = match &job {
+            let Some(fetch) = self.waiting.pop_front() else { break };
+            let size = match &fetch.job {
                 Job::Part(Need::Picture(_, size)) => *size,
                 _ => (0, 0),
             };
-            match load::start(&url.to_string(), size, self.reports) {
-                Ok(pid) => self.loading.push((pid, job)),
+            let kind = match (fetch.is_from_other_site(), &fetch.form) {
+                (false, _) => From::Same,
+                (true, None) => From::Link,
+                (true, Some(_)) => From::Form,
+            };
+            let extras = Extras {
+                cookies: if fetch.has_cookies() { self.jar.header(&fetch.url, kind, unix_time()) } else { String::new() },
+                origin: fetch.from.as_ref().map_or(String::new(), Url::origin),
+                form: fetch.form.clone(),
+                ..fetch.extras.clone()
+            };
+            match load::start(&fetch.url.to_string(), size, &extras, self.reports) {
+                Ok(pid) => self.loading.push((pid, fetch)),
                 Err(_) if self.loading.is_empty() => {
                     self.status = "Not enough memory to load this".into();
                     self.waiting.clear();
                 }
                 Err(_) => {
                     // Once one of the others has ended.
-                    self.waiting.push_front((url, job));
+                    self.waiting.push_front(fetch);
                     break;
                 }
             }
@@ -230,16 +382,17 @@ impl Browser {
         if let Some(old) = self.history.get_mut(self.at) {
             old.scroll = self.scroll.1;
         }
+        self.end_scripts();
         self.scroll = (0, core::mem::take(&mut self.resume));
         match self.how {
             How::To(at) if at < self.history.len() => {
                 self.at = at;
                 self.scroll.1 = self.history[at].scroll;
-                self.history[at].address = address.clone();
+                self.history[at] = Visit { address: address.clone(), scroll: self.scroll.1, step: None };
             }
             _ => {
                 self.history.truncate(self.at + 1);
-                self.history.push(Visit { address: address.clone(), scroll: 0 });
+                self.history.push(Visit { address: address.clone(), ..Visit::default() });
                 if self.history.len() > MAX_HISTORY {
                     self.history.remove(0);
                 }
@@ -255,10 +408,31 @@ impl Browser {
         }
     }
 
-    fn arrived(&mut self, job: Job, what: Option<Loaded>, ui: &mut Ui) {
+    fn arrived(&mut self, fetch: Fetch, what: Option<Loaded>, ui: &mut Ui) {
+        let Fetch { url, job, moved, form, from, mut extras, mut crossed } = fetch;
+        let what = match what {
+            Some(Loaded::Moved(to, again)) => {
+                let next = http::follow(&url, &to).and_then(|n| if moved < http::MAX_REDIRECTS { Ok(n) } else { Err(http::TOO_MANY) });
+                match next {
+                    Ok(url) => {
+                        if from.as_ref().is_some_and(|f| f.origin() != url.origin()) {
+                            // What the script said was meant for its own site.
+                            crossed = true;
+                            extras.headers.clear();
+                        }
+                        if !again && extras.method != "GET" {
+                            extras.method.clear();
+                        }
+                        return self.waiting.push_front(Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed });
+                    }
+                    Err(why) => Some(Loaded::Failed(format!("{}: {why}", url.host))),
+                }
+            }
+            other => other,
+        };
+        let address = url.to_string();
         match (job, what) {
-            (Job::Page(part), Some(Loaded::Content(data, kind, address))) => {
-                let Some(url) = Url::parse(&address) else { return };
+            (Job::Page(part), Some(Loaded::Content(data, kind, ..))) => {
                 let shown = if part.is_empty() { address } else { format!("{address}#{part}") };
                 let start = &data[..data.len().min(1000)];
                 if start.contains(&0) {
@@ -267,10 +441,13 @@ impl Browser {
                     return self.fail(None, &shown, &why);
                 }
                 let mut view = View::new(Some(url), &data, &kind);
-                if let Some(next) = refresh(&view) {
+                if let Some(next) = refresh(&view, self.scripts) {
                     // The page only leads to another one.
-                    return self.open(&next, self.how);
+                    return self.open_for(view.url.clone(), &next, None, self.how);
                 }
+                let scripts = self.scripts && view.url.is_some() && view.doc.has_scripts();
+                view.live = scripts;
+                view.doc.with_scripts(scripts);
                 if !part.is_empty() && self.how == How::New {
                     self.target = Some(part);
                 }
@@ -278,13 +455,17 @@ impl Browser {
                 self.sheets = sheets.len();
                 self.styles_until = Some(time_ms() + if sheets.is_empty() { 0 } else { SHEETS_MS });
                 ui.wake_in(SHEETS_MS);
-                self.waiting.extend(sheets.into_iter().map(|(url, need)| (url, Job::Part(need))));
+                self.waiting.extend(sheets.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), view.url.clone())));
                 self.show(view, shown);
+                if scripts {
+                    self.start_scripts(ui);
+                }
+                if self.live.is_none() {
+                    self.view.html = String::new();
+                }
             }
             (Job::Page(_), Some(Loaded::Picture(pixels, (w, h), natural))) => {
-                let address = self.pending.clone();
-                let url = Url::parse(&address);
-                self.show(View::of_picture(url, Picture { pixels, w, h }, natural), address);
+                self.show(View::of_picture(Some(url), Picture { pixels, w, h }, natural), address);
             }
             (Job::Page(_), other) => {
                 let why = match other {
@@ -296,12 +477,38 @@ impl Browser {
             }
             (Job::Part(Need::Sheet(i)), what) => {
                 self.sheets = self.sheets.saturating_sub(1);
-                if let Some(Loaded::Content(data, kind, _)) = what {
+                if let Some(Loaded::Content(data, kind, 200..=299, _)) = what {
                     self.view.add_sheet(i, &data, &kind);
                 }
             }
+            (Job::Part(_), _) if free_memory() < LEAST_FREE => self.status = "Parts of this page are missing: there is not enough memory".into(),
             (Job::Part(Need::Picture(nodes, _)), Some(Loaded::Picture(pixels, (w, h), natural))) => {
                 self.view.add_picture(&nodes, Picture { pixels, w, h }, natural);
+            }
+            (Job::Script, what) => {
+                // Else a page could look at something that is no script.
+                let is_script = |kind: &str| !crossed || kind.is_empty() || ["javascript", "ecmascript"].iter().any(|k| kind.to_ascii_lowercase().contains(k));
+                let text = match what {
+                    Some(Loaded::Content(data, kind, 200..=299, _)) if is_script(&kind) => Some(vayra_web::decode(&data, &kind)),
+                    _ => None,
+                };
+                // Under the address by which it was asked for.
+                let address = extras.origin;
+                if let Some(live) = &mut self.live {
+                    live.send(scripts::SCRIPT, format!("{address}\0{}\0{}", text.is_some() as u8, text.unwrap_or_default()));
+                }
+            }
+            (Job::Answer(id, _), what) => {
+                let page = from.map_or(String::new(), |f| f.origin());
+                let answer = match what {
+                    Some(Loaded::Content(data, kind, status, allowed)) if !crossed || allowed == "*" || allowed == page => {
+                        format!("{id}\0{status}\0{kind}\0{address}\0{}", vayra_web::decode(&data, &kind))
+                    }
+                    _ => format!("{id}\0\0\0\0"),
+                };
+                if let Some(live) = &mut self.live {
+                    live.tell(tell::ANSWER, answer);
+                }
             }
             _ => {}
         }
@@ -310,6 +517,14 @@ impl Browser {
     // Moving around.
 
     fn go(&mut self, to: usize) {
+        let step = self.history.get(to).and_then(|v| v.step);
+        if let (Some((serial, step)), Some(live)) = (step, &mut self.live) {
+            if live.serial == serial {
+                self.at = to;
+                self.address = Field::new(&self.history[to].address);
+                return live.tell(tell::STEP, step.to_string());
+            }
+        }
         if let Some(address) = self.history.get(to).map(|v| v.address.clone()) {
             self.open(&address, How::To(to));
         }
@@ -325,7 +540,18 @@ impl Browser {
         let doc = &self.view.doc;
         if doc.tag(node) != "a" {
             if self.view.doc.press(node) {
-                return self.view.changed();
+                self.view.changed();
+                // Scripts want to know what was chosen or opened.
+                let doc = &self.view.doc;
+                let (n, on) = match doc.tag(node) {
+                    "select" => (doc.chosen(node), true),
+                    "summary" => (Some(doc.nodes[node].parent), doc.attr(doc.nodes[node].parent, "open").is_some()),
+                    _ => (None, false),
+                };
+                if let (Some(live), Some(n)) = (&mut self.live, n) {
+                    live.tell(tell::CHOICE, format!("{}\0{}", self.view.keys[n], on as u8));
+                }
+                return;
             }
             return match self.view.doc.tag(node) {
                 "input" | "button" => self.submit(node),
@@ -333,6 +559,24 @@ impl Browser {
             };
         }
         let address = doc.attr(node, "href").unwrap_or("").trim().to_string();
+        // Only the page that the Browser made itself has neither of these addresses.
+        let own = self.view.url.is_none() && self.history[self.at].address.is_empty();
+        if own && (address == FORGET || address == SCRIPTS) {
+            let result = if address == FORGET {
+                self.jar = Jar::default();
+                let folder = own_file(STORE);
+                let rest = if files::stat(&folder).is_ok() { trees::remove(&folder) } else { Ok(()) };
+                trees::save(&cookie_file(), b"").and(rest)
+            } else {
+                self.scripts = !self.scripts;
+                let file = own_file(NO_SCRIPTS);
+                if self.scripts { trees::remove(&file) } else { trees::save(&file, b"") }
+            };
+            if let Err(e) = result {
+                self.status = e;
+            }
+            return self.show(start_page(&self.jar, self.scripts), String::new());
+        }
         if let Some(part) = address.strip_prefix('#') {
             self.target = Some(part.into());
             return;
@@ -340,9 +584,9 @@ impl Browser {
         match self.view.resolve(&address) {
             Some(url) => {
                 let part = address.split_once('#').map_or(String::new(), |(_, p)| format!("#{p}"));
-                self.open(&format!("{url}{part}"), How::New);
+                self.open_for(self.view.url.clone(), &format!("{url}{part}"), None, How::New);
             }
-            None if address.starts_with("javascript:") => self.status = "This link needs scripts, which do not work yet".into(),
+            None if address.starts_with("javascript:") => self.status = "This link needs scripts".into(),
             None => self.status = format!("This link leads out of the web: {}", address.chars().take(60).collect::<String>()),
         }
     }
@@ -350,9 +594,15 @@ impl Browser {
     fn submit(&mut self, node: usize) {
         let fields = &self.view.fields;
         let result = self.view.doc.submit(node, &|n| fields.get(&n).map(|f| f.text.clone()));
-        match result.map(|address| self.view.resolve(&address)) {
-            Ok(Some(url)) => self.open(&url.to_string(), How::New),
-            Ok(None) => self.status = "This form leads nowhere".into(),
+        match result.map(|s| (self.view.resolve(&s.address), s.post)) {
+            Ok((Some(url), Some(_))) if !url.secure && self.view.url.as_ref().is_some_and(|u| u.secure) => {
+                self.status = "Not sent: others could read it on the way".into();
+            }
+            Ok((Some(url), post)) => {
+                let form = post.map(|(kind, data)| Form { kind, data: data.into_bytes() });
+                self.open_for(self.view.url.clone(), &url.to_string(), form, How::New);
+            }
+            Ok((None, _)) => self.status = "This form leads nowhere".into(),
             Err(why) => self.status = format!("Not sent: {why}"),
         }
     }
@@ -398,7 +648,19 @@ impl Browser {
             Event::Up => {
                 let Some(((x, y), _, false)) = self.held.take() else { return };
                 let (x, y) = (x - view.x + self.scroll.0, y - view.y + self.scroll.1);
-                let Some(node) = self.view.page.link_at(x, y) else { return };
+                let link = self.view.page.link_at(x, y);
+                if self.live.is_some() {
+                    let hit = self.view.page.node_at(x, y).or(link).or(self.view.doc.find("body")).or(self.view.doc.find("html"));
+                    let typing = link.is_some_and(|n| self.is_text_field(n));
+                    let after = link.filter(|_| !typing).map_or(After::Nothing, |n| After::Follow(self.view.keys[n]));
+                    if let (Some(hit), Some(live)) = (hit, &mut self.live) {
+                        live.ask(tell::CLICK, format!("{}\0{x}\0{y}", self.view.keys[hit]), after);
+                    }
+                    if !typing {
+                        return;
+                    }
+                }
+                let Some(node) = link else { return };
                 if self.is_text_field(node) {
                     self.focus = Focus::Field(node);
                     self.entered(node);
@@ -554,12 +816,12 @@ impl Browser {
                     }
                 }
                 Item::Field { node, rect, .. } => fields.push((*node, place(rect))),
-                Item::Link { .. } | Item::Anchor { .. } => {}
+                Item::Link { .. } | Item::Anchor { .. } | Item::Box { .. } => {}
             }
         }
         // Fields look the same on every page: light, as most pages are.
         let theme = core::mem::replace(&mut ui.theme, &THEMES[1]);
-        let mut enter = None;
+        let (mut enter, mut typed) = (None, None);
         for (node, r) in fields {
             let active = self.focus == Focus::Field(node);
             if r.intersect(seen).is_empty() && !active {
@@ -569,8 +831,12 @@ impl Browser {
                 let hint = self.view.doc.attr(node, "placeholder").map(String::from);
                 let field = self.entered(node);
                 if active {
+                    let before = field.text.clone();
                     if ui.field(r, field) {
                         enter = Some(node);
+                    }
+                    if field.text != before {
+                        typed = Some((node, field.text.clone()));
                     }
                 } else {
                     ui.draw_field(r, field, false);
@@ -595,8 +861,16 @@ impl Browser {
         }
         ui.theme = theme;
         ui.canvas.set_clip(clip);
-        if let Some(node) = enter {
-            self.submit(node);
+        if let (Some(live), Some((node, text))) = (&mut self.live, typed) {
+            live.tell(tell::INPUT, format!("{}\0{}", self.view.keys[node], text.replace('\0', "")));
+        }
+        match (enter, &mut self.live) {
+            (Some(node), Some(live)) => {
+                let key = self.view.keys[node];
+                live.ask(tell::ENTER, key.to_string(), After::Submit(key));
+            }
+            (Some(node), None) => self.submit(node),
+            _ => {}
         }
     }
 
@@ -610,14 +884,15 @@ impl Browser {
             // Now it is known which pictures have a place, and how large they are.
             self.styles_until = None;
             self.view.arrange(&self.letters, (view.w, view.h));
-            let pictures = self.view.wanted_pictures();
-            self.waiting.extend(pictures.into_iter().map(|(url, need)| (url, Job::Part(need))));
-            self.load_more();
+            self.load_parts();
         }
         self.view.arrange(&self.letters, (view.w, view.h));
         self.mouse(ui, view);
         match (self.focus, ui.key()) {
-            (Focus::Page, Some(k)) => self.page_key(k, view),
+            (Focus::Page, Some(k)) => {
+                self.page_key(k, view);
+                self.tell_key(k);
+            }
             (Focus::Field(_), Some(k)) if k.code == key::ESC => self.focus = Focus::Page,
             _ => {}
         }
@@ -632,6 +907,7 @@ impl Browser {
         self.scroll.0 = self.scroll.0.clamp(0, (page.width - view.w).max(0));
         self.scroll.1 = self.scroll.1.clamp(0, (page.height - view.h).max(0));
         self.draw_page(ui, view);
+        self.tell_boxes((view.w, view.h));
         let (first, total) = (self.scroll.1 as usize, self.view.page.height as usize);
         let bar = core::mem::replace(&mut ui.theme, &THEMES[1]);
         ui.scrollbar(view, first, view.h as usize, total);
@@ -649,29 +925,329 @@ fn fill(canvas: &mut Canvas, r: Rect, radius: i32, color: u32) {
     }
 }
 
-/// Where `<meta http-equiv="refresh">` leads, if at once and not to the page itself.
-fn refresh(view: &View) -> Option<String> {
+/// Where `<meta http-equiv="refresh">` leads, if at once and not to the page itself. Some
+/// are only for browsers without scripts.
+fn refresh(view: &View, scripts: bool) -> Option<String> {
     let doc = &view.doc;
-    let is_refresh = |n: &usize| doc.tag(*n) == "meta" && doc.attr(*n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("refresh"));
+    let hidden = |n: usize| scripts && core::iter::successors(Some(n), |n| (*n != 0).then(|| doc.nodes[*n].parent)).any(|n| doc.tag(n) == "noscript");
+    let is_refresh = |n: &usize| doc.tag(*n) == "meta" && !hidden(*n) && doc.attr(*n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("refresh"));
     let content = doc.attr((0..doc.nodes.len()).find(is_refresh)?, "content")?;
     let (wait, rest) = content.split_once([';', ','])?;
     let rest = rest.trim();
     let address = if rest.get(..4)?.eq_ignore_ascii_case("url=") { &rest[4..] } else { rest };
     let url = view.resolve(address.trim_matches(['"', '\'', ' ']))?;
-    let inside = doc.find("noscript").is_some_and(|n| doc.text(n).contains("refresh"));
-    (wait.trim().parse::<f32>().ok()? < 5.0 && Some(&url) != view.url.as_ref() && !inside).then(|| url.to_string())
+    (wait.trim().parse::<f32>().ok()? < 5.0 && Some(&url) != view.url.as_ref()).then(|| url.to_string())
+}
+
+impl Browser {
+    // Scripts.
+
+    fn start_scripts(&mut self, ui: &mut Ui) {
+        let Some(url) = self.view.url.clone() else { return };
+        let stored = files::read_all(&store_file(&url)).ok().and_then(|s| String::from_utf8(s).ok());
+        let stored = stored.filter(|s| !s.is_empty() && s.split('\0').count() % 2 == 0);
+        let count = stored.as_ref().map_or(0, |s| s.split('\0').count() / 2);
+        let stored = stored.map_or(String::new(), |s| s + "\0");
+        let part = self.history[self.at].address.split_once('#').map_or(String::new(), |(_, p)| format!("#{}", p.replace('\0', "")));
+        let cookies = self.jar.for_scripts(&url, unix_time());
+        let begin = format!("{url}{part}\0{}\0{}\0{cookies}\0{count}\0{stored}{}", ui.area.w, ui.area.h - BAR, self.view.html);
+        match scripts::start(&begin, settings::load_zone(), self.reports) {
+            Ok(pid) => {
+                self.pages += 1;
+                self.history[self.at].step = Some((self.pages, 0));
+                self.live = Some(Live::new(pid, self.pages, url));
+            }
+            Err(_) => {
+                self.status = "Not enough memory for the scripts of this page".into();
+                self.view.live = false;
+                self.view.doc.with_scripts(false);
+                self.view.changed();
+            }
+        }
+    }
+
+    fn end_scripts(&mut self) {
+        if let Some(live) = self.live.take() {
+            save_store(&live);
+            live.end();
+        }
+    }
+
+    /// Messages that wait, answers that do not come, and what is to be saved.
+    fn look_after_scripts(&mut self, ui: &mut Ui) {
+        let Some(live) = &mut self.live else { return };
+        if live.pump() {
+            ui.wake_in(20);
+        }
+        if live.store.is_some() {
+            let since = time_ms().saturating_sub(live.saved_at);
+            if since >= STORE_MS {
+                save_store(live);
+                (live.store, live.saved_at) = (None, time_ms());
+            } else {
+                ui.wake_in(STORE_MS - since);
+            }
+        }
+        match live.overdue() {
+            Ok(after) => self.do_after(after),
+            Err(Some(ms)) => ui.wake_in(ms + 1),
+            Err(None) => {}
+        }
+    }
+
+    fn do_after(&mut self, after: After) {
+        match after {
+            After::Follow(key) => {
+                if let Some(n) = self.view.node(key) {
+                    self.follow(n);
+                }
+            }
+            After::Submit(key) => {
+                if let Some(n) = self.view.node(key) {
+                    self.submit(n);
+                }
+            }
+            After::Nothing => {}
+        }
+    }
+
+    /// Loads what the page needs and has not asked for yet.
+    fn load_parts(&mut self) {
+        let mut parts = self.view.wanted_sheets();
+        parts.extend(self.view.wanted_pictures());
+        self.waiting.extend(parts.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), self.view.url.clone())));
+        self.load_more();
+    }
+
+    fn tell_cookies(&mut self) {
+        if let Some(live) = &mut self.live {
+            let text = self.jar.for_scripts(&live.url, unix_time());
+            live.send(scripts::COOKIES, text);
+        }
+    }
+
+    fn tell_boxes(&mut self, size: (i32, i32)) {
+        let Some(live) = &mut self.live else { return };
+        let (x, y) = self.scroll;
+        if core::mem::take(&mut self.view.moved) {
+            let boxes = self.view.boxes();
+            live.tell(tell::BOXES, format!("{x}\0{y}\0{}\0{}\0{}\0{boxes}", size.0, size.1, self.view.page.height));
+            self.told_scroll = y;
+        } else if self.told_scroll != y {
+            self.told_scroll = y;
+            live.tell(tell::SCROLLED, y.to_string());
+        }
+    }
+
+    fn tell_key(&mut self, k: Key) {
+        let name = match k.code {
+            key::ESC => "Escape".into(),
+            key::LEFT => "ArrowLeft".into(),
+            key::RIGHT => "ArrowRight".into(),
+            key::UP => "ArrowUp".into(),
+            key::DOWN => "ArrowDown".into(),
+            _ if k.char == b'\n' => "Enter".into(),
+            _ => match k.typed() {
+                Some(c) => String::from(c),
+                None => return,
+            },
+        };
+        let code = match name.as_str() {
+            "Escape" => 27,
+            "Enter" => 13,
+            "ArrowLeft" => 37,
+            "ArrowUp" => 38,
+            "ArrowRight" => 39,
+            "ArrowDown" => 40,
+            c => c.chars().next().map_or(0, |c| c.to_ascii_uppercase() as u32),
+        };
+        if let Some(live) = &mut self.live {
+            live.tell(tell::KEY, format!("{name}\0{code}"));
+        }
+    }
+
+    /// What a script asks for. It decides nothing here: each wish is checked.
+    fn script_wants(&mut self, what: u8, text: &str, ui: &mut Ui) {
+        let Some(live) = &mut self.live else { return };
+        let (first, rest) = text.split_once('\0').unwrap_or((text, ""));
+        let what = match what {
+            scripts::DONE => {
+                let after = live.done(text == "1");
+                return self.do_after(after);
+            }
+            w => w as i32,
+        };
+        match what {
+            ask::SHOW => {
+                let Some((doc, keys)) = Document::from_records(rest) else { return };
+                let is_newest = first.parse() == Ok(live.events);
+                live.has_shown = true;
+                let active = if let Focus::Field(n) = self.focus { self.view.keys.get(n).copied() } else { None };
+                self.view.replace(doc, keys, is_newest, active);
+                if let Some(key) = active {
+                    self.focus = self.view.node(key).map_or(Focus::Page, Focus::Field);
+                }
+                // Its places are wanted even if nothing moves.
+                self.view.changed();
+                if self.styles_until.is_none() {
+                    self.styles_until = Some(0);
+                }
+            }
+            ask::OPEN => {
+                let (page, touched) = (live.url.clone(), live.touched);
+                // Without the user a page must not fill the history.
+                let how = if rest == "1" || !touched { How::To(self.at) } else { How::New };
+                match Url::parse(&vayra_web::encode_address(first.split('#').next().unwrap_or(""))) {
+                    Some(url) if url.secure || !page.secure => self.open_for(Some(page), first, None, how),
+                    _ => self.status = "The page leads to an address that cannot be opened".into(),
+                }
+            }
+            ask::SET_COOKIE => {
+                self.jar.set_by_script(&live.url, text, unix_time());
+                if self.jar.has_changes() {
+                    save_cookies(&mut self.jar);
+                }
+                self.tell_cookies();
+            }
+            ask::FETCH => match live::read_request(text, &live.url) {
+                Some(Ok(mut r)) if self.waiting.len() < MAX_WISHES => {
+                    let fetch = Fetch::new(r.url, Job::Answer(r.id, r.no_cookies), Some(live.url.clone()));
+                    let form = r.extras.form.take();
+                    self.waiting.push_back(Fetch { form, extras: r.extras, ..fetch });
+                    self.load_more();
+                }
+                Some(Ok(live::Request { id, .. }) | Err(id)) => live.tell(tell::ANSWER, format!("{id}\0\0\0\0")),
+                None => {}
+            },
+            ask::WANT => {
+                let wish = self.view.resolve_part(text).filter(|_| self.waiting.len() < MAX_WISHES);
+                let Some(url) = wish else {
+                    return live.send(scripts::SCRIPT, format!("{text}\00\0"));
+                };
+                let mut fetch = Fetch::new(url, Job::Script, Some(live.url.clone()));
+                fetch.extras.origin = text.into();
+                // Scripts come before pictures.
+                let at = self.waiting.iter().position(|f| matches!(f.job, Job::Part(Need::Picture(..)))).unwrap_or(self.waiting.len());
+                self.waiting.insert(at, fetch);
+                self.load_more();
+            }
+            ask::SUBMIT => {
+                let key = if rest.is_empty() { first } else { rest };
+                if let Some(n) = key.parse().ok().and_then(|k| self.view.node(k)) {
+                    self.submit(n);
+                }
+            }
+            ask::STEP => {
+                let (number, replace) = rest.split_once('\0').unwrap_or((rest, ""));
+                let url = Url::parse(&vayra_web::encode_address(first.split('#').next().unwrap_or("")));
+                let (Ok(number), Some(url)) = (number.parse(), url) else { return };
+                // The address says whose page this is.
+                if url.origin() != live.url.origin() {
+                    return;
+                }
+                let step = Some((live.serial, number));
+                if replace == "1" || !live.touched {
+                    (self.history[self.at].address, self.history[self.at].step) = (first.into(), step);
+                } else {
+                    self.history[self.at].scroll = self.scroll.1;
+                    self.history.truncate(self.at + 1);
+                    self.history.push(Visit { address: first.into(), scroll: 0, step });
+                    if self.history.len() > MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                    self.at = self.history.len() - 1;
+                }
+                live.url = url;
+                self.view.url = Some(live.url.clone());
+                if self.focus != Focus::Address {
+                    self.address = Field::new(first);
+                }
+            }
+            ask::GO => {
+                let to = first.parse::<i32>().ok().and_then(|n| self.at.checked_add_signed(n as isize));
+                match to {
+                    Some(to) if to == self.at => self.reload(),
+                    Some(to) => self.go(to),
+                    None => {}
+                }
+            }
+            ask::SCROLL => {
+                let page = &self.view.page;
+                let place = first.parse().ok().and_then(|k| self.view.node(k)).and_then(|n| page.boxes(&self.view.doc).get(&n).map(|r| r.y));
+                self.scroll.1 = place.or(rest.parse().ok()).unwrap_or(self.scroll.1);
+            }
+            ask::SAY => self.status = format!("The page says: {}", text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>()),
+            ask::LOG => println!("[page] {}", text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(1000).collect::<String>()),
+            ask::STORE => live.store = (text.len() <= MAX_STORE).then(|| text.into()),
+            _ => {}
+        }
+        self.look_after_scripts(ui);
+    }
+}
+
+/// Keeps what scripts have stored.
+fn save_store(live: &Live) {
+    let Some(text) = &live.store else { return };
+    let folder = own_file(STORE);
+    let known = files::stat(&store_file(&live.url)).is_ok();
+    let _ = files::make_folder(&folder); // Mostly there already.
+    if known || files::list(&folder).is_ok_and(|l| l.len() < MAX_STORES) {
+        let _ = trees::save(&store_file(&live.url), text.as_bytes());
+    }
 }
 
 impl App for Browser {
     fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, sender: u64) {
-        let ended = ended_child(sender, data).map(|(pid, _)| pid);
+        let how = ended_child(sender, data);
+        let ended = how.map(|(pid, _)| pid);
+        if let Some(live) = self.live.as_ref().filter(|l| l.pid == ended.unwrap_or(sender)) {
+            if data.first() == Some(&scripts::HELLO) && ended.is_none() {
+                if let (Some(cap), Some(live)) = (cap, &mut self.live) {
+                    live.connect(cap);
+                }
+                return;
+            }
+            if ended.is_some() {
+                // Then the page goes on without them.
+                if how.is_some_and(|h| h.1 == scripts::NO_MEMORY as u64) {
+                    self.status = "Shown without its scripts: there is not enough memory for them".into();
+                    self.view.restore();
+                } else if !live.has_shown {
+                    self.view.doc.with_scripts(false);
+                    self.view.changed();
+                }
+                self.end_scripts();
+            } else if free_memory() < LEAST_FREE {
+                // Better than to end the whole Browser.
+                self.status = "The scripts of this page were stopped: there is not enough memory".into();
+                let _ = kill(live.pid);
+            } else if let Some((what, text)) = scripts::read(data, cap) {
+                self.script_wants(what, &text, ui);
+            }
+            if let Some(cap) = cap {
+                let _ = cap.close();
+            }
+            return;
+        }
         // Others, such as those that were stopped, do not count any more.
         let from = self.loading.iter().position(|l| l.0 == ended.unwrap_or(sender));
         if let Some(i) = from {
             let what = if ended.is_some() { None } else { load::read(data, cap) };
-            let (_, job) = self.loading.remove(i);
-            self.arrived(job, what, ui);
-            self.load_more();
+            if let Some(Loaded::Cookie(line)) = &what {
+                // More follows from this program.
+                let fetch = &self.loading[i].1;
+                if fetch.has_cookies() {
+                    self.jar.set(&fetch.url, line, unix_time());
+                }
+            } else {
+                if self.jar.has_changes() {
+                    save_cookies(&mut self.jar);
+                    self.tell_cookies();
+                }
+                let (_, fetch) = self.loading.remove(i);
+                self.arrived(fetch, what, ui);
+                self.load_more();
+            }
         }
         if let Some(cap) = cap {
             let _ = cap.close();
@@ -685,10 +1261,12 @@ impl App for Browser {
 
     fn close(&mut self, _: &mut Ui) -> bool {
         self.stop();
+        self.end_scripts();
         true
     }
 
     fn frame(&mut self, ui: &mut Ui) {
+        self.look_after_scripts(ui);
         if let Some(k) = ui.key() {
             let taken = match k.shortcut() {
                 Some(b'l') => {

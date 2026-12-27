@@ -2,17 +2,17 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use new_os_hal::http::Url;
+pub use new_os_hal::http::{is_token, may_add, Extras, Form};
 use new_os_hal::http::{parse_head, Head, HttpError};
 
 use crate::net::Stream;
 use crate::tls::{self, Secure};
 
 const TIMEOUT_MS: u64 = 30_000;
-const MAX_REDIRECTS: usize = 8;
+pub const MAX_REDIRECTS: usize = 8;
 
 enum Connection {
     Plain(Stream),
@@ -59,59 +59,72 @@ fn say(e: HttpError) -> String {
 /// With `compressed` the body may come compressed, as [`Head::gzip`] then says.
 pub fn get(url: &Url, authority: Option<&[u8]>, compressed: bool) -> Result<Download, String> {
     let mut url = url.clone();
-    let mut config = None;
     for _ in 0..=MAX_REDIRECTS {
-        let at = |e: String| format!("{}: {e}", url.host);
-        let stream = Stream::connect(&url.host, url.port, TIMEOUT_MS).map_err(|e| at(e.to_string()))?;
-        let mut connection = if url.secure {
-            let config = match &config {
-                Some(c) => Arc::clone(c),
-                None => Arc::clone(config.insert(tls::config(authority)?)),
-            };
-            Connection::Secure(Secure::connect(stream, &url.host, config).map_err(at)?)
-        } else {
-            Connection::Plain(stream)
-        };
-        connection.send(url.request(compressed).as_bytes()).map_err(at)?;
-        let mut data = Vec::new();
-        let (head, used) = loop {
-            match parse_head(&data).map_err(|e| at(say(e)))? {
-                // Something like "please go on"; the real answer follows.
-                Some((head, used)) if head.status < 200 => drop(data.drain(..used)),
-                Some(found) => break found,
-                None if connection.receive(&mut data).map_err(at)? => {}
-                None => return Err(at(say(HttpError::Incomplete))),
-            }
-        };
-        if head.gzip && !compressed {
-            return Err(at(say(HttpError::Invalid)));
-        }
-        match (head.status, &head.location) {
-            (200, _) => {
-                data.drain(..used);
-                return Ok(Download {
-                    length: head.length,
-                    url,
-                    head,
-                    connection,
-                    rest: data,
-                });
-            }
-            (301 | 302 | 303 | 307 | 308, Some(location)) => {
-                let next = url.join(location).ok_or_else(|| at("it leads to an invalid address".into()))?;
-                if url.secure && !next.secure {
-                    return Err(at("it leads to an address that is not secure".into()));
-                }
-                url = next;
-            }
-            (404, _) => return Err(at("there is no such page (404)".into())),
-            (status, _) => return Err(at(format!("the server answered {status}"))),
+        let answer = ask(&url, authority, compressed, &Extras::default())?;
+        let at = |e: &str| format!("{}: {e}", url.host);
+        url = match (answer.head.status, answer.moved()) {
+            (_, Some(to)) => follow(&url, to).map_err(at)?,
+            (200, _) => return Ok(answer),
+            (404, _) => return Err(at("there is no such page (404)")),
+            (status, _) => return Err(at(&format!("the server answered {status}"))),
         }
     }
-    Err(format!("{}: too many redirections", url.host))
+    Err(format!("{}: {TOO_MANY}", url.host))
+}
+
+pub const TOO_MANY: &str = "too many redirections";
+
+/// Where a redirection from `url` leads, if it may be followed.
+pub fn follow(url: &Url, to: &str) -> Result<Url, &'static str> {
+    let next = url.join(to).ok_or("it leads to an invalid address")?;
+    if url.secure && !next.secure {
+        return Err("it leads to an address that is not secure");
+    }
+    Ok(next)
+}
+
+/// Asks for `url` once: the answer may be a redirection (see [`Download::moved`]) or an error.
+pub fn ask(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extras) -> Result<Download, String> {
+    let at = |e: String| format!("{}: {e}", url.host);
+    let stream = Stream::connect(&url.host, url.port, TIMEOUT_MS).map_err(|e| at(e.to_string()))?;
+    let mut connection = if url.secure {
+        Connection::Secure(Secure::connect(stream, &url.host, tls::config(authority)?).map_err(at)?)
+    } else {
+        Connection::Plain(stream)
+    };
+    connection.send(url.request(compressed, extras).as_bytes()).map_err(at)?;
+    if let Some(form) = extras.form.as_ref().filter(|f| !f.data.is_empty()) {
+        connection.send(&form.data).map_err(at)?;
+    }
+    let mut data = Vec::new();
+    let (head, used) = loop {
+        match parse_head(&data).map_err(|e| at(say(e)))? {
+            // Something like "please go on"; the real answer follows.
+            Some((head, used)) if head.status < 200 => drop(data.drain(..used)),
+            Some(found) => break found,
+            None if connection.receive(&mut data).map_err(at)? => {}
+            None => return Err(at(say(HttpError::Incomplete))),
+        }
+    };
+    if head.gzip && !compressed {
+        return Err(at(say(HttpError::Invalid)));
+    }
+    data.drain(..used);
+    Ok(Download {
+        length: head.length,
+        url: url.clone(),
+        head,
+        connection,
+        rest: data,
+    })
 }
 
 impl Download {
+    /// Where the server says it is instead, for [`follow`].
+    pub fn moved(&self) -> Option<&str> {
+        self.head.location.as_deref().filter(|_| matches!(self.head.status, 301 | 302 | 303 | 307 | 308))
+    }
+
     /// The next part of the content, `None` after the last. An error means that what was
     /// received so far is not complete.
     pub fn next(&mut self) -> Result<Option<Vec<u8>>, String> {

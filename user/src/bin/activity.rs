@@ -55,6 +55,7 @@ fn name(p: &ProcInfo) -> String {
         "kernel" => "Kernel".into(),
         "init" => "System start".into(),
         "fsd" => "File storage".into(),
+        "soundd" => "Sound".into(),
         "wm" => "Desktop".into(),
         "sh" => "Shell".into(),
         n => windows::app(n).map_or(name.clone(), |a| a.title.into()),

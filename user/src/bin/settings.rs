@@ -29,6 +29,7 @@ const MIN_PASSWORD: usize = 4;
 struct Settings {
     tab: usize,
     zone: i32,
+    volume: i32,
     /// The state of each app, in the order of `APPS`.
     access: [Access; APPS.len()],
     disk: DiskState,
@@ -47,6 +48,7 @@ fn main(_: u64) -> u32 {
     let mut app = Settings {
         tab: 0,
         zone: settings::load_zone(),
+        volume: settings::load_volume(),
         access: APPS.each_ref().map(settings::load_access),
         disk: files::disk_state().unwrap_or_default(),
         fields: empty_fields(),
@@ -56,7 +58,7 @@ fn main(_: u64) -> u32 {
         entering: None,
         forgetting: false,
     };
-    ui::run("settings", (560, 440), None, &mut app)
+    ui::run("settings", (560, 480), None, &mut app)
 }
 
 fn empty_fields() -> [Field; 3] {
@@ -162,6 +164,26 @@ impl Settings {
             self.zone = time::ZONES[to];
             self.keep(settings::save_zone(self.zone));
             tell_desktop(request::ZONE, self.zone);
+        }
+        let row = area.cut_top(38);
+        ui.canvas.label(Rect::new(row.x, row.y, 100, 30), "Volume", Font::Ui, t.muted);
+        if env::sound().is_none() {
+            return ui.canvas.label(Rect::new(row.x + 110, row.y, 240, 30), "No sound device", Font::Ui, t.text);
+        }
+        let mut to = self.volume;
+        if ui.button(Rect::new(row.x + 110, row.y, 36, 30), "<", to > 0) {
+            to -= 10;
+        }
+        ui.canvas.centered(Rect::new(row.x + 150, row.y, 100, 30), &format!("{} %", self.volume), Font::Ui, t.text);
+        if ui.button(Rect::new(row.x + 254, row.y, 36, 30), ">", to < 100) {
+            to += 10;
+        }
+        if matches!(ui.event, Event::Focus) {
+            self.volume = settings::load_volume(); // The keys change it, too.
+        } else if to != self.volume {
+            self.volume = to.clamp(0, 100);
+            self.keep(settings::save_volume(self.volume));
+            tell_desktop(request::VOLUME, self.volume);
         }
     }
 

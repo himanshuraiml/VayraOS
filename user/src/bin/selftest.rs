@@ -588,7 +588,7 @@ fn network_rules() -> Result<bool, SysError> {
     let not_a_card = [endpoint()?, shared_memory(4096)?, Cap(0), Cap(12345)];
     Ok(not_a_card
         .iter()
-        .all(|c| c.send_frame(&[0; 60]).is_err() && c.listen_to_network(*c).is_err()))
+        .all(|c| c.send_frame(&[0; 60]).is_err() && c.play_sound(&[0; SOUND_PART]).is_err() && c.play_sound(&[]).is_err() && c.listen_to_network(*c).is_err()))
 }
 
 fn screen_rules() -> Result<bool, SysError> {

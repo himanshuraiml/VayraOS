@@ -79,16 +79,112 @@ impl Url {
         }
     }
 
-    pub fn request(&self, compressed: bool) -> String {
+    /// The request without the data of a form, which must follow.
+    pub fn request(&self, compressed: bool, extras: &Extras) -> String {
+        let usual = if extras.form.is_some() { "POST" } else { "GET" };
+        let method = if extras.method.is_empty() { usual } else { &extras.method };
+        let origin = self.origin();
+        let host = origin.split_once("://").map_or("", |o| o.1);
+        let mut text = format!(
+            "{method} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: VayraOS\r\nAccept: */*\r\n\
+             Accept-Encoding: {}\r\nConnection: close\r\n",
+            self.path,
+            if compressed { "gzip" } else { "identity" }
+        );
+        let mut line = |name: &str, value: &str| {
+            // A line end would let others add lines of their own.
+            if !value.is_empty() && !value.contains(['\r', '\n', '\0']) {
+                text += &format!("{name}: {value}\r\n");
+            }
+        };
+        line("Cookie", &extras.cookies);
+        if let Some(form) = &extras.form {
+            line("Origin", &extras.origin);
+            line("Referer", &if extras.origin.is_empty() { String::new() } else { format!("{}/", extras.origin) });
+            line("Content-Type", &form.kind);
+            line("Content-Length", &form.data.len().to_string());
+        } else if extras.raw {
+            line("Origin", &extras.origin);
+        }
+        for (name, value) in &extras.headers {
+            if is_token(name) {
+                line(name, value);
+            }
+        }
+        text + "\r\n"
+    }
+
+    /// Scheme, host and port: `https://example.com`.
+    pub fn origin(&self) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
         let usual = if self.secure { 443 } else { 80 };
         let port = if self.port == usual { String::new() } else { format!(":{}", self.port) };
-        format!(
-            "GET {} HTTP/1.1\r\nHost: {}{port}\r\nUser-Agent: VayraOS\r\nAccept: */*\r\n\
-             Accept-Encoding: {}\r\nConnection: close\r\n\r\n",
-            self.path,
-            self.host,
-            if compressed { "gzip" } else { "identity" }
-        )
+        format!("{scheme}://{}{port}", self.host)
+    }
+}
+
+/// The data of a form that is sent, and how it is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Form {
+    pub kind: String,
+    pub data: Vec<u8>,
+}
+
+/// What a request says besides the address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extras {
+    pub cookies: String,
+    /// Of the page with the form.
+    pub origin: String,
+    pub form: Option<Form>,
+    /// If it is not the usual one.
+    pub method: String,
+    /// What a script adds (see [`may_add`]).
+    pub headers: Vec<(String, String)>,
+    /// For a script, which gets every answer, errors too.
+    pub raw: bool,
+}
+
+/// Whether this can be the name of a header or a method.
+pub fn is_token(name: &str) -> bool {
+    !name.is_empty() && name.len() < 200 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Whether a script may add this header: not those on which servers rely to know who asks,
+/// and where one request ends.
+pub fn may_add(name: &str) -> bool {
+    const OURS: [&str; 22] = [
+        "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "connection",
+        "content-length", "content-type", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer",
+        "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via",
+    ];
+    let name = name.to_ascii_lowercase();
+    is_token(&name) && !OURS.contains(&name.as_str()) && !name.starts_with("sec-") && !name.starts_with("proxy-") && name != "user-agent"
+}
+
+impl Extras {
+    /// For another program; see [`Self::decode`].
+    pub fn encode(&self) -> Vec<u8> {
+        let kind = self.form.as_ref().map_or("", |f| &f.kind);
+        let headers: Vec<String> = self.headers.iter().filter(|(k, v)| !k.contains(['\0', '\n']) && !v.contains(['\0', '\n'])).map(|(k, v)| format!("{k}\0{v}")).collect();
+        let raw = self.raw as u8;
+        let mut out = format!("{}\n{}\n{}\n{raw}\n{}\n{kind}\n", self.cookies, self.origin, self.method, headers.join("\0")).into_bytes();
+        out.extend_from_slice(self.form.as_ref().map_or(&[], |f| &f.data));
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let mut parts = data.splitn(7, |b| *b == b'\n');
+        let mut text = || parts.next().and_then(|p| String::from_utf8(p.into()).ok());
+        let (cookies, origin, method, raw, headers, kind) = (text()?, text()?, text()?, text()? == "1", text()?, text()?);
+        let mut parts_of = headers.split('\0');
+        let mut headers = Vec::new();
+        while let (Some(k), Some(v)) = (parts_of.next(), parts_of.next()) {
+            headers.push((k.into(), v.into()));
+        }
+        let data = parts.next()?.to_vec();
+        let form = (!kind.is_empty()).then_some(Form { kind, data });
+        Some(Self { cookies, origin, form, method, headers, raw })
     }
 }
 
@@ -142,6 +238,10 @@ pub struct Head {
     pub content_type: String,
     /// The body is compressed.
     pub gzip: bool,
+    /// The `Set-Cookie` lines.
+    pub cookies: Vec<String>,
+    /// Which other sites may read this: an origin, `*` or nothing.
+    pub allowed: String,
     pub body: Body,
 }
 
@@ -160,6 +260,7 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
     let status = status.filter(|_| version.starts_with("HTTP/1.")).ok_or(HttpError::Invalid)?;
     let (mut location, mut length, mut chunked) = (None, None, false);
     let (mut content_type, mut gzip) = (String::new(), false);
+    let (mut cookies, mut allowed) = (Vec::new(), String::new());
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(HttpError::Invalid)?;
         let value = value.trim();
@@ -177,6 +278,11 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
                 return Err(HttpError::Invalid);
             }
             chunked = true;
+        } else if name.eq_ignore_ascii_case("set-cookie") {
+            cookies.push(value.to_string());
+        } else if name.eq_ignore_ascii_case("access-control-allow-origin") {
+            // Said twice counts as not said.
+            allowed = if allowed.is_empty() { value.to_string() } else { "null".into() };
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = value.to_string();
         } else if name.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case("identity") {
@@ -198,6 +304,8 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
         length: length.filter(|_| !chunked),
         content_type,
         gzip,
+        cookies,
+        allowed,
         body,
     };
     Ok(Some((head, end + 4)))
@@ -302,6 +410,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requests_with_cookies_and_forms() {
+        let url = Url::parse("http://a.com:8080/x?y").unwrap();
+        let plain = url.request(true, &Extras::default());
+        assert!(plain.starts_with("GET /x?y HTTP/1.1\r\nHost: a.com:8080\r\n") && plain.ends_with("close\r\n\r\n"));
+        let form = Form { kind: "text/x".into(), data: b"a=1\n\n&b\xFF".to_vec() };
+        let all = Extras { cookies: "s=1; t=2".into(), origin: "https://a.com".into(), form: Some(form), ..Extras::default() };
+        assert_eq!(Extras::decode(&all.encode()), Some(all.clone()));
+        assert_eq!(Extras::decode(&Extras::default().encode()), Some(Extras::default()));
+        assert_eq!(Extras::decode(b"a\nb\nc"), None);
+        let text = url.request(false, &all);
+        assert!(text.starts_with("POST ") && text.ends_with("\r\n\r\n"));
+        for line in ["Cookie: s=1; t=2", "Origin: https://a.com", "Referer: https://a.com/", "Content-Type: text/x", "Content-Length: 8"] {
+            assert!(text.contains(&format!("\r\n{line}\r\n")), "{line}");
+        }
+        let bad = Extras { cookies: "a=1\r\nEvil: 1".into(), ..Extras::default() };
+        assert!(!url.request(false, &bad).contains("Evil"));
+        let (head, _) = parse_head(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2\r\n\r\n").unwrap().unwrap();
+        assert_eq!(head.cookies, ["a=1; Path=/", "b=2"]);
+    }
+
+    #[test]
     fn urls() {
         let u = Url::parse("Example.com/a/b?q=1#part").unwrap();
         assert_eq!((u.secure, u.host.as_str(), u.port, u.path.as_str()), (true, "example.com", 443, "/a/b?q=1"));
@@ -391,5 +520,22 @@ mod tests {
         }
         assert_eq!(parse_head(&[b'a'; MAX_HEAD]).err(), Some(HttpError::Invalid));
         assert_eq!(parse_head(b"HTTP/1.1 200 OK\r\n"), Ok(None));
+    }
+
+    #[test]
+    fn requests_of_scripts() {
+        let headers = [("X-A", "b c"), ("bad name", "x"), ("X-B", "1\r\nEvil: 1")].map(|(k, v)| (k.to_string(), v.to_string()));
+        let form = Some(Form { kind: "application/json".into(), data: b"{\n\0}".to_vec() });
+        let extras = Extras { origin: "https://a.com".into(), method: "PUT".into(), headers: headers[..2].to_vec(), raw: true, form, ..Extras::default() };
+        assert_eq!(Extras::decode(&extras.encode()), Some(extras.clone()));
+        let extras = Extras { headers: headers.to_vec(), ..extras };
+        let text = Url::parse("https://b.com/x").unwrap().request(true, &extras);
+        assert!(text.starts_with("PUT /x HTTP/1.1\r\n") && text.contains("X-A: b c\r\n") && text.contains("Origin: https://a.com\r\n"));
+        assert!(!text.contains("Evil") && !text.contains("bad name"), "{text}");
+        assert!(may_add("X-CSRF-Token") && may_add("authorization"));
+        assert!(!["Cookie", "HOST", "Sec-Fetch-Site", "proxy-x", "a b", "", "Origin"].iter().any(|n| may_add(n)));
+        let head = |lines: &str| parse_head(format!("HTTP/1.1 200 OK\r\n{lines}\r\n").as_bytes()).unwrap().unwrap().0.allowed;
+        assert_eq!(head("Access-Control-Allow-Origin: *\r\n"), "*");
+        assert_eq!(head("access-control-allow-origin: https://a.com\r\nAccess-Control-Allow-Origin: *\r\n"), "null");
     }
 }

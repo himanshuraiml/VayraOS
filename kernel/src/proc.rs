@@ -275,6 +275,7 @@ pub fn spawn_init(
     display: Option<&Display>,
     old_state: Option<&[u8]>,
     mac: Option<[u8; 6]>,
+    has_sound: bool,
     options: &str,
 ) -> Result<u32, SysError> {
     with_kernel(|k| {
@@ -293,6 +294,11 @@ pub fn spawn_init(
             None => (None, None),
         };
         let network = k.attach_network(mac)?;
+        let sound = match has_sound {
+            true => Some(k.objects.create_device(Device::Sound).ok_or(SysError::NoMemory)?),
+            false => None,
+        };
+        // No more than fit into the queue: nobody receives them yet.
         for (tag, cap, data) in [
             (startup::CONSOLE, Some(write_only), &[][..]),
             (startup::DISK, disk, &[]),
@@ -300,6 +306,7 @@ pub fn spawn_init(
             (startup::FRAMEBUFFER, framebuffer, &[]),
             (startup::OLD_STATE, None, old_state.unwrap_or(&[])),
             (startup::NETWORK_DEVICE, network, &[]),
+            (startup::SOUND_DEVICE, sound, &[]),
             (startup::OPTIONS, None, options.as_bytes()),
         ] {
             if cap.is_none() && data.is_empty() {

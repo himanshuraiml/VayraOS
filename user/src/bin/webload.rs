@@ -6,10 +6,10 @@
 extern crate alloc;
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use vayra_user::http::{self, Url};
+use vayra_user::http::{self, Extras, Url};
 use vayra_user::load::{answer, Loaded, MAX_BYTES, MAX_PIXELS};
 use vayra_user::*;
 use zune_core::bytestream::ZCursor;
@@ -20,17 +20,29 @@ entry!(main);
 
 /// While being unpacked: about 64 MiB of memory.
 const MAX_UNPACKED: usize = 16_000_000;
+/// Taken from one answer.
+const MAX_COOKIES: usize = 60;
 
 fn main(_: u64) -> u32 {
     let (Some(to), Some(address)) = (env::console(), env::args().get(1)) else { return 1 };
     let size = |i: usize| env::args().get(i).and_then(|a| a.parse().ok()).unwrap_or(0);
-    let result = load(address, (size(2), size(3))).unwrap_or_else(Loaded::Failed);
+    let extras = env::take_state().and_then(|s| Extras::decode(&s)).unwrap_or_default();
+    let result = load(address, (size(2), size(3)), &extras, to).unwrap_or_else(Loaded::Failed);
     answer(to, &result).is_err() as u32
 }
 
-fn load(address: &str, wanted: (usize, usize)) -> Result<Loaded, String> {
+fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Result<Loaded, String> {
     let url = Url::parse(address).ok_or("this is not a valid address")?;
-    let mut download = http::get(&url, None, true)?;
+    let mut download = http::ask(&url, None, true, extras)?;
+    for line in download.head.cookies.iter().take(MAX_COOKIES) {
+        let _ = answer(to, &Loaded::Cookie(line.clone()));
+    }
+    let status = download.head.status;
+    if let Some(to) = download.moved() {
+        // The Browser starts another program for that: this one cannot tell it from where a
+        // page came, and does not see more than one server.
+        return Ok(Loaded::Moved(to.into(), matches!(status, 307 | 308)));
+    }
     let mut data = Vec::new();
     while let Some(part) = download.next()? {
         data.extend_from_slice(&part);
@@ -38,10 +50,19 @@ fn load(address: &str, wanted: (usize, usize)) -> Result<Loaded, String> {
             return Err("it is too large to show".into());
         }
     }
+    // Many explain in a page of their own what went wrong.
+    let explained = download.head.content_type.starts_with("text/html") && !data.is_empty();
+    match status {
+        200..=299 => {}
+        _ if extras.raw => {}
+        _ if explained => {}
+        404 => return Err(format!("{}: there is no such page (404)", url.host)),
+        _ => return Err(format!("{}: the server answered {status}", url.host)),
+    }
     if download.head.gzip {
         data = unpack(&data).ok_or("it is damaged or too large to show")?;
     }
-    let picture = match data.get(..4) {
+    let picture = match data.get(..4).filter(|_| !extras.raw) {
         Some(b"\x89PNG") => Some(png(&data)),
         Some([0xFF, 0xD8, 0xFF, _]) => Some(jpeg(&data)),
         _ => None,
@@ -54,7 +75,7 @@ fn load(address: &str, wanted: (usize, usize)) -> Result<Loaded, String> {
     if data.len() > MAX_BYTES {
         return Err("it is too large to show".into());
     }
-    Ok(Loaded::Content(data, download.head.content_type.clone(), download.url.to_string()))
+    Ok(Loaded::Content(data, download.head.content_type.clone(), status, download.head.allowed.clone()))
 }
 
 /// The content of a `gzip` file.

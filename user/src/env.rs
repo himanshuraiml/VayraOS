@@ -24,6 +24,8 @@ struct Env {
     old_state: Vec<u8>,
     network_device: Option<Cap>,
     network: Option<Cap>,
+    sound_device: Option<Cap>,
+    sound: Option<Cap>,
     link: Option<Cap>,
     state: Option<Vec<u8>>,
     options: String,
@@ -54,6 +56,8 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     old_state: Vec::new(),
     network_device: None,
     network: None,
+    sound_device: None,
+    sound: None,
     link: None,
     state: None,
     options: String::new(),
@@ -83,6 +87,7 @@ pub fn start(arg: u64, cap: u64) -> u64 {
                 let mut parts = text.split_terminator('\0').map(String::from);
                 e.folder = parts.next().unwrap_or_default();
                 e.args = parts.collect();
+                e.console = r.cap.or(e.console);
             }
             startup::CONSOLE => e.console = r.cap,
             startup::FILES => e.files = r.cap,
@@ -95,6 +100,8 @@ pub fn start(arg: u64, cap: u64) -> u64 {
             startup::NETWORK_DEVICE => e.network_device = r.cap,
             startup::NETWORK => e.network = r.cap,
             startup::LINK => e.link = r.cap,
+            startup::SOUND_DEVICE => e.sound_device = r.cap,
+            startup::SOUND => e.sound = r.cap,
             startup::STATE => {
                 let len = data.try_into().map_or(0, u32::from_le_bytes);
                 e.state = r.cap.and_then(|memory| {
@@ -183,6 +190,20 @@ pub fn network() -> Option<Cap> {
 
 pub fn set_network(cap: Option<Cap>) {
     env().network = cap;
+}
+
+/// The sound card.
+pub fn sound_device() -> Option<Cap> {
+    env().sound_device
+}
+
+/// The sound server.
+pub fn sound() -> Option<Cap> {
+    env().sound
+}
+
+pub fn set_sound(cap: Option<Cap>) {
+    env().sound = cap;
 }
 
 /// The server for the link to the user's other device.
@@ -342,6 +363,8 @@ pub struct Command<'a> {
     /// What the program may reach; this program's own files and network unless changed.
     pub files: Option<Cap>,
     pub network: Option<Cap>,
+    pub sound_device: Option<Cap>,
+    pub sound: Option<Cap>,
     pub link: Option<Cap>,
     pub windows: Option<Cap>,
     /// Shared memory and its length, for [`take_state`].
@@ -361,6 +384,8 @@ impl<'a> Command<'a> {
             network_device: None,
             files: files(),
             network: network(),
+            sound_device: None,
+            sound: sound(),
             link: link(),
             windows: windows(),
             state: None,
@@ -381,7 +406,6 @@ impl<'a> Command<'a> {
         let to = endpoint()?;
         let start = || {
             let caps = [
-                (startup::CONSOLE, self.console.or(console())),
                 (startup::FILES, self.files),
                 (startup::DISK, self.disk),
                 (startup::READY, self.ready),
@@ -389,6 +413,8 @@ impl<'a> Command<'a> {
                 (startup::NETWORK, self.network),
                 (startup::LINK, self.link),
                 (startup::NETWORK_DEVICE, self.network_device),
+                (startup::SOUND_DEVICE, self.sound_device),
+                (startup::SOUND, self.sound),
                 (startup::SCREEN, self.screen.map(|s| s.0)),
                 (startup::FRAMEBUFFER, self.screen.map(|s| s.1)),
             ];
@@ -400,7 +426,7 @@ impl<'a> Command<'a> {
             if let Some((memory, len)) = self.state {
                 to.send_with(&[&[startup::STATE], &len.to_le_bytes()[..]].concat(), memory)?;
             }
-            to.send(&text)?;
+            to.send_with(&text, self.console.or(console()).unwrap_or(Cap(0)))?;
             // No more than 8 messages in all: nobody receives them yet.
             if !env().options.is_empty() {
                 to.send(&[&[startup::OPTIONS], env().options.as_bytes()].concat())?;

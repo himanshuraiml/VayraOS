@@ -11,7 +11,9 @@ mod heap;
 pub mod http;
 pub mod link;
 pub mod load;
+pub mod scripts;
 pub mod net;
+pub mod sound;
 pub mod tls;
 pub mod settings;
 pub mod time;
@@ -23,7 +25,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use new_os_abi::syscall::{
     fault_class, layout, notice, ProcInfo, SysError, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_FRAME, MAX_LABEL, MAX_MESSAGE, MAX_RANDOM,
-    STATUS_KILLED,
+    SOUND_PART, STATUS_KILLED,
 };
 pub use new_os_abi::Rights;
 use new_os_abi::syscall::SyscallNumber;
@@ -237,6 +239,11 @@ impl Cap {
     /// Sends an Ethernet frame through a network device.
     pub fn send_frame(self, frame: &[u8]) -> Result<(), SysError> {
         call(SyscallNumber::NetSend, self.0, frame.as_ptr() as u64, frame.len() as u64).map(drop)
+    }
+
+    /// Plays [`SOUND_PART`] bytes on a sound device, or turns it off if there are none.
+    pub fn play_sound(self, part: &[u8]) -> Result<(), SysError> {
+        call(SyscallNumber::SoundPlay, self.0, part.as_ptr() as u64, part.len() as u64).map(drop)
     }
 
     /// Sends received frames to `endpoint` (see `notice::FRAMES`). Returns the MAC address.

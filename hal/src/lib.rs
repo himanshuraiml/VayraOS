@@ -17,6 +17,7 @@ pub mod buddy;
 pub mod camera;
 pub mod compositor;
 pub mod console;
+pub mod cookies;
 pub mod crc;
 pub mod dtb;
 pub mod elf;

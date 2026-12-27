@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-zmax-page-size=4096");
     // Pages may be deeply nested, and layout calls itself for each level.
     println!("cargo:rustc-link-arg-bin=browser=--defsym=STACK_WANTED=524288");
+    // The engine for scripts stops them when they use too much of it (see `webscript`).
+    println!("cargo:rustc-link-arg-bin=webscript=--defsym=STACK_WANTED=1048576");
     println!("cargo:rerun-if-changed=user.ld");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
