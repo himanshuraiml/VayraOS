@@ -43,7 +43,7 @@ const STATUS_FEATURES_OK: u32 = 8;
 
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTIO_NET_HDR_LEN: usize = 12;
-const NET_BUF_SIZE: usize = 256;
+pub const NET_BUF_SIZE: usize = 256;
 
 const NET_QUEUE_SIZE: usize = 16;
 static mut NET_RX_QUEUE: SplitVirtqueue<NET_QUEUE_SIZE> = SplitVirtqueue::new();
@@ -224,25 +224,28 @@ pub unsafe fn net_send_frame(base: usize, frame: &[u8]) -> bool {
     true
 }
 
-/// Polls VirtIO-Net RX queue 0 for an incoming Ethernet frame (stripping 12-byte header).
+/// Copies the next received Ethernet frame into `out` and returns its length.
+/// The device buffer is always handed back, so bad frames cannot block later ones.
 ///
 /// # Safety
 /// Must be called only after `init_net_v2(base)` succeeds.
-pub unsafe fn net_poll_rx() -> Option<&'static [u8]> {
+pub unsafe fn net_poll_rx(base: usize, out: &mut [u8; NET_BUF_SIZE]) -> Option<usize> {
     let rx_q = &*core::ptr::addr_of!(NET_RX_QUEUE);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     let used_idx = read_volatile(&rx_q.used.idx as *const u16);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     if used_idx == NET_LAST_USED_RX {
         return None;
     }
-    let elem = rx_q.used.ring[(NET_LAST_USED_RX as usize) % NET_QUEUE_SIZE];
+    let elem = read_volatile(&rx_q.used.ring[(NET_LAST_USED_RX as usize) % NET_QUEUE_SIZE]);
     NET_LAST_USED_RX = NET_LAST_USED_RX.wrapping_add(1);
     let len = elem.len as usize;
-    if len <= VIRTIO_NET_HDR_LEN || len > NET_BUF_SIZE {
-        return None;
+    let valid = len > VIRTIO_NET_HDR_LEN && len <= NET_BUF_SIZE;
+    if valid {
+        let buf = &*core::ptr::addr_of!(NET_RX_BUF);
+        out[..len - VIRTIO_NET_HDR_LEN].copy_from_slice(&buf[VIRTIO_NET_HDR_LEN..len]);
     }
-    let buf = &*core::ptr::addr_of!(NET_RX_BUF);
-    Some(&buf[VIRTIO_NET_HDR_LEN..len])
+    net_post_rx(base);
+    valid.then(|| len - VIRTIO_NET_HDR_LEN)
 }
 
 /// Scans all 32 VirtIO MMIO slots and invokes `on_device` for every attached device.

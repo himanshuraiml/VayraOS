@@ -1,5 +1,7 @@
 # VayraOS v1.0 Prototype — Release & Architecture Summary
 
+> **Status note:** items marked done here are mostly logic prototypes. See [ROADMAP.md](ROADMAP.md) for what really works.
+
 > **Tagline**: *Light. Connected. Local-First.*  
 > **Name Origin**: Sanskrit *Vāyu* (wind/lightness) + *aura*  
 > **Native App Package**: `.apx` (Adaptive Package)  
@@ -11,7 +13,7 @@
 
 | Phase | Scope | Key Modules |
 | :--- | :--- | :--- |
-| **Sprint 0** | Boot, W^X MMU, GICv3, Tickless Timer, EL0 `SVC #0` | `kernel/src/{boot.S, mmu.rs, gic.rs, timer.rs, interrupts.rs, userspace.rs, virtio.rs, gpu.rs}` |
+| **Sprint 0** | Boot, W^X MMU, GICv3, Tickless Timer, EL0 `SVC #0` | `kernel/src/{boot.S, mmu.rs, gic.rs, timer.rs, interrupts.rs, proc.rs, virtio.rs, gpu.rs}` |
 | **Phase 1 (Sprints 1–6)** | Buddy Allocator, Syscall ABI, SpinLock, zRAM, Unified Push, Damage Compositor, Keystore | `abi/src/{caps.rs, ipc.rs, syscall.rs}`, `hal/src/{buddy.rs, sync.rs, zram.rs, push.rs, compositor.rs, keystore.rs}` |
 | **Phase 2 (Sprints 7–14)** | Encrypted CoW FS, `netd`, `radiod`, `audiod`, Virtual Camera, `notifd`, `.apx` Apps, Web Engine | `hal/src/{fs.rs, net.rs, telephony.rs, audio.rs, camera.rs, notif.rs, apps.rs, web.rs}` |
 | **Phase 3 (Sprints 15–20)** | INT4 SLM Math, AI Agent Guardrails, A/B OTA Rollback, `.apx` Signing, Cloud Sync Policy | `hal/src/{slm.rs, agent.rs, ota.rs, apx.rs, sync_policy.rs}` |

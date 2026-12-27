@@ -1,4 +1,2 @@
-[target.aarch64-unknown-none]
-rustflags = [
-    "-C", "link-arg=-Tkernel/aarch64.ld",
-]
+# Linker scripts are passed by kernel/build.rs and user/build.rs, because the
+# kernel and user programs share this target but need different memory layouts.

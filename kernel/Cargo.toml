@@ -10,6 +10,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Runs the `selftest` program at boot instead of `hello` (see scripts/boot_test.py).
+selftest = []
+
 [dependencies]
 new_os_abi = { path = "../abi" }
 new_os_hal = { path = "../hal" }

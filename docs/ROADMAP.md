@@ -1,33 +1,53 @@
-# VayraOS — Development Roadmap & Setup Guide
+# VayraOS — Roadmap
 
-> *Light. Connected. Local-First.* — Native `.apx` Adaptive Packages
+> *Light. Connected. Local-First.* One native OS for laptop and mobile, built and tested in QEMU laptop mode first.
 
-## Current Host Tooling Status
+A stage is finished only when its "Finished when" test passes on a booted system. Logic that
+only passes unit tests does not count.
 
-Your machine currently has:
-- `rustc` / `cargo` / `rustup` (`stable-aarch64-apple-darwin`)
-- Installed targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `wasm32-unknown-unknown`
+| Stage | Build | Finished when | Status |
+| :--- | :--- | :--- | :--- |
+| **1. Real kernel** | Process memory, multitasking, program loader, system calls | Two separate apps run together; one crashes and the other continues | **In progress** (test passes; items below remain) |
+| **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | Not started |
+| **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | Not started (current desktop runs inside the kernel) |
+| **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | Not started |
+| **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | Not started |
+| **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | Not started |
+| **7. Product** | App installer, updates, crash reports, one real laptop, then one real phone | A new user can install it and use it daily | Not started |
 
-To compile and boot the bare-metal kernel in QEMU, install:
+## Stage 1 checklist
+
+- [x] Kernel memory hidden from programs; private address space per process
+- [x] Program (ELF) loader; programs built from `user/`
+- [x] Preemptive multitasking with full register save
+- [x] A crashing program is killed and cleaned up; the rest keeps running
+- [x] System calls: write, exit, yield, sleep, spawn, wait, getpid, map memory, time, free memory
+- [x] RAM size read from the device tree (up to 1 GiB used)
+- [x] Panic messages; checksummed desktop state with fallback
+- [ ] Message passing (IPC) and shared memory, checked by capabilities
+- [ ] Kernel heap
+- [ ] Interrupt-driven drivers (input is polled every 4 ms)
+- [ ] Multi-core, and RAM above 1 GiB
+
+## Known limits
+
+- Soft Bus "encryption", `.apx` "signatures" and the filesystem cipher are placeholders with **no real
+  security**, and the session key is in the source. Do not rely on them. Replaced in Stage 4.
+- The phone-to-laptop demo sends one frame, and the laptop only listens for 0.5 s after boot.
+
+## Test
 
 ```bash
-# 1. Bare-metal ARM64 primary target (and x86_64 secondary for traditional laptops)
-rustup target add aarch64-unknown-none
-rustup target add x86_64-unknown-none
-
-# 2. QEMU emulator (via Homebrew on macOS)
-brew install qemu
+rustup target add aarch64-unknown-none && brew install qemu   # once
+cargo test                                                    # portable logic, on the host
+python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
 ```
 
-## Running Tests Today (No Extra Installs Needed)
+---
 
-The `abi` and `hal` crates (including Distributed Soft Bus, capability, and power policy types) are unit-tested on the host:
+# Historical milestones
 
-```bash
-cargo test -p new_os_abi -p new_os_hal
-```
-
-## Phased Milestones (HarmonyOS-Style Native Mobile + Laptop Pivot)
+The table below predates this roadmap. "Done" there means a logic prototype, not a finished feature.
 
 | Milestone | Scope | Exit Criteria |
 | :--- | :--- | :--- |

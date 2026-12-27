@@ -44,6 +44,11 @@ impl Pl011Serial {
         Self { base }
     }
 
+    /// Uses the already-initialized UART0 without resetting it.
+    pub fn attach() -> Self {
+        Self { base: PL011_BASE }
+    }
+
     #[inline]
     fn is_tx_full(&self) -> bool {
         unsafe { (read_volatile((self.base + UART_FR) as *const u32) & FR_TXFF) != 0 }
@@ -60,3 +65,19 @@ impl SerialPort for Pl011Serial {
         }
     }
 }
+
+impl core::fmt::Write for Pl011Serial {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        SerialPort::write_str(self, s);
+        Ok(())
+    }
+}
+
+/// Formats a line to the serial log.
+macro_rules! kprintln {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = writeln!($crate::serial::Pl011Serial::attach(), $($arg)*);
+    }};
+}
+pub(crate) use kprintln;

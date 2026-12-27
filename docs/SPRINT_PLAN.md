@@ -1,5 +1,7 @@
 # VayraOS — Complete Sprint-Wise Implementation Plan
 
+> **Status note:** items marked done here are mostly logic prototypes. See [ROADMAP.md](ROADMAP.md) for what really works.
+
 > **Tagline**: *Light. Connected. Local-First.*  
 > **Native App Package**: `.apx` (Adaptive Package)
 

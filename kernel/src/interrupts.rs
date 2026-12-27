@@ -1,20 +1,35 @@
-//! ARM64 (`aarch64`) EL1 exception vector table with GICv3 IRQ handling & diagnostics.
+//! AArch64 exception vectors.
 //!
-//! - Synchronous/SError exceptions print `ESR_EL1`, `ELR_EL1`, and `FAR_EL1`.
-//! - **Current EL with SPx — IRQ** (`VBAR_EL1 + 0x280`) saves caller-saved registers,
-//!   acknowledges the GICv3 IRQ, disarms the one-shot timer on PPI 27, sends EOI,
-//!   and returns cleanly via `eret`.
+//! Every exception saves the **complete** CPU state (general registers, FP/SIMD,
+//! return state) into a [`TrapFrame`] on the current kernel stack. The handler
+//! returns the frame to resume, which is how the kernel switches tasks.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::gic;
-use crate::serial::Pl011Serial;
-use crate::userspace;
-use new_os_hal::SerialPort;
+use crate::{gic, proc, timer};
+
+#[repr(C, align(16))]
+pub struct TrapFrame {
+    pub x: [u64; 31],
+    pub sp_el0: u64,
+    pub elr: u64,
+    pub spsr: u64,
+    pub fpsr: u64,
+    pub fpcr: u64,
+    pub q: [u128; 32],
+}
+
+// The assembly below hard-codes this size.
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 800);
+
+const KERNEL_SYNC: u64 = 4;
+const KERNEL_IRQ: u64 = 5;
+const USER_SYNC: u64 = 8;
+const USER_IRQ: u64 = 9;
+const EC_SVC: u64 = 0x15;
 
 static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Returns how many times hardware timer PPI 27 has woken the CPU.
 pub fn timer_irq_count() -> u64 {
     TIMER_IRQ_COUNT.load(Ordering::Acquire)
 }
@@ -22,135 +37,82 @@ pub fn timer_irq_count() -> u64 {
 /// Installs the EL1 exception vector base address (`VBAR_EL1`).
 ///
 /// # Safety
-/// Must be called only once on the bootstrap processor at EL1 before enabling IRQs.
+/// Must be called on the boot processor at EL1 before enabling IRQs.
 pub unsafe fn init_vectors() {
     extern "C" {
         static __exception_vectors: u8;
     }
-    let vbar = core::ptr::addr_of!(__exception_vectors) as u64;
     core::arch::asm!(
-        "msr vbar_el1, {vbar}",
+        "msr vbar_el1, {}",
         "isb",
-        vbar = in(reg) vbar,
+        in(reg) core::ptr::addr_of!(__exception_vectors) as u64,
         options(nostack, preserves_flags)
     );
 }
 
 #[no_mangle]
-extern "C" fn rust_irq_handler() {
-    let irq = gic::ack_irq();
-    if irq >= 1020 {
-        return; // Spurious IRQ
-    }
-    if irq == gic::TIMER_PPI_IRQ {
-        // Disarm the one-shot virtual timer immediately (true tickless behavior).
-        unsafe {
-            core::arch::asm!(
-                "msr cntv_ctl_el0, {ctl}",
-                "isb",
-                ctl = in(reg) 2u64,
-                options(nostack, preserves_flags)
-            );
+unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
+    let (esr, far): (u64, u64);
+    core::arch::asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) esr, out(reg) far, options(nomem, nostack));
+    let class = (esr >> 26) & 0x3F;
+    match kind {
+        KERNEL_IRQ | USER_IRQ => {
+            let irq = gic::ack_irq();
+            if irq >= 1020 {
+                return frame; // Spurious
+            }
+            if irq == gic::TIMER_PPI_IRQ {
+                timer::disarm();
+                TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            gic::eoi(irq);
+            proc::reschedule(frame)
         }
-        let count = TIMER_IRQ_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut serial = unsafe { Pl011Serial::init() };
-        serial.write_str("[irq] timer PPI 27 fired — woke CPU from WFI (count=");
-        serial.write_dec_u64(count);
-        serial.write_str(")\n");
-    }
-    gic::eoi(irq);
-}
-
-#[no_mangle]
-extern "C" fn rust_lower_el_sync_handler(num: u64, arg0: u64, arg1: u64) -> u64 {
-    let esr: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack));
-    }
-    let ec = (esr >> 26) & 0x3F;
-    if ec == 0x15 {
-        // AArch64 SVC #0 syscall from EL0.
-        userspace::handle_syscall(num, arg0, arg1)
-    } else {
-        let elr: u64;
-        let far: u64;
-        unsafe {
-            core::arch::asm!("mrs {}, elr_el1", out(reg) elr, options(nomem, nostack));
-            core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack));
-        }
-        rust_exception_handler(esr, elr, far);
+        KERNEL_SYNC | USER_SYNC if class == EC_SVC => proc::syscall(frame),
+        USER_SYNC => proc::fault(frame, class, far),
+        _ => panic!(
+            "unhandled exception kind={} ESR={:#x} ELR={:#x} FAR={:#x}",
+            kind,
+            esr,
+            (*frame).elr,
+            far
+        ),
     }
 }
 
-#[no_mangle]
-extern "C" fn rust_exception_handler(esr: u64, elr: u64, far: u64) -> ! {
-    let mut serial = unsafe { Pl011Serial::init() };
-    serial.write_str("\n[EXC] Unhandled EL1 exception!\n");
-    serial.write_str("  ESR_EL1 = ");
-    serial.write_hex_u64(esr);
-    serial.write_str("\n  ELR_EL1 = ");
-    serial.write_hex_u64(elr);
-    serial.write_str("\n  FAR_EL1 = ");
-    serial.write_hex_u64(far);
-    serial.write_str("\n");
-    loop {
-        unsafe {
-            core::arch::asm!("msr daifset, #0xf; wfe", options(nomem, nostack));
-        }
-    }
-}
-
-// 16 entries * 128 bytes (0x80) = 2048 bytes (0x800), aligned to 2048 bytes.
 core::arch::global_asm!(
     r#"
-.section .text.exceptions
+.macro VECTOR kind
+    .balign 128
+    sub sp, sp, #800
+    stp x0, x1, [sp]
+    mov x1, #\kind
+    b   __trap_common
+.endm
+
+.section .text.exceptions, "ax"
 .balign 2048
 .global __exception_vectors
 __exception_vectors:
-    /* Current EL with SP0 (0x000 - 0x180) */
+    VECTOR 0
+    VECTOR 1
+    VECTOR 2
+    VECTOR 3
+    VECTOR 4    /* EL1 synchronous */
+    VECTOR 5    /* EL1 IRQ */
+    VECTOR 6
+    VECTOR 7
+    VECTOR 8    /* EL0 synchronous */
+    VECTOR 9    /* EL0 IRQ */
+    VECTOR 10
+    VECTOR 11
+    VECTOR 12
+    VECTOR 13
+    VECTOR 14
+    VECTOR 15
     .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
 
-    /* Current EL with SPx (0x200 - 0x380) */
-    .balign 128
-    b .Lexc_diag       /* 0x200: Synchronous */
-    .balign 128
-    b .Lirq_entry      /* 0x280: IRQ */
-    .balign 128
-    b .Lexc_diag       /* 0x300: FIQ */
-    .balign 128
-    b .Lexc_diag       /* 0x380: SError */
-
-    /* Lower EL using AArch64 (0x400 - 0x580) */
-    .balign 128
-    b .Llower_el_sync  /* 0x400: Synchronous (SVC #0 syscalls) */
-    .balign 128
-    b .Lirq_entry      /* 0x480: IRQ while running in EL0 */
-    .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
-
-    /* Lower EL using AArch32 (0x600 - 0x780) */
-    .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
-    .balign 128
-    b .Lexc_diag
-
-.Llower_el_sync:
-    /* Save caller-saved frame; pass x8=syscall_num, x0=arg0, x1=arg1. */
-    sub sp, sp, #176
-    stp x0,  x1,  [sp, #0]
+__trap_common:
     stp x2,  x3,  [sp, #16]
     stp x4,  x5,  [sp, #32]
     stp x6,  x7,  [sp, #48]
@@ -159,18 +121,71 @@ __exception_vectors:
     stp x12, x13, [sp, #96]
     stp x14, x15, [sp, #112]
     stp x16, x17, [sp, #128]
-    str x18,      [sp, #144]
-    stp x29, x30, [sp, #160]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    mrs x2, sp_el0
+    stp x30, x2,  [sp, #240]
+    mrs x2, elr_el1
+    mrs x3, spsr_el1
+    stp x2,  x3,  [sp, #256]
+    mrs x2, fpsr
+    mrs x3, fpcr
+    stp x2,  x3,  [sp, #272]
+    stp q0,  q1,  [sp, #288]
+    stp q2,  q3,  [sp, #320]
+    stp q4,  q5,  [sp, #352]
+    stp q6,  q7,  [sp, #384]
+    stp q8,  q9,  [sp, #416]
+    stp q10, q11, [sp, #448]
+    stp q12, q13, [sp, #480]
+    stp q14, q15, [sp, #512]
+    stp q16, q17, [sp, #544]
+    stp q18, q19, [sp, #576]
+    stp q20, q21, [sp, #608]
+    stp q22, q23, [sp, #640]
+    stp q24, q25, [sp, #672]
+    stp q26, q27, [sp, #704]
+    stp q28, q29, [sp, #736]
+    stp q30, q31, [sp, #768]
 
-    mov x2, x1
-    mov x1, x0
-    mov x0, x8
-    bl  rust_lower_el_sync_handler
-    /* Write return value back into saved x0 slot for EL0 caller. */
-    str x0, [sp, #0]
+    mov x0, sp
+    bl  rust_trap
+    mov sp, x0          /* resume whichever task the kernel chose */
 
-    ldp x29, x30, [sp, #160]
-    ldr x18,      [sp, #144]
+    ldp q0,  q1,  [sp, #288]
+    ldp q2,  q3,  [sp, #320]
+    ldp q4,  q5,  [sp, #352]
+    ldp q6,  q7,  [sp, #384]
+    ldp q8,  q9,  [sp, #416]
+    ldp q10, q11, [sp, #448]
+    ldp q12, q13, [sp, #480]
+    ldp q14, q15, [sp, #512]
+    ldp q16, q17, [sp, #544]
+    ldp q18, q19, [sp, #576]
+    ldp q20, q21, [sp, #608]
+    ldp q22, q23, [sp, #640]
+    ldp q24, q25, [sp, #672]
+    ldp q26, q27, [sp, #704]
+    ldp q28, q29, [sp, #736]
+    ldp q30, q31, [sp, #768]
+    ldp x2,  x3,  [sp, #272]
+    msr fpsr, x2
+    msr fpcr, x3
+    ldp x2,  x3,  [sp, #256]
+    msr elr_el1, x2
+    msr spsr_el1, x3
+    ldp x30, x2,  [sp, #240]
+    msr sp_el0, x2
+    ldp x28, x29, [sp, #224]
+    ldp x26, x27, [sp, #208]
+    ldp x24, x25, [sp, #192]
+    ldp x22, x23, [sp, #176]
+    ldp x20, x21, [sp, #160]
+    ldp x18, x19, [sp, #144]
     ldp x16, x17, [sp, #128]
     ldp x14, x15, [sp, #112]
     ldp x12, x13, [sp, #96]
@@ -179,48 +194,8 @@ __exception_vectors:
     ldp x6,  x7,  [sp, #48]
     ldp x4,  x5,  [sp, #32]
     ldp x2,  x3,  [sp, #16]
-    ldp x0,  x1,  [sp, #0]
-    add sp, sp, #176
+    ldp x0,  x1,  [sp]
+    add sp, sp, #800
     eret
-
-.Lirq_entry:
-    /* Save caller-saved registers x0..x18 + x29, x30 (16-byte aligned frame = 176 bytes). */
-    sub sp, sp, #176
-    stp x0,  x1,  [sp, #0]
-    stp x2,  x3,  [sp, #16]
-    stp x4,  x5,  [sp, #32]
-    stp x6,  x7,  [sp, #48]
-    stp x8,  x9,  [sp, #64]
-    stp x10, x11, [sp, #80]
-    stp x12, x13, [sp, #96]
-    stp x14, x15, [sp, #112]
-    stp x16, x17, [sp, #128]
-    str x18,      [sp, #144]
-    stp x29, x30, [sp, #160]
-
-    bl  rust_irq_handler
-
-    ldp x29, x30, [sp, #160]
-    ldr x18,      [sp, #144]
-    ldp x16, x17, [sp, #128]
-    ldp x14, x15, [sp, #112]
-    ldp x12, x13, [sp, #96]
-    ldp x10, x11, [sp, #80]
-    ldp x8,  x9,  [sp, #64]
-    ldp x6,  x7,  [sp, #48]
-    ldp x4,  x5,  [sp, #32]
-    ldp x2,  x3,  [sp, #16]
-    ldp x0,  x1,  [sp, #0]
-    add sp, sp, #176
-    eret
-
-.Lexc_diag:
-    mrs x0, esr_el1
-    mrs x1, elr_el1
-    mrs x2, far_el1
-    bl  rust_exception_handler
-.Lexc_hang:
-    wfe
-    b .Lexc_hang
 "#
 );

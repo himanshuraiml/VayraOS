@@ -13,7 +13,9 @@ use crate::gpu::{
     draw_round_rect_gradient, draw_specular_top, draw_text, fill_aurora_wallpaper, flush_rect,
     reset_cursor_cache, text_width, FB_HEIGHT, FB_WIDTH,
 };
+use crate::proc;
 use new_os_abi::PowerProfile;
+use new_os_hal::crc::crc32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeId {
@@ -290,6 +292,8 @@ pub struct DesktopShell {
     calc_op: u8,
     handoff_count: u32,
     pub disk_gen: u64,
+    /// Disk slot (0 or 1) holding the newest saved state.
+    disk_slot: u64,
     pub state_dirty: bool,
 }
 
@@ -334,18 +338,22 @@ impl DesktopShell {
             calc_op: 0,
             handoff_count: 1,
             disk_gen: 0,
+            disk_slot: 1,
             state_dirty: false,
         }
     }
 
-    const DISK_MAGIC: [u8; 4] = *b"VYR1";
+    const DISK_MAGIC: [u8; 4] = *b"VYR2";
+    /// Older format without a checksum; still readable.
+    const DISK_MAGIC_V1: [u8; 4] = *b"VYR1";
+    const CRC_AT: usize = 508;
 
-    /// Serializes Theme, Power Profile, and Note buffer into a 512-byte atomic sector.
-    pub fn encode_state_sector(&mut self, out: &mut [u8; 512]) {
+    /// Serializes theme, power profile and note with a checksum, and returns the disk
+    /// slot to write. Call `mark_saved` once the write succeeds.
+    pub fn encode_state_sector(&self, out: &mut [u8; 512]) -> u64 {
         *out = [0u8; 512];
-        self.disk_gen = self.disk_gen.saturating_add(1);
         out[0..4].copy_from_slice(&Self::DISK_MAGIC);
-        out[4..12].copy_from_slice(&self.disk_gen.to_le_bytes());
+        out[4..12].copy_from_slice(&self.disk_gen.saturating_add(1).to_le_bytes());
         out[12] = match self.theme {
             ThemeId::Midnight => 0,
             ThemeId::Daylight => 1,
@@ -360,13 +368,23 @@ impl DesktopShell {
         let nlen = self.note_len.min(self.note_buf.len());
         out[14..16].copy_from_slice(&(nlen as u16).to_le_bytes());
         out[16..16 + nlen].copy_from_slice(&self.note_buf[..nlen]);
+        let crc = crc32(&out[..Self::CRC_AT]);
+        out[Self::CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+        1 - self.disk_slot
+    }
+
+    pub fn mark_saved(&mut self, slot: u64) {
+        self.disk_gen = self.disk_gen.saturating_add(1);
+        self.disk_slot = slot;
         self.state_dirty = false;
     }
 
     /// Restores Theme, Power Profile, and Note buffer from the newest valid A/B sector.
     pub fn decode_state_sector(&mut self, s0: &[u8; 512], s1: &[u8; 512]) -> bool {
         let parse = |s: &[u8; 512]| -> Option<u64> {
-            if s[0..4] != Self::DISK_MAGIC {
+            let intact = s[0..4] == Self::DISK_MAGIC
+                && s[Self::CRC_AT..] == crc32(&s[..Self::CRC_AT]).to_le_bytes();
+            if !intact && s[0..4] != Self::DISK_MAGIC_V1 {
                 return None;
             }
             Some(u64::from_le_bytes([
@@ -374,13 +392,14 @@ impl DesktopShell {
             ]))
         };
         let chosen = match (parse(s0), parse(s1)) {
-            (Some(g0), Some(g1)) if g1 > g0 => (g1, s1),
-            (Some(g0), _) => (g0, s0),
-            (None, Some(g1)) => (g1, s1),
+            (Some(g0), Some(g1)) if g1 > g0 => (g1, 1, s1),
+            (Some(g0), _) => (g0, 0, s0),
+            (None, Some(g1)) => (g1, 1, s1),
             (None, None) => return false,
         };
-        let (gen, s) = chosen;
+        let (gen, slot, s) = chosen;
         self.disk_gen = gen;
+        self.disk_slot = slot;
         self.theme = match s[12] {
             1 => ThemeId::Daylight,
             2 => ThemeId::Nord,
@@ -405,12 +424,33 @@ impl DesktopShell {
         self.term_out_len = n;
     }
 
+    fn term_print(&mut self, args: core::fmt::Arguments) {
+        let mut line = Line::<64>::new();
+        let _ = core::fmt::write(&mut line, args);
+        self.set_term_out(line.as_str());
+    }
+
     fn exec_term_cmd(&mut self) {
-        let cmd = core::str::from_utf8(&self.term_in[..self.term_in_len]).unwrap_or("");
+        let input = self.term_in;
+        let cmd = core::str::from_utf8(&input[..self.term_in_len]).unwrap_or("");
         match cmd {
-            "help" => self.set_term_out("help | uname | free | ls | softbus | ota | ai | clear"),
+            "ps" => {
+                let mut line = Line::<64>::new();
+                proc::for_each(|pid, name| {
+                    let _ = core::fmt::write(&mut line, format_args!("{pid}:{name}  "));
+                });
+                self.set_term_out(line.as_str());
+            }
+            _ if cmd.starts_with("run ") => match proc::spawn(cmd[4..].trim()) {
+                Ok(pid) => self.term_print(format_args!("Started pid {pid} (output: serial log)")),
+                Err(e) => self.term_print(format_args!("Cannot run it: {e:?}. Try: run hello")),
+            },
+            "help" => self.set_term_out("help uname free ls ps softbus ota ai clear | run hello"),
             "uname" => self.set_term_out("VayraOS v1.0 aarch64 microkernel (W^X MMU, GICv3)"),
-            "free" => self.set_term_out("OS Idle: 246 MB (<350 MB) | AI Idle: 0 MB (mmap)"),
+            "free" => {
+                let (free, total) = proc::memory();
+                self.term_print(format_args!("RAM free: {} KB of {} KB", free / 1024, total / 1024));
+            }
             "ls" => self.set_term_out("notes.apx  settings.apx  model-q4.bin  keys.vault"),
             "softbus" => self.set_term_out("Laptop :02 <-> Phone :01 [0x88B5 ENC, Epoch 1]"),
             "ota" => self.set_term_out("Slot A: HEALTHY (active) | Slot B: standby"),
@@ -1070,9 +1110,16 @@ impl DesktopShell {
                 }
                 ShellApp::Activity => {
                     draw_text(cx, wy + 72, "System Activity Monitor", p.accent, 2);
+                    let (free, total) = proc::memory();
+                    let mut ram = Line::<32>::new();
+                    let _ = core::fmt::write(
+                        &mut ram,
+                        format_args!("{} / {} MB used", (total - free) >> 20, total >> 20),
+                    );
+                    let ram_fill = ((total - free) * (cw as usize - 36) / total.max(1)) as u32;
                     let metrics = [
                         ("CPU (Tickless big.LITTLE)", "8%", 46, p.accent),
-                        ("OS Idle RAM (Target <350 MB)", "246 MB", 110, p.green),
+                        ("RAM", ram.as_str(), ram_fill, p.green),
                         ("Vayra AI (INT4 mmap)", if self.ai_active { "MMAP Active" } else { "0 MB (Sleeping)" }, if self.ai_active { 145 } else { 0 }, 0x00A8_55F7),
                         ("SoC Thermal", "45 C (Cool)", 210, p.amber),
                     ];
@@ -1206,5 +1253,30 @@ impl DesktopShell {
 
         reset_cursor_cache();
         flush_rect(gpu_base, 0, 0, FB_WIDTH, FB_HEIGHT)
+    }
+}
+
+/// Fixed-size text buffer; output that does not fit is cut off.
+struct Line<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Line<N> {
+    const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for Line<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(N - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
     }
 }

@@ -35,6 +35,8 @@ pub enum TaskState {
     Ready,
     Running,
     Sleeping { wake_at_ns: u64 },
+    /// Waiting for another task; only an explicit `set_state` makes it runnable.
+    Blocked,
     Frozen,
 }
 
@@ -197,6 +199,64 @@ impl EnergyScheduler {
             .map(|t| t.id)
     }
 
+    pub fn set_state(&mut self, task_id: u32, state: TaskState) -> bool {
+        match self.tasks.iter_mut().flatten().find(|t| t.id == task_id) {
+            Some(t) => {
+                t.state = state;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove(&mut self, task_id: u32) -> bool {
+        for slot in self.tasks.iter_mut() {
+            if slot.is_some_and(|t| t.id == task_id) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Makes every sleeping task whose deadline has passed runnable.
+    pub fn wake_expired(&mut self, now_ns: u64) {
+        for t in self.tasks.iter_mut().flatten() {
+            if matches!(t.state, TaskState::Sleeping { wake_at_ns } if wake_at_ns <= now_ns) {
+                t.state = TaskState::Ready;
+            }
+        }
+    }
+
+    pub fn runnable_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .flatten()
+            .filter(|t| matches!(t.state, TaskState::Ready | TaskState::Running))
+            .count()
+    }
+
+    /// Highest-priority runnable task, rotating fairly among equals: the search
+    /// starts just after `current`, which is therefore chosen last.
+    pub fn pick_next_after(&self, current: u32) -> Option<u32> {
+        let start = self
+            .tasks
+            .iter()
+            .position(|t| t.is_some_and(|t| t.id == current))
+            .map_or(0, |i| i + 1);
+        let mut best: Option<&TaskEntry> = None;
+        for i in 0..MAX_TASKS {
+            if let Some(t) = &self.tasks[(start + i) % MAX_TASKS] {
+                if matches!(t.state, TaskState::Ready | TaskState::Running)
+                    && best.map_or(true, |b| t.class.priority() > b.class.priority())
+                {
+                    best = Some(t);
+                }
+            }
+        }
+        best.map(|t| t.id)
+    }
+
     /// Computes the earliest wakeup deadline across non-frozen sleeping tasks.
     /// Returns `None` when no timer interrupt is needed and the CPU can sleep indefinitely.
     pub fn next_timer_deadline_ns(&self) -> Option<u64> {
@@ -277,5 +337,27 @@ mod tests {
         assert!(sched.spawn(3, TaskClass::KernelService));
         assert!(sched.spawn(4, TaskClass::Foreground));
         assert_eq!(sched.pick_next_task(), Some(4));
+    }
+
+    #[test]
+    fn rotates_equal_priority_and_skips_blocked() {
+        let mut s = EnergyScheduler::new(PowerProfile::Balanced);
+        for id in 1..=3 {
+            assert!(s.spawn(id, TaskClass::Foreground));
+        }
+        assert!(s.spawn(4, TaskClass::Background));
+        assert_eq!(s.pick_next_after(1), Some(2));
+        assert_eq!(s.pick_next_after(3), Some(1));
+        s.set_state(2, TaskState::Blocked);
+        assert_eq!(s.pick_next_after(1), Some(3));
+        s.set_state(3, TaskState::Sleeping { wake_at_ns: 50 });
+        assert_eq!(s.pick_next_after(1), Some(1));
+        s.wake_expired(49);
+        assert_eq!(s.pick_next_after(1), Some(1));
+        s.wake_expired(50);
+        assert_eq!(s.pick_next_after(1), Some(3));
+        assert!(s.remove(1) && s.remove(3) && s.remove(2));
+        assert_eq!(s.pick_next_after(1), Some(4));
+        assert_eq!(s.runnable_count(), 1);
     }
 }

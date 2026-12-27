@@ -4,7 +4,7 @@
 //! - ARM64 boot stub (`boot.S`) with secondary-core parking & `.bss` zeroing
 //! - PL011 UART serial logging (QEMU `virt` @ `0x0900_0000`)
 //! - EL1 exception vector table (`VBAR_EL1`)
-//! - Bitmap physical frame allocator
+//! - Isolated, preemptively scheduled EL0 processes (`proc.rs`)
 //! - Tickless, energy-aware scheduler policy
 
 #![no_std]
@@ -12,17 +12,15 @@
 
 mod aa_font;
 mod blk;
-mod context;
 mod gic;
 mod gpu;
 mod input;
 mod interrupts;
-mod memory;
 mod mmu;
+mod proc;
 mod serial;
 mod shell;
 mod timer;
-mod userspace;
 mod virtio;
 mod virtqueue;
 
@@ -60,28 +58,28 @@ use new_os_hal::web::WebTabManager;
 use new_os_hal::zram::{classify_pressure, compress_rle, next_eviction_target, EvictionTarget};
 use new_os_hal::{SerialPort, TicklessTimer};
 
-use crate::memory::{FrameAllocator, PAGE_SIZE};
-use crate::serial::Pl011Serial;
+use new_os_hal::frames::PAGE_SIZE;
+
+use crate::serial::{kprintln, Pl011Serial};
 use crate::timer::ArmGenericTimer;
 
 core::arch::global_asm!(include_str!("boot.S"));
 
-extern "C" {
-    static __kernel_end: u8;
-}
-
-/// Attempts to parse physical RAM bounds from the incoming DTB pointer.
-///
-/// # Safety
-/// `dtb_ptr` must be either null or point to a readable FDT blob in identity-mapped RAM.
-unsafe fn discover_ram(dtb_ptr: usize) -> Result<MemoryRegion, DtbError> {
-    if dtb_ptr == 0 {
+/// Finds the device tree and returns the RAM it describes plus its own location.
+fn discover_ram(boot_ptr: usize) -> Result<(MemoryRegion, (usize, usize)), DtbError> {
+    const MAX_DTB: usize = 2 * 1024 * 1024;
+    // QEMU leaves `x0` empty for ELF kernels but still places the DTB at the start of RAM.
+    let addr = if boot_ptr == 0 { mmu::RAM_BASE } else { boot_ptr };
+    if addr % 8 != 0 || !mmu::map_firmware_table(addr) {
         return Err(DtbError::NullPointer);
     }
-    let header = core::slice::from_raw_parts(dtb_ptr as *const u8, 40);
-    let total_size = dtb_total_size(header)?;
-    let dtb = core::slice::from_raw_parts(dtb_ptr as *const u8, total_size);
-    parse_memory_region(dtb)
+    let header = unsafe { core::slice::from_raw_parts(addr as *const u8, 40) };
+    let size = dtb_total_size(header)?;
+    if size > MAX_DTB {
+        return Err(DtbError::Truncated);
+    }
+    let dtb = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+    Ok((parse_memory_region(dtb)?, (addr, addr + size)))
 }
 
 #[no_mangle]
@@ -99,38 +97,28 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     unsafe { mmu::init_and_enable() };
     serial.write_str("[boot] MMU & caches enabled (SCTLR_EL1.M=");
     serial.write_dec_u64(if mmu::is_enabled() { 1 } else { 0 });
-    serial.write_str(", Device=0x0..0x40000000 NormalWB=0x40000000..0x80000000)\n");
+    serial.write_str(", kernel memory hidden from EL0)\n");
 
     // 3. Discover physical RAM dynamically from DTB and guard `__kernel_end`.
     serial.write_str("[boot] incoming dtb_ptr=");
     serial.write_hex_u64(dtb_ptr as u64);
     serial.write_str("\n");
-    let kernel_end = core::ptr::addr_of!(__kernel_end) as usize;
-    let alloc_base = (kernel_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-
-    let frame_count = match unsafe { discover_ram(dtb_ptr) } {
-        Ok(region) => {
-            serial.write_str("[boot] DTB memory: base=");
-            serial.write_hex_u64(region.base);
-            serial.write_str(" size=");
-            serial.write_hex_u64(region.size);
-            serial.write_str("\n");
-            let ram_end = region.base.saturating_add(region.size) as usize;
-            ram_end.saturating_sub(alloc_base) / PAGE_SIZE
+    let alloc_base = (mmu::kernel_end() + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let (ram_end, dtb_range) = match discover_ram(dtb_ptr) {
+        Ok((region, range)) => {
+            kprintln!("[boot] DTB memory: base={:#x} size={:#x}", region.base, region.size);
+            let end = region.base.saturating_add(region.size) as usize;
+            (end.min(mmu::RAM_LIMIT), range)
         }
-        Err(_) => {
-            serial.write_str("[boot] DTB unavailable/invalid; using fallback 16 MiB window\n");
-            4096
+        Err(e) => {
+            kprintln!("[boot] DTB unusable ({:?}); falling back to 16 MiB of free RAM", e);
+            (alloc_base + 16 * 1024 * 1024, (0, 0))
         }
     };
-
-    let mut frames = FrameAllocator::new(alloc_base, frame_count);
-    let _ = frames.alloc_frame();
-    serial.write_str("[boot] kernel_end=");
-    serial.write_hex_u64(alloc_base as u64);
-    serial.write_str(" free_frames_tracked=");
-    serial.write_dec_u64(frame_count.saturating_sub(frames.used_frames()) as u64);
-    serial.write_str("\n");
+    mmu::map_ram(alloc_base, ram_end);
+    proc::init_memory(alloc_base, ram_end, dtb_range);
+    let (free, total) = proc::memory();
+    kprintln!("[boot] kernel_end={:#x} free={} KiB of {} KiB", alloc_base, free / 1024, total / 1024);
 
     // 4. Initialize ARM64 Generic Timer (tickless one-shot mode).
     let mut timer = ArmGenericTimer::init();
@@ -539,6 +527,14 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_str(if dvfs_ok { "OK" } else { "FAIL" });
     serial.write_str(" release=v1.0-prototype\n");
 
+    // From here on this boot context is the "desktop" task, sharing the CPU with programs.
+    proc::start();
+    let first = if cfg!(feature = "selftest") { "selftest" } else { "hello" };
+    match proc::spawn(first) {
+        Ok(pid) => kprintln!("[proc] started {} (pid {})", first, pid),
+        Err(e) => kprintln!("[proc] could not start {}: {:?}", first, e),
+    }
+
     if net_mac[5] == 0x01 {
         // Phone VM: render 1-pane Phone UI on GPU, then broadcast ENCRYPTED handoff frame.
         if let Some(gb) = gpu_base {
@@ -579,10 +575,8 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                 serial.write_dec_u64(desktop.disk_gen);
                 serial.write_str("\n");
             } else {
-                let mut init_sec = [0u8; blk::SECTOR_SIZE];
-                desktop.encode_state_sector(&mut init_sec);
-                let saved = unsafe { blk::write_sector(bb, 0, &init_sec) };
-                serial.write_str("[disk] formatted new A/B state slot0=");
+                let saved = unsafe { save_state(&mut desktop, bb) };
+                serial.write_str("[disk] formatted new A/B state=");
                 serial.write_str(if saved { "OK\n" } else { "FAIL\n" });
             }
         }
@@ -596,8 +590,10 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         // Wait briefly for an incoming Soft Bus handoff frame (non-fatal when standalone).
         serial.write_str("[softbus-net] Laptop listening for ENCRYPTED EtherType=0x88b5...\n");
         let deadline = timer.now_ns().saturating_add(500_000_000);
+        let mut rx = [0u8; virtio::NET_BUF_SIZE];
         while timer.now_ns() < deadline {
-            if let Some(frame) = unsafe { virtio::net_poll_rx() } {
+            let received = net_base.and_then(|nb| unsafe { virtio::net_poll_rx(nb, &mut rx) });
+            if let Some(frame) = received.map(|n| &rx[..n]) {
                 if frame.len() >= 14 + 12 + TAG_LEN && frame[12..14] == SOFTBUS_ETHERTYPE {
                     let mut plain = [0u8; 12];
                     if session_key
@@ -688,10 +684,9 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                     if ui_changed {
                         if desktop.state_dirty {
                             if let Some(bb) = blk_base {
-                                let mut sec = [0u8; blk::SECTOR_SIZE];
-                                desktop.encode_state_sector(&mut sec);
-                                let target_lba = desktop.disk_gen % 2;
-                                let _ = unsafe { blk::write_sector(bb, target_lba, &sec) };
+                                if !unsafe { save_state(&mut desktop, bb) } {
+                                    kprintln!("[disk] saving desktop state FAILED");
+                                }
                             }
                         }
                         let _ = unsafe { desktop.render(gb) };
@@ -699,23 +694,39 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                     } else if cursor_changed {
                         unsafe { gpu::update_cursor(gb, cx as u32, cy as u32, clicked) };
                     } else {
-                        core::hint::spin_loop();
+                        // Input is still polled, but the CPU is free between polls.
+                        proc::sleep_ns(INPUT_POLL_NS);
                     }
                 }
             }
         }
     }
 
-    // 11. Step 3: Drop from EL1 into unprivileged EL0 userspace & run SVC #0 syscalls.
-    serial.write_str("[kernel] dropping to EL0 userspace...\n");
-    unsafe { userspace::enter_el0() };
+    kprintln!("[boot] no interactive desktop; idling");
+    loop {
+        proc::sleep_ns(u64::MAX);
+    }
+}
+
+const INPUT_POLL_NS: u64 = 4_000_000;
+
+/// Writes the desktop state to the older of the two disk slots, so a failed write
+/// never destroys the last good copy.
+unsafe fn save_state(desktop: &mut shell::DesktopShell, blk_base: usize) -> bool {
+    let mut sector = [0u8; blk::SECTOR_SIZE];
+    let slot = desktop.encode_state_sector(&mut sector);
+    let ok = blk::write_sector(blk_base, slot, &sector);
+    if ok {
+        desktop.mark_saved(slot);
+    }
+    ok
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
+    kprintln!("\n[PANIC] {}", info);
     loop {
-        unsafe {
-            core::arch::asm!("msr daifset, #0xf; wfe", options(nomem, nostack));
-        }
+        unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
     }
 }

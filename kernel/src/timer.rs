@@ -35,6 +35,18 @@ impl ArmGenericTimer {
     }
 }
 
+/// Masks and disables the timer so no further interrupt fires until it is re-armed.
+pub fn disarm() {
+    unsafe {
+        core::arch::asm!(
+            "msr cntv_ctl_el0, {}",
+            "isb",
+            in(reg) 2u64,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 impl TicklessTimer for ArmGenericTimer {
     fn now_ns(&self) -> u64 {
         let ticks = self.counter() as u128;
@@ -57,15 +69,7 @@ impl TicklessTimer for ArmGenericTimer {
                     );
                 }
             }
-            None => unsafe {
-                // ENABLE=0, IMASK=1 (fully disarmed so idle cores sleep without ticks)
-                core::arch::asm!(
-                    "msr cntv_ctl_el0, {ctl}",
-                    "isb",
-                    ctl = in(reg) 2u64,
-                    options(nostack, preserves_flags)
-                );
-            },
+            None => disarm(),
         }
     }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "vayra_user"
+version = "0.1.0"
+edition = "2021"
+description = "VayraOS user library and first native programs (run unprivileged at EL0)."
+
+[workspace]
+
+[lib]
+test = false
+
+[dependencies]
+new_os_abi = { path = "../abi" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

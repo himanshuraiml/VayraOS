@@ -5,8 +5,10 @@ members = [
     "hal",
     "kernel",
 ]
+# User programs are built by kernel/build.rs and embedded in the kernel image.
+exclude = ["user"]
 
-# Host tests run cleanly on `abi` and `hal`; `kernel` targets `x86_64-unknown-none`.
+# Host tests run cleanly on `abi` and `hal`; `kernel` targets `aarch64-unknown-none`.
 default-members = ["abi", "hal"]
 
 [profile.dev]

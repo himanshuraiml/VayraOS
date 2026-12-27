@@ -3,8 +3,10 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* QEMU `virt` RAM starts at 0x4000_0000; 0x4008_0000 leaves room for DTB. */
-    . = 0x40080000;
+    /* QEMU `virt` RAM starts at 0x4000_0000. The first 2 MiB block is left for the
+       DTB, which QEMU only provides when at least 1 MiB is free below the kernel. */
+    . = 0x40200000;
+    __kernel_start = .;
 
     .text ALIGN(4K) :
     {
@@ -20,6 +22,7 @@ SECTIONS
 
     /* Place writable .data/.bss/stacks on the next 2 MiB block for hardware W^X! */
     . = ALIGN(2M);
+    __data_start = .;
 
     .data ALIGN(4K) :
     {
