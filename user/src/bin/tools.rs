@@ -6,12 +6,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use vayra_user::env::output;
-use vayra_user::files::{self, file_name, full_path, join, FileError, FsError, Kind};
+use vayra_user::files::{self, file_name, full_path, join, Kind};
+use vayra_user::trees::{self, say, Outcome};
 use vayra_user::*;
 
 entry!(main);
-
-type Outcome = Result<(), String>;
 
 fn main(_: u64) -> u32 {
     let Some((name, args)) = env::args().split_first() else { return 2 };
@@ -35,8 +34,8 @@ fn main(_: u64) -> u32 {
         "cat" => cat(&args),
         "cp" => cp(&args, flag),
         "mv" => mv(&args),
-        "rm" => each(&args, |p| if flag { remove_tree(p) } else { say(p, files::remove(p)) }),
-        "mkdir" => each(&args, |p| make_folder(p, flag)),
+        "rm" => each(&args, |p| if flag { trees::remove(p) } else { say(p, files::remove(p)) }),
+        "mkdir" => each(&args, |p| if flag { trees::make_folders(p) } else { say(p, files::make_folder(p)) }),
         "touch" => each(&args, |p| match files::stat(p) {
             Ok(_) => Ok(()),
             Err(_) => say(p, files::create(p)),
@@ -70,10 +69,6 @@ fn main(_: u64) -> u32 {
             1
         }
     }
-}
-
-fn say<T>(path: &str, result: Result<T, FileError>) -> Result<T, String> {
-    result.map_err(|e| format!("{path}: {e}"))
 }
 
 /// Applies `f` to every path, reports each failure, and carries on.
@@ -171,64 +166,10 @@ fn mv(args: &[&str]) -> Outcome {
 
 fn cp(args: &[&str], recursive: bool) -> Outcome {
     let (from, to) = two(args)?;
-    if to == from || to.starts_with(&join(&from, "")) {
-        return Err(format!("{from}: cannot copy into itself"));
+    if say(&from, files::stat(&from))?.kind == Kind::Dir && !recursive {
+        return Err(format!("{from}: is a folder (use cp -r)"));
     }
-    copy(&from, &to, recursive)
-}
-
-fn copy(from: &str, to: &str, recursive: bool) -> Outcome {
-    if say(from, files::stat(from))?.kind == Kind::Dir {
-        if !recursive {
-            return Err(format!("{from}: is a folder (use cp -r)"));
-        }
-        make_folder(to, true)?;
-        for e in say(from, files::list(from))? {
-            copy(&join(from, &e.name), &join(to, &e.name), true)?;
-        }
-        return Ok(());
-    }
-    say(to, files::create(to))?;
-    let mut at = 0;
-    loop {
-        let part = say(from, files::read(from, at))?;
-        if part.is_empty() {
-            return Ok(());
-        }
-        say(to, files::write(to, at, &part))?;
-        at += part.len() as u64;
-    }
-}
-
-fn remove_tree(path: &str) -> Outcome {
-    if say(path, files::stat(path))?.kind == Kind::Dir {
-        for e in say(path, files::list(path))? {
-            remove_tree(&join(path, &e.name))?;
-        }
-        if path == "/" {
-            return Ok(());
-        }
-    }
-    say(path, files::remove(path))
-}
-
-/// With `parents`, creates missing folders on the way and accepts an existing one.
-fn make_folder(path: &str, parents: bool) -> Outcome {
-    if !parents {
-        return say(path, files::make_folder(path));
-    }
-    let ends = path.match_indices('/').map(|(i, _)| i).skip(1).chain([path.len()]);
-    for end in ends {
-        let part = &path[..end];
-        match files::make_folder(part) {
-            Err(FileError::Fs(FsError::Exists)) => match files::stat(part) {
-                Ok(s) if s.kind == Kind::Dir => {}
-                _ => return Err(format!("{part}: is a file")),
-            },
-            result => say(part, result)?,
-        }
-    }
-    Ok(())
+    trees::copy(&from, &to)
 }
 
 fn ps() -> Outcome {

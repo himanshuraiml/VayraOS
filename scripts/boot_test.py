@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the kernel, boots it in QEMU and checks what Stages 1 and 2 promise.
+"""Builds the kernel, boots it in QEMU and checks what Stages 1 to 3 promise.
 
 Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarch64)
 Independent virtual machines run at the same time.
@@ -117,20 +117,7 @@ def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), s
             p.wait()
 
 
-def slots(disk):
-    """(generation, note) for each valid slot, else None."""
-    out = []
-    with open(disk, "rb") as f:
-        for _ in range(2):
-            s = f.read(512)
-            ok = s[:4] == b"VYR2" and zlib.crc32(s[:508]) == struct.unpack("<I", s[508:])[0]
-            n = struct.unpack("<H", s[14:16])[0]
-            out.append((struct.unpack("<Q", s[4:12])[0], s[16:16 + n]) if ok else None)
-    return out
-
-
 DONE = r"selftest\] (ALL PASSED|FAILED)|PANIC"
-ACTIVE = r"interactive mouse"
 
 
 def selftest(cpus, verbose=False, expect=(), **options):
@@ -148,14 +135,6 @@ def memory_size(mem, want):
           want in log and "/$ " in log and "PANIC" not in log, log)
 
 
-def idle_desktop():
-    with tempfile.TemporaryDirectory() as tmp:
-        used = []
-        log = boot(kernel, r"/\$ ", cpus=2, disk=new_disk(tmp), files=new_disk(tmp, 16), idle=used)
-        check(f"idle desktop lets the CPU sleep ({used[0] / 5:.1%} of one CPU)",
-              used[0] < 0.025 and ACTIVE in log and "/$ " in log, log)  # Polling every 4 ms costs 0.05 s.
-
-
 def phone_to_laptop():
     """The phone may show up long after the laptop has started."""
     with socket.socket() as s:
@@ -163,12 +142,16 @@ def phone_to_laptop():
         port = s.getsockname()[1]
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, \
             ThreadPoolExecutor(2) as pool:
-        laptop = pool.submit(boot, kernel, r"RX AUTH\+DECRYPT ok|PANIC", timeout=15, disk=new_disk(a),
-                             net=f"socket,id=n,listen=127.0.0.1:{port}")
-        time.sleep(3)
-        phone = pool.submit(boot, kernel, r"sent=OK|PANIC", timeout=15, disk=new_disk(b), mac="01",
-                            settle=1, net=f"socket,id=n,connect=127.0.0.1:{port}")
-        log = laptop.result() + phone.result()
+        budget.take(2)  # For both at once, so that the phone cannot get ahead.
+        try:
+            laptop = pool.submit(run_vm, kernel, r"RX AUTH\+DECRYPT ok|PANIC", 1, timeout=15,
+                                 disk=new_disk(a), net=f"socket,id=n,listen=127.0.0.1:{port}")
+            time.sleep(3)
+            phone = pool.submit(run_vm, kernel, r"sent=OK|PANIC", 1, timeout=15, disk=new_disk(b),
+                                mac="01", settle=1, net=f"socket,id=n,connect=127.0.0.1:{port}")
+            log = laptop.result() + phone.result()
+        finally:
+            budget.give(2)
         check("laptop receives from a phone started 3 s later", "RX AUTH+DECRYPT ok" in log, log)
 
 
@@ -233,6 +216,12 @@ class Shell:
         out = self.until("$ ", timeout)
         return out[:out.rfind("\n") + 1]
 
+    def content(self, path):
+        """What is in a file, also if it does not end with a new line."""
+        self.type(f"cat {path}\n")
+        self.until(f"cat {path}\n")
+        return self.until("/$ ")
+
     def run(self, command, timeout=30):
         self.type(command + "\n")
         self.until(command + "\n", timeout)
@@ -250,8 +239,8 @@ def storage(name, test):
     with tempfile.TemporaryDirectory() as tmp:
         try:
             problems = [what for what, ok in test(tmp, start) if not ok]
-        except (TimeoutError, EOFError) as e:
-            problems = [str(e)]
+        except Exception as e:  # Such as an answer that makes no sense.
+            problems = [f"{type(e).__name__}: {e}"]
         finally:
             for s in shells:
                 s.cut_power()
@@ -281,7 +270,7 @@ def files_and_folders(tmp, start):
         yield "sync", s.run("sync") == ""
     with start(disk) as s:
         s.prompt()
-        yield "kept after restart", s.run("ls") == "a/\ncopy/\nnew name\nout\n"
+        yield "kept after restart", s.run("ls") == "Documents/\nSystem/\na/\ncopy/\nnew name\nout\n"
         yield "content kept", s.run("cat 'new name'") == "one\ntwo words\n"
         # Without `sync` too, after a moment.
         s.run("echo later > later")
@@ -423,16 +412,20 @@ class Desktop(Shell):
     """A machine with display, keyboard and mouse. Its console is still on the serial port."""
 
     KEYS = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
+    SHIFTED = {">": "dot", "*": "8"}
 
-    def __init__(self, files, state, tmp):
-        super().__init__(files, extra=[
-            "-device", "virtio-gpu-device", "-device", "virtio-keyboard-device",
-            "-device", "virtio-tablet-device", "-drive", f"file={state},if=none,format=raw,id=h",
-            "-device", "virtio-blk-device,drive=h", "-netdev", "user,id=n",
-            "-device", "virtio-net-device,netdev=n,mac=52:54:00:00:00:02",
-            "-qmp", f"unix:{tmp}/qmp,server=on,wait=off"])
+    def __init__(self, files, tmp, state=None, size=(1280, 720), **options):
+        state_disk = ["-drive", f"file={state},if=none,format=raw,id=h,readonly=on",
+                      "-device", "virtio-blk-device,drive=h"] if state else []
         self.qmp = None
-        self.qmp_path = f"{tmp}/qmp"
+        self.qmp_path = f"{tmp}/qmp{time.monotonic_ns()}"
+        self.size = size
+        super().__init__(files, extra=[
+            "-device", f"virtio-gpu-device,xres={size[0]},yres={size[1]}",
+            "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
+            *state_disk, "-netdev", "user,id=n",
+            "-device", "virtio-net-device,netdev=n,mac=52:54:00:00:00:02",
+            "-qmp", f"unix:{self.qmp_path},server=on,wait=off"], **options)
 
     def command(self, name, **arguments):
         if not self.qmp:
@@ -452,11 +445,18 @@ class Desktop(Shell):
         self.command("input-send-event", events=[{"type": t, "data": d} for t, d in events])
         time.sleep(0.03)
 
-    def click(self, x, y):
-        self.events(("abs", {"axis": "x", "value": x * 32768 // 1280}),
-                    ("abs", {"axis": "y", "value": y * 32768 // 720}))
-        for down in (True, False):
-            self.events(("btn", {"button": "left", "down": down}))
+    def move(self, x, y):
+        w, h = self.size
+        self.events(("abs", {"axis": "x", "value": (x * 32768 + w // 2) // w}),
+                    ("abs", {"axis": "y", "value": (y * 32768 + h // 2) // h}))
+
+    def button(self, down):
+        self.events(("btn", {"button": "left", "down": down}))
+
+    def click(self, x, y, times=1):
+        self.move(x, y)
+        for down in (True, False) * times:
+            self.button(down)
 
     def press(self, *keys):
         keys = [{"type": "qcode", "data": k} for k in keys]
@@ -465,126 +465,429 @@ class Desktop(Shell):
 
     def keyboard(self, text):
         for c in text:
-            self.press(*(["shift", "dot"] if c == ">" else [self.KEYS.get(c, c)]))
+            if c in self.SHIFTED or c.isupper():
+                self.press("shift", self.SHIFTED.get(c, c.lower()))
+            else:
+                self.press(self.KEYS.get(c, c))
 
-    def screenshot(self, path):
+    def screenshot(self, name=None):
+        """The pixels, as rows of RGB bytes. Named ones are kept if SCREENSHOTS is a folder."""
+        keep = os.environ.get("SCREENSHOTS") if name else None
+        path = f"{keep}/{name}.ppm" if keep else self.qmp_path + ".ppm"
         self.command("screendump", filename=path)
         with open(path, "rb") as f:
-            return f.read()
+            magic, size, depth, pixels = f.read().split(b"\n", 3)
+        w = int(size.split()[0])
+        return [pixels[i:i + 3 * w] for i in range(0, len(pixels), 3 * w)]
+
+    def see(self, what, timeout=5):
+        """Waits until `what(rows)` is true of the picture on the screen."""
+        end = time.time() + timeout
+        while not (seen := what(self.screenshot())) and time.time() < end:
+            time.sleep(0.05)
+        return bool(seen)
+
+    def settle(self, name=None):
+        """Waits until the picture stops changing, and returns it."""
+        old = None
+        for _ in range(60):
+            new = self.screenshot(name)
+            if new == old:
+                return new
+            old = new
+            time.sleep(0.12)
+        raise TimeoutError("the screen keeps changing")
+
+    def open(self, app):
+        """Starts an app from the dock and waits for its window."""
+        self.click(480 + 54 * APPS.index(app), 681)
+        self.running(app)
+        self.settle()
+
+    def running(self, program, count=1, timeout=10):
+        """Waits until that many copies run."""
+        end = time.time() + timeout
+        while (n := len(re.findall(rf" {program}$", self.run("ps"), re.M))) != count:
+            if time.time() > end:
+                raise TimeoutError(f"{n} x {program} instead of {count}")
+            time.sleep(0.1)
 
 
-TERMINAL_IN_SIDEBAR = (130, 236)
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings"]
+
+
+def pixel(rows, x, y):
+    return tuple(rows[y][3 * x:3 * x + 3])
+
+
+def state_disk(path, theme, notes):
+    """A disk as the first version of VayraOS wrote it."""
+    with open(path, "wb") as f:
+        for number, note in notes:
+            s = b"VYR2" + struct.pack("<QBBH", number, theme, 0, len(note)) + note
+            s = s.ljust(508, b"\0")
+            f.write(s + struct.pack("<I", zlib.crc32(s)))
+        f.truncate(1 << 20)
+
+
+def app_files(tmp, start):
+    """Create, edit, copy, move, rename and delete files with the separate apps."""
+    files = new_disk(tmp, 16)
+    with start(files, tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.open("files")
+        s.click(340, 101)  # New folder
+        s.keyboard("work\n")
+        s.settle()
+        s.click(434, 101)  # New file
+        s.keyboard("plan.txt\n")
+        s.settle()
+        yield "created", s.run("ls /Documents") == "plan.txt\nwork/\n"
+        s.press("ret")  # It is selected: opens in the editor.
+        s.running("edit")
+        s.settle()
+        s.keyboard("buy milk\nbuy bread\n")
+        s.press("ctrl", "s")
+        s.settle("editor")
+        yield "edited", s.content("/Documents/plan.txt") == "buy milk\nbuy bread\n"
+        s.press("up")
+        s.press("shift", "end")
+        s.press("ctrl", "x")
+        s.press("ctrl", "home")
+        s.press("ctrl", "v")
+        s.keyboard("x")
+        s.press("ctrl", "z")
+        s.press("alt", "f4")  # Asks, because of the changes.
+        s.settle("unsaved")
+        yield "unsaved text keeps the editor open", " edit" in s.run("ps")
+        s.press("ret")
+        s.running("edit", 0)
+        out = s.content("/Documents/plan.txt")
+        yield f"cut, paste, undo, save on closing: {out!r}", out == "buy breadbuy milk\n\n"
+        # Back in Files, with plan.txt still selected.
+        s.settle()
+        for keys in ["c", "v"]:
+            s.press("ctrl", keys)
+            s.settle()
+        yield "copied", "plan copy.txt" in s.run("ls /Documents")
+        s.press("f2")
+        s.settle()
+        s.keyboard("list.txt\n")
+        s.settle("files")
+        s.press("ctrl", "x")
+        s.press("home")
+        s.press("ret")  # Into the folder `work`.
+        s.settle()
+        s.press("ctrl", "v")
+        s.settle()
+        out = s.run("ls /Documents") + s.content("/Documents/work/list.txt")
+        yield f"renamed and moved: {out!r}", out == "plan.txt\nwork/\nbuy breadbuy milk\n\n"
+        s.press("backspace")
+        s.settle()
+        s.press("end")
+        s.press("delete")
+        s.settle("delete")
+        s.press("esc")
+        s.settle()
+        yield "delete can be cancelled", "plan.txt" in s.run("ls /Documents")
+        s.press("delete")
+        s.settle()
+        s.press("ret")
+        s.settle()
+        yield "deleted", s.run("ls /Documents") == "work/\n"
+        s.open("settings")
+        dark = pixel(s.settle(), 5, 500)
+        s.click(555, 240)  # Daylight
+        yield "theme changes everywhere", s.see(lambda p: sum(pixel(p, 5, 500)) > 3 * sum(dark) + 100)
+        s.settle("daylight")
+        yield "theme is stored", s.content("/System/settings") == "theme=Daylight\n"
+    with start(files, tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        light = s.settle()
+        yield "theme is kept after a restart", sum(pixel(light, 5, 500)) > 3 * sum(dark) + 100
+        yield "files are kept after a restart", s.run("ls /Documents/work") == "list.txt\n"
+
+
+def window_handling(tmp, start):
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.move(5, 5)  # So that the pointer is not in the picture.
+        empty = s.settle()
+        s.open("calc")
+        placed = s.settle()
+        s.keyboard("12.5*4\n")
+        first = s.settle("calculator")
+        yield "typing reaches the calculator", first != placed
+        # The window is 300 wide, 434 high, and starts at (415, 44).
+        s.move(600, 60)
+        s.button(True)
+        s.move(700, 100)
+        s.move(300, 160)
+        s.button(False)
+        moved = s.settle()
+        same = all(moved[y + 100][3 * 125:3 * 400] == first[y][3 * 425:3 * 700] for y in range(90, 440))
+        yield "a window can be moved", same
+        yield "nothing is left behind", moved[50:130] == empty[50:130]
+        s.move(414, 400)  # The right edge
+        s.button(True)
+        s.move(600, 400)
+        s.button(False)
+        s.settle("resized")
+        yield "a window can be made larger", s.see(lambda p: p[300][3 * 420:3 * 590] != empty[300][3 * 420:3 * 590])
+        s.click(300, 160, times=2)
+        big = s.settle("maximized")
+        yield "double click maximizes", all(big[y][:30] != empty[y][:30] for y in range(100, 600, 50))
+        s.click(20 + 22, 50)
+        yield "a window can be minimized", s.see(lambda p: p[100:600] == empty[100:600])
+        s.click(480 + 54 * 4, 681)
+        s.move(5, 5)
+        yield "the dock brings it back", s.see(lambda p: p[200:600] == big[200:600])
+        s.open("activity")
+        s.press("alt", "tab")
+        yield "Alt-Tab switches", s.see(lambda p: p[200:600] == big[200:600])
+        s.press("alt", "f4")
+        s.running("calc", 0)
+        s.press("alt", "f4")
+        s.running("activity", 0)
+        s.press("meta_l")
+        s.settle("launcher")
+        s.press("right")
+        s.press("ret")
+        s.running("edit")
+        s.settle()
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        s.move(5, 5)
+        yield "all windows are gone", s.see(lambda p: p[100:600] == empty[100:600])
+
+
+def bad_apps(tmp, start):
+    pink = lambda p: pixel(p, 700, 300) == (255, 0, 255) or pixel(p, 540, 300) == (255, 0, 255)
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.open("term")
+        terminal = s.settle()
+        s.keyboard("badapp crash\n")
+        yield "its window appears", s.see(pink)
+        s.until("fault class")
+        s.running("badapp", 0)
+        yield "the window of a crashed app goes away", s.see(lambda p: not pink(p))
+        s.settle()
+        s.keyboard("badapp hang\n")
+        yield "a hanging app is shown", s.see(pink)
+        s.move(300, 600)
+        s.settle()
+        s.press("alt", "f4")
+        s.move(310, 600)
+        yield "the desktop goes on without it", s.see(lambda p: pixel(p, 310, 602) != pixel(terminal, 310, 602))
+        s.running("badapp", 0)
+        yield "a hanging app is ended", s.see(lambda p: not pink(p))
+        s.settle("ended")
+        memory = lambda: int(re.search(r"(\d+) K +\w+ +wm$", s.run("ps"), re.M)[1])
+        s.keyboard("badapp lie\n")
+        time.sleep(0.3)
+        s.running("badapp", 0)
+        s.settle("lied")
+        before = memory()
+        for _ in range(3):
+            s.keyboard("badapp lie\n")
+            time.sleep(0.2)
+            s.running("badapp", 0)
+        s.keyboard("echo at once > /Documents/typed\n")  # The last window may still be there.
+        s.settle()
+        yield "no key is lost when an app ends", s.content("/Documents/typed") == "at once\n"
+        yield f"false messages do no harm ({before} K, {memory()} K)", memory() <= before + 64
+        yield "the same desktop is still running", s.text.count("Desktop ready.") == 1
+        s.run("echo > /Documents/still-here")
+        s.keyboard("ls > seen\n")
+        end = time.time() + 5
+        while not (works := "still-here" in s.content("/Documents/seen")) and time.time() < end:
+            time.sleep(0.1)
+        yield "the terminal still works", works
+        s.keyboard("exit\n")
+        s.running("term", 0)
+        s.running("sh")  # Only the one on the serial port.
 
 
 def terminal_window(tmp, start):
-    state, files = new_disk(tmp), new_disk(tmp, 16)
-    keep = os.environ.get("SCREENSHOTS", tmp)
-    with start(files, state, tmp, kind=Desktop) as s:
-        s.until("$ ")
-        yield "each disk has its role", "for files" in s.text and "for desktop state" in s.text
-        s.keyboard("note")  # Notes is in front: the shell must not see this.
-        s.click(*TERMINAL_IN_SIDEBAR)
-        s.keyboard("mkdir docs\n")
-        s.until("mkdir docs\n")
-        s.prompt()
-        for line in ["echo from the window > docs/a.txt", "cat docs/a.txt", "ls -l", "ps"]:
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.open("term")
+        for line in ["mkdir docs", "echo from the window > docs/a.txt", "cat docs/a.txt > docs/b.txt"]:
             s.keyboard(line + "\n")
-            s.until(line + "\n")
-            out = s.prompt()
-            if line.startswith("cat"):
-                yield "typed in the window", out == "from the window\n"
-        s.keyboard("cat")
-        s.press("ret")
-        s.until("cat\n")
-        time.sleep(0.2)
+        s.settle("terminal")
+        yield "typed in the window", s.content("/Documents/docs/b.txt") == "from the window\n"
+        s.keyboard("cat\n")
+        s.running("cat")
         s.press("ctrl", "c")
-        yield "Ctrl-C in the window", "cat stopped" in s.prompt()
-        time.sleep(0.3)
-        shown = s.screenshot(f"{keep}/terminal.ppm")
+        s.running("cat", 0)
+        s.press("up")
+        s.press("up")
+        s.press("backspace")  # docs/b.tx
+        s.press("ret")
+        s.settle()
+        yield "history", "b.tx\n" in s.run("ls /Documents/docs")
+        yield "one shell for each console", len(re.findall(r" sh$", s.run("ps"), re.M)) == 2
         for _ in range(3):
-            s.run("help")
-        time.sleep(0.3)
-        newest = s.screenshot(f"{keep}/newest.ppm")
+            s.keyboard("help\n")
+        newest = s.settle()
         s.press("pgup")
-        time.sleep(0.3)
-        yield "Page Up scrolls", s.screenshot(f"{keep}/scrolled.ppm") != newest != shown
+        yield "Page Up scrolls", s.settle("scrolled") != newest
         s.press("pgdn")
-        time.sleep(0.3)
-        yield "Page Down returns", s.screenshot(f"{keep}/again.ppm") == newest
-    yield "the note was saved", max(slots(state))[1].endswith(b"note")
+        yield "Page Down returns", s.see(lambda p: p == newest)
+        s.keyboard("edit docs/a.txt\n")
+        s.running("edit")
+        s.settle()
+        s.press("end")
+        s.keyboard(" and the editor")
+        s.press("ctrl", "s")
+        s.settle("edit-from-terminal")
+        out = s.content("/Documents/docs/a.txt")
+        yield f"editor started from the terminal: {out!r}", out == "from the window and the editor\n"
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        yield "its window goes away", s.see(lambda p: pixel(p, 700, 300) == pixel(newest, 700, 300))
+        # Closing the window ends the shell and a program that reads from it, but not an app.
+        s.keyboard("cat\n")
+        s.running("cat")
+        s.press("alt", "f4")
+        for program in ["term", "cat"]:
+            s.running(program, 0)
+        s.running("sh")
+        s.open("term")
+        s.keyboard("edit\n")
+        s.running("edit")
+        s.settle()
+        s.press("alt", "tab")
+        s.settle()
+        s.press("alt", "f4")
+        s.running("term", 0)
+        s.running("edit")
+        s.settle()
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        s.running("sh")
+
+
+def phone_layout(tmp, start):
+    with start(new_disk(tmp, 16), tmp, size=(400, 800), kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.move(5, 5)
+        home = s.settle("phone-home")
+        s.click(75, 100)
+        s.running("files")
+        files = s.settle("phone-files")
+        yield "an app fills the screen", all(files[y][:9] != home[y][:9] and files[y][-9:] != home[y][-9:]
+                                             for y in range(60, 700, 80))
+        s.click(66, 774)  # Home
+        yield "Home shows the apps", s.see(lambda p: p[300:700] == home[300:700])
+        s.click(200, 100)
+        s.running("edit")
+        s.keyboard("on the phone")
+        s.settle("phone-editor")
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard("/Documents/phone.txt\n")
+        s.settle()
+        yield "editor works", s.content("/Documents/phone.txt") == "on the phone"
+        s.click(200, 774)  # Switch
+        s.settle("phone-switched")
+        s.click(66, 774)
+        s.settle()
+        s.click(75, 100)  # Opens the same Files again.
+        s.settle()
+        s.running("files")
+        for app in ["files", "edit"]:
+            s.click(333, 774)  # Close
+            s.running(app, 0)
+        yield "home again after the last app", s.see(lambda p: p[300:700] == home[300:700])
+
+
+def old_state(tmp, start):
+    files, state = new_disk(tmp, 16), f"{tmp}/state.img"
+    state_disk(state, 2, [(8, b"newest note"), (7, b"older note")])
+    before = open(state, "rb").read()
+    note = "/Documents/Notes.txt"
+    with start(files, tmp, state=state, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        yield "each disk has its role", "for files" in s.text and "old desktop state" in s.text
+        yield "note is taken over", s.content(f"{note}") == "newest note"
+        yield "theme is taken over", s.content("/System/settings") == "theme=Nord\n"
+        s.run(f"echo changed > {note}")
+        s.run("sync")
+    with start(files, tmp, state=state, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        yield "only once", s.content(f"{note}") == "changed\n"
+    yield "the old disk is unchanged", open(state, "rb").read() == before
+
+
+def idle_desktop(tmp, start):
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        for app in ["files", "edit", "term", "calc", "settings"]:
+            s.open(app)
+        time.sleep(1)
+        before = cpu_seconds(s.p.pid)
+        time.sleep(5)
+        used = (cpu_seconds(s.p.pid) - before) / 5
+        yield f"five open apps keep the CPU busy ({used:.1%})", used < 0.012
 
 
 def selftest_desktop():
     with tempfile.TemporaryDirectory() as tmp:
         log = boot(test_kernel, DONE, cpus=4, disk=new_disk(tmp))
-        check("self-test while the desktop runs",
-              "ALL PASSED" in log and "keyboard active" in log and "PANIC" not in log, log)
+        check("self-test while keyboard, mouse and screen are attached",
+              "ALL PASSED" in log and "[virtio-gpu] display" in log and "PANIC" not in log, log)
 
 
-def saved_state():
-    with tempfile.TemporaryDirectory() as tmp:
-        disk = new_disk(tmp)
-        log = boot(kernel, ACTIVE, disk=disk, keys=("h", "i"), settle=1)
-        s = slots(disk)
-        ok = None not in s and max(s)[1].endswith(b"hi") and min(s)[1].endswith(b"h")
-        check("typing is saved to alternating slots", ok, f"{s}\n{log}")
-        if not ok:
-            return
-        # Damage the newest copy, as a power cut during a write would.
-        newest = 0 if s[0] > s[1] else 1
-        with open(disk, "r+b") as f:
-            f.seek(newest * 512 + 20)
-            f.write(b"\xff" * 40)
-        log = boot(kernel, ACTIVE, disk=disk, keys=("x",), settle=1)
-        after = slots(disk)
-        check("damaged save falls back to the previous one",
-              f"restored persistent state gen={min(s)[0]}" in log
-              and None not in after and max(after)[1].endswith(b"hx"), f"{after}\n{log}")
+if __name__ == "__main__":
+    with ThreadPoolExecutor(2) as pool:
+        test_build = pool.submit(build, "target/selftest", "--features", "selftest")
+        kernel = build("target")
+        test_kernel = test_build.result()
+
+    seed = random.randrange(1 << 32)
+    # The slowest first, so nothing long is left for the end.
+    jobs = {
+        "selftest-4": (selftest, 4, True),
+        **{f"power-cut-{i}": (storage, f"power cuts while writing (seed {seed + i})",
+                              lambda tmp, start, s=seed + i: power_cuts(tmp, start, s))
+           for i in range(3)},
+        "selftest-8": (selftest, 8),
+        "selftest-3G": (lambda: selftest(4, memory="3G", expect=["ok   more than 1 GiB"]),),
+        "selftest-el2": (lambda: selftest(2, machine="virt,gic-version=3,virtualization=on"),),
+        "selftest-1": (selftest, 1),
+        "selftest-2": (selftest, 2),
+        "selftest-desktop": (selftest_desktop,),
+        "idle": (storage, "the CPU sleeps while nothing happens", idle_desktop),
+        "phone": (phone_to_laptop,),
+        "old-state": (storage, "note and theme of the old desktop are taken over", old_state),
+        "apps": (storage, "files handled with Files, Editor and Settings", app_files),
+        "windows": (storage, "moving, resizing and switching windows", window_handling),
+        "bad-apps": (storage, "crashing, hanging and lying apps", bad_apps),
+        "terminal": (storage, "Terminal window", terminal_window),
+        "mobile": (storage, "phone layout", phone_layout),
+        "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
+        "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
+        "full-disk": (storage, "full disk", full_disk),
+        "other-disks": (storage, "unknown and damaged disks are left alone", other_disks),
+        "memory-512M": (memory_size, "512M", "size=0x20000000"),
+        "memory-6G": (memory_size, "6G", "size=0x180000000"),
+    }
+    wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
+    if not wanted:
+        sys.exit("no such test; choose from: " + " ".join(jobs))
 
 
-with ThreadPoolExecutor(2) as pool:
-    test_build = pool.submit(build, "target/selftest", "--features", "selftest")
-    kernel = build("target")
-    test_kernel = test_build.result()
-
-seed = random.randrange(1 << 32)
-# The slowest first, so nothing long is left for the end.
-jobs = {
-    "selftest-4": (selftest, 4, True),
-    **{f"power-cut-{i}": (storage, f"power cuts while writing (seed {seed + i})",
-                          lambda tmp, start, s=seed + i: power_cuts(tmp, start, s))
-       for i in range(3)},
-    "selftest-8": (selftest, 8),
-    "selftest-3G": (lambda: selftest(4, memory="3G", expect=["ok   more than 1 GiB"]),),
-    "selftest-el2": (lambda: selftest(2, machine="virt,gic-version=3,virtualization=on"),),
-    "selftest-1": (selftest, 1),
-    "selftest-2": (selftest, 2),
-    "selftest-desktop": (selftest_desktop,),
-    "idle": (idle_desktop,),
-    "phone": (phone_to_laptop,),
-    "saved-state": (saved_state,),
-    "terminal": (storage, "Terminal window with keyboard and mouse", terminal_window),
-    "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
-    "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
-    "full-disk": (storage, "full disk", full_disk),
-    "other-disks": (storage, "unknown and damaged disks are left alone", other_disks),
-    "memory-512M": (memory_size, "512M", "size=0x20000000"),
-    "memory-6G": (memory_size, "6G", "size=0x180000000"),
-}
-wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
-if not wanted:
-    sys.exit("no such test; choose from: " + " ".join(jobs))
+    def timed(name, job):
+        start = time.time()
+        job[0](*job[1:])
+        return f"{name} {time.time() - start:.0f}s"
 
 
-def timed(name, job):
-    start = time.time()
-    job[0](*job[1:])
-    return f"{name} {time.time() - start:.0f}s"
+    with ThreadPoolExecutor(len(wanted)) as pool:
+        results = [pool.submit(timed, n, j) for n, j in wanted.items()]
+        print("\n" + ", ".join(r.result() for r in results))
 
-
-with ThreadPoolExecutor(len(wanted)) as pool:
-    results = [pool.submit(timed, n, j) for n, j in wanted.items()]
-    print("\n" + ", ".join(r.result() for r in results))
-
-print("\nPASSED" if failures == 0 else f"\n{failures} FAILED")
-sys.exit(failures != 0)
+    print("\nPASSED" if failures == 0 else f"\n{failures} FAILED")
+    sys.exit(failures != 0)

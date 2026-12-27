@@ -1,0 +1,156 @@
+//! Messages between apps and the window server.
+//!
+//! A message is an operation byte, a fixed number of `i32` numbers, and text.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::gfx::Icon;
+use crate::{env, shared_memory, unmap, Cap, Rights, SysError, MAX_MAP};
+
+/// From an app to the server.
+pub mod request {
+    /// Preferred width and height; name of the app, zero byte, title. Attached: where to
+    /// send events. The first event is a `RESIZE`.
+    pub const OPEN: u8 = 1;
+    /// Width and height; attached: shared memory with the drawn content.
+    pub const CONTENT: u8 = 2;
+    /// Rows of the content changed: the first one, and how many.
+    pub const REDRAWN: u8 = 3;
+    /// New title.
+    pub const TITLE: u8 = 4;
+    /// Name of an app and its arguments, separated by zero bytes.
+    pub const LAUNCH: u8 = 5;
+    /// Number of the theme to use everywhere.
+    pub const THEME: u8 = 6;
+    /// Length in bytes; attached: shared memory with the text for the clipboard.
+    pub const COPY: u8 = 7;
+    /// Attached: where to send the clipboard, as length and shared memory.
+    pub const PASTE: u8 = 8;
+    /// The app has seen `CLOSE`.
+    pub const CLOSING: u8 = 9;
+    /// Pid of a program to end. Only works for those started from the desktop.
+    pub const END: u8 = 10;
+}
+
+/// From the server to an app.
+pub mod event {
+    /// New width and height of the content, number of the theme.
+    pub const RESIZE: u8 = 1;
+    /// evdev code, character or 0, modifiers.
+    pub const KEY: u8 = 2;
+    /// Kind (see below), x, y, number of quick clicks at this place.
+    pub const MOUSE: u8 = 3;
+    /// The user wants to close the window.
+    pub const CLOSE: u8 = 4;
+    /// 1 if the window now gets the keyboard, 0 if not any more.
+    pub const FOCUS: u8 = 5;
+    /// Number of the theme.
+    pub const THEME: u8 = 6;
+
+    pub const MOUSE_DOWN: i32 = 0;
+    pub const MOUSE_UP: i32 = 1;
+    /// Only while the button is held.
+    pub const MOUSE_DRAG: i32 = 2;
+    /// `y` is the number of steps, positive towards the end.
+    pub const MOUSE_WHEEL: i32 = 3;
+}
+
+pub const SHIFT: i32 = 1;
+pub const CTRL: i32 = 2;
+pub const ALT: i32 = 4;
+
+pub struct AppInfo {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub icon: Icon,
+}
+
+/// Programs with windows.
+pub const APPS: [AppInfo; 6] = [
+    AppInfo { name: "files", title: "Files", icon: Icon::Files },
+    AppInfo { name: "edit", title: "Editor", icon: Icon::Editor },
+    AppInfo { name: "term", title: "Terminal", icon: Icon::Terminal },
+    AppInfo { name: "calc", title: "Calculator", icon: Icon::Calculator },
+    AppInfo { name: "activity", title: "Activity", icon: Icon::Activity },
+    AppInfo { name: "settings", title: "Settings", icon: Icon::Settings },
+];
+
+pub fn app(name: &str) -> Option<&'static AppInfo> {
+    APPS.iter().find(|a| a.name == name)
+}
+
+pub fn encode(op: u8, numbers: &[i32], text: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(1 + 4 * numbers.len() + text.len());
+    m.push(op);
+    numbers.iter().for_each(|n| m.extend_from_slice(&n.to_le_bytes()));
+    m.extend_from_slice(text);
+    m
+}
+
+/// Splits a message into operation, `N` numbers and text. Missing numbers are 0.
+pub fn decode<const N: usize>(m: &[u8]) -> ([i32; N], &[u8]) {
+    let mut numbers = [0; N];
+    let mut rest = m.get(1..).unwrap_or(&[]);
+    for n in &mut numbers {
+        let Some((first, after)) = rest.split_first_chunk::<4>() else { return (numbers, &[]) };
+        *n = i32::from_le_bytes(*first);
+        rest = after;
+    }
+    (numbers, rest)
+}
+
+/// Asks the window server to start an app.
+pub fn launch(name: &str, args: &[&str]) -> Result<(), SysError> {
+    let to = env::windows().ok_or(SysError::Closed)?;
+    let mut text = Vec::from(name.as_bytes());
+    for a in args {
+        text.push(0);
+        text.extend_from_slice(a.as_bytes());
+    }
+    to.send(&encode(request::LAUNCH, &[], &text))
+}
+
+/// Puts text on the clipboard. `false` if it is too long or memory is short.
+pub fn copy(text: &str) -> bool {
+    let copy = || {
+        let to = env::windows().ok_or(SysError::Closed)?;
+        if text.len() as u64 > MAX_MAP {
+            return Err(SysError::NoMemory);
+        }
+        let memory = shared_memory(text.len().max(1))?;
+        let sent = memory.map_raw(true).and_then(|(at, _)| {
+            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), at, text.len()) };
+            unsafe { unmap(at)? };
+            let theirs = memory.restrict(Rights::READ)?;
+            let sent = to.send_with(&encode(request::COPY, &[text.len() as i32], &[]), theirs);
+            theirs.close()?;
+            sent
+        });
+        memory.close()?;
+        sent
+    };
+    copy().is_ok()
+}
+
+pub fn paste() -> Option<String> {
+    let to = env::windows()?;
+    let mut answer = [0; 8];
+    let r = env::request_cap(to, &encode(request::PASTE, &[], &[]), &mut answer).ok()?;
+    let memory = r.cap?;
+    let ([len], _) = decode::<1>(&answer[..r.len]);
+    let text = read_shared(memory, len as usize);
+    let _ = memory.close();
+    text.map(|t| String::from_utf8_lossy(&t).into_owned())
+}
+
+fn read_shared(memory: Cap, len: usize) -> Option<Vec<u8>> {
+    let (at, size) = memory.map_raw(false).ok()?;
+    let mut text = Vec::new();
+    if len <= size {
+        text.resize(len, 0);
+        unsafe { core::ptr::copy_nonoverlapping(at, text.as_mut_ptr(), len) };
+    }
+    unsafe { unmap(at) }.ok()?;
+    Some(text)
+}

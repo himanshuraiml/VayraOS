@@ -1,5 +1,5 @@
 //! Kernel objects reached through capabilities: message endpoints, shared memory and
-//! the disk.
+//! devices.
 //!
 //! Objects are reference-counted and disappear with their last capability. Rights on
 //! an endpoint are `WRITE` = send and `READ` = receive. A capability that can receive
@@ -35,9 +35,16 @@ enum Object {
         pages: Vec<usize>,
         refs: u32,
     },
-    Disk {
+    Device {
+        kind: Device,
         refs: u32,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    Disk,
+    Screen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,17 +119,17 @@ impl ObjectStore {
         }
     }
 
-    /// Creates the object that stands for the disk; the driver lives elsewhere.
-    pub fn create_disk(&mut self) -> Option<Cap> {
-        let object = self.insert(Object::Disk { refs: 1 }).ok()?;
+    /// Creates the object that stands for a device; its driver lives elsewhere.
+    pub fn create_device(&mut self, kind: Device) -> Option<Cap> {
+        let object = self.insert(Object::Device { kind, refs: 1 }).ok()?;
         Some(Cap {
             object,
             rights: Rights::READ.union(Rights::WRITE),
         })
     }
 
-    pub fn is_disk(&mut self, id: u32) -> bool {
-        matches!(self.get(id), Some(Object::Disk { .. }))
+    pub fn is_device(&mut self, id: u32, wanted: Device) -> bool {
+        matches!(self.get(id), Some(Object::Device { kind, .. }) if *kind == wanted)
     }
 
     pub fn shared_pages(&mut self, id: u32) -> Option<&[usize]> {
@@ -153,7 +160,7 @@ impl ObjectStore {
                 *senders += cap.rights.contains(Rights::WRITE) as u32;
                 *receivers += cap.rights.contains(Rights::READ) as u32;
             }
-            Object::Shared { refs, .. } | Object::Disk { refs } => *refs += 1,
+            Object::Shared { refs, .. } | Object::Device { refs, .. } => *refs += 1,
         }
     }
 
@@ -185,7 +192,7 @@ impl ObjectStore {
                 }
                 *refs
             }
-            Object::Disk { refs } => {
+            Object::Device { refs, .. } => {
                 *refs -= 1;
                 *refs
             }
@@ -202,7 +209,7 @@ impl ObjectStore {
     pub fn can_send(&mut self, id: u32) -> Result<(), IpcError> {
         match self.get(id) {
             Some(Object::Endpoint { receivers: 0, .. }) => Err(IpcError::Closed),
-            Some(Object::Endpoint { queue, .. }) if queue.len() == QUEUE_LEN => {
+            Some(Object::Endpoint { queue, .. }) if queue.len() >= QUEUE_LEN => {
                 Err(IpcError::WouldBlock)
             }
             Some(Object::Endpoint { .. }) => Ok(()),
@@ -210,12 +217,35 @@ impl ObjectStore {
         }
     }
 
-    /// Queues `message`, taking over its capability reference.
-    /// Call only after [`Self::can_send`] succeeded.
+    /// Makes room for `extra` messages beyond the usual limit, for kernel notices.
+    pub fn reserve(&mut self, id: u32, extra: usize) -> bool {
+        match self.get(id) {
+            Some(Object::Endpoint { queue, .. }) => {
+                queue.try_reserve(QUEUE_LEN + extra).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// Queues `message`, taking over its capability reference. Call only after
+    /// [`Self::can_send`] succeeded.
     pub fn send(&mut self, id: u32, message: Message) {
         if let Some(Object::Endpoint { queue, .. }) = self.get(id) {
-            debug_assert!(queue.len() < QUEUE_LEN);
             queue.push_back(message);
+        }
+    }
+
+    /// Queues a kernel notice in the room made by [`Self::reserve`]. `false` if that is
+    /// used up, or nobody can receive it.
+    pub fn post_notice(&mut self, id: u32, extra: usize, message: Message) -> bool {
+        match self.get(id) {
+            Some(Object::Endpoint { queue, receivers, .. })
+                if *receivers > 0 && queue.len() < (QUEUE_LEN + extra).min(queue.capacity()) =>
+            {
+                queue.push_back(message);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -306,8 +336,8 @@ mod tests {
         assert_eq!(s.can_send(tx.object), Err(IpcError::Closed));
         let shm = s.create_shared(vec![]).unwrap();
         assert_eq!(s.can_send(shm.object), Err(IpcError::WrongKind));
-        let disk = s.create_disk().unwrap();
-        assert!(s.is_disk(disk.object) && !s.is_disk(shm.object) && s.may_travel(disk));
+        let disk = s.create_device(Device::Disk).unwrap();
+        assert!(s.is_device(disk.object, Device::Disk) && !s.is_device(disk.object, Device::Screen) && s.may_travel(disk));
         assert_eq!(s.can_send(disk.object), Err(IpcError::WrongKind));
     }
 }

@@ -30,7 +30,7 @@ pub enum SyscallNumber {
     /// `(bytes)` -> address of new zeroed read/write memory, at most [`MAX_MAP`] per call.
     /// Consecutive calls return adjacent memory.
     MapMem = 11,
-    /// Nanoseconds since boot.
+    /// -> `(nanoseconds since boot, seconds since 1970)`.
     TimeNs = 12,
     /// -> `(free, total)` physical memory in bytes.
     MemFree = 13,
@@ -47,7 +47,7 @@ pub enum SyscallNumber {
     /// Like [`Self::SendIpc`], but fails with [`SysError::WouldBlock`] when the queue is
     /// full, so a server cannot be held up by its clients.
     TrySend = 19,
-    /// `(pid)`: ends a direct child, which then reports [`STATUS_KILLED`].
+    /// `(pid)`: ends a child, or a child's child and so on. It reports [`STATUS_KILLED`].
     Kill = 20,
     /// `(ptr, len)` -> number of [`ProcInfo`] records written.
     ProcList = 21,
@@ -59,6 +59,22 @@ pub enum SyscallNumber {
     DiskWrite = 24,
     /// `(disk)`: returns once all earlier writes would survive a power cut.
     DiskFlush = 25,
+    /// `(address)`: removes shared memory mapped with [`Self::MapShmem`].
+    UnmapShmem = 26,
+    /// `(first, second, ptr, len, timeout_ns)`: like [`Self::RecvIpc`] on two endpoints,
+    /// the first one preferred. Bit 32 of the sender is set for the second. A timeout
+    /// below 1000 only looks whether something is there.
+    RecvAny = 27,
+    /// `(endpoint)`: from now on ended children need no [`Self::Wait`]; each is announced
+    /// there with a [`notice::ENDED`] message.
+    WatchChildren = 28,
+    /// `(screen)` -> `(width, height)` in pixels.
+    ScreenSize = 29,
+    /// `(screen, x << 32 | y, width << 32 | height)`: shows a changed part of the
+    /// framebuffer. Returns before it is done.
+    ScreenFlush = 30,
+    /// `(screen, endpoint)`: sends keyboard and mouse input there as [`notice::INPUT`].
+    InputListen = 31,
 }
 
 impl SyscallNumber {
@@ -89,6 +105,12 @@ impl SyscallNumber {
             23 => Some(Self::DiskRead),
             24 => Some(Self::DiskWrite),
             25 => Some(Self::DiskFlush),
+            26 => Some(Self::UnmapShmem),
+            27 => Some(Self::RecvAny),
+            28 => Some(Self::WatchChildren),
+            29 => Some(Self::ScreenSize),
+            30 => Some(Self::ScreenFlush),
+            31 => Some(Self::InputListen),
             _ => None,
         }
     }
@@ -164,6 +186,15 @@ pub struct ProcInfo {
     pub name: [u8; NAME_LEN],
 }
 
+/// Messages from the kernel. Their sender is 0, which no program can have.
+pub mod notice {
+    /// Three zero bytes, pid (`u32`), status (`u64`).
+    pub const ENDED: u8 = 1;
+    /// Seven zero bytes, then events of 8 bytes: type and code (`u16`), value (`u32`),
+    /// as defined by Linux evdev. Absolute positions go from 0 to 32767.
+    pub const INPUT: u8 = 2;
+}
+
 /// Messages understood by the console endpoint. The first byte selects the operation.
 pub mod console {
     /// The rest is text to show.
@@ -171,7 +202,7 @@ pub mod console {
     /// The attached endpoint receives one line including its newline, or an empty
     /// message for end of input (Ctrl-D).
     pub const READ: u8 = 2;
-    /// Followed by a pid (`u32`, little endian): a child of the sender to end on Ctrl-C.
+    /// Followed by a pid (`u32`, little endian): started by the sender, to end on Ctrl-C.
     pub const FOREGROUND: u8 = 3;
 }
 
@@ -191,6 +222,14 @@ pub mod startup {
     pub const READY: u8 = 5;
     /// Followed by a path: write output to this file.
     pub const OUTPUT: u8 = 6;
+    /// Attached: the right to show pixels and receive input.
+    pub const SCREEN: u8 = 7;
+    /// Attached: the framebuffer, 4 bytes per pixel (blue, green, red, unused).
+    pub const FRAMEBUFFER: u8 = 8;
+    /// Attached: the window server.
+    pub const WINDOWS: u8 = 9;
+    /// Followed by the newest sector of an old desktop state disk.
+    pub const OLD_STATE: u8 = 10;
 }
 
 /// The ARM exception class that killed the task, or `None` for a normal exit.
@@ -210,6 +249,8 @@ pub mod layout {
     pub const IMAGE_BASE: u64 = USER_BASE + 0x1_0000;
     pub const HEAP_BASE: u64 = USER_BASE + 0x1000_0000;
     pub const HEAP_END: u64 = USER_BASE + 0x3000_0000;
+    /// Shared memory is mapped in `[HEAP_END, SHARED_END)`.
+    pub const SHARED_END: u64 = USER_BASE + 0x37F0_0000;
     /// Grows down; the page below it is never mapped.
     pub const STACK_TOP: u64 = USER_BASE + 0x3800_0000;
     pub const STACK_SIZE: u64 = 64 * 1024;
@@ -226,7 +267,7 @@ mod tests {
                 assert_eq!(n as u64, raw);
             }
         }
-        assert_eq!(SyscallNumber::from_raw(25), Some(SyscallNumber::DiskFlush));
+        assert_eq!(SyscallNumber::from_raw(31), Some(SyscallNumber::InputListen));
         assert_eq!(SyscallNumber::from_raw(0), None);
         assert_eq!(SyscallNumber::from_raw(99), None);
     }

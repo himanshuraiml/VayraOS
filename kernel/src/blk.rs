@@ -12,7 +12,7 @@ use crate::virtqueue::SplitVirtqueue;
 
 pub const SECTOR_SIZE: usize = 512;
 pub const SECTORS_PER_BLOCK: u64 = (DISK_BLOCK / SECTOR_SIZE) as u64;
-/// Smaller disks only hold the desktop state.
+/// Smaller disks are not used for files.
 pub const MIN_FS_SECTORS: u64 = (4 << 20) / SECTOR_SIZE as u64;
 
 const REG_DEVICE_FEATURES: usize = 0x010;
@@ -221,11 +221,5 @@ impl Disk {
         let ok = self.run(Op::Read, sector, SECTOR_SIZE);
         out.copy_from_slice(&self.buffer[..SECTOR_SIZE]);
         ok
-    }
-
-    /// Writes one sector and makes it durable.
-    pub fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR_SIZE]) -> bool {
-        self.buffer[..SECTOR_SIZE].copy_from_slice(data);
-        self.run(Op::Write, sector, SECTOR_SIZE) && self.run(Op::Flush, 0, 0)
     }
 }

@@ -1,0 +1,896 @@
+//! The window server: owns the screen, the mouse and the keyboard, starts apps and shows
+//! their windows. It never waits for an app; one that stops answering only harms itself.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod keys;
+mod paint;
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use keys::Keyboard;
+use paint::{Screen, CURSOR_SIZE};
+use vayra_user::env::Command;
+use vayra_user::gfx::theme::{theme, Theme, THEMES};
+use vayra_user::gfx::{Font, Rect};
+use vayra_user::ui::key;
+use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS};
+use vayra_user::*;
+
+entry!(main);
+
+const BAR: i32 = 34;
+const DOCK: i32 = 72;
+const NAVIGATION: i32 = 52;
+const TITLE: i32 = 34;
+const RADIUS: i32 = 12;
+const SHADOW: i32 = 9;
+const MIN_SIZE: (i32, i32) = (280, 220);
+/// Screens narrower than this get the phone layout.
+const PHONE_WIDTH: i32 = 600;
+/// How close to its edge a window can be grabbed for resizing.
+const EDGE: i32 = 6;
+const DOUBLE_CLICK_MS: u64 = 400;
+/// How long an app may take to notice that it should close.
+const CLOSE_MS: u64 = 2000;
+const NOTICE_MS: u64 = 5000;
+const RETRY_MS: u64 = 10;
+/// How often to look whether apps that were not started from here still run.
+const LOOK_MS: u64 = 500;
+/// Each window needs a capability, and this program can hold 32.
+const MAX_WINDOWS: usize = 16;
+/// Events kept for an app that is busy.
+const MAX_BACKLOG: usize = 200;
+
+pub struct Window {
+    pid: u64,
+    /// One of [`APPS`]' names, or something else.
+    app: String,
+    title: String,
+    events: Cap,
+    backlog: VecDeque<Vec<u8>>,
+    /// With title bar.
+    frame: Rect,
+    /// Where it was before it was maximized.
+    normal: Rect,
+    maximized: bool,
+    minimized: bool,
+    pixels: *mut u8,
+    /// Size of the content in memory.
+    drawn: (i32, i32),
+    /// The size last asked for, and whether its content has not arrived yet.
+    asked: (i32, i32),
+    resizing: bool,
+    /// When to end it if it does not react.
+    close_by: Option<u64>,
+    /// The app does not listen any more: it has ended.
+    gone: bool,
+}
+
+impl Window {
+    fn shown(&self) -> bool {
+        !self.minimized && !self.pixels.is_null()
+    }
+
+    fn content_area(&self, phone: bool) -> Rect {
+        let mut area = self.frame;
+        if !phone {
+            area.cut_top(TITLE);
+            if !self.maximized {
+                area = Rect::new(area.x + 1, area.y, area.w - 2, area.h - 1);
+            }
+        }
+        area
+    }
+
+    fn send(&mut self, message: Vec<u8>) {
+        // Only the newest position matters to an app that is behind.
+        let is_drag = |m: &[u8]| m[0] == event::MOUSE && m[1] as i32 == event::MOUSE_DRAG;
+        if is_drag(&message) && self.backlog.back().is_some_and(|last| is_drag(last)) {
+            self.backlog.pop_back();
+        }
+        if self.backlog.len() < MAX_BACKLOG {
+            self.backlog.push_back(message);
+        }
+        self.send_backlog();
+    }
+
+    fn send_backlog(&mut self) {
+        while let Some(m) = self.backlog.front() {
+            match self.events.try_send(m) {
+                Err(SysError::WouldBlock) => return,
+                result => self.gone |= result == Err(SysError::Closed),
+            }
+            self.backlog.pop_front();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Grab {
+    /// The mouse position belongs to the app until the button is released.
+    Content(u64),
+    /// Distance from the top left corner.
+    Move(u64, i32, i32),
+    /// Which edges, and how far the mouse is from them.
+    Resize(u64, Edges, i32, i32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Edges {
+    left: bool,
+    right: bool,
+    bottom: bool,
+}
+
+pub struct Desktop {
+    screen: Screen,
+    theme: &'static Theme,
+    theme_number: usize,
+    phone: bool,
+    /// From back to front. The last one gets the keyboard unless it is minimized.
+    windows: Vec<Window>,
+    /// The window that was told it has the keyboard.
+    focused: Option<u64>,
+    /// Programs started from here.
+    children: Vec<(u64, &'static str)>,
+    /// The selected app while the launcher is open.
+    launcher: Option<usize>,
+    notice: Option<(String, u64)>,
+    mouse: (i32, i32),
+    grab: Option<Grab>,
+    last_click: (u64, i32, i32, i32),
+    keyboard: Keyboard,
+    clipboard: Option<(Cap, i32)>,
+    opened: i32,
+}
+
+fn main(_: u64) -> u32 {
+    match run() {
+        Ok(never) => never,
+        Err(e) => {
+            eprintln!("wm: {e}");
+            1
+        }
+    }
+}
+
+fn run() -> Result<u32, String> {
+    let fail = |e: SysError| format!("cannot start: {e:?}");
+    let screen = Screen::open().ok_or("no screen")?;
+    let pair = || {
+        let both = endpoint()?;
+        let ends = (both.restrict(Rights::READ)?, both.restrict(Rights::WRITE)?);
+        both.close()?;
+        Ok(ends)
+    };
+    let (system, to_system) = pair().map_err(fail)?;
+    let (clients, to_clients) = pair().map_err(fail)?;
+    watch_children(to_system).map_err(fail)?;
+    if let Some((device, _)) = env::screen() {
+        device.listen_to_input(to_system).map_err(fail)?;
+    }
+    env::set_windows(to_clients);
+
+    let phone = screen.area.w < PHONE_WIDTH;
+    let mut d = Desktop {
+        mouse: (screen.area.w / 2, screen.area.h / 2),
+        screen,
+        theme: theme(0),
+        theme_number: 0,
+        phone,
+        windows: Vec::new(),
+        focused: None,
+        children: Vec::new(),
+        launcher: phone.then_some(0),
+        notice: None,
+        grab: None,
+        last_click: (0, 0, 0, 0),
+        keyboard: Keyboard::default(),
+        clipboard: None,
+        opened: 0,
+    };
+    d.set_theme(settings::load_theme());
+    paint::paint(&mut d);
+    println!("Desktop ready.");
+
+    let mut buf = [0; MAX_MESSAGE];
+    let mut minute = unix_time() / 60;
+    let mut look_at = 0;
+    loop {
+        let mut wait = d.next_wait(look_at);
+        // Everything that is waiting is handled before the screen is drawn once.
+        for _ in 0..64 {
+            match receive_any(system, clients, &mut buf, wait) {
+                Ok((r, false)) => d.system_message(&buf[..r.len], r.sender),
+                Ok((r, true)) => d.request(&buf[..r.len], r.cap, r.sender),
+                Err(SysError::TimedOut) => break,
+                Err(e) => return Err(format!("{e:?}")),
+            }
+            wait = Wait::Never;
+        }
+        let now = time_ms();
+        if now >= look_at {
+            look_at = now + LOOK_MS;
+            d.look_after_strangers();
+        }
+        d.windows.iter_mut().for_each(Window::send_backlog);
+        while let Some(i) = d.windows.iter().position(|w| w.gone) {
+            d.remove(i);
+        }
+        d.end_unresponsive(now);
+        if d.notice.as_ref().is_some_and(|(_, until)| *until <= now) {
+            d.damage_notice();
+            d.notice = None;
+        }
+        if unix_time() / 60 != minute {
+            minute = unix_time() / 60;
+            d.damage_bar();
+        }
+        d.update_focus();
+        paint::paint(&mut d);
+    }
+}
+
+impl Desktop {
+    /// How long nothing will happen by itself.
+    fn next_wait(&self, look_at: u64) -> Wait {
+        let now = time_ms();
+        let mut ms = (60 - unix_time() % 60) * 1000;
+        let mut until = |at: u64| ms = ms.min(at.saturating_sub(now));
+        self.windows.iter().filter_map(|w| w.close_by).for_each(&mut until);
+        if let Some((_, at)) = self.notice {
+            until(at);
+        }
+        if self.has_strangers() {
+            until(look_at);
+        }
+        if self.windows.iter().any(|w| !w.backlog.is_empty()) {
+            until(now + RETRY_MS);
+        }
+        Wait::Ms(ms)
+    }
+
+    fn set_theme(&mut self, number: usize) {
+        self.theme_number = number.min(THEMES.len() - 1);
+        self.theme = theme(self.theme_number);
+        self.screen.set_theme(self.theme);
+        for w in &mut self.windows {
+            w.send(encode(event::THEME, &[self.theme_number as i32], &[]));
+        }
+    }
+
+    // --- Layout ---
+
+    /// Where windows can be.
+    fn work_area(&self) -> Rect {
+        let bottom = if self.phone { NAVIGATION } else { DOCK };
+        let s = self.screen.area;
+        Rect::new(0, BAR, s.w, s.h - BAR - bottom)
+    }
+
+    fn dock_area(&self) -> Rect {
+        let w = (APPS.len() as i32 + 1) * 54 + 14;
+        let s = self.screen.area;
+        Rect::new((s.w - w) / 2, s.h - DOCK + 4, w, DOCK - 8)
+    }
+
+    fn dock_icon(&self, i: usize) -> Rect {
+        let r = self.dock_area();
+        Rect::new(r.x + 12 + i as i32 * 54, r.y + 7, 44, 44)
+    }
+
+    fn navigation_button(&self, i: usize) -> Rect {
+        let s = self.screen.area;
+        let left = |i: usize| s.w * i as i32 / 3;
+        Rect::new(left(i), s.h - NAVIGATION, left(i + 1) - left(i), NAVIGATION)
+    }
+
+    fn launcher_area(&self) -> Rect {
+        if self.phone {
+            return self.work_area();
+        }
+        let s = self.screen.area;
+        Rect::new((s.w - 400) / 2, s.h - DOCK - 262, 400, 252)
+    }
+
+    fn launcher_cell(&self, i: usize) -> Rect {
+        let r = self.launcher_area().inset(14);
+        let w = r.w / 3;
+        Rect::new(r.x + i as i32 % 3 * w, r.y + i as i32 / 3 * 112, w, 112)
+    }
+
+    fn notice_area(&self, text: &str) -> Rect {
+        let w = (Font::Ui.width(text) + 40).min(self.screen.area.w - 16);
+        Rect::new((self.screen.area.w - w) / 2, BAR + 10, w, 40)
+    }
+
+    fn damage_bar(&mut self) {
+        self.screen.add_damage(Rect::new(0, 0, self.screen.area.w, BAR));
+        let s = self.screen.area;
+        self.screen.add_damage(Rect::new(0, s.h - DOCK, s.w, DOCK));
+    }
+
+    fn damage_window(&mut self, i: usize) {
+        if self.windows[i].shown() {
+            self.screen.add_damage(self.windows[i].frame.inset(-SHADOW));
+        }
+    }
+
+    fn damage_notice(&mut self) {
+        if let Some((text, _)) = &self.notice {
+            self.screen.add_damage(self.notice_area(text));
+        }
+    }
+
+    fn show_notice(&mut self, text: String) {
+        self.damage_notice();
+        self.notice = Some((text, time_ms() + NOTICE_MS));
+        self.damage_notice();
+    }
+
+    // --- Windows ---
+
+    fn find(&self, pid: u64) -> Option<usize> {
+        self.windows.iter().position(|w| w.pid == pid)
+    }
+
+    /// The window that has the keyboard.
+    fn top(&self) -> Option<&Window> {
+        self.windows.last().filter(|w| w.shown() && (self.launcher.is_none() || !self.phone))
+    }
+
+    fn update_focus(&mut self) {
+        let top = match self.launcher {
+            None => self.top().map(|w| w.pid),
+            Some(_) => None,
+        };
+        if top == self.focused {
+            return;
+        }
+        for (pid, has) in [(self.focused, 0), (top, 1)] {
+            if let Some(i) = pid.and_then(|pid| self.find(pid)) {
+                self.windows[i].send(encode(event::FOCUS, &[has], &[]));
+                self.damage_window(i);
+            }
+        }
+        self.focused = top;
+        self.damage_bar();
+    }
+
+    /// Shows a window in front of all others.
+    fn raise(&mut self, i: usize) {
+        self.set_launcher(None);
+        self.windows[i].minimized = false;
+        let w = self.windows.remove(i);
+        self.windows.push(w);
+        self.damage_window(self.windows.len() - 1);
+        self.damage_bar();
+    }
+
+    /// Puts a window behind all others.
+    fn lower(&mut self, i: usize) {
+        self.damage_window(i);
+        let w = self.windows.remove(i);
+        self.windows.insert(0, w);
+        self.damage_bar();
+    }
+
+    fn minimize(&mut self, i: usize) {
+        self.lower(i);
+        self.windows[0].minimized = true;
+    }
+
+    /// Brings the backmost window to the front, so repeating it visits all.
+    fn switch(&mut self) {
+        if !self.windows.is_empty() {
+            self.raise(0);
+        }
+    }
+
+    fn set_frame(&mut self, i: usize, frame: Rect) {
+        if self.windows[i].frame != frame {
+            self.damage_window(i);
+            self.windows[i].frame = frame;
+            self.damage_window(i);
+            self.ask_size(i);
+        }
+    }
+
+    /// Tells an app its new size, but only after it has drawn the previous one.
+    fn ask_size(&mut self, i: usize) {
+        let (phone, theme) = (self.phone, self.theme_number as i32);
+        let w = &mut self.windows[i];
+        let area = w.content_area(phone);
+        if !w.resizing && w.asked != (area.w, area.h) {
+            w.asked = (area.w, area.h);
+            w.resizing = true;
+            w.send(encode(event::RESIZE, &[area.w, area.h, theme], &[]));
+        }
+    }
+
+    fn toggle_maximized(&mut self, i: usize) {
+        self.damage_window(i);
+        let work = self.work_area();
+        let w = &mut self.windows[i];
+        w.maximized = !w.maximized;
+        let frame = if w.maximized {
+            w.normal = w.frame;
+            work
+        } else {
+            w.normal
+        };
+        self.set_frame(i, frame);
+    }
+
+    fn close(&mut self, i: usize) {
+        let w = &mut self.windows[i];
+        w.close_by.get_or_insert(time_ms() + CLOSE_MS);
+        w.send(encode(event::CLOSE, &[], &[]));
+    }
+
+    fn remove(&mut self, i: usize) {
+        self.damage_window(i);
+        let w = self.windows.remove(i);
+        let _ = w.events.close();
+        if !w.pixels.is_null() {
+            let _ = unsafe { unmap(w.pixels) };
+        }
+        self.damage_bar();
+        if self.phone && self.windows.is_empty() {
+            self.set_launcher(Some(0));
+        }
+    }
+
+    fn end_unresponsive(&mut self, now: u64) {
+        while let Some(i) = self.windows.iter().position(|w| w.close_by.is_some_and(|t| t <= now)) {
+            let (pid, title) = (self.windows[i].pid, self.windows[i].title.clone());
+            let _ = kill(pid);
+            self.remove(i);
+            self.show_notice(format!("{title} did not respond and was ended"));
+        }
+    }
+
+    // --- Programs ---
+
+    fn is_child(&self, pid: u64) -> bool {
+        self.children.iter().any(|(p, _)| *p == pid)
+    }
+
+    fn has_strangers(&self) -> bool {
+        self.windows.iter().any(|w| !self.is_child(w.pid))
+    }
+
+    /// The end of a child is announced, that of a child's child is not.
+    fn look_after_strangers(&mut self) {
+        if !self.has_strangers() {
+            return;
+        }
+        let Ok(running) = processes() else { return };
+        while let Some(i) = self.windows.iter().position(|w| {
+            !self.is_child(w.pid) && !running.iter().any(|p| p.pid as u64 == w.pid)
+        }) {
+            self.remove(i);
+        }
+    }
+
+    /// Starts an app, or shows it if it is one that needs only one window.
+    fn launch(&mut self, name: &str, args: &[String]) {
+        self.set_launcher(None);
+        let Some(info) = app(name) else { return };
+        let single = self.phone && args.is_empty()
+            || matches!(info.name, "settings" | "calc" | "activity");
+        if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
+            self.raise(i);
+            return;
+        }
+        match Command::new(info.name, args).start() {
+            Ok(pid) => self.children.push((pid, info.title)),
+            Err(_) => self.show_notice(format!("Not enough memory to start {}", info.title)),
+        }
+    }
+
+    fn set_launcher(&mut self, selected: Option<usize>) {
+        if self.launcher != selected {
+            self.launcher = selected;
+            self.screen.add_damage(self.launcher_area());
+            self.damage_bar();
+        }
+    }
+
+    fn toggle_launcher(&mut self) {
+        self.set_launcher(if self.launcher.is_some() { None } else { Some(0) });
+    }
+
+    // --- Messages from apps ---
+
+    fn request(&mut self, m: &[u8], cap: Option<Cap>, sender: u64) {
+        let unused = self.handle_request(m, cap, sender);
+        if let Some(cap) = unused {
+            let _ = cap.close();
+        }
+    }
+
+    /// Returns the capability if it is not needed any more.
+    fn handle_request(&mut self, m: &[u8], cap: Option<Cap>, sender: u64) -> Option<Cap> {
+        let ([a, b], text) = decode::<2>(m);
+        let window = self.find(sender);
+        match (m.first().copied()?, window, cap) {
+            (request::OPEN, None, Some(events)) if self.windows.len() < MAX_WINDOWS => {
+                self.open(sender, events, (a, b), text);
+                return None;
+            }
+            (request::CONTENT, Some(i), Some(memory)) => self.new_content(i, memory, (a, b)),
+            (request::REDRAWN, Some(i), _) => {
+                let w = &self.windows[i];
+                if w.shown() {
+                    let area = w.content_area(self.phone);
+                    let rows = Rect::new(area.x, area.y.saturating_add(a), area.w, b.min(area.h));
+                    self.screen.add_damage(rows.intersect(area));
+                }
+            }
+            (request::TITLE, Some(i), _) => {
+                self.windows[i].title = title(m.get(1..)?);
+                self.damage_window(i);
+                self.damage_bar();
+            }
+            (request::LAUNCH, ..) => {
+                let text = core::str::from_utf8(m.get(1..)?).ok()?;
+                let mut parts = text.split('\0');
+                let name = parts.next()?;
+                self.launch(name, &parts.map(String::from).collect::<Vec<_>>());
+            }
+            (request::THEME, ..) => self.set_theme(a.max(0) as usize),
+            (request::COPY, _, Some(memory)) => {
+                if let Some((old, _)) = self.clipboard.replace((memory, a)) {
+                    let _ = old.close();
+                }
+                return None;
+            }
+            (request::PASTE, _, Some(answer)) => {
+                let _ = match self.clipboard {
+                    Some((memory, len)) => answer.try_send_with(&encode(0, &[len], &[]), memory),
+                    None => answer.try_send(&[0]),
+                };
+                return Some(answer);
+            }
+            (request::CLOSING, Some(i), _) => self.windows[i].close_by = None,
+            // Refused by the kernel unless the program was started from this desktop.
+            (request::END, ..) => drop(kill(a as u32 as u64)),
+            (_, _, cap) => return cap,
+        }
+        cap
+    }
+
+    fn open(&mut self, pid: u64, events: Cap, size: (i32, i32), text: &[u8]) {
+        let work = self.work_area();
+        let mut parts = text.splitn(2, |b| *b == 0);
+        let name = title(parts.next().unwrap_or(&[]));
+        let frame = if self.phone {
+            work
+        } else {
+            let w = size.0.min(work.w - 40).max(MIN_SIZE.0);
+            let h = size.1.min(work.h - 20 - TITLE).max(MIN_SIZE.1) + TITLE;
+            let step = self.opened % 6 * 30;
+            let left = ((work.w - w) / 2 - 75 + step).clamp(0, work.w - w);
+            Rect::new(left, work.y + (10 + step).min(work.h - h), w, h)
+        };
+        self.opened += 1;
+        self.windows.push(Window {
+            pid,
+            app: name,
+            title: title(parts.next().unwrap_or(&[])),
+            events,
+            backlog: VecDeque::new(),
+            frame,
+            normal: frame,
+            maximized: false,
+            minimized: false,
+            pixels: core::ptr::null_mut(),
+            drawn: (0, 0),
+            asked: (0, 0),
+            resizing: false,
+            close_by: None,
+            gone: false,
+        });
+        self.ask_size(self.windows.len() - 1);
+        self.set_launcher(None);
+        self.damage_bar();
+    }
+
+    fn new_content(&mut self, i: usize, memory: Cap, (cw, ch): (i32, i32)) {
+        let sizes = 1..=8192;
+        let Ok((pixels, bytes)) = memory.map_raw(false) else { return };
+        if !sizes.contains(&cw) || !sizes.contains(&ch) || bytes < (cw * ch * 4) as usize {
+            let _ = unsafe { unmap(pixels) };
+            return;
+        }
+        let w = &mut self.windows[i];
+        let old = core::mem::replace(&mut w.pixels, pixels);
+        if !old.is_null() {
+            let _ = unsafe { unmap(old) };
+        }
+        w.drawn = (cw, ch);
+        w.resizing = false;
+        self.ask_size(i);
+        self.damage_window(i);
+    }
+
+    // --- Mouse and keyboard ---
+
+    fn system_message(&mut self, m: &[u8], sender: u64) {
+        if let Some((pid, status)) = ended_child(sender, m) {
+            let title = self.children.iter().find(|(p, _)| *p == pid).map_or("An app", |c| c.1);
+            if fault_class(status).is_some() {
+                self.show_notice(format!("{title} stopped working"));
+            }
+            self.children.retain(|(p, _)| *p != pid);
+            if let Some(i) = self.find(pid) {
+                self.remove(i);
+            }
+            return;
+        }
+        if sender != 0 || m.first() != Some(&notice::INPUT) {
+            return;
+        }
+        let area = self.screen.area;
+        let mut to = self.mouse;
+        for e in m[8..].chunks_exact(8) {
+            let kind = u16::from_le_bytes([e[0], e[1]]);
+            let code = u16::from_le_bytes([e[2], e[3]]);
+            let value = i32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+            const KEY: u16 = 1;
+            const RELATIVE: u16 = 2;
+            const ABSOLUTE: u16 = 3;
+            const WHEEL: u16 = 8;
+            const LEFT_BUTTON: u16 = 0x110;
+            const TOUCH: u16 = 0x14A;
+            let scaled = |size: i32| (value.clamp(0, 0x7FFF) as i64 * size as i64 / 0x8000) as i32;
+            match (kind, code) {
+                (ABSOLUTE, 0) => to.0 = scaled(area.w),
+                (ABSOLUTE, 1) => to.1 = scaled(area.h),
+                (RELATIVE, 0) => to.0 = to.0.saturating_add(value).clamp(0, area.w - 1),
+                (RELATIVE, 1) => to.1 = to.1.saturating_add(value).clamp(0, area.h - 1),
+                (RELATIVE, WHEEL) => {
+                    self.move_mouse(to);
+                    self.wheel(-value.clamp(-100, 100));
+                }
+                (KEY, LEFT_BUTTON | TOUCH) => {
+                    // Moves before the click belong to it.
+                    self.move_mouse(to);
+                    match value {
+                        0 => self.release(),
+                        _ => self.press(),
+                    }
+                }
+                (KEY, code) => self.key(code as i32, value != 0),
+                _ => {}
+            }
+        }
+        self.move_mouse(to);
+    }
+
+    fn move_mouse(&mut self, to: (i32, i32)) {
+        if to == self.mouse {
+            return;
+        }
+        for (x, y) in [self.mouse, to] {
+            self.screen.add_damage(Rect::new(x, y, CURSOR_SIZE.0, CURSOR_SIZE.1));
+        }
+        self.mouse = to;
+        let (x, y) = to;
+        let work = self.work_area();
+        match self.grab {
+            None => {}
+            Some(Grab::Content(pid)) => self.send_mouse(pid, event::MOUSE_DRAG, 0),
+            Some(Grab::Move(pid, dx, dy)) => {
+                let Some(i) = self.find(pid) else { return };
+                if self.windows[i].maximized {
+                    self.toggle_maximized(i);
+                }
+                let f = self.windows[i].frame;
+                // Enough of the title bar stays reachable.
+                let left = (x - dx.min(f.w - 20)).clamp(90 - f.w, work.w - 90);
+                let top = (y - dy).clamp(work.y, work.bottom() - TITLE);
+                self.set_frame(i, Rect::new(left, top, f.w, f.h));
+            }
+            Some(Grab::Resize(pid, edges, dx, dy)) => {
+                let Some(i) = self.find(pid) else { return };
+                let mut f = self.windows[i].frame;
+                if edges.left {
+                    let right = f.right();
+                    f.x = (x - dx).min(right - MIN_SIZE.0);
+                    f.w = right - f.x;
+                }
+                if edges.right {
+                    f.w = (x - dx - f.x).max(MIN_SIZE.0);
+                }
+                if edges.bottom {
+                    f.h = (y - dy - f.y).clamp(MIN_SIZE.1, (work.bottom() - f.y).max(MIN_SIZE.1));
+                }
+                self.set_frame(i, f);
+            }
+        }
+    }
+
+    fn send_mouse(&mut self, pid: u64, kind: i32, extra: i32) {
+        let Some(i) = self.find(pid) else { return };
+        let area = self.windows[i].content_area(self.phone);
+        let (x, y) = (self.mouse.0 - area.x, self.mouse.1 - area.y);
+        self.windows[i].send(encode(event::MOUSE, &[kind, x, y, extra], &[]));
+    }
+
+    fn window_at(&self, x: i32, y: i32, margin: i32) -> Option<usize> {
+        self.windows.iter().rposition(|w| {
+            let margin = if w.maximized || self.phone { 0 } else { margin };
+            w.shown() && w.frame.inset(-margin).contains(x, y)
+        })
+    }
+
+    fn wheel(&mut self, steps: i32) {
+        let (x, y) = self.mouse;
+        if self.launcher.is_none() && self.work_area().contains(x, y) {
+            if let Some(i) = self.window_at(x, y, 0) {
+                let pid = self.windows[i].pid;
+                let m = encode(event::MOUSE, &[event::MOUSE_WHEEL, 0, steps, 0], &[]);
+                if let Some(i) = self.find(pid) {
+                    self.windows[i].send(m);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(Grab::Content(pid)) = self.grab.take() {
+            self.send_mouse(pid, event::MOUSE_UP, 0);
+        }
+    }
+
+    /// Counts clicks that follow each other quickly at the same place.
+    fn count_click(&mut self) -> i32 {
+        let (x, y) = self.mouse;
+        let (at, lx, ly, count) = self.last_click;
+        let now = time_ms();
+        let near = (x - lx).abs() <= 4 && (y - ly).abs() <= 4;
+        let count = if near && now - at <= DOUBLE_CLICK_MS { count + 1 } else { 1 };
+        self.last_click = (now, x, y, count);
+        count
+    }
+
+    fn press(&mut self) {
+        let (x, y) = self.mouse;
+        let clicks = self.count_click();
+        if self.phone && y >= self.screen.area.h - NAVIGATION {
+            match (0..3).find(|i| self.navigation_button(*i).contains(x, y)) {
+                Some(0) => self.set_launcher(Some(0)),
+                Some(1) if self.launcher.is_some() && !self.windows.is_empty() => {
+                    self.set_launcher(None)
+                }
+                Some(1) => self.switch(),
+                Some(2) if self.top().is_some() => self.close(self.windows.len() - 1),
+                _ => {}
+            }
+            return;
+        }
+        if !self.phone && self.dock_area().contains(x, y) {
+            if self.dock_icon(0).contains(x, y) {
+                self.toggle_launcher();
+            }
+            let app = (0..APPS.len()).find(|i| self.dock_icon(i + 1).contains(x, y));
+            if let Some(i) = app {
+                self.press_dock(APPS[i].name);
+            }
+            return;
+        }
+        if self.launcher.is_some() {
+            match (0..APPS.len()).find(|i| self.launcher_cell(*i).contains(x, y)) {
+                Some(i) => self.launch(APPS[i].name, &[]),
+                None if self.phone || self.launcher_area().contains(x, y) => {}
+                None => self.set_launcher(None),
+            }
+            return;
+        }
+        if !self.work_area().contains(x, y) {
+            return;
+        }
+        let Some(i) = self.window_at(x, y, EDGE) else { return };
+        if i + 1 != self.windows.len() {
+            self.raise(i);
+        }
+        let i = self.windows.len() - 1;
+        let w = &self.windows[i];
+        let (pid, f) = (w.pid, w.frame);
+        if self.phone || w.content_area(false).inset(EDGE / 2).contains(x, y) {
+            self.grab = Some(Grab::Content(pid));
+            self.send_mouse(pid, event::MOUSE_DOWN, clicks);
+            return;
+        }
+        let edges = Edges {
+            left: x < f.x + EDGE,
+            right: x >= f.right() - EDGE,
+            bottom: y >= f.bottom() - EDGE,
+        };
+        if !w.maximized && (edges.left || edges.right || edges.bottom) {
+            let from_x = if edges.left { f.x } else { f.right() };
+            self.grab = Some(Grab::Resize(pid, edges, x - from_x, y - f.bottom()));
+            return;
+        }
+        if y >= f.y + TITLE {
+            // The edge of a maximized window's content.
+            self.grab = Some(Grab::Content(pid));
+            self.send_mouse(pid, event::MOUSE_DOWN, clicks);
+            return;
+        }
+        match (x - f.x - 9) / 22 {
+            0 => self.close(i),
+            1 => self.minimize(i),
+            2 => self.toggle_maximized(i),
+            _ if clicks == 2 => self.toggle_maximized(i),
+            _ => self.grab = Some(Grab::Move(pid, x - f.x, y - f.y)),
+        }
+    }
+
+    /// Starts the app, shows its next window, or hides the only one if it is in front.
+    fn press_dock(&mut self, name: &str) {
+        let last = self.windows.len().wrapping_sub(1);
+        let mut of_app = (0..self.windows.len()).filter(|i| self.windows[*i].app == name);
+        match (of_app.next(), of_app.next()) {
+            (None, _) => self.launch(name, &[]),
+            (Some(i), None) if i == last && self.windows[i].shown() && self.launcher.is_none() => {
+                self.minimize(i)
+            }
+            (Some(i), _) => self.raise(i),
+        }
+    }
+
+    fn key(&mut self, code: i32, down: bool) {
+        if self.keyboard.track(code, down) || !down {
+            return;
+        }
+        let modifiers = self.keyboard.modifiers();
+        match code {
+            keys::SUPER => return self.toggle_launcher(),
+            keys::TAB if modifiers & ALT != 0 => return self.switch(),
+            keys::F4 if modifiers & ALT != 0 => {
+                if self.top().is_some() {
+                    self.close(self.windows.len() - 1);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(selected) = self.launcher {
+            let last = APPS.len() - 1;
+            let to = match code {
+                key::ENTER => return self.launch(APPS[selected].name, &[]),
+                key::ESC if !self.phone => None,
+                key::LEFT => Some(selected.saturating_sub(1)),
+                key::RIGHT => Some((selected + 1).min(last)),
+                key::UP => Some(if selected >= 3 { selected - 3 } else { selected }),
+                key::DOWN => Some(if selected + 3 <= last { selected + 3 } else { selected }),
+                _ => Some(selected),
+            };
+            return self.set_launcher(to);
+        }
+        let char = self.keyboard.character(code) as i32;
+        while self.top().is_some() {
+            let last = self.windows.len() - 1;
+            self.windows[last].send(encode(event::KEY, &[code, char, modifiers], &[]));
+            if !self.windows[last].gone {
+                break;
+            }
+            // Its app has just ended: the key is for the window below.
+            self.remove(last);
+        }
+    }
+}
+
+/// Text from an app, limited to what a title can show.
+fn title(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).chars().filter(|c| !c.is_control()).take(120).collect()
+}

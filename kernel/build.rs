@@ -5,7 +5,10 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 7] = ["hello", "crash", "selftest", "init", "fsd", "sh", "fstest"];
+const APPS: [&str; 15] = [
+    "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
+    "calc", "activity", "settings", "badapp",
+];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 14] = [
     "ls", "cat", "cp", "mv", "rm", "mkdir", "touch", "echo", "ps", "free", "df", "sync", "check",

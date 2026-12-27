@@ -253,6 +253,35 @@ impl AddressSpace {
         true
     }
 
+    /// Removes `pages` pages mapped with [`Self::map_shared`].
+    pub fn unmap_shared(&mut self, va: u64, pages: usize) {
+        for i in 0..pages {
+            let va = va + (i * PAGE_SIZE) as u64;
+            let mut current = self.l1;
+            for index in [USER_L1, (va >> 21) as usize & 511] {
+                current = (unsafe { table(current)[index] } & ADDR_MASK) as usize;
+            }
+            let entry = unsafe { &mut table(current)[(va >> 12) as usize & 511] };
+            debug_assert!(*entry & (VALID | SHARED) == VALID | SHARED);
+            *entry = 0;
+        }
+        self.forget_translations();
+    }
+
+    /// Makes every CPU drop what it remembers about this address space.
+    fn forget_translations(&self) {
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi aside1is, {}",
+                "dsb ish",
+                "isb",
+                in(reg) (self.asid as u64) << 48,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
     /// The unused last-level entry for `va`, creating tables on the way.
     fn empty_entry(&mut self, frames: &mut Frames, va: u64) -> Option<&'static mut u64> {
         if !(USER_BASE..USER_END).contains(&va) || va % PAGE_SIZE as u64 != 0 {
@@ -344,15 +373,8 @@ impl AddressSpace {
                 }
                 frames.free(l2);
             }
-            core::arch::asm!(
-                "dsb ishst",
-                "tlbi aside1is, {}",
-                "dsb ish",
-                "isb",
-                in(reg) (self.asid as u64) << 48,
-                options(nostack, preserves_flags)
-            );
         }
+        self.forget_translations();
         frames.free(self.l1);
     }
 }

@@ -18,6 +18,10 @@ struct Env {
     files: Option<Cap>,
     disk: Option<Cap>,
     ready: Option<Cap>,
+    windows: Option<Cap>,
+    screen: Option<Cap>,
+    framebuffer: Option<Cap>,
+    old_state: Vec<u8>,
     output: Option<FileOutput>,
 }
 
@@ -39,6 +43,10 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     files: None,
     disk: None,
     ready: None,
+    windows: None,
+    screen: None,
+    framebuffer: None,
+    old_state: Vec::new(),
     output: None,
 }));
 
@@ -70,6 +78,10 @@ pub fn start(arg: u64, cap: u64) -> u64 {
             startup::FILES => e.files = r.cap,
             startup::DISK => e.disk = r.cap,
             startup::READY => e.ready = r.cap,
+            startup::WINDOWS => e.windows = r.cap,
+            startup::SCREEN => e.screen = r.cap,
+            startup::FRAMEBUFFER => e.framebuffer = r.cap,
+            startup::OLD_STATE => e.old_state = data.to_vec(),
             startup::OUTPUT => {
                 let path = String::from_utf8_lossy(data).into_owned();
                 let offset = files::stat(&path).map_or(0, |s| s.size);
@@ -123,13 +135,33 @@ pub fn ready() -> Option<Cap> {
     env().ready
 }
 
+/// The window server.
+pub fn windows() -> Option<Cap> {
+    env().windows
+}
+
+pub fn set_windows(cap: Cap) {
+    env().windows = Some(cap);
+}
+
+/// The screen device and its framebuffer.
+pub fn screen() -> Option<(Cap, Cap)> {
+    env().screen.zip(env().framebuffer)
+}
+
+/// A sector of an old desktop state disk (see `new_os_hal::legacy`).
+pub fn old_state() -> &'static [u8] {
+    &env().old_state
+}
+
 fn to_console(text: &[u8]) -> bool {
     let Some(cap) = env().console else { return false };
     let mut buf = [0; 1024];
     buf[0] = console::WRITE;
     text.chunks(buf.len() - 1).all(|part| {
         buf[1..=part.len()].copy_from_slice(part);
-        cap.send(&buf[..=part.len()]).is_ok()
+        // If the console is gone (its window was closed), nobody wants to see it.
+        matches!(cap.send(&buf[..=part.len()]), Ok(()) | Err(SysError::Closed))
     })
 }
 
@@ -193,16 +225,27 @@ pub fn raw_error(line: &[u8]) {
 }
 
 /// Reads a line from the console, including its newline. `None` at the end of input.
+/// Ends the program if the console is gone.
 pub fn read_line() -> Option<String> {
     let cap = env().console?;
     let mut buf = [0; 1024];
-    let n = request(cap, &[console::READ], &mut buf).ok()?;
+    let n = match request(cap, &[console::READ], &mut buf) {
+        Err(SysError::Closed) => exit(1),
+        result => result.ok()?,
+    };
     (n > 0).then(|| String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
 /// Sends `data` with a fresh reply endpoint and waits for the answer. Fails with
 /// `Closed` if the receiver goes away without answering.
 pub fn request(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<usize, SysError> {
+    let r = request_cap(to, data, answer)?;
+    r.cap.map_or(Ok(()), Cap::close)?;
+    Ok(r.len)
+}
+
+/// Like [`request`], for answers that carry a capability.
+pub fn request_cap(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<Received, SysError> {
     let both = endpoint()?;
     let sides = both.restrict(Rights::READ).and_then(|receive| {
         both.restrict(Rights::WRITE).map(|send| (receive, send)).inspect_err(|_| {
@@ -214,18 +257,22 @@ pub fn request(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<usize, SysErro
     let sent = to.send_with(data, send);
     // From here on only the receiver can answer.
     let _ = send.close();
-    let result = sent.and_then(|_| receive.receive(answer)).map(|r| r.len);
+    let result = sent.and_then(|_| receive.receive(answer));
     let _ = receive.close();
     result
 }
 
-/// Starts a program with this program's folder, console and files.
+/// Starts a program with this program's folder, console, files and windows.
 pub struct Command<'a> {
     pub name: &'a str,
     pub args: &'a [String],
     pub output: Option<&'a str>,
+    /// Instead of this program's own console.
+    pub console: Option<Cap>,
     pub disk: Option<Cap>,
     pub ready: Option<Cap>,
+    /// The screen and its framebuffer.
+    pub screen: Option<(Cap, Cap)>,
 }
 
 impl<'a> Command<'a> {
@@ -234,8 +281,10 @@ impl<'a> Command<'a> {
             name,
             args,
             output: None,
+            console: None,
             disk: None,
             ready: None,
+            screen: None,
         }
     }
 
@@ -253,10 +302,13 @@ impl<'a> Command<'a> {
         let to = endpoint()?;
         let start = || {
             let caps = [
-                (startup::CONSOLE, console()),
+                (startup::CONSOLE, self.console.or(console())),
                 (startup::FILES, files()),
                 (startup::DISK, self.disk),
                 (startup::READY, self.ready),
+                (startup::WINDOWS, windows()),
+                (startup::SCREEN, self.screen.map(|s| s.0)),
+                (startup::FRAMEBUFFER, self.screen.map(|s| s.1)),
             ];
             for (tag, cap) in caps {
                 if let Some(cap) = cap {

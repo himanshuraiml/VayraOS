@@ -11,7 +11,6 @@ pub struct AaGlyph {
     pub h: u32,
     pub adv: u32,
 }
-#[allow(dead_code)]
 pub const UI_LINE_H: u32 = 19;
 pub static UI_GLYPHS: [AaGlyph; 95] = [
     AaGlyph { offset: 0, w: 6, h: 19, adv: 4 },
@@ -667,7 +666,6 @@ pub static UI_ATLAS: [u8; 17708] = [
     0,0,0,0,0,0,0,0,0,0,0,0,
 ];
 
-#[allow(dead_code)]
 pub const HD_LINE_H: u32 = 29;
 pub static HD_GLYPHS: [AaGlyph; 95] = [
     AaGlyph { offset: 0, w: 9, h: 29, adv: 7 },

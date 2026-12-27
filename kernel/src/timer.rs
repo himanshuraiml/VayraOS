@@ -78,3 +78,9 @@ impl TicklessTimer for ArmGenericTimer {
 pub fn now_ns() -> u64 {
     ArmGenericTimer::init().now_ns()
 }
+
+/// Seconds since 1970 from the PL031 clock chip, in the time zone the machine was set to.
+pub fn unix_seconds() -> u64 {
+    const PL031_DATA: usize = 0x0901_0000;
+    unsafe { core::ptr::read_volatile(PL031_DATA as *const u32) as u64 }
+}

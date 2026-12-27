@@ -6,12 +6,18 @@ pub extern crate alloc;
 
 pub mod env;
 pub mod files;
+pub mod gfx;
 mod heap;
+pub mod settings;
+pub mod time;
+pub mod trees;
+pub mod ui;
+pub mod windows;
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use new_os_abi::syscall::{
-    fault_class, layout, ProcInfo, SysError, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_MESSAGE,
+    fault_class, layout, notice, ProcInfo, SysError, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_MESSAGE,
     STATUS_KILLED,
 };
 pub use new_os_abi::Rights;
@@ -19,6 +25,11 @@ use new_os_abi::syscall::SyscallNumber;
 
 /// Raw system call, for wrappers and for testing how the kernel treats bad arguments.
 pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 3], SysError> {
+    let [a, b, c, d] = args;
+    syscall5(number, [a, b, c, d, 0])
+}
+
+fn syscall5(number: u64, args: [u64; 5]) -> Result<[u64; 3], SysError> {
     let (r0, r1, r2): (u64, u64, u64);
     unsafe {
         core::arch::asm!(
@@ -28,6 +39,7 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 3], SysError> {
             inlateout("x1") args[1] => r1,
             inlateout("x2") args[2] => r2,
             in("x3") args[3],
+            in("x4") args[4],
             options(nostack)
         );
     }
@@ -59,6 +71,11 @@ pub fn sleep_ms(ms: u64) {
 
 pub fn time_ms() -> u64 {
     call(SyscallNumber::TimeNs, 0, 0, 0).unwrap_or(0) / 1_000_000
+}
+
+/// Seconds since 1970, in the time zone the machine is set to.
+pub fn unix_time() -> u64 {
+    syscall(SyscallNumber::TimeNs as u64, [0; 4]).map_or(0, |r| r[1])
 }
 
 pub fn pid() -> u64 {
@@ -147,7 +164,11 @@ impl Cap {
 
     /// Like [`Self::send_with`], but `WouldBlock` instead of waiting while the queue is full.
     pub fn try_send(self, data: &[u8]) -> Result<(), SysError> {
-        let args = [self.0, data.as_ptr() as u64, data.len() as u64, 0];
+        self.try_send_with(data, Cap(0))
+    }
+
+    pub fn try_send_with(self, data: &[u8], attached: Cap) -> Result<(), SysError> {
+        let args = [self.0, data.as_ptr() as u64, data.len() as u64, attached.0];
         syscall(SyscallNumber::TrySend as u64, args).map(drop)
     }
 
@@ -170,10 +191,87 @@ impl Cap {
 
     /// Maps shared memory. Other programs may change it at any time, hence atomics.
     pub fn map(self, writable: bool) -> Result<&'static [AtomicU64], SysError> {
+        let (addr, bytes) = self.map_raw(writable)?;
+        Ok(unsafe { core::slice::from_raw_parts(addr as *const AtomicU64, bytes / 8) })
+    }
+
+    /// Maps shared memory and returns its address and size.
+    pub fn map_raw(self, writable: bool) -> Result<(*mut u8, usize), SysError> {
         let args = [self.0, writable as u64, 0, 0];
         let [addr, bytes, _] = syscall(SyscallNumber::MapShmem as u64, args)?;
-        Ok(unsafe { core::slice::from_raw_parts(addr as *const AtomicU64, bytes as usize / 8) })
+        Ok((addr as *mut u8, bytes as usize))
     }
+
+    /// `(width, height)` in pixels.
+    pub fn screen_size(self) -> Result<(u32, u32), SysError> {
+        let r = syscall(SyscallNumber::ScreenSize as u64, [self.0, 0, 0, 0])?;
+        Ok((r[0] as u32, r[1] as u32))
+    }
+
+    /// Shows a changed part of the framebuffer.
+    pub fn screen_flush(self, x: u32, y: u32, width: u32, height: u32) -> Result<(), SysError> {
+        let pack = |a: u32, b: u32| (a as u64) << 32 | b as u64;
+        call(SyscallNumber::ScreenFlush, self.0, pack(x, y), pack(width, height)).map(drop)
+    }
+
+    /// Sends keyboard and mouse input to `endpoint` (see `notice::INPUT`).
+    pub fn listen_to_input(self, endpoint: Cap) -> Result<(), SysError> {
+        call(SyscallNumber::InputListen, self.0, endpoint.0, 0).map(drop)
+    }
+}
+
+/// Removes a mapping made with [`Cap::map_raw`].
+///
+/// # Safety
+/// Nothing may use that memory any more.
+pub unsafe fn unmap(address: *mut u8) -> Result<(), SysError> {
+    call(SyscallNumber::UnmapShmem, address as u64, 0, 0).map(drop)
+}
+
+/// Announces the end of every child on `endpoint` from now on (see `notice::ENDED`).
+pub fn watch_children(endpoint: Cap) -> Result<(), SysError> {
+    call(SyscallNumber::WatchChildren, endpoint.0, 0, 0).map(drop)
+}
+
+/// If `message` came from the kernel and says that a child ended: its pid and status.
+pub fn ended_child(sender: u64, message: &[u8]) -> Option<(u64, u64)> {
+    let ended = sender == 0 && message.len() == 16 && message[0] == notice::ENDED;
+    ended.then(|| {
+        let pid = u32::from_le_bytes(message[4..8].try_into().expect("4 bytes"));
+        let status = u64::from_le_bytes(message[8..].try_into().expect("8 bytes"));
+        (pid as u64, status)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    Forever,
+    /// Fail with `TimedOut` at once if nothing is there.
+    Never,
+    Ms(u64),
+}
+
+/// Takes a message from `first` or, if it has none, from `second`. Also returns whether
+/// it came from the second. `Closed` once both are.
+pub fn receive_any(
+    first: Cap,
+    second: Cap,
+    buf: &mut [u8],
+    wait: Wait,
+) -> Result<(Received, bool), SysError> {
+    let timeout = match wait {
+        Wait::Forever => 0,
+        Wait::Never => 1,
+        Wait::Ms(ms) => ms.max(1).saturating_mul(1_000_000),
+    };
+    let args = [first.0, second.0, buf.as_mut_ptr() as u64, buf.len() as u64, timeout];
+    let [len, cap, sender] = syscall5(SyscallNumber::RecvAny as u64, args)?;
+    let received = Received {
+        len: len as usize,
+        cap: (cap != 0).then_some(Cap(cap)),
+        sender: sender & 0xFFFF_FFFF,
+    };
+    Ok((received, sender >> 32 != 0))
 }
 
 /// The raw disk, addressed in [`DISK_BLOCK`]-byte blocks.
@@ -198,7 +296,7 @@ impl Cap {
     }
 }
 
-/// Ends a child; [`wait`] then returns [`STATUS_KILLED`].
+/// Ends a child, or a program started by one. Its status is [`STATUS_KILLED`].
 pub fn kill(pid: u64) -> Result<(), SysError> {
     call(SyscallNumber::Kill, pid, 0, 0).map(drop)
 }

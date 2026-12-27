@@ -27,6 +27,9 @@ const BLOCKED: u64 = 14;
 const BUSY: u64 = 15;
 const LATE_SENDER: u64 = 16;
 const DISK_HAMMER: u64 = 17;
+const PARENT: u64 = 18;
+const USE_UNMAPPED: u64 = 19;
+const LINGERER: u64 = 20;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -87,6 +90,14 @@ fn main(arg: u64) -> u32 {
             sleep_ms(30);
             startup_cap().map_or(1, |c| c.send(b"late").is_err() as u32)
         }
+        PARENT => parent().is_err() as u32,
+        USE_UNMAPPED => use_unmapped().is_err() as u32,
+        LINGERER => {
+            sleep_ms(30);
+            let sent = startup_cap().map_or(1, |c| c.send(b"late").is_err() as u32);
+            sleep_ms(10_000);
+            sent
+        }
         DISK_HAMMER => disk_hammer().is_err() as u32,
         BUSY => loop {
             core::hint::spin_loop();
@@ -100,7 +111,7 @@ fn main(arg: u64) -> u32 {
 type Group = fn() -> Result<bool, SysError>;
 
 /// Each runs in its own process, so whatever it leaves behind must be cleaned up.
-const GROUPS: [(&str, Group); 8] = [
+const GROUPS: [(&str, Group); 12] = [
     ("receive with a time limit; send without waiting", time_limits),
     ("a parent can end its children, nobody else", killing),
     ("messages and replies between programs", || echo_rounds(200)),
@@ -108,6 +119,11 @@ const GROUPS: [(&str, Group); 8] = [
     ("shared memory; read-only copy cannot write", sharing),
     ("capability rules", cap_rules),
     ("child of a busy parent gets CPU time", child_of_busy_parent),
+    ("shared memory can be taken out again", unmapping),
+    ("listening to two endpoints", two_endpoints),
+    ("the end of children is announced", watching),
+    ("only the desktop may use the screen", screen_rules),
+    // Last, because it is left out on a single CPU.
     ("programs run on several CPUs at once", parallel),
 ];
 
@@ -135,6 +151,7 @@ fn do_fault(which: u64) -> u32 {
 }
 
 #[inline(never)]
+#[allow(unconditional_recursion)]
 fn recurse(n: u64) -> u64 {
     let pad = black_box([n; 32]);
     recurse(n + 1) + pad[(n % 32) as usize]
@@ -408,6 +425,119 @@ fn killing() -> Result<bool, SysError> {
 }
 
 /// Writes and checks its own part of the disk while others do the same.
+/// Starts a program that never ends, reports its pid and waits for it.
+fn parent() -> Result<(), SysError> {
+    let child = spawn("selftest", BUSY)?;
+    startup_cap().ok_or(SysError::Denied)?.send(&child.to_le_bytes())?;
+    wait(child).map(drop)
+}
+
+/// A child's child can be ended, and each parent learns about its own child.
+fn watching() -> Result<bool, SysError> {
+    let ends = endpoint()?;
+    watch_children(ends)?;
+    let mut buf = [0; 16];
+    let mut next = || -> Result<Option<(u64, u64)>, SysError> {
+        let r = ends.receive_within(&mut buf, 2000)?;
+        Ok(ended_child(r.sender, &buf[..r.len]))
+    };
+    let mut ok = true;
+    for _ in 0..40 {
+        let pid = spawn("selftest", EXIT_7)?;
+        ok &= next()? == Some((pid, 7));
+    }
+    let faulty = spawn("selftest", FAULT + 4)?;
+    ok &= next()?.is_some_and(|(p, status)| p == faulty && fault_class(status) == Some(DATA_ABORT));
+
+    let from = endpoint()?;
+    let child = give("selftest", PARENT, from.restrict(Rights::WRITE)?)?;
+    let mut grandchild = [0; 8];
+    from.receive_within(&mut grandchild, 2000)?;
+    kill(u64::from_le_bytes(grandchild))?;
+    ok &= next()? == Some((child, 0));
+
+    // If the child ends first, its own child stays in reach.
+    let child = give("selftest", PARENT, from.restrict(Rights::WRITE)?)?;
+    from.receive_within(&mut grandchild, 2000)?;
+    kill(child)?;
+    ok &= next()? == Some((child, STATUS_KILLED));
+    let grandchild = u64::from_le_bytes(grandchild);
+    kill(grandchild)?;
+    ok &= next()? == Some((grandchild, STATUS_KILLED));
+    // Nobody has to wait for them, so nothing is left of them.
+    let me = pid() as u32;
+    Ok(ok && !processes()?.iter().any(|p| p.parent == me))
+}
+
+fn unmapping() -> Result<bool, SysError> {
+    let memory = shared_memory(64 * 1024)?;
+    let (first, _) = memory.map_raw(true)?;
+    let (second, bytes) = memory.map_raw(true)?;
+    unsafe { first.write_volatile(42) };
+    unsafe { unmap(first)? };
+    // The other mapping stays, and so does the content.
+    let mut ok = bytes == 64 * 1024 && unsafe { second.read_volatile() } == 42;
+    ok &= unsafe { unmap(first) }.is_err() && unsafe { unmap(second.add(4096)) }.is_err();
+    for _ in 0..500 {
+        let (again, _) = memory.map_raw(false)?;
+        ok &= again == first && unsafe { again.read_volatile() } == 42;
+        unsafe { unmap(again)? };
+    }
+    Ok(ok && fault_class(run(USE_UNMAPPED)?) == Some(DATA_ABORT))
+}
+
+fn use_unmapped() -> Result<(), SysError> {
+    let (at, _) = shared_memory(4096)?.map_raw(true)?;
+    unsafe {
+        at.write_volatile(1);
+        unmap(at)?;
+        black_box(at.read_volatile());
+    }
+    Ok(())
+}
+
+fn two_endpoints() -> Result<bool, SysError> {
+    let (a, b) = (endpoint()?, endpoint()?);
+    let mut buf = [0; 16];
+    let start = time_ms();
+    let mut ok = receive_any(a, b, &mut buf, Wait::Never).err() == Some(SysError::TimedOut);
+    ok &= time_ms() - start < 20;
+    ok &= receive_any(a, b, &mut buf, Wait::Ms(30)).err() == Some(SysError::TimedOut);
+    ok &= time_ms() - start >= 30;
+    b.send(b"second")?;
+    a.send(b"first")?;
+    for (text, from_second) in [(&b"first"[..], false), (b"second", true)] {
+        let (r, second) = receive_any(a, b, &mut buf, Wait::Forever)?;
+        ok &= &buf[..r.len] == text && second == from_second && r.sender == pid();
+    }
+    // Woken up by either one while asleep.
+    for (cap, from_second) in [(a, false), (b, true)] {
+        // It stays, because its end would wake us as well.
+        let sender = give("selftest", LINGERER, cap.restrict(Rights::WRITE)?)?;
+        let start = time_ms();
+        let (r, second) = receive_any(a, b, &mut buf, Wait::Ms(3000))?;
+        ok &= &buf[..r.len] == b"late" && second == from_second && time_ms() - start < 1500;
+        kill(sender)?;
+        ok &= wait(sender)? == STATUS_KILLED;
+    }
+    // Closed only when nobody can send to either.
+    let (read_a, read_b) = (a.restrict(Rights::READ)?, b.restrict(Rights::READ)?);
+    a.close()?;
+    ok &= receive_any(read_a, read_b, &mut buf, Wait::Ms(10)).err() == Some(SysError::TimedOut);
+    b.close()?;
+    let closed = receive_any(read_a, read_b, &mut buf, Wait::Ms(2000)).err();
+    Ok(ok && closed == Some(SysError::Closed))
+}
+
+fn screen_rules() -> Result<bool, SysError> {
+    let not_a_screen = [endpoint()?, shared_memory(4096)?, Cap(0), Cap(12345)];
+    Ok(not_a_screen.iter().all(|c| {
+        c.screen_size().is_err()
+            && c.screen_flush(0, 0, 1, 1).is_err()
+            && c.listen_to_input(*c).is_err()
+    }))
+}
+
 fn disk_user() -> Result<(), SysError> {
     let disk = startup_cap().ok_or(SysError::Invalid)?;
     let first = 64 + pid() % 128 * 16;

@@ -15,5 +15,5 @@ new_os_hal = { path = "../hal" }
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = 2
 lto = true

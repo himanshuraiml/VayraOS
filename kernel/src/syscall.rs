@@ -8,7 +8,7 @@ use new_os_abi::syscall::{
 };
 use new_os_abi::{CapabilityHandle, Rights};
 use new_os_hal::frames::PAGE_SIZE;
-use new_os_hal::objects::{Cap, IpcError, Message};
+use new_os_hal::objects::{Cap, Device, IpcError, Message};
 use new_os_hal::scheduler::TaskState;
 use new_os_hal::SerialPort;
 
@@ -16,22 +16,24 @@ use crate::blk::{Op, SECTORS_PER_BLOCK};
 use crate::interrupts::TrapFrame;
 use crate::kalloc::FRAMES;
 use crate::mmu::{alloc_zeroed, Access};
-use crate::proc::{self, cpu_count, Kernel, NOBODY};
+use crate::proc::{self, cpu_count, Kernel, Mapping, MAX_PROCS, NOBODY};
 use crate::serial::{self, Pl011Serial};
 use crate::timer;
 
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
+/// More mappings would make finding a free address slow.
+const MAX_MAPPINGS: usize = 64;
 /// Messages may use half of it, so full memory does not stop programs from talking.
 const MESSAGE_RESERVE: usize = KERNEL_RESERVE / 2;
 
 /// Why a call did not produce a result right away.
 enum Stop {
     Error(SysError),
-    /// Block until something changes on this object, then run the call again.
-    RetryOn(u32),
+    /// Block until something changes on these objects, then run the call again.
+    RetryOn([Option<u32>; 2]),
     /// The same, but at most this many nanoseconds in total.
-    RetryWithin(u32, u64),
+    RetryWithin([Option<u32>; 2], u64),
 }
 
 impl From<SysError> for Stop {
@@ -42,15 +44,23 @@ impl From<SysError> for Stop {
 
 fn blocked(e: IpcError, endpoint: u32) -> Stop {
     match e {
-        IpcError::WouldBlock => Stop::RetryOn(endpoint),
+        IpcError::WouldBlock => Stop::RetryOn([Some(endpoint), None]),
         IpcError::Closed => Stop::Error(SysError::Closed),
         IpcError::WrongKind => Stop::Error(SysError::Invalid),
     }
 }
 
+/// Limits the time a call may block; 0 means forever.
+fn within<T>(ns: u64, result: Result<T, Stop>) -> Result<T, Stop> {
+    result.map_err(|e| match e {
+        Stop::RetryOn(objects) if ns != 0 => Stop::RetryWithin(objects, ns),
+        e => e,
+    })
+}
+
 impl Kernel {
     pub fn handle_syscall(&mut self, f: &mut TrapFrame) -> *mut TrapFrame {
-        let [a0, a1, a2, a3] = [f.x[0], f.x[1], f.x[2], f.x[3]];
+        let [a0, a1, a2, a3, a4] = [f.x[0], f.x[1], f.x[2], f.x[3], f.x[4]];
         let one = |v: u64| [v, 0, 0];
         let result: Result<[u64; 3], Stop> = match SyscallNumber::from_raw(f.x[8]) {
             Some(SyscallNumber::Exit) => {
@@ -78,10 +88,8 @@ impl Kernel {
                 Err(Stop::RetryOn(_)) => Err(SysError::WouldBlock.into()),
                 other => other.map(|_| one(0)),
             },
-            Some(SyscallNumber::RecvIpc) => self.receive(a0, a1, a2).map_err(|e| match e {
-                Stop::RetryOn(endpoint) if a3 != 0 => Stop::RetryWithin(endpoint, a3),
-                e => e,
-            }),
+            Some(SyscallNumber::RecvIpc) => within(a3, self.receive(&[a0], a1, a2)),
+            Some(SyscallNumber::RecvAny) => within(a4, self.receive(&[a0, a1], a2, a3)),
             Some(SyscallNumber::DiskRead) => self.disk_io(Op::Read, a0, a1, a2, a3),
             Some(SyscallNumber::DiskWrite) => self.disk_io(Op::Write, a0, a1, a2, a3),
             Some(SyscallNumber::DiskFlush) => self.disk_io(Op::Flush, a0, 0, 0, 0),
@@ -90,7 +98,7 @@ impl Kernel {
                 Some(SyscallNumber::Spawn) => self.spawn_from_user(a0, a1, a2, a3).map(one),
                 Some(SyscallNumber::GetPid) => Ok(one(self.current_proc().pid as u64)),
                 Some(SyscallNumber::MapMem) => self.map_memory(a0).map(one),
-                Some(SyscallNumber::TimeNs) => Ok(one(timer::now_ns())),
+                Some(SyscallNumber::TimeNs) => Ok([timer::now_ns(), timer::unix_seconds(), 0]),
                 Some(SyscallNumber::MemFree) => {
                     let (free, total) = proc::memory();
                     Ok([free as u64, total as u64, 0])
@@ -106,6 +114,18 @@ impl Kernel {
                 Some(SyscallNumber::EndpointCreate) => self.create_endpoint().map(one),
                 Some(SyscallNumber::ShmCreate) => self.create_shared(a0).map(one),
                 Some(SyscallNumber::MapShmem) => self.map_shared(a0, a1 != 0),
+                Some(SyscallNumber::UnmapShmem) => self.unmap_shared(a0).map(|_| one(0)),
+                Some(SyscallNumber::WatchChildren) => self.watch_children(a0).map(|_| one(0)),
+                Some(SyscallNumber::ScreenSize) => self.screen(a0).map(|_| {
+                    let (width, height) = self.screen_size;
+                    [width as u64, height as u64, 0]
+                }),
+                Some(SyscallNumber::ScreenFlush) => self.flush(a0, a1, a2).map(|_| one(0)),
+                Some(SyscallNumber::InputListen) => self.screen(a0).and_then(|_| {
+                    let to = self.endpoint(a1, Rights::WRITE)?;
+                    self.listen_to_input(to);
+                    Ok(one(0))
+                }),
                 Some(SyscallNumber::CapDerive) => self.derive(a0, a1).map(one),
                 Some(SyscallNumber::CapClose) => self.close(a0).map(|_| one(0)),
                 _ => Err(SysError::Invalid),
@@ -127,7 +147,7 @@ impl Kernel {
                 let now = timer::now_ns();
                 let end = self.current_proc().deadline.unwrap_or(now.saturating_add(ns));
                 deadline = Some(end);
-                if now < end {
+                if now < end && ns >= 1000 {
                     Some(object)
                 } else {
                     f.x[0] = SysError::TimedOut as u64;
@@ -143,7 +163,7 @@ impl Kernel {
             return f;
         }
         f.elr -= 4; // Back to the `svc` instruction, arguments untouched.
-        p.blocked_on = object;
+        p.blocked_on = object.unwrap_or_default();
         let pid = p.pid;
         let state = match deadline {
             Some(wake_at_ns) => TaskState::Sleeping { wake_at_ns },
@@ -184,10 +204,65 @@ impl Kernel {
         Ok(count)
     }
 
+    fn screen(&mut self, handle: u64) -> Result<(), SysError> {
+        let id = self.cap(handle, Rights::WRITE)?.object;
+        let ok = self.objects.is_device(id, Device::Screen);
+        ok.then_some(()).ok_or(SysError::Invalid)
+    }
+
+    fn flush(&mut self, handle: u64, at: u64, size: u64) -> Result<(), SysError> {
+        self.screen(handle)?;
+        let (width, height) = self.screen_size;
+        let (x, y) = ((at >> 32) as u32, at as u32);
+        let right = x.saturating_add((size >> 32) as u32).min(width);
+        let bottom = y.saturating_add(size as u32).min(height);
+        if x < right && y < bottom {
+            self.note_changed((x, y, right, bottom));
+        }
+        Ok(())
+    }
+
+    fn endpoint(&mut self, handle: u64, needed: Rights) -> Result<Cap, SysError> {
+        let cap = self.cap(handle, needed)?;
+        match self.objects.can_send(cap.object) {
+            Err(IpcError::WrongKind) => Err(SysError::Invalid),
+            _ => Ok(Cap {
+                rights: needed,
+                ..cap
+            }),
+        }
+    }
+
+    fn watch_children(&mut self, handle: u64) -> Result<(), SysError> {
+        let to = self.endpoint(handle, Rights::WRITE)?;
+        if !self.objects.reserve(to.object, MAX_PROCS) {
+            return Err(SysError::NoMemory);
+        }
+        self.objects.retain(to);
+        if let Some(old) = self.current_proc().watcher.replace(to) {
+            self.release(old);
+        }
+        Ok(())
+    }
+
+    fn unmap_shared(&mut self, start: u64) -> Result<(), SysError> {
+        let p = self.current_proc();
+        let at = p.mapped.iter().position(|m| m.start == start).ok_or(SysError::Invalid)?;
+        let m = p.mapped.swap_remove(at);
+        if let Some(space) = &mut p.space {
+            space.unmap_shared(m.start, m.pages);
+        }
+        self.release(Cap {
+            object: m.object,
+            rights: Rights::NONE,
+        });
+        Ok(())
+    }
+
     fn disk_size(&mut self, handle: u64) -> Result<u64, SysError> {
         let id = self.cap(handle, Rights::NONE)?.object;
         match &self.disk {
-            Some(disk) if self.objects.is_disk(id) => Ok(disk.sectors / SECTORS_PER_BLOCK),
+            Some(disk) if self.objects.is_device(id, Device::Disk) => Ok(disk.sectors / SECTORS_PER_BLOCK),
             _ => Err(SysError::Invalid),
         }
     }
@@ -215,7 +290,7 @@ impl Kernel {
 
         if self.disk_owner == Some(me) {
             let Some(ok) = disk.finished() else {
-                return Err(Stop::RetryOn(id));
+                return Err(Stop::RetryOn([Some(id), None]));
             };
             let copied = op != Op::Read || !ok || space.copy_out(ptr, &disk.buffer[..len]);
             self.disk_owner = None;
@@ -233,7 +308,7 @@ impl Kernel {
             }
         }
         if self.disk_owner.is_some() {
-            return Err(Stop::RetryOn(id));
+            return Err(Stop::RetryOn([Some(id), None]));
         }
         let accessible = match op {
             Op::Read => space.is_writable(ptr, len),
@@ -245,7 +320,7 @@ impl Kernel {
         }
         disk.start(op, block * SECTORS_PER_BLOCK, len);
         self.disk_owner = Some(me);
-        Err(Stop::RetryOn(id))
+        Err(Stop::RetryOn([Some(id), None]))
     }
 
     /// Frees the disk if it finished the request of a program that has ended.
@@ -417,31 +492,40 @@ impl Kernel {
             .ok_or(SysError::Invalid)?
             .len();
         let bytes = (count * PAGE_SIZE) as u64;
-        let (start, _) = self.plan_mapping(bytes, 0)?;
-        self.current_proc()
-            .mapped
-            .try_reserve(1)
-            .map_err(|_| SysError::NoMemory)?;
+        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE);
+        let p = self.current_proc();
+        if p.mapped.len() >= MAX_MAPPINGS || count / 512 + 3 > free {
+            return Err(SysError::NoMemory);
+        }
+        p.mapped.try_reserve(1).map_err(|_| SysError::NoMemory)?;
+        let end = |m: &Mapping| m.start + (m.pages * PAGE_SIZE) as u64;
+        let mut start = layout::HEAP_END;
+        while let Some(m) = p.mapped.iter().find(|m| m.start < start + bytes && start < end(m)) {
+            start = end(m);
+        }
+        if start + bytes > layout::SHARED_END {
+            return Err(SysError::NoMemory);
+        }
 
         let mut frames = FRAMES.lock();
         for i in 0..count {
             let page = self.objects.shared_pages(cap.object).expect("checked")[i];
             let va = start + (i * PAGE_SIZE) as u64;
             let space = self.current_proc().space.as_mut();
-            if !space.is_some_and(|s| s.map_shared(&mut frames, va, page, access)) {
-                // Unreachable after `plan_mapping`; keep the object alive regardless.
-                debug_assert!(false);
-                break;
-            }
+            // Cannot fail: the address is free and frames for the tables were counted.
+            let mapped = space.is_some_and(|s| s.map_shared(&mut frames, va, page, access));
+            assert!(mapped, "shared mapping");
         }
         drop(frames);
         self.objects.retain(Cap {
             object: cap.object,
             rights: Rights::NONE,
         });
-        let p = self.current_proc();
-        p.mapped.push(cap.object);
-        p.heap_next = start + bytes;
+        self.current_proc().mapped.push(Mapping {
+            object: cap.object,
+            start,
+            pages: count,
+        });
         Ok([start, bytes, 0])
     }
 
@@ -495,31 +579,47 @@ impl Kernel {
         Ok(())
     }
 
-    fn receive(&mut self, handle: u64, ptr: u64, len: u64) -> Result<[u64; 3], Stop> {
-        let from = self.cap(handle, Rights::READ)?.object;
+    /// Takes the next message from the first of `handles` that has one.
+    fn receive(&mut self, handles: &[u64], ptr: u64, len: u64) -> Result<[u64; 3], Stop> {
+        let mut endpoints = [None; 2];
+        for (e, handle) in endpoints.iter_mut().zip(handles) {
+            *e = Some(self.cap(*handle, Rights::READ)?.object);
+        }
         let len = len.min(MAX_MESSAGE as u64) as usize;
         let space = self.current_proc().space.as_ref();
         if !space.is_some_and(|s| s.is_writable(ptr, len)) {
             return Err(SysError::Fault.into());
         }
-        // On these errors the message stays queued.
-        let (size, has_cap) = self.objects.peek(from).map_err(|e| blocked(e, from))?;
-        if size > len {
-            return Err(SysError::Invalid.into());
+        let mut stop = Stop::Error(SysError::Closed);
+        for (index, from) in endpoints.iter().flatten().copied().enumerate() {
+            // On these errors the message stays queued.
+            let (size, has_cap) = match self.objects.peek(from) {
+                Ok(next) => next,
+                Err(IpcError::Closed) => continue,
+                Err(IpcError::WouldBlock) => {
+                    stop = Stop::RetryOn(endpoints);
+                    continue;
+                }
+                Err(IpcError::WrongKind) => return Err(SysError::Invalid.into()),
+            };
+            if size > len {
+                return Err(SysError::Invalid.into());
+            }
+            if has_cap && self.current_proc().caps.is_full() {
+                return Err(SysError::NoMemory.into());
+            }
+            let message = self.objects.receive(from).expect("peeked");
+            // The queued reference moves into this process's table.
+            let cap = match message.cap {
+                Some(cap) => self.add_cap(cap)?,
+                None => 0,
+            };
+            if let Some(space) = &self.current_proc().space {
+                space.copy_out(ptr, &message.data);
+            }
+            self.wake_blocked(Some(from));
+            return Ok([size as u64, cap, message.sender as u64 | (index as u64) << 32]);
         }
-        if has_cap && self.current_proc().caps.is_full() {
-            return Err(SysError::NoMemory.into());
-        }
-        let message = self.objects.receive(from).expect("peeked");
-        // The queued reference moves into this process's table.
-        let cap = match message.cap {
-            Some(cap) => self.add_cap(cap)?,
-            None => 0,
-        };
-        if let Some(space) = &self.current_proc().space {
-            space.copy_out(ptr, &message.data);
-        }
-        self.wake_blocked(Some(from));
-        Ok([size as u64, cap, message.sender as u64])
+        Err(stop)
     }
 }

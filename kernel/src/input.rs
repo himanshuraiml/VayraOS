@@ -1,8 +1,5 @@
-//! Modern VirtIO-Input v2 driver supporting **both mouse/tablet and keyboard**!
-//!
-//! Tracks up to 2 independent VirtIO-Input MMIO devices (`eventq` queue 0) and
-//! includes a Linux evdev keycode → ASCII decoder so **Notes**, **Terminal**,
-//! **Browser**, and **Vayra AI** accept real keyboard typing inside QEMU!
+//! VirtIO input driver (MMIO v2) for up to two devices, such as keyboard and mouse.
+//! Events are passed on unchanged.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -31,26 +28,6 @@ const STATUS_DRIVER: u32 = 2;
 const STATUS_DRIVER_OK: u32 = 4;
 const STATUS_FEATURES_OK: u32 = 8;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
-
-pub const EV_KEY: u16 = 0x01;
-pub const EV_REL: u16 = 0x02;
-pub const EV_ABS: u16 = 0x03;
-
-pub const REL_X: u16 = 0x00;
-pub const REL_Y: u16 = 0x01;
-pub const ABS_X: u16 = 0x00;
-pub const ABS_Y: u16 = 0x01;
-pub const BTN_LEFT: u16 = 0x110;
-
-pub const KEY_BACKSPACE: u16 = 14;
-pub const KEY_ENTER: u16 = 28;
-pub const KEY_LSHIFT: u16 = 42;
-pub const KEY_RSHIFT: u16 = 54;
-pub const KEY_ESC: u16 = 1;
-pub const KEY_LCTRL: u16 = 29;
-pub const KEY_RCTRL: u16 = 97;
-pub const KEY_PAGE_UP: u16 = 104;
-pub const KEY_PAGE_DOWN: u16 = 109;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -169,56 +146,4 @@ pub unsafe fn poll_any_event() -> Option<VirtioInputEvent> {
         }
     }
     None
-}
-
-/// Converts a Linux evdev keycode (with Shift state) into printable ASCII.
-pub fn keycode_to_ascii(code: u16, shift: bool) -> Option<u8> {
-    let ch = match code {
-        2 => if shift { b'!' } else { b'1' },
-        3 => if shift { b'@' } else { b'2' },
-        4 => if shift { b'#' } else { b'3' },
-        5 => if shift { b'$' } else { b'4' },
-        6 => if shift { b'%' } else { b'5' },
-        7 => if shift { b'^' } else { b'6' },
-        8 => if shift { b'&' } else { b'7' },
-        9 => if shift { b'*' } else { b'8' },
-        10 => if shift { b'(' } else { b'9' },
-        11 => if shift { b')' } else { b'0' },
-        12 => if shift { b'_' } else { b'-' },
-        13 => if shift { b'+' } else { b'=' },
-        16 => if shift { b'Q' } else { b'q' },
-        17 => if shift { b'W' } else { b'w' },
-        18 => if shift { b'E' } else { b'e' },
-        19 => if shift { b'R' } else { b'r' },
-        20 => if shift { b'T' } else { b't' },
-        21 => if shift { b'Y' } else { b'y' },
-        22 => if shift { b'U' } else { b'u' },
-        23 => if shift { b'I' } else { b'i' },
-        24 => if shift { b'O' } else { b'o' },
-        25 => if shift { b'P' } else { b'p' },
-        30 => if shift { b'A' } else { b'a' },
-        31 => if shift { b'S' } else { b's' },
-        32 => if shift { b'D' } else { b'd' },
-        33 => if shift { b'F' } else { b'f' },
-        34 => if shift { b'G' } else { b'g' },
-        35 => if shift { b'H' } else { b'h' },
-        36 => if shift { b'J' } else { b'j' },
-        37 => if shift { b'K' } else { b'k' },
-        38 => if shift { b'L' } else { b'l' },
-        39 => if shift { b':' } else { b';' },
-        40 => if shift { b'"' } else { b'\'' },
-        44 => if shift { b'Z' } else { b'z' },
-        45 => if shift { b'X' } else { b'x' },
-        46 => if shift { b'C' } else { b'c' },
-        47 => if shift { b'V' } else { b'v' },
-        48 => if shift { b'B' } else { b'b' },
-        49 => if shift { b'N' } else { b'n' },
-        50 => if shift { b'M' } else { b'm' },
-        51 => if shift { b'<' } else { b',' },
-        52 => if shift { b'>' } else { b'.' },
-        53 => if shift { b'?' } else { b'/' },
-        57 => b' ',
-        _ => return None,
-    };
-    Some(ch)
 }

@@ -9,7 +9,7 @@ only passes unit tests does not count.
 | :--- | :--- | :--- | :--- |
 | **1. Real kernel** | Process memory, multitasking, program loader, system calls | Two separate apps run together; one crashes and the other continues | **Done** in QEMU |
 | **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | **Done** in QEMU |
-| **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | Not started (current desktop runs inside the kernel) |
+| **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | **Done** in QEMU |
 | **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | Not started |
 | **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | Not started |
 | **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | Not started |
@@ -54,18 +54,38 @@ only passes unit tests does not count.
   later, so a power cut can lose the last moment of work but never damages files.
 - Only a blank disk (first 8 KiB all zero) is formatted. Unknown or damaged disks are left alone.
 
-### Two disks
+## Stage 3 checklist
 
-A disk that holds saved desktop state (note, theme) stays that. Any other disk of 4 MiB or more
-holds files. Stage 3 moves the desktop state into files and ends this split.
+- [x] The kernel only passes on keyboard and mouse input and shows a framebuffer. The desktop is a program
+- [x] Window server (`wm`): move, resize, minimize, maximize, switch (Alt-Tab), dock, launcher, clipboard
+- [x] Phone layout on narrow screens: home screen, one app at a time, Home / Switch / Close
+- [x] Files, Editor, Terminal, Calculator, Activity and Settings, each a separate program
+- [x] Theme and documents are normal files (`/System/settings`, `/Documents`)
+- [x] The first version's desktop disk is only read: its note and theme are taken over once
+- [x] Tests use the real keyboard and mouse path, and apps that crash, hang and send false messages
+
+### How windows work
+
+- An app draws into its own memory and shares the finished picture with `wm`, which puts all
+  windows together. Only the parts that changed are drawn again.
+- `wm` never waits for an app. One that does not react to Close within two seconds is ended.
+- If an app crashes, only its window goes away. If `wm` ends, the open apps end too and
+  unsaved text is lost; `init` then starts `wm` again.
+- Files are saved under a temporary name and then renamed, so a power cut leaves the old or
+  the new content.
+- `user/src/ui.rs` is the toolkit for new apps; `user/src/bin/calc.rs` is a small example.
 
 ## Known limits
 
-- The Files, Notes, Music, Browser and other desktop apps do not use the filesystem yet (Stage 3).
+- Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
+- Text is shown in ASCII only. Other characters appear as `?` but are kept when a file is saved.
+- Keyboards have the US layout. There is no search in Editor and no text selection in Terminal.
+- Deleting in Files is final: there is no trash.
+- QEMU emulates every instruction, so drawing is slower than on real hardware. The kernel does not
+  start with QEMU's hardware acceleration (`-accel hvf`) yet.
 - No users or file permissions yet: every program started from the shell can use all files (Stage 4).
 - If `fsd` itself stops, files are unavailable until a restart.
-- The shell has no pipes, no `*` patterns and no command history.
-
+- The shell has no pipes and no `*` patterns.
 - Soft Bus "encryption", `.apx` "signatures" and the filesystem cipher are placeholders with **no real
   security**, and the session key is in the source. Do not rely on them. Replaced in Stage 4.
 - The phone sends its demo frame once, at start, so the laptop must already be running.
@@ -81,6 +101,7 @@ cargo test                                                    # portable logic, 
 python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
 python3 scripts/boot_test.py power-cut files                  # only some of the tests
 scripts/run.sh                                                # starts VayraOS in a window
+LAYOUT=phone scripts/run.sh                                   # the same with the phone layout
 ```
 
 ---

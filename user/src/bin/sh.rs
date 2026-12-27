@@ -13,7 +13,8 @@ entry!(main);
 const HELP: &str = "\
 Files:   ls  cat  cp  mv  rm  mkdir  touch  echo
 System:  ps  free  df  sync  check  uname
-Shell:   cd  pwd  clear  help
+Shell:   cd  pwd  clear  help  exit
+Windows: edit FILE   files FOLDER
 Demo:    hello  crash
 
 > file   write output to a file      >> file  add to a file
@@ -102,6 +103,7 @@ fn run(words: Vec<Word>) -> Result<(), String> {
     let name = args.remove(0);
     match name.as_str() {
         "cd" => return change_folder(args.first().map_or("/", String::as_str)),
+        "exit" => exit(0),
         "clear" => {
             env::output(b"\x0c");
             return Ok(());
