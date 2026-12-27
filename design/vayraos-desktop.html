@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VayraOS — Flagship Desktop Environment</title>
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --radius-win: 14px;
+    --blur: blur(28px) saturate(180%);
+    --brightness: 1;
+  }
+
+  /* 4 Rich OS Themes (macOS + Linux + Windows feel) */
+  [data-theme="midnight"] {
+    --wall: radial-gradient(ellipse 75% 60% at 15% 15%, #1d4ed8 0%, transparent 55%),
+            radial-gradient(ellipse 65% 55% at 85% 22%, #7c3aed 0%, transparent 52%),
+            radial-gradient(ellipse 80% 60% at 52% 95%, #0ea5e9 0%, transparent 55%),
+            linear-gradient(160deg, #040712 0%, #0b1124 45%, #110c2b 100%);
+    --bar-bg: rgba(10, 14, 28, 0.62);
+    --win-bg: rgba(18, 22, 36, 0.86);
+    --win-solid: #141928;
+    --side-bg: rgba(12, 16, 28, 0.72);
+    --card-bg: rgba(255, 255, 255, 0.055);
+    --card-hover: rgba(255, 255, 255, 0.095);
+    --dock-bg: rgba(16, 20, 34, 0.62);
+    --popover-bg: rgba(18, 23, 38, 0.84);
+    --border: rgba(255, 255, 255, 0.11);
+    --border-soft: rgba(255, 255, 255, 0.07);
+    --border-focus: rgba(56, 189, 248, 0.45);
+    --shadow: 0 36px 90px rgba(0,0,0,0.62), 0 10px 28px rgba(0,0,0,0.36), inset 0 1px 0 rgba(255,255,255,0.18), inset 0 -1px 0 rgba(255,255,255,0.04);
+    --text: #f3f6fc;
+    --muted: #9aa6be;
+    --accent: #38bdf8;
+    --accent-grad: linear-gradient(135deg, #0ea5e9, #6366f1);
+    --accent-soft: rgba(56, 189, 248, 0.16);
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+
+  [data-theme="daylight"] {
+    --wall: radial-gradient(ellipse 70% 60% at 15% 18%, #93c5fd 0%, transparent 55%),
+            radial-gradient(ellipse 65% 55% at 85% 20%, #c4b5fd 0%, transparent 50%),
+            radial-gradient(ellipse 75% 60% at 50% 96%, #67e8f9 0%, transparent 55%),
+            linear-gradient(155deg, #dbeafe 0%, #ede9fe 52%, #cffafe 100%);
+    --bar-bg: rgba(255, 255, 255, 0.68);
+    --win-bg: rgba(255, 255, 255, 0.88);
+    --win-solid: #ffffff;
+    --side-bg: rgba(243, 245, 250, 0.82);
+    --card-bg: rgba(15, 23, 42, 0.045);
+    --card-hover: rgba(15, 23, 42, 0.08);
+    --dock-bg: rgba(255, 255, 255, 0.56);
+    --popover-bg: rgba(255, 255, 255, 0.86);
+    --border: rgba(15, 23, 42, 0.11);
+    --border-soft: rgba(15, 23, 42, 0.06);
+    --border-focus: rgba(37, 99, 235, 0.42);
+    --shadow: 0 28px 70px rgba(15,23,42,0.18), 0 6px 20px rgba(15,23,42,0.08), inset 0 1px 0 rgba(255,255,255,0.9);
+    --text: #0f172a;
+    --muted: #5f6f87;
+    --accent: #2563eb;
+    --accent-grad: linear-gradient(135deg, #2563eb, #4f46e5);
+    --accent-soft: rgba(37, 99, 235, 0.12);
+    --green: #059669;
+    --amber: #d97706;
+    --red: #dc2626;
+  }
+
+  [data-theme="nord"] {
+    --wall: radial-gradient(ellipse 70% 60% at 16% 20%, #5e81ac 0%, transparent 55%),
+            radial-gradient(ellipse 65% 55% at 84% 72%, #81a1c1 0%, transparent 52%),
+            linear-gradient(155deg, #1d2129 0%, #2e3440 52%, #3b4252 100%);
+    --bar-bg: rgba(32, 37, 46, 0.72);
+    --win-bg: rgba(46, 52, 64, 0.9);
+    --win-solid: #2e3440;
+    --side-bg: rgba(36, 41, 51, 0.8);
+    --card-bg: rgba(236, 239, 244, 0.06);
+    --card-hover: rgba(236, 239, 244, 0.11);
+    --dock-bg: rgba(36, 41, 51, 0.66);
+    --popover-bg: rgba(40, 46, 57, 0.88);
+    --border: rgba(216, 222, 233, 0.13);
+    --border-soft: rgba(216, 222, 233, 0.07);
+    --border-focus: rgba(136, 192, 208, 0.5);
+    --shadow: 0 30px 72px rgba(0,0,0,0.48), inset 0 1px 0 rgba(255,255,255,0.06);
+    --text: #eceff4;
+    --muted: #aeb8c8;
+    --accent: #88c0d0;
+    --accent-grad: linear-gradient(135deg, #5e81ac, #88c0d0);
+    --accent-soft: rgba(136, 192, 208, 0.18);
+    --green: #a3be8c;
+    --amber: #ebcb8b;
+    --red: #bf616a;
+  }
+
+  [data-theme="solar"] {
+    --wall: radial-gradient(ellipse 70% 60% at 15% 75%, #c2410c 0%, transparent 50%),
+            radial-gradient(ellipse 65% 55% at 85% 18%, #b45309 0%, transparent 48%),
+            radial-gradient(ellipse 55% 45% at 55% 45%, #7e22ce 0%, transparent 60%),
+            linear-gradient(155deg, #120d0a 0%, #1c1410 52%, #241320 100%);
+    --bar-bg: rgba(20, 15, 12, 0.68);
+    --win-bg: rgba(29, 23, 19, 0.9);
+    --win-solid: #1d1713;
+    --side-bg: rgba(22, 17, 14, 0.8);
+    --card-bg: rgba(255, 240, 220, 0.06);
+    --card-hover: rgba(255, 240, 220, 0.11);
+    --dock-bg: rgba(22, 17, 14, 0.66);
+    --popover-bg: rgba(27, 21, 18, 0.88);
+    --border: rgba(245, 158, 11, 0.15);
+    --border-soft: rgba(255, 240, 220, 0.07);
+    --border-focus: rgba(245, 158, 11, 0.5);
+    --shadow: 0 32px 76px rgba(0,0,0,0.58), inset 0 1px 0 rgba(255,255,255,0.06);
+    --text: #faf5f0;
+    --muted: #b0a399;
+    --accent: #f59e0b;
+    --accent-grad: linear-gradient(135deg, #ea580c, #f59e0b);
+    --accent-soft: rgba(245, 158, 11, 0.17);
+    --green: #4ade80;
+    --amber: #fb923c;
+    --red: #f87171;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; overflow: hidden;
+    font-family: var(--font-sans); color: var(--text); font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
+    user-select: none; -webkit-font-smoothing: antialiased;
+  }
+
+  .desktop {
+    position: relative; width: 100vw; height: 100vh;
+    background: var(--wall);
+    filter: brightness(var(--brightness));
+    overflow: hidden;
+    transition: background 0.4s ease;
+  }
+
+  /* Decorative mountain-wave vector silhouette for authentic OS wallpaper feel */
+  .wall-waves {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    pointer-events: none; opacity: 0.28;
+  }
+
+  /* Desktop Shortcuts (Windows/Ubuntu/macOS) */
+  .desk-icons {
+    position: absolute; top: 50px; right: 20px;
+    display: flex; flex-direction: column; gap: 16px; z-index: 2;
+  }
+  .desk-icon {
+    width: 82px; padding: 8px 6px; border-radius: 10px;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    cursor: pointer; border: 1px solid transparent;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .desk-icon:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.14); }
+  .desk-icon svg { width: 42px; height: 42px; filter: drop-shadow(0 6px 14px rgba(0,0,0,0.35)); }
+  .desk-icon span {
+    font-size: 11px; font-weight: 500; text-align: center;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.65); color: #fff;
+  }
+  [data-theme="daylight"] .desk-icon span { color: #0f172a; text-shadow: 0 1px 6px rgba(255,255,255,0.9); }
+
+  /* macOS-Style Top Menu Bar */
+  .menubar {
+    position: fixed; top: 0; left: 0; right: 0; height: 30px;
+    padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+    background: linear-gradient(180deg, rgba(255,255,255,0.08) 0%, transparent 100%), var(--bar-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border-bottom: 1px solid var(--border-soft); z-index: 2000; font-size: 12.5px;
+  }
+  .mb-left, .mb-right { display: flex; align-items: center; gap: 4px; }
+  .mb-btn {
+    height: 22px; padding: 0 8px; border-radius: 5px; border: none;
+    background: transparent; color: var(--text); font-size: 12.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+    transition: background 0.12s;
+  }
+  .mb-btn:hover, .mb-btn.open { background: rgba(255,255,255,0.14); }
+  [data-theme="daylight"] .mb-btn:hover, [data-theme="daylight"] .mb-btn.open { background: rgba(15,23,42,0.08); }
+  .mb-app { font-weight: 700; }
+  .mb-badge {
+    min-width: 15px; height: 15px; padding: 0 4px; border-radius: 99px;
+    background: var(--red); color: #fff; font-size: 10px; font-weight: 700;
+    display: inline-grid; place-items: center;
+  }
+
+  /* Control Center & Notification Center Popovers */
+  .popover {
+    position: fixed; top: 38px; right: 12px; width: 320px;
+    padding: 14px; border-radius: 16px;
+    background: var(--popover-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border); box-shadow: var(--shadow);
+    z-index: 2100; transform-origin: top right;
+    transition: opacity 0.16s, transform 0.16s;
+  }
+  .popover.hidden { opacity: 0; transform: scale(0.95) translateY(-6px); pointer-events: none; }
+  .cc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .cc-card {
+    padding: 10px 12px; border-radius: 12px;
+    background: var(--card-bg); border: 1px solid var(--border-soft);
+  }
+  .cc-toggle {
+    display: flex; align-items: center; gap: 10px; cursor: pointer;
+    padding: 8px; border-radius: 10px; transition: background 0.12s;
+  }
+  .cc-toggle:hover { background: var(--card-hover); }
+  .cc-ico {
+    width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--card-hover); color: var(--muted); font-size: 13px; flex-shrink: 0;
+  }
+  .cc-toggle.on .cc-ico { background: var(--accent); color: #fff; }
+  .cc-toggle b { display: block; font-size: 12px; }
+  .cc-toggle small { display: block; font-size: 10.5px; color: var(--muted); }
+  .cc-slider-lbl { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .cc-range { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .notif-item {
+    padding: 10px 12px; border-radius: 11px; background: var(--card-bg);
+    border: 1px solid var(--border-soft); margin-bottom: 8px; cursor: pointer;
+    transition: background 0.12s;
+  }
+  .notif-item:hover { background: var(--card-hover); }
+  .notif-item b { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 2px; }
+  .notif-item span { font-size: 11.5px; color: var(--muted); }
+
+  /* Right-Click Context Menu */
+  .ctx-menu {
+    position: fixed; width: 196px; padding: 6px; border-radius: 11px;
+    background: var(--popover-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border); box-shadow: var(--shadow); z-index: 3000;
+  }
+  .ctx-menu.hidden { display: none; }
+  .ctx-item {
+    width: 100%; padding: 7px 10px; border-radius: 6px; border: none;
+    background: transparent; color: var(--text); font-size: 12.5px;
+    display: flex; justify-content: space-between; cursor: pointer; text-align: left;
+  }
+  .ctx-item:hover { background: var(--accent); color: #fff; }
+  .ctx-sep { height: 1px; background: var(--border-soft); margin: 4px 6px; }
+
+  /* Floating Windows (macOS depth + Windows snap) */
+  .window {
+    position: absolute; display: flex; flex-direction: column;
+    background: var(--win-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border); border-radius: var(--radius-win);
+    box-shadow: var(--shadow); overflow: hidden; min-width: 300px; min-height: 240px;
+    resize: both; transition: opacity 0.24s cubic-bezier(0.22,1,0.36,1), transform 0.24s cubic-bezier(0.22,1,0.36,1), border-color 0.18s ease, box-shadow 0.24s ease;
+  }
+  .window.hidden { opacity: 0; pointer-events: none; transform: scale(0.96) translateY(10px); }
+  .window.focused { border-color: var(--border-focus); }
+  .window.maximized {
+    top: 34px !important; left: 6px !important;
+    width: calc(100vw - 12px) !important; height: calc(100vh - 114px) !important;
+  }
+  .win-tb {
+    height: 40px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border-soft); cursor: grab; flex-shrink: 0;
+  }
+  .win-tb:active { cursor: grabbing; }
+  .traffic { display: flex; gap: 7px; align-items: center; }
+  .tl { width: 12px; height: 12px; border-radius: 50%; border: none; cursor: pointer; }
+  .tl.r { background: #ff5f57; } .tl.y { background: #febc2e; } .tl.g { background: #28c840; }
+  .win-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .win-actions { display: flex; gap: 6px; align-items: center; }
+  .win-chip {
+    font-size: 10px; font-family: var(--font-mono); color: var(--muted);
+    padding: 2px 7px; border-radius: 6px; background: var(--card-bg); border: 1px solid var(--border-soft);
+  }
+  .win-body { flex: 1; display: flex; min-height: 0; }
+  .win-side {
+    width: 176px; padding: 10px; background: var(--side-bg);
+    border-right: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 2px; flex-shrink: 0;
+    overflow-y: auto;
+  }
+  .side-hdr { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); padding: 8px 8px 4px; }
+  .side-btn {
+    padding: 7px 10px; border-radius: 7px; border: none; background: transparent;
+    color: var(--text); font-size: 12.5px; display: flex; align-items: center; gap: 8px;
+    cursor: pointer; text-align: left; transition: background 0.12s;
+  }
+  .side-btn:hover { background: var(--card-hover); }
+  .side-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .win-main { flex: 1; padding: 16px 18px; overflow-y: auto; user-select: text; min-width: 0; }
+  .win-status {
+    height: 24px; padding: 0 12px; border-top: 1px solid var(--border-soft);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10.5px; font-family: var(--font-mono); color: var(--muted); background: var(--side-bg);
+  }
+
+  /* Toolbar / Buttons */
+  .toolbar {
+    display: flex; align-items: center; gap: 6px; padding: 7px 12px;
+    border-bottom: 1px solid var(--border-soft); background: var(--card-bg);
+  }
+  .tbtn {
+    padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border-soft);
+    background: var(--win-bg); color: var(--text); font-size: 12px; cursor: pointer;
+  }
+  .tbtn:hover { border-color: var(--border-focus); }
+  .addr-bar {
+    flex: 1; padding: 4px 12px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--win-bg); color: var(--text); font-size: 12px; font-family: var(--font-mono); outline: none;
+  }
+  .btn-primary {
+    padding: 7px 13px; border-radius: 8px; border: none;
+    background: var(--accent-grad); color: #fff; font-weight: 600; font-size: 12px;
+    cursor: pointer; transition: filter 0.12s, transform 0.1s;
+  }
+  .btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+
+  /* Finder / Files */
+  .file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 10px; }
+  .file-card {
+    padding: 12px 10px; border-radius: 10px; background: var(--card-bg);
+    border: 1px solid var(--border-soft); cursor: pointer; text-align: center;
+    transition: background 0.12s, border-color 0.12s, transform 0.12s;
+  }
+  .file-card:hover { background: var(--card-hover); border-color: var(--border-focus); transform: translateY(-2px); }
+  .file-card svg { width: 38px; height: 38px; margin-bottom: 6px; }
+  .file-name { font-size: 12px; font-weight: 600; }
+  .file-meta { font-size: 10px; font-family: var(--font-mono); color: var(--muted); }
+
+  /* Notes */
+  .note-title {
+    width: 100%; border: none; outline: none; background: transparent;
+    color: var(--text); font-size: 20px; font-weight: 700; margin-bottom: 8px;
+  }
+  .note-body {
+    width: 100%; height: 220px; border: none; outline: none; resize: none;
+    background: transparent; color: var(--text); font-size: 13.5px; line-height: 1.65;
+    font-family: var(--font-sans);
+  }
+
+  /* Terminal */
+  .term-box {
+    height: 100%; display: flex; flex-direction: column;
+    font-family: var(--font-mono); font-size: 12px; line-height: 1.55;
+  }
+  .term-out { flex: 1; overflow-y: auto; white-space: pre-wrap; color: var(--green); }
+  .term-row { display: flex; gap: 8px; border-top: 1px solid var(--border-soft); padding-top: 8px; }
+  .term-in { flex: 1; border: none; outline: none; background: transparent; color: var(--text); font-family: var(--font-mono); font-size: 12px; }
+
+  /* System Monitor Bars */
+  .meter-card {
+    padding: 12px 14px; border-radius: 10px; background: var(--card-bg);
+    border: 1px solid var(--border-soft); margin-bottom: 10px;
+  }
+  .meter-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 7px; }
+  .bar-track { height: 7px; border-radius: 99px; background: rgba(128,128,128,0.2); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; background: var(--accent-grad); transition: width 0.5s ease; }
+
+  /* Settings */
+  .swatch-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+  .swatch {
+    padding: 10px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card-bg); cursor: pointer; text-align: center; font-size: 12px; font-weight: 600; color: var(--text);
+  }
+  .swatch.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .swatch-preview { height: 34px; border-radius: 7px; margin-bottom: 7px; }
+  .s-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 14px; border-radius: 10px; background: var(--card-bg);
+    border: 1px solid var(--border-soft); margin-bottom: 8px; font-size: 13px;
+  }
+
+  /* Phone Continuity Mock */
+  .bus-layout { display: flex; gap: 18px; align-items: center; }
+  .phone-mock {
+    width: 136px; height: 248px; border-radius: 24px; padding: 10px;
+    border: 3px solid var(--border); background: linear-gradient(180deg, rgba(255,255,255,0.08) 0%, transparent 100%), var(--bar-bg);
+    display: flex; flex-direction: column; justify-content: space-between; flex-shrink: 0;
+    box-shadow: 0 14px 30px rgba(0,0,0,0.35);
+  }
+  .phone-notch { width: 42px; height: 6px; border-radius: 99px; background: var(--border); margin: 0 auto 8px; }
+  .phone-screen {
+    flex: 1; border-radius: 12px; background: var(--accent-soft);
+    border: 1px solid var(--border-focus); padding: 10px; display: flex; flex-direction: column; gap: 6px;
+    font-size: 10px;
+  }
+
+  /* Spotlight / App Launcher */
+  .launcher {
+    position: fixed; inset: 0; background: rgba(6, 10, 20, 0.56);
+    backdrop-filter: blur(32px) saturate(160%); -webkit-backdrop-filter: blur(32px) saturate(160%);
+    z-index: 2500; display: flex; flex-direction: column; align-items: center; padding-top: 11vh;
+    transition: opacity 0.2s, transform 0.2s;
+  }
+  .launcher.hidden { opacity: 0; pointer-events: none; transform: scale(1.02); }
+  .l-search-wrap {
+    width: min(560px, 90vw); display: flex; align-items: center; gap: 12px;
+    padding: 14px 20px; border-radius: 18px;
+    background: var(--win-bg); border: 1px solid var(--border-focus); box-shadow: var(--shadow);
+  }
+  .l-search {
+    flex: 1; border: none; outline: none; background: transparent;
+    color: var(--text); font-size: 16px;
+  }
+  .l-tabs { display: flex; gap: 8px; margin: 18px 0 28px; }
+  .l-tab {
+    padding: 5px 14px; border-radius: 99px; border: 1px solid var(--border);
+    background: rgba(255,255,255,0.06); color: #fff; font-size: 12px; cursor: pointer;
+  }
+  .l-tab.active { background: var(--accent); border-color: transparent; }
+  .l-grid { display: grid; grid-template-columns: repeat(4, 118px); gap: 22px 26px; }
+  .l-item {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    border: none; background: transparent; color: #f8fafc; cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .l-item:hover { transform: translateY(-6px) scale(1.06); }
+  .squircle {
+    width: 66px; height: 66px; border-radius: 18px; display: grid; place-items: center;
+    box-shadow: 0 14px 30px rgba(0,0,0,0.4), inset 0 1px 1px rgba(255,255,255,0.35);
+  }
+  .l-item span { font-size: 12.5px; font-weight: 500; }
+
+  /* Frosted Bottom Dock (macOS magnification) */
+  .dock-wrap {
+    position: fixed; bottom: 10px; left: 0; right: 0;
+    display: flex; justify-content: center; pointer-events: none; z-index: 1900;
+  }
+  .dock {
+    pointer-events: auto; display: flex; align-items: flex-end; gap: 8px;
+    padding: 8px 12px 10px; border-radius: 24px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.02) 100%), var(--dock-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border); box-shadow: var(--shadow);
+  }
+  .dock-btn {
+    position: relative; width: 48px; height: 48px; border-radius: 13px; border: none;
+    display: grid; place-items: center; cursor: pointer;
+    box-shadow: 0 8px 18px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.35);
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .dock-btn:hover { transform: translateY(-10px) scale(1.22); }
+  .dock-btn .tip {
+    position: absolute; top: -30px; left: 50%; transform: translateX(-50%);
+    padding: 3px 8px; border-radius: 6px; background: var(--win-solid);
+    border: 1px solid var(--border); color: var(--text); font-size: 10.5px; font-weight: 600;
+    white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity 0.12s;
+  }
+  .dock-btn:hover .tip { opacity: 1; }
+  .dock-btn.running::after {
+    content: ""; position: absolute; bottom: -6px; left: 50%; transform: translateX(-50%);
+    width: 4px; height: 4px; border-radius: 50%; background: var(--text); opacity: 0.9;
+  }
+  .dock-sep { width: 1px; height: 34px; background: var(--border); margin: 0 2px; align-self: center; }
+
+  /* Vayra AI Drawer */
+  .ai-panel {
+    position: fixed; top: 40px; right: 12px; bottom: 86px; width: 300px;
+    background: var(--popover-bg); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
+    display: flex; flex-direction: column; padding: 14px; z-index: 1850;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s;
+  }
+  .ai-panel.closed { transform: translateX(340px); opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<div class="desktop" id="desktop" oncontextmenu="showCtx(event)">
+  <!-- Layered Aurora Wave Silhouette -->
+  <svg class="wall-waves" viewBox="0 0 1440 900" preserveAspectRatio="none">
+    <path d="M0,620 C260,510 520,700 820,560 C1100,430 1280,580 1440,510 L1440,900 L0,900 Z" fill="rgba(255,255,255,0.12)"/>
+    <path d="M0,710 C300,600 620,770 940,650 C1180,560 1320,660 1440,620 L1440,900 L0,900 Z" fill="rgba(0,0,0,0.22)"/>
+  </svg>
+
+  <!-- Desktop Shortcuts -->
+  <div class="desk-icons">
+    <div class="desk-icon" ondblclick="openApp('notes')" onclick="openApp('notes')">
+      <svg viewBox="0 0 48 48"><rect x="6" y="4" width="36" height="40" rx="8" fill="#fbbf24"/><rect x="12" y="14" width="24" height="3" rx="1.5" fill="#78350f"/><rect x="12" y="22" width="20" height="3" rx="1.5" fill="#78350f"/><rect x="12" y="30" width="14" height="3" rx="1.5" fill="#78350f"/></svg>
+      <span>VayraOS Guide</span>
+    </div>
+    <div class="desk-icon" onclick="openApp('files')">
+      <svg viewBox="0 0 48 48"><path d="M4 12a4 4 0 0 1 4-4h12l4 5h16a4 4 0 0 1 4 4v21a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V12z" fill="#38bdf8"/><rect x="4" y="17" width="40" height="25" rx="4" fill="#0284c7"/></svg>
+      <span>Projects</span>
+    </div>
+    <div class="desk-icon" onclick="openApp('softbus')">
+      <svg viewBox="0 0 48 48"><rect x="13" y="4" width="22" height="40" rx="5" fill="#10b981"/><rect x="16" y="9" width="16" height="26" rx="2" fill="#064e3b"/><circle cx="24" cy="39.5" r="2" fill="#ecfdf5"/></svg>
+      <span>Phone Share</span>
+    </div>
+  </div>
+
+  <!-- Top Menu Bar -->
+  <header class="menubar">
+    <div class="mb-left">
+      <button class="mb-btn" onclick="toggleLauncher()">
+        <svg width="14" height="14" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="var(--accent)"/><path d="M12 6l4 10H8z" fill="#fff"/></svg>
+        <b>VayraOS</b>
+      </button>
+      <button class="mb-btn mb-app" id="mb-active">Notes</button>
+      <button class="mb-btn">File</button>
+      <button class="mb-btn">Edit</button>
+      <button class="mb-btn">View</button>
+      <button class="mb-btn">Window</button>
+      <button class="mb-btn">Help</button>
+    </div>
+    <div class="mb-right">
+      <button class="mb-btn" onclick="toggleLauncher()" title="Spotlight Search (Cmd/Ctrl+K)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></button>
+      <button class="mb-btn" onclick="togglePopover('cc-pop')" title="Control Center">
+        <span style="font-size:11px;font-family:var(--font-mono);" id="mb-power">BAL</span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M5 12.5a11 11 0 0 1 14 0M8.5 16a6 6 0 0 1 7 0M12 19.5h.01"/></svg><svg width="22" height="12" viewBox="0 0 24 12" fill="none"><rect x="1" y="1.5" width="19" height="9" rx="2.5" stroke="currentColor" stroke-width="1.4"/><rect x="3" y="3.5" width="13" height="5" rx="1" fill="var(--green)"/><path d="M21.5 4.2v3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><span style="font-size:11px;font-family:var(--font-mono)">87%</span>
+      </button>
+      <button class="mb-btn" onclick="togglePopover('notif-pop')" title="Notifications">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg> <span class="mb-badge" id="notif-badge">3</span>
+      </button>
+      <button class="mb-btn" id="mb-clock" style="font-family:var(--font-mono);">Sun 01:49</button>
+    </div>
+  </header>
+
+  <!-- Control Center Popover -->
+  <div class="popover hidden" id="cc-pop">
+    <div class="cc-grid">
+      <div class="cc-card">
+        <div class="cc-toggle on" onclick="this.classList.toggle('on')"><span class="cc-ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M5 12.5a11 11 0 0 1 14 0M8.5 16a6 6 0 0 1 7 0M12 19.5h.01"/></svg></span><div><b>Wi-Fi</b><small>Vayra-5G</small></div></div>
+        <div class="cc-toggle on" onclick="this.classList.toggle('on')"><span class="cc-ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M7 7l10 10-5 5V2l5 5L7 17"/></svg></span><div><b>Bluetooth</b><small>BLE Wake</small></div></div>
+        <div class="cc-toggle on" onclick="this.classList.toggle('on')"><span class="cc-ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L10.8 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13.2 19"/></svg></span><div><b>Soft Bus</b><small>Phone Paired</small></div></div>
+      </div>
+      <div class="cc-card" style="display:flex;flex-direction:column;justify-content:space-between;">
+        <div class="cc-toggle on" onclick="cyclePower()"><span class="cc-ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg></span><div><b id="cc-power">Balanced</b><small>Power Mode</small></div></div>
+        <div class="cc-toggle" onclick="cycleTheme()"><span class="cc-ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18V3z" fill="currentColor" stroke="none"/></svg></span><div><b id="cc-theme">Midnight</b><small>Theme</small></div></div>
+      </div>
+    </div>
+    <div class="cc-card" style="margin-bottom:10px;">
+      <div class="cc-slider-lbl"><span>Display Brightness</span><span id="bri-val">100%</span></div>
+      <input type="range" class="cc-range" min="55" max="110" value="100" oninput="setBrightness(this.value)" />
+    </div>
+    <div class="cc-card">
+      <div class="cc-slider-lbl"><span>Sound (DSP Offload Ready)</span><span>68%</span></div>
+      <input type="range" class="cc-range" min="0" max="100" value="68" />
+    </div>
+  </div>
+
+  <!-- Notification Center Popover -->
+  <div class="popover hidden" id="notif-pop">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <b style="font-size:13px;">Notifications</b>
+      <button class="tbtn" onclick="clearNotifs()">Clear All</button>
+    </div>
+    <div id="notif-list">
+      <div class="notif-item" onclick="openApp('softbus')"><b><span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><rect x="6" y="2" width="12" height="20" rx="3"/><circle cx="12" cy="18" r=".8" fill="currentColor"/></svg> Phone Handoff</span><small>now</small></b><span>Notes app (scroll 240px) synced over 0x88B5.</span></div>
+      <div class="notif-item" onclick="toggleAi()"><b><span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/></svg> Vayra AI</span><small>2m</small></b><span>Model unloaded to 0 MB idle RAM to save battery.</span></div>
+      <div class="notif-item" onclick="openApp('monitor')"><b><span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6z"/></svg> System OTA</span><small>1h</small></b><span>Slot A verified healthy. Atomic rollback armed.</span></div>
+    </div>
+  </div>
+
+  <!-- Desktop Right-Click Context Menu -->
+  <div class="ctx-menu hidden" id="ctx">
+    <button class="ctx-item" onclick="openApp('files')"><span>New Folder</span><span>⌘N</span></button>
+    <button class="ctx-item" onclick="cycleTheme()"><span>Change Theme</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18V3z" fill="currentColor" stroke="none"/></svg></button>
+    <button class="ctx-item" onclick="openApp('settings')"><span>Display Settings</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--win-solid)"/><circle cx="16" cy="12" r="2" fill="var(--win-solid)"/><circle cx="10" cy="18" r="2" fill="var(--win-solid)"/></svg></button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" onclick="openApp('terminal')"><span>Open Terminal</span><span>⌘T</span></button>
+    <button class="ctx-item" onclick="toggleAi()"><span>Toggle Vayra AI</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/></svg></button>
+  </div>
+
+  <!-- Window: Notes -->
+  <section class="window focused" id="win-notes" data-app="notes" style="top:54px;left:52px;width:650px;height:445px;z-index:10;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-notes')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('notes')"></button><button class="tl y" onclick="closeWin('notes')"></button><button class="tl g" onclick="maxWin('win-notes')"></button></div>
+      <span class="win-title">Notes — VayraOS Design Brief</span>
+      <div class="win-actions"><span class="win-chip">NOTES.APX</span></div>
+    </div>
+    <div class="toolbar">
+      <button class="tbtn"><b>B</b></button><button class="tbtn"><i>I</i></button><button class="tbtn"><u>U</u></button><button class="tbtn">H1</button><button class="tbtn">• List</button>
+      <span style="margin-left:auto;font-size:11px;color:var(--green);font-family:var(--font-mono);">● Autosaved to CoW FS</span>
+    </div>
+    <div class="win-body">
+      <aside class="win-side">
+        <div class="side-hdr">ALL ICLOUD / LOCAL</div>
+        <button class="side-btn active"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg> Design Brief</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L10.8 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13.2 19"/></svg> Soft Bus Spec</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg> Battery Budget</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/></svg> AI Policy</button>
+      </aside>
+      <main class="win-main">
+        <input class="note-title" value="VayraOS — Light. Connected. Local-First." />
+        <textarea class="note-body">Built to combine the best of every desktop & mobile OS:
+
+• macOS Craft: Frosted glass menus, layered aurora wallpapers, rounded windows with soft depth, and a fluid magnifying Dock.
+• Linux Control: Instant live theming (Midnight, Daylight, Nord, Solar), real terminal, and zero bloatware.
+• Windows Simplicity: One-click Control Center, obvious navigation, familiar shortcuts, and effortless multitasking.
+
+Target: <350 MB idle RAM on phone • 0 MB idle AI • 2-day standby • One .APX app binary across phone & laptop.</textarea>
+      </main>
+    </div>
+    <div class="win-status"><span>62 words • UTF-8</span><span>Synced ↔ Phone :01</span></div>
+  </section>
+
+  <!-- Window: Files -->
+  <section class="window hidden" id="win-files" data-app="files" style="top:72px;left:130px;width:660px;height:430px;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-files')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('files')"></button><button class="tl y" onclick="closeWin('files')"></button><button class="tl g" onclick="maxWin('win-files')"></button></div>
+      <span class="win-title">Files</span>
+      <span class="win-chip">CoW • AES-XTS</span>
+    </div>
+    <div class="toolbar">
+      <button class="tbtn">←</button><button class="tbtn">→</button>
+      <input class="addr-bar" value="Home / Projects / VayraOS" readonly />
+      <button class="tbtn" onclick="openApp('softbus')">Share</button>
+    </div>
+    <div class="win-body">
+      <aside class="win-side">
+        <div class="side-hdr">FAVORITES</div>
+        <button class="side-btn active"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg> Home</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 2l9 5v10l-9 5-9-5V7z"/><path d="M12 22V12M21 7l-9 5-9-5"/></svg> Apps (.APX)</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/></svg> AI Models</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg> Downloads</button>
+        <div class="side-hdr">SOFT BUS</div>
+        <button class="side-btn" onclick="openApp('softbus')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><rect x="6" y="2" width="12" height="20" rx="3"/><circle cx="12" cy="18" r=".8" fill="currentColor"/></svg> Vayra Phone</button>
+      </aside>
+      <main class="win-main">
+        <div class="file-grid" id="file-grid"></div>
+      </main>
+    </div>
+    <div class="win-status"><span>6 items • 228 KB used</span><span>Encrypted Slot A</span></div>
+  </section>
+
+  <!-- Window: Terminal -->
+  <section class="window hidden" id="win-terminal" data-app="terminal" style="top:88px;left:170px;width:620px;height:400px;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-terminal')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('terminal')"></button><button class="tl y" onclick="closeWin('terminal')"></button><button class="tl g" onclick="maxWin('win-terminal')"></button></div>
+      <span class="win-title">Terminal — vayra@laptop</span>
+      <span class="win-chip">EL0 • SVC #0</span>
+    </div>
+    <main class="win-main">
+      <div class="term-box">
+        <div class="term-out" id="term-out">VayraOS v1.0-prototype (aarch64) — Type 'neofetch' or 'help'
+</div>
+        <div class="term-row">
+          <span style="color:var(--accent);font-weight:700;">vayra@laptop:~$</span>
+          <input class="term-in" id="term-in" placeholder="neofetch | help | free | softbus | theme nord | clear" />
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <!-- Window: Settings -->
+  <section class="window hidden" id="win-settings" data-app="settings" style="top:64px;left:110px;width:660px;height:460px;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-settings')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('settings')"></button><button class="tl y" onclick="closeWin('settings')"></button><button class="tl g" onclick="maxWin('win-settings')"></button></div>
+      <span class="win-title">System Settings</span>
+      <span class="win-chip">SETTINGS.APX</span>
+    </div>
+    <div class="win-body">
+      <aside class="win-side">
+        <button class="side-btn active"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--win-solid)"/><circle cx="16" cy="12" r="2" fill="var(--win-solid)"/><circle cx="10" cy="18" r="2" fill="var(--win-solid)"/></svg> Appearance</button>
+        <button class="side-btn" onclick="openApp('monitor')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M4 14h3l2-6 4 10 2-4h5"/></svg> Activity</button>
+        <button class="side-btn" onclick="openApp('softbus')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L10.8 5"/><path d="M14 11a5 5 0 0 0-7.1 0L4.8 13.1a5 5 0 0 0 7.1 7.1L13.2 19"/></svg> Soft Bus</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg> Battery</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6z"/></svg> Privacy & Caps</button>
+        <button class="side-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg> About VayraOS</button>
+      </aside>
+      <main class="win-main">
+        <h3 style="margin-bottom:12px;font-size:15px;">Theme & Wallpaper (Live)</h3>
+        <div class="swatch-grid">
+          <button class="swatch active" data-t="midnight" onclick="setTheme('midnight')"><div class="swatch-preview" style="background:linear-gradient(135deg,#0f172a,#312e81,#0ea5e9)"></div>Midnight</button>
+          <button class="swatch" data-t="daylight" onclick="setTheme('daylight')"><div class="swatch-preview" style="background:linear-gradient(135deg,#dbeafe,#ede9fe,#67e8f9)"></div>Daylight</button>
+          <button class="swatch" data-t="nord" onclick="setTheme('nord')"><div class="swatch-preview" style="background:linear-gradient(135deg,#2e3440,#5e81ac,#88c0d0)"></div>Nord</button>
+          <button class="swatch" data-t="solar" onclick="setTheme('solar')"><div class="swatch-preview" style="background:linear-gradient(135deg,#1c1917,#c2410c,#f59e0b)"></div>Solar</button>
+        </div>
+        <div class="s-row"><span>Power Profile</span><button class="tbtn" onclick="cyclePower()" id="sett-power">Balanced</button></div>
+        <div class="s-row"><span>Display Refresh (LTPO)</span><span style="font-family:var(--font-mono);color:var(--accent);">10–120 Hz Dynamic</span></div>
+        <div class="s-row"><span>AI Model Residency</span><span style="font-family:var(--font-mono);color:var(--green);">mmap INT4 (0 MB Idle)</span></div>
+        <div class="s-row"><span>Background Execution</span><span style="font-family:var(--font-mono);color:var(--muted);">zRAM Freeze / AC Persist</span></div>
+      </main>
+    </div>
+  </section>
+
+  <!-- Window: System Monitor -->
+  <section class="window hidden" id="win-monitor" data-app="monitor" style="top:96px;left:220px;width:500px;height:370px;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-monitor')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('monitor')"></button><button class="tl y" onclick="closeWin('monitor')"></button><button class="tl g" onclick="maxWin('win-monitor')"></button></div>
+      <span class="win-title">Activity Monitor</span>
+      <span class="win-chip">LIVE</span>
+    </div>
+    <main class="win-main">
+      <div class="meter-card"><div class="meter-head"><span>CPU (big.LITTLE Tickless)</span><span id="cpu-pct">8%</span></div><div class="bar-track"><div class="bar-fill" id="cpu-bar" style="width:8%"></div></div></div>
+      <div class="meter-card"><div class="meter-head"><span>OS Idle RAM (Target &lt;350 MB)</span><span>246 MB / 4096 MB</span></div><div class="bar-track"><div class="bar-fill" style="width:12%;background:linear-gradient(90deg,#10b981,#38bdf8)"></div></div></div>
+      <div class="meter-card"><div class="meter-head"><span>Vayra AI (INT4 mmap)</span><span id="mon-ai">0 MB (Sleeping)</span></div><div class="bar-track"><div class="bar-fill" id="mon-ai-bar" style="width:0%"></div></div></div>
+      <div class="meter-card"><div class="meter-head"><span>Thermal Headroom</span><span>45°C (Cool)</span></div><div class="bar-track"><div class="bar-fill" style="width:45%;background:linear-gradient(90deg,#34d399,#fbbf24)"></div></div></div>
+    </main>
+  </section>
+
+  <!-- Window: Soft Bus -->
+  <section class="window hidden" id="win-softbus" data-app="softbus" style="top:84px;left:150px;width:580px;height:370px;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-softbus')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('softbus')"></button><button class="tl y" onclick="closeWin('softbus')"></button><button class="tl g" onclick="maxWin('win-softbus')"></button></div>
+      <span class="win-title">Distributed Soft Bus</span>
+      <span class="win-chip">0x88B5 • ENC</span>
+    </div>
+    <main class="win-main">
+      <div class="bus-layout">
+        <div class="phone-mock">
+          <div class="phone-notch"></div>
+          <div class="phone-screen">
+            <b style="color:var(--accent);">Vayra Phone</b>
+            <span>52:54:00:00:01</span>
+            <span style="color:var(--green);margin-top:auto;">● BLE → Wi-Fi</span>
+            <span>App 100 • 1-Pane</span>
+          </div>
+        </div>
+        <div style="flex:1;">
+          <div class="s-row"><span>Laptop NPU Offload</span><span style="color:var(--green);">Enabled</span></div>
+          <div class="s-row"><span>Virtual Phone Camera</span><span style="color:var(--accent);">Ready</span></div>
+          <div class="s-row"><span>Pairing Epoch</span><span style="font-family:var(--font-mono);">Epoch 1</span></div>
+          <button class="btn-primary" style="width:100%;margin-top:8px;" onclick="sendHandoff()">Send Encrypted Handoff → Laptop</button>
+          <div id="bus-msg" style="font-size:11.5px;font-family:var(--font-mono);color:var(--muted);margin-top:10px;">Waiting for continuity action...</div>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <!-- Window: Browser -->
+  <section class="window hidden" id="win-browser" data-app="browser" style="top:60px;left:90px;width:660px;height:440px;">
+    <div class="win-tb" onmousedown="startDrag(event,'win-browser')">
+      <div class="traffic"><button class="tl r" onclick="closeWin('browser')"></button><button class="tl y" onclick="closeWin('browser')"></button><button class="tl g" onclick="maxWin('win-browser')"></button></div>
+      <span class="win-title">Vayra Browser</span>
+      <span class="win-chip">SANDBOXED</span>
+    </div>
+    <div class="toolbar">
+      <button class="tbtn">←</button><button class="tbtn">→</button>
+      <input class="addr-bar" value="vayra://welcome" />
+      <span class="win-chip" style="color:var(--green);"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6z"/></svg> Local</span>
+    </div>
+    <main class="win-main" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:12px;">
+      <div style="width:60px;height:60px;border-radius:18px;background:var(--accent-grad);display:grid;place-items:center;font-size:28px;color:#fff;"><svg width="26" height="26" viewBox="0 0 24 24" fill="#fff"><path d="M12 3l9 16H3z"/></svg></div>
+      <h2>Welcome to Vayra Browser</h2>
+      <p style="max-width:380px;font-size:13px;color:var(--muted);line-height:1.6;">Sandboxed multi-process engine that freezes background tabs automatically so 5 hidden tabs stay under 25 MB RAM.</p>
+    </main>
+  </section>
+
+  <!-- Slide-in Vayra AI Drawer -->
+  <aside class="ai-panel closed" id="ai-panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <b style="display:flex;align-items:center;gap:7px;"><span style="width:8px;height:8px;border-radius:50%;background:var(--accent);" id="ai-dot"></span>Vayra AI</b>
+      <button class="tbtn" onclick="toggleAiState()" id="ai-btn">Wake</button>
+    </div>
+    <div class="cc-grid">
+      <div class="cc-card"><small style="color:var(--muted);font-size:10px;">STATE</small><div id="ai-state" style="font-size:12px;font-weight:700;color:var(--accent);">SLEEPING</div></div>
+      <div class="cc-card"><small style="color:var(--muted);font-size:10px;">IDLE RAM</small><div id="ai-ram" style="font-size:12px;font-weight:700;font-family:var(--font-mono);">0 MB</div></div>
+    </div>
+    <div id="ai-log" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:10px;font-size:12px;line-height:1.5;">
+      <div class="cc-card">On-demand INT4 SLM. Sleeps at 0 MB RAM on battery; offloads to Laptop NPU over Soft Bus when paired.</div>
+    </div>
+    <div style="display:flex;gap:6px;">
+      <input class="addr-bar" id="ai-in" placeholder="Ask Vayra AI..." onkeydown="if(event.key==='Enter')sendAi()" />
+      <button class="btn-primary" onclick="sendAi()">Send</button>
+    </div>
+  </aside>
+
+  <!-- Spotlight / App Launcher -->
+  <div class="launcher hidden" id="launcher" onclick="if(event.target===this) toggleLauncher()">
+    <div class="l-search-wrap">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input class="l-search" id="l-search" placeholder="Search apps, files, commands... (Esc to close)" oninput="renderLauncher()" />
+    </div>
+    <div class="l-tabs">
+      <button class="l-tab active" onclick="setCat(this,'all')">All</button>
+      <button class="l-tab" onclick="setCat(this,'work')">Productivity</button>
+      <button class="l-tab" onclick="setCat(this,'sys')">System</button>
+      <button class="l-tab" onclick="setCat(this,'ai')">AI & Connect</button>
+    </div>
+    <div class="l-grid" id="l-grid"></div>
+  </div>
+
+  <!-- Frosted Bottom Dock -->
+  <div class="dock-wrap">
+    <nav class="dock" id="dock"></nav>
+  </div>
+</div>
+
+<script>
+  const APP_DATA = [
+    { id:'notes', name:'Notes', cat:'work', grad:'linear-gradient(135deg,#fbbf24,#f59e0b)', svg:'<path d="M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm2 4h6m-6 3h6m-6 3h4" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/>' },
+    { id:'files', name:'Files', cat:'work', grad:'linear-gradient(135deg,#38bdf8,#0284c7)', svg:'<path d="M4 8a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z" fill="#fff"/>' },
+    { id:'browser', name:'Browser', cat:'work', grad:'linear-gradient(135deg,#60a5fa,#6366f1)', svg:'<circle cx="12" cy="12" r="7" stroke="#fff" stroke-width="2" fill="none"/><path d="M12 5a10 10 0 0 1 0 14M5 12h14" stroke="#fff" stroke-width="1.6"/>' },
+    { id:'terminal', name:'Terminal', cat:'sys', grad:'linear-gradient(135deg,#334155,#0f172a)', svg:'<path d="M7 8l4 4-4 4m6 0h4" stroke="#34d399" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>' },
+    { id:'monitor', name:'Activity', cat:'sys', grad:'linear-gradient(135deg,#10b981,#059669)', svg:'<path d="M4 14h3l2-6 4 10 2-4h5" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>' },
+    { id:'settings', name:'Settings', cat:'sys', grad:'linear-gradient(135deg,#64748b,#475569)', svg:'<circle cx="12" cy="12" r="3" fill="#fff"/><circle cx="12" cy="12" r="7" stroke="#fff" stroke-width="2" stroke-dasharray="3 2" fill="none"/>' },
+    { id:'softbus', name:'Soft Bus', cat:'ai', grad:'linear-gradient(135deg,#14b8a6,#0ea5e9)', svg:'<circle cx="7" cy="12" r="2.5" fill="#fff"/><circle cx="17" cy="12" r="2.5" fill="#fff"/><path d="M9.5 12h5" stroke="#fff" stroke-width="2"/>' },
+    { id:'ai', name:'Vayra AI', cat:'ai', grad:'linear-gradient(135deg,#a855f7,#6366f1)', svg:'<path d="M12 4l1.8 5.2L19 11l-5.2 1.8L12 18l-1.8-5.2L5 11l5.2-1.8z" fill="#fff"/>', drawer:true },
+  ];
+
+  const FILES = [
+    { name:'notes.apx', meta:'128 KB • Synced', color:'#fbbf24', app:'notes' },
+    { name:'settings.apx', meta:'96 KB • Native', color:'#64748b', app:'settings' },
+    { name:'model-q4.bin', meta:'mmap • 0B idle', color:'#a855f7', app:'ai' },
+    { name:'keys.vault', meta:'Locked • Epoch 1', color:'#10b981', app:'settings' },
+    { name:'config.sys', meta:'4 KB • CoW', color:'#38bdf8', app:'terminal' },
+    { name:'Phone Share', meta:'Wi-Fi Direct', color:'#14b8a6', app:'softbus' },
+  ];
+
+  const THEMES = ['midnight', 'daylight', 'nord', 'solar'];
+  const POWERS = [['Balanced','BAL'], ['BatterySaver','SAV'], ['Performance','PRF']];
+  let pIdx = 0, zTop = 20, curCat = 'all', aiOn = false;
+
+  // Populate Dock
+  const dock = document.getElementById('dock');
+  dock.innerHTML = `<button class="dock-btn" style="background:var(--accent-grad);" onclick="toggleLauncher()"><span class="tip">Launcher (⌘K)</span><svg width="24" height="24" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="2" fill="#fff"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="2" fill="#fff"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="2" fill="#fff"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="2" fill="#fff"/></svg></button><div class="dock-sep"></div>` +
+    APP_DATA.map(a => `<button class="dock-btn ${a.id==='notes'?'running':''}" id="dock-${a.id}" style="background:${a.grad}" onclick="openApp('${a.id}')"><span class="tip">${a.name}</span><svg width="24" height="24" viewBox="0 0 24 24">${a.svg}</svg></button>`).join('');
+
+  // Populate Files
+  document.getElementById('file-grid').innerHTML = FILES.map(f =>
+    `<div class="file-card" onclick="openApp('${f.app}')"><svg viewBox="0 0 40 40"><rect x="4" y="4" width="32" height="32" rx="8" fill="${f.color}" opacity="0.22"/><rect x="11" y="10" width="18" height="20" rx="4" fill="${f.color}"/></svg><div class="file-name">${f.name}</div><div class="file-meta">${f.meta}</div></div>`
+  ).join('');
+
+  // Clock
+  const tick = () => {
+    const d = new Date();
+    const days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    document.getElementById('mb-clock').textContent = `${days[d.getDay()]} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+  };
+  tick(); setInterval(tick, 15000);
+
+  // Subtle live CPU animation
+  setInterval(() => {
+    const v = 5 + Math.floor(Math.random() * 14);
+    document.getElementById('cpu-pct').textContent = v + '%';
+    document.getElementById('cpu-bar').style.width = v + '%';
+  }, 1800);
+
+  // Popovers & Context Menu
+  function togglePopover(id) {
+    ['cc-pop','notif-pop'].forEach(p => { if (p !== id) document.getElementById(p).classList.add('hidden'); });
+    document.getElementById(id).classList.toggle('hidden');
+  }
+  function clearNotifs() {
+    document.getElementById('notif-list').innerHTML = '<div style="font-size:12px;color:var(--muted);text-align:center;padding:18px;">All caught up</div>';
+    document.getElementById('notif-badge').style.display = 'none';
+  }
+  function setBrightness(v) {
+    document.documentElement.style.setProperty('--brightness', (v / 100).toFixed(2));
+    document.getElementById('bri-val').textContent = v + '%';
+  }
+  function showCtx(e) {
+    if (e.target.closest('.window')) return;
+    e.preventDefault();
+    const m = document.getElementById('ctx');
+    m.style.left = Math.min(e.clientX, window.innerWidth - 205) + 'px';
+    m.style.top = Math.min(e.clientY, window.innerHeight - 190) + 'px';
+    m.classList.remove('hidden');
+  }
+  window.addEventListener('click', e => {
+    if (!e.target.closest('#ctx')) document.getElementById('ctx').classList.add('hidden');
+    if (!e.target.closest('.popover') && !e.target.closest('.mb-right')) {
+      document.getElementById('cc-pop').classList.add('hidden');
+      document.getElementById('notif-pop').classList.add('hidden');
+    }
+  });
+
+  // Windows
+  function focusWin(w) {
+    document.querySelectorAll('.window').forEach(x => x.classList.remove('focused'));
+    w.classList.add('focused'); w.style.zIndex = ++zTop;
+    const a = APP_DATA.find(x => x.id === w.dataset.app);
+    if (a) document.getElementById('mb-active').textContent = a.name;
+  }
+  function openApp(id) {
+    if (id === 'ai') { toggleAi(); document.getElementById('launcher').classList.add('hidden'); return; }
+    const w = document.getElementById('win-' + id);
+    if (!w) return;
+    w.classList.remove('hidden'); focusWin(w);
+    document.getElementById('dock-' + id)?.classList.add('running');
+    document.getElementById('launcher').classList.add('hidden');
+  }
+  function closeWin(id) {
+    document.getElementById('win-' + id)?.classList.add('hidden');
+    document.getElementById('dock-' + id)?.classList.remove('running');
+  }
+  function maxWin(id) { document.getElementById(id)?.classList.toggle('maximized'); }
+
+  let drag = null;
+  function startDrag(e, id) {
+    if (e.target.classList.contains('tl')) return;
+    const w = document.getElementById(id);
+    if (w.classList.contains('maximized')) return;
+    focusWin(w);
+    drag = { w, dx: e.clientX - w.offsetLeft, dy: e.clientY - w.offsetTop };
+  }
+  window.addEventListener('mousemove', e => {
+    if (!drag) return;
+    drag.w.style.left = Math.max(4, e.clientX - drag.dx) + 'px';
+    drag.w.style.top = Math.max(34, e.clientY - drag.dy) + 'px';
+  });
+  window.addEventListener('mouseup', () => drag = null);
+
+  // Themes & Power
+  function setTheme(name) {
+    document.documentElement.dataset.theme = name;
+    document.getElementById('cc-theme').textContent = name[0].toUpperCase() + name.slice(1);
+    document.querySelectorAll('.swatch').forEach(s => s.classList.toggle('active', s.dataset.t === name));
+  }
+  function cycleTheme() {
+    const cur = document.documentElement.dataset.theme;
+    setTheme(THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length]);
+  }
+  function cyclePower() {
+    pIdx = (pIdx + 1) % POWERS.length;
+    const [full, short] = POWERS[pIdx];
+    document.getElementById('mb-power').textContent = short;
+    document.getElementById('cc-power').textContent = full;
+    document.getElementById('sett-power').textContent = full;
+  }
+
+  // Launcher
+  function setCat(el, cat) {
+    curCat = cat;
+    document.querySelectorAll('.l-tab').forEach(b => b.classList.remove('active'));
+    el.classList.add('active'); renderLauncher();
+  }
+  function renderLauncher() {
+    const q = document.getElementById('l-search').value.toLowerCase();
+    document.getElementById('l-grid').innerHTML = APP_DATA
+      .filter(a => (curCat === 'all' || a.cat === curCat) && a.name.toLowerCase().includes(q))
+      .map(a => `<button class="l-item" onclick="openApp('${a.id}')"><div class="squircle" style="background:${a.grad}"><svg width="32" height="32" viewBox="0 0 24 24">${a.svg}</svg></div><span>${a.name}</span></button>`).join('');
+  }
+  function toggleLauncher() {
+    const el = document.getElementById('launcher');
+    el.classList.toggle('hidden');
+    if (!el.classList.contains('hidden')) { renderLauncher(); document.getElementById('l-search').focus(); }
+  }
+  window.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); toggleLauncher(); }
+    if (e.key === 'Escape') { document.getElementById('launcher').classList.add('hidden'); }
+  });
+
+  // AI Drawer
+  function toggleAi() {
+    const p = document.getElementById('ai-panel');
+    p.classList.toggle('closed');
+    document.getElementById('dock-ai').classList.toggle('running', !p.classList.contains('closed'));
+  }
+  function toggleAiState() {
+    aiOn = !aiOn;
+    document.getElementById('ai-state').textContent = aiOn ? 'ACTIVE' : 'SLEEPING';
+    document.getElementById('ai-state').style.color = aiOn ? 'var(--green)' : 'var(--accent)';
+    document.getElementById('ai-ram').textContent = aiOn ? 'MMAP ON' : '0 MB';
+    document.getElementById('mon-ai').textContent = aiOn ? 'MMAP Active' : '0 MB (Sleeping)';
+    document.getElementById('mon-ai-bar').style.width = aiOn ? '28%' : '0%';
+    document.getElementById('ai-btn').textContent = aiOn ? 'Sleep' : 'Wake';
+    document.getElementById('ai-dot').style.background = aiOn ? 'var(--green)' : 'var(--accent)';
+  }
+  function sendAi() {
+    const i = document.getElementById('ai-in'), t = i.value.trim();
+    if (!t) return;
+    if (!aiOn) toggleAiState();
+    const l = document.getElementById('ai-log');
+    l.innerHTML += `<div class="cc-card" style="background:var(--accent-soft);align-self:flex-end;">${t}</div>`;
+    l.innerHTML += `<div class="cc-card">Processed on local INT4 SLM (zero-copy IPC). Thermal 45°C, battery optimal.</div>`;
+    i.value = ''; l.scrollTop = l.scrollHeight;
+  }
+
+  // Soft Bus
+  function sendHandoff() {
+    const m = document.getElementById('bus-msg');
+    m.style.color = 'var(--green)';
+    m.textContent = '✓ Sent encrypted EtherType 0x88B5 handoff (App 100, Scroll 240px) to Laptop!';
+  }
+
+  // Terminal
+  const tOut = document.getElementById('term-out'), tIn = document.getElementById('term-in');
+  tIn.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const c = tIn.value.trim(); tIn.value = '';
+    if (!c) return;
+    tOut.textContent += `\nvayra@laptop:~$ ${c}\n`;
+    const p = c.split(' ');
+    switch (p[0]) {
+      case 'help': tOut.textContent += 'Commands: neofetch, uname, free, softbus, ota, theme <midnight|daylight|nord|solar>, clear\n'; break;
+      case 'neofetch': tOut.textContent += '  ▲  VayraOS v1.0-prototype\n / \\  Arch: aarch64 (W^X MMU, GICv3)\n/___\\ Shell: Vayra Desktop v3\n     Idle RAM: 246 MB | AI Idle: 0 MB\n     Soft Bus: 0x88B5 Encrypted\n'; break;
+      case 'uname': tOut.textContent += 'VayraOS 1.0 aarch64 microkernel\n'; break;
+      case 'free': tOut.textContent += 'Used: 246 MB / 4096 MB (<350 MB target) | zRAM: ready\n'; break;
+      case 'softbus': tOut.textContent += 'Laptop :02 <-> Phone :01 [Encrypted 0x88B5, Epoch 1]\n'; break;
+      case 'ota': tOut.textContent += 'Slot A: HEALTHY (active) | Slot B: standby\n'; break;
+      case 'theme': if (THEMES.includes(p[1])) { setTheme(p[1]); tOut.textContent += `Theme → ${p[1]}\n`; } else tOut.textContent += 'Usage: theme midnight|daylight|nord|solar\n'; break;
+      case 'clear': tOut.textContent = ''; break;
+      default: tOut.textContent += `command not found: ${p[0]}\n`;
+    }
+    tOut.scrollTop = tOut.scrollHeight;
+  });
+</script>
+</body>
+</html>

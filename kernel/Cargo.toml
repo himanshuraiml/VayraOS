@@ -1,0 +1,15 @@
+[package]
+name = "new_os_kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal bare-metal aarch64 (ARM64) Rust microkernel for VayraOS."
+
+[[bin]]
+name = "new_os_kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+new_os_abi = { path = "../abi" }
+new_os_hal = { path = "../hal" }

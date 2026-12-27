@@ -1,0 +1,4 @@
+/target/
+.DS_Store
+# Local VM disk (personal data, recreated on boot)
+*.img

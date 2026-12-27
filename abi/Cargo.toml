@@ -1,0 +1,8 @@
+[package]
+name = "new_os_abi"
+version = "0.1.0"
+edition = "2021"
+description = "Shared no_std ABI types for VayraOS (capabilities, IPC, power profiles, AI daemon RPC)."
+
+[lib]
+test = true

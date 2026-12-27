@@ -1,0 +1,11 @@
+[package]
+name = "new_os_hal"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware Abstraction Layer traits for VayraOS (portable across x86_64 and aarch64)."
+
+[lib]
+test = true
+
+[dependencies]
+new_os_abi = { path = "../abi" }
