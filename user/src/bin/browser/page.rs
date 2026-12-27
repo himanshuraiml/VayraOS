@@ -17,7 +17,7 @@ use crate::letters::Letters;
 const MAX_PICTURES: usize = 100;
 const MAX_SHEETS: usize = 20;
 /// Of all pictures of a page together.
-const MAX_PIXELS: usize = 12_000_000;
+const MAX_PIXELS: usize = 32_000_000;
 
 pub struct Picture {
     pub pixels: Vec<u32>,

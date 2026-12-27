@@ -41,6 +41,9 @@ pub mod request {
     pub const STATE: u8 = 13;
     /// 0 to 100. From Settings.
     pub const VOLUME: u8 = 14;
+    /// Answer to `SLEEP`: the program ends now. Length in bytes; attached: shared memory with
+    /// what it needs to go on later.
+    pub const SLEEPING: u8 = 15;
 }
 
 /// From the server to an app.
@@ -59,6 +62,8 @@ pub mod event {
     pub const THEME: u8 = 6;
     /// The user wants to go on with this on another device.
     pub const CONTINUE: u8 = 7;
+    /// Nobody has seen the window for a while: end if you can go on later.
+    pub const SLEEP: u8 = 8;
 
     pub const MOUSE_DOWN: i32 = 0;
     pub const MOUSE_UP: i32 = 1;

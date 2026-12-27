@@ -84,6 +84,12 @@ pub trait App {
         None
     }
 
+    /// The window is out of sight. What is needed to go on later (`env::take_state`), if the
+    /// program can end without losing anything.
+    fn rest(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Whether the window may close now.
     fn close(&mut self, _ui: &mut Ui) -> bool {
         true
@@ -261,6 +267,16 @@ impl Ui {
                     let sent = server.send_with(&encode(request::STATE, &[state.len() as i32], &[]), memory);
                     memory.close()?;
                     sent?;
+                }
+            }
+            event::SLEEP => {
+                if let Some(state) = app.rest() {
+                    let memory = share(&state)?;
+                    let sent = server.send_with(&encode(request::SLEEPING, &[state.len() as i32], &[]), memory);
+                    memory.close()?;
+                    sent?;
+                    app.close(self);
+                    self.quit = true;
                 }
             }
             event::CLOSE => {

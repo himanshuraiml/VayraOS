@@ -46,6 +46,8 @@ const NOTICE_MS: u64 = 5000;
 const RETRY_MS: u64 = 10;
 /// How often to look whether apps that were not started from here still run.
 const LOOK_MS: u64 = 500;
+/// How long a window must be out of sight before it sleeps if memory is short.
+const SHORT_SLEEP_MS: u64 = 10_000;
 /// Each window needs a capability, and this program can hold 32.
 const MAX_WINDOWS: usize = 16;
 /// Events kept for an app that is busy.
@@ -78,11 +80,35 @@ pub struct Window {
     close_by: Option<u64>,
     /// The app does not listen any more: it has ended.
     gone: bool,
+    sleep: Sleep,
+    /// Since when nobody can see it, or when it was last asked to sleep.
+    hidden_at: Option<u64>,
+}
+
+/// A window that nobody sees needs no program: it ends, and is started again when needed.
+#[derive(Clone, Copy, PartialEq)]
+enum Sleep {
+    Awake,
+    /// It was asked, but may have a reason to go on.
+    Asked,
+    /// What the program needs to go on, and its length.
+    Asleep(Cap, u32),
+    /// Started, but it has not said so yet.
+    Waking,
 }
 
 impl Window {
     fn shown(&self) -> bool {
         !self.minimized && !self.pixels.is_null()
+    }
+
+    fn can_sleep(&self) -> bool {
+        matches!(self.sleep, Sleep::Awake | Sleep::Asked) && self.app == "browser" && self.close_by.is_none()
+    }
+
+    /// Even if it is seen again: its program ends, and is then started anew.
+    fn asked_to_sleep(&self) -> bool {
+        self.app == "browser" && matches!(self.sleep, Sleep::Awake | Sleep::Asked)
     }
 
     fn content_area(&self, phone: bool) -> Rect {
@@ -97,6 +123,9 @@ impl Window {
     }
 
     fn send(&mut self, message: Vec<u8>) {
+        if matches!(self.sleep, Sleep::Asleep(..) | Sleep::Waking) {
+            return;
+        }
         // Only the newest position matters to an app that is behind.
         let is_drag = |m: &[u8]| m[0] == event::MOUSE && m[1] as i32 == event::MOUSE_DRAG;
         if is_drag(&message) && self.backlog.back().is_some_and(|last| is_drag(last)) {
@@ -166,6 +195,10 @@ pub struct Desktop {
     /// 0 to 100, and whether nothing is heard for now.
     volume: i32,
     muted: bool,
+    /// See [`settings::load_sleep_after`]; in milliseconds.
+    sleep_after: u64,
+    /// Numbers for windows without a program.
+    asleep: u64,
 }
 
 /// The link to the user's other device.
@@ -245,6 +278,8 @@ fn run() -> Result<u32, String> {
         player: sound::player(),
         volume: 0,
         muted: false,
+        sleep_after: 0,
+        asleep: 0,
     };
     d.lock();
     d.load_settings();
@@ -286,6 +321,7 @@ fn run() -> Result<u32, String> {
             minute = unix_time() / 60;
             d.damage_bar();
         }
+        d.look_after_sleep(now);
         d.update_focus();
         paint::paint(&mut d);
         if d.lock.as_ref().is_some_and(|l| l.checking) {
@@ -305,6 +341,9 @@ impl Desktop {
         if let Some((_, at)) = self.notice {
             until(at);
         }
+        for at in self.windows.iter().filter(|w| w.can_sleep()).filter_map(|w| w.hidden_at) {
+            [SHORT_SLEEP_MS, self.sleep_after].map(|ms| at + ms).into_iter().filter(|t| *t > now).for_each(&mut until);
+        }
         if self.has_strangers() {
             until(look_at);
         }
@@ -319,6 +358,7 @@ impl Desktop {
         self.zone = settings::load_zone();
         self.set_theme(settings::load_theme());
         self.volume = settings::load_volume();
+        self.sleep_after = settings::load_sleep_after() * 1000;
         sound::set_volume(self.volume);
     }
 
@@ -558,6 +598,9 @@ impl Desktop {
         self.damage_window(i);
         let w = self.windows.remove(i);
         let _ = w.events.close();
+        if let Sleep::Asleep(state, _) = w.sleep {
+            let _ = state.close();
+        }
         if !w.pixels.is_null() {
             let _ = unsafe { unmap(w.pixels) };
         }
@@ -601,7 +644,11 @@ impl Desktop {
     }
 
     fn has_strangers(&self) -> bool {
-        self.windows.iter().any(|w| !self.is_child(w.pid))
+        self.windows.iter().any(|w| self.is_strange(w))
+    }
+
+    fn is_strange(&self, w: &Window) -> bool {
+        !matches!(w.sleep, Sleep::Asleep(..)) && !self.is_child(w.pid)
     }
 
     /// The end of a child is announced, that of a child's child is not.
@@ -611,7 +658,7 @@ impl Desktop {
         }
         let Ok(running) = processes() else { return };
         while let Some(i) = self.windows.iter().position(|w| {
-            !self.is_child(w.pid) && !running.iter().any(|p| p.pid as u64 == w.pid)
+            self.is_strange(w) && !running.iter().any(|p| p.pid as u64 == w.pid)
         }) {
             self.remove(i);
         }
@@ -619,20 +666,20 @@ impl Desktop {
 
     /// Starts an app, or shows it if it is one that needs only one window.
     fn launch(&mut self, name: &str, args: &[String], opened: &[Grant]) {
-        self.launch_with(name, args, opened, None);
+        let _ = self.launch_with(name, args, opened, None);
     }
 
     /// `state`: what the app was doing on the other device.
-    fn launch_with(&mut self, name: &str, args: &[String], opened: &[Grant], state: Option<(Cap, u32)>) {
+    fn launch_with(&mut self, name: &str, args: &[String], opened: &[Grant], state: Option<(Cap, u32)>) -> Option<u64> {
         self.set_launcher(None);
-        let Some(info) = app(name) else { return };
+        let info = app(name)?;
         let mut single = self.phone && args.is_empty()
             || matches!(info.name, "settings" | "calc" | "activity")
             || args.is_empty() && info.name == "music";
         single &= state.is_none();
         if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
             self.raise(i);
-            return;
+            return None;
         }
         // Nobody wants to hear two songs at once.
         if let Some(i) = self.windows.iter().position(|w| info.name == "music" && w.app == name) {
@@ -671,6 +718,86 @@ impl Desktop {
             }),
             Err(_) => self.show_notice(format!("Not enough memory to start {}", info.title)),
         }
+        started.ok()
+    }
+
+    // --- Sleep ---
+
+    /// Whether other windows cover it, or it is minimized.
+    fn is_hidden(&self, i: usize) -> bool {
+        let w = &self.windows[i];
+        w.minimized || self.windows[i + 1..].iter().any(|o| o.shown() && o.frame.intersect(w.frame) == w.frame)
+    }
+
+    /// Asks windows that were out of sight for long to sleep, and wakes those that are seen.
+    fn look_after_sleep(&mut self, now: u64) {
+        let is_short = || {
+            let (free, all) = memory();
+            free < all / 8
+        };
+        for i in 0..self.windows.len() {
+            if !self.is_hidden(i) {
+                self.windows[i].hidden_at = None;
+                match self.windows[i].sleep {
+                    Sleep::Asked => self.windows[i].sleep = Sleep::Awake,
+                    Sleep::Asleep(state, len) => {
+                        self.wake(i, state, len);
+                        return; // The order of the windows may be another one now.
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let hidden = now - *self.windows[i].hidden_at.get_or_insert(now);
+            let is_child = self.is_child(self.windows[i].pid);
+            let w = &mut self.windows[i];
+            if w.can_sleep() && is_child && (hidden >= self.sleep_after || hidden >= SHORT_SLEEP_MS && is_short()) {
+                w.sleep = Sleep::Asked;
+                w.hidden_at = Some(now);
+                w.send(encode(event::SLEEP, &[], &[]));
+            }
+        }
+    }
+
+    /// The program of a window ends. `state` is what it needs later.
+    fn fall_asleep(&mut self, i: usize, state: Cap, len: u32) {
+        self.asleep += 1;
+        // Its picture takes memory, too.
+        self.damage_window(i);
+        let w = &mut self.windows[i];
+        w.pid = u64::MAX - self.asleep;
+        w.sleep = Sleep::Asleep(state, len);
+        w.backlog.clear();
+        w.close_by = None;
+        let pixels = core::mem::replace(&mut w.pixels, core::ptr::null_mut());
+        if !pixels.is_null() {
+            let _ = unsafe { unmap(pixels) };
+        }
+    }
+
+    fn wake(&mut self, i: usize, state: Cap, len: u32) {
+        let (name, launcher) = (self.windows[i].app.clone(), self.launcher);
+        let started = self.launch_with(&name, &[], &[], Some((state, len)));
+        self.set_launcher(launcher);
+        match started {
+            Some(pid) => {
+                self.windows[i].pid = pid;
+                self.windows[i].sleep = Sleep::Waking;
+                let _ = state.close();
+            }
+            // It stays asleep until the user tries again.
+            None => self.minimize(i),
+        }
+    }
+
+    /// The program of a window is there again.
+    fn is_awake(&mut self, i: usize, events: Cap) {
+        let w = &mut self.windows[i];
+        let _ = core::mem::replace(&mut w.events, events).close();
+        w.sleep = Sleep::Awake;
+        w.asked = (0, 0);
+        w.resizing = false;
+        self.ask_size(i);
     }
 
     fn set_launcher(&mut self, selected: Option<usize>) {
@@ -701,6 +828,14 @@ impl Desktop {
         match (m.first().copied()?, window, cap) {
             (request::OPEN, None, Some(events)) if self.windows.len() < MAX_WINDOWS => {
                 self.open(sender, events, (a, b), text);
+                return None;
+            }
+            (request::OPEN, Some(i), Some(events)) if self.windows[i].sleep == Sleep::Waking => {
+                self.is_awake(i, events);
+                return None;
+            }
+            (request::SLEEPING, Some(i), Some(state)) if self.windows[i].asked_to_sleep() => {
+                self.fall_asleep(i, state, a.max(0) as u32);
                 return None;
             }
             (request::CONTENT, Some(i), Some(memory)) => self.new_content(i, memory, (a, b)),
@@ -795,6 +930,8 @@ impl Desktop {
             resizing: false,
             close_by: None,
             gone: false,
+            sleep: Sleep::Awake,
+            hidden_at: None,
         });
         self.ask_size(self.windows.len() - 1);
         self.set_launcher(None);
@@ -1151,7 +1288,7 @@ impl Desktop {
                     Some(Kind::App) => {
                         let name = core::str::from_utf8(label).unwrap_or("");
                         if app(name).is_some_and(|a| a.continues) {
-                            self.launch_with(name, &[], &[], Some((memory, len)));
+                            let _ = self.launch_with(name, &[], &[], Some((memory, len)));
                         }
                     }
                     _ => {}

@@ -1797,6 +1797,63 @@ def web_scripts(tmp, start):
             yield "scripts switched off", s.see(lambda p: pixel(p, 800, 600) == CYAN, 20) and pixel(s.screenshot(), 1100, 600) == RED
 
 
+def free_kib(s):
+    return int(re.search(r"(\d+) KiB free", s.run("free"))[1])
+
+
+def web_sleep(tmp, start):
+    """Hidden pages take no memory, and are there again when they are looked at."""
+    WHITE, GREEN, BLUE = (255, 255, 255), (0, 128, 0), (0, 0, 255)
+    disk = new_disk(tmp, 16)
+    with Site(tmp) as site:
+        site.pages["/first"] = "text/html", b"<body style='margin:0'><script>document.body.style.background = '#0000ff'</script>"
+        site.pages["/long"] = "text/html", (b"<body style='margin:0'><input style='display:block;margin:0;height:40px;width:300px'><div style='height:2960px'></div>"
+                                            b"<div style='height:3000px;background:#008000'></div><script>let n = 0; setInterval(() => n++, 100)</script>")
+        shows = lambda s, color: s.see(lambda p: pixel(p, 900, 500) == color, 20)
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(disk) as s:
+            s.until("/$ ")
+            s.run("echo sleep_after=2 > /System/settings")
+            s.run("sync")
+        with start(disk, tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            before = free_kib(s)
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/first")
+            yield "a page", shows(s, BLUE)
+            go(s, f"{site.plain}/long")
+            yield "another one", shows(s, WHITE)
+            s.press("end")
+            yield "at its end", shows(s, GREEN)
+            s.running("webscript")
+            dock = 426 + 54 * APPS.index("browser"), 681
+            s.click(*dock)  # Minimizes it.
+            s.running("browser", 0)
+            s.running("webscript", 0)
+            left = before - free_kib(s)
+            print(f"[web-sleep] {left} KiB while asleep")
+            yield "nothing runs and next to no memory is used", left < 100
+            asked = len(site.asked)
+            s.open("browser")
+            yield "the same place of the page", shows(s, GREEN)
+            s.running("browser")
+            yield "loaded again only now", site.asked[asked:] == ["/long"]
+            s.press("alt", "left")
+            yield "with the pages before it", shows(s, BLUE)
+            go(s, f"{site.plain}/long")
+            shows(s, WHITE)
+            s.settle()
+            s.click(100, 134)
+            s.keyboard("unsent")
+            s.settle()
+            s.click(*dock)
+            time.sleep(5)
+            s.running("browser")
+            yield "a page with something written in it stays", True
+
+
 def bad_apps(tmp, start):
     pink = lambda p: pixel(p, 700, 300) == (255, 0, 255) or pixel(p, 540, 300) == (255, 0, 255)
     with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
@@ -2030,6 +2087,7 @@ if __name__ == "__main__":
         "browser": (storage, "web pages", browser),
         "sound": (storage, "playing sound", sound),
         "web-login": (storage, "logging in to a website", web_login),
+        "web-sleep": (storage, "pages that nobody sees", web_sleep),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
