@@ -124,7 +124,7 @@ pub fn address(text: &str) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(address)
 }
 
-const NONE: &str = "no link to other devices available";
+const NONE: &str = "Sutra Link is not available";
 
 fn ask(op: u8, data: &[u8]) -> Result<String, String> {
     let server = env::link().ok_or(NONE)?;

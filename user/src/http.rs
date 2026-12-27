@@ -40,7 +40,7 @@ pub struct Download {
     /// Where it was found in the end.
     pub url: Url,
     pub length: Option<u64>,
-    head: Head,
+    pub head: Head,
     connection: Connection,
     /// Received but not used yet.
     rest: Vec<u8>,
@@ -55,7 +55,9 @@ fn say(e: HttpError) -> String {
 
 /// Asks for `url` and follows redirections, but never from a secure address to one that
 /// is not. `authority` replaces the usual certificate authorities.
-pub fn get(url: &Url, authority: Option<&[u8]>) -> Result<Download, String> {
+///
+/// With `compressed` the body may come compressed, as [`Head::gzip`] then says.
+pub fn get(url: &Url, authority: Option<&[u8]>, compressed: bool) -> Result<Download, String> {
     let mut url = url.clone();
     let mut config = None;
     for _ in 0..=MAX_REDIRECTS {
@@ -70,7 +72,7 @@ pub fn get(url: &Url, authority: Option<&[u8]>) -> Result<Download, String> {
         } else {
             Connection::Plain(stream)
         };
-        connection.send(url.request().as_bytes()).map_err(at)?;
+        connection.send(url.request(compressed).as_bytes()).map_err(at)?;
         let mut data = Vec::new();
         let (head, used) = loop {
             match parse_head(&data).map_err(|e| at(say(e)))? {
@@ -81,6 +83,9 @@ pub fn get(url: &Url, authority: Option<&[u8]>) -> Result<Download, String> {
                 None => return Err(at(say(HttpError::Incomplete))),
             }
         };
+        if head.gzip && !compressed {
+            return Err(at(say(HttpError::Invalid)));
+        }
         match (head.status, &head.location) {
             (200, _) => {
                 data.drain(..used);

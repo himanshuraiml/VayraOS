@@ -289,7 +289,9 @@ pub mod layout {
     pub const SHARED_END: u64 = USER_BASE + 0x37F0_0000;
     /// Grows down; the page below it is never mapped.
     pub const STACK_TOP: u64 = USER_BASE + 0x3800_0000;
+    /// Unless the program file asks for more, up to the most.
     pub const STACK_SIZE: u64 = 64 * 1024;
+    pub const MAX_STACK_SIZE: u64 = 512 * 1024;
 }
 
 #[cfg(test)]

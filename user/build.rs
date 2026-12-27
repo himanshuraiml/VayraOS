@@ -8,6 +8,8 @@ fn main() {
     let root = env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg-bins=-T{root}/user.ld");
     println!("cargo:rustc-link-arg-bins=-zmax-page-size=4096");
+    // Pages may be deeply nested, and layout calls itself for each level.
+    println!("cargo:rustc-link-arg-bin=browser=--defsym=STACK_WANTED=524288");
     println!("cargo:rerun-if-changed=user.ld");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");

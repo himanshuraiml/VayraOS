@@ -1,0 +1,10 @@
+[package]
+name = "bake_font"
+version = "0.1.0"
+edition = "2021"
+description = "Draws the letters of the system font into user/src/gfx/aa_font.rs."
+
+[dependencies]
+ab_glyph = "0.2"
+
+[workspace]

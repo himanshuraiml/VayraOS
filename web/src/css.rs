@@ -1,0 +1,616 @@
+//! Style sheets: which rules there are, and to which elements they apply.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::html::Document;
+
+const MAX_RULES: usize = 20_000;
+
+#[derive(Debug, Default, Clone)]
+struct Simple {
+    tag: String,
+    id: String,
+    classes: Vec<String>,
+    attrs: Vec<(String, Option<(u8, String)>)>,
+    first: bool,
+    last: bool,
+    /// Every `.0`th child, beginning with the `.1`th.
+    nth: Option<(i32, i32)>,
+    root: bool,
+    /// Something that is never so here, such as being under the mouse.
+    never: bool,
+    not: Vec<Simple>,
+    /// One of each of these.
+    any: Vec<Vec<Simple>>,
+    /// Not the element, but text before (`false`) or after what is in it.
+    text: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Link {
+    Inside,
+    Child,
+    /// Directly after.
+    Next,
+    After,
+}
+
+/// From right to left; each with its relation to the one before.
+#[derive(Debug, Clone)]
+struct Selector {
+    parts: Vec<(Link, Simple)>,
+    weight: u32,
+    needed: Around,
+}
+
+pub type Declaration = (String, String, bool);
+
+/// Which tags, classes and ids there may be among the elements around one. If it says no,
+/// there is none; if it says yes, one has to look.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Around([u64; 4]);
+
+impl Around {
+    fn add(&mut self, which: usize, name: &str) {
+        let hash = name.bytes().fold(0x811C_9DC5 ^ which as u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        let bit = (hash ^ hash >> 15) as usize % 256;
+        self.0[bit / 64] |= 1 << (bit % 64);
+    }
+
+    /// For what is inside of an element.
+    pub fn inside(mut self, doc: &Document, n: usize) -> Self {
+        self.add(TAG, doc.tag(n));
+        if let Some(id) = doc.attr(n, "id") {
+            self.add(ID, id);
+        }
+        doc.attr(n, "class").unwrap_or("").split_ascii_whitespace().for_each(|c| self.add(CLASS, c));
+        self
+    }
+
+    fn has(&self, needed: &Self) -> bool {
+        self.0.iter().zip(needed.0).all(|(has, needs)| has & needs == needs)
+    }
+}
+
+/// What must be around an element for a selector to apply.
+fn needed(parts: &[(Link, Simple)]) -> Around {
+    let mut out = Around::default();
+    for pair in parts.windows(2) {
+        if matches!(pair[0].0, Link::Inside | Link::Child) {
+            let s = &pair[1].1;
+            if !s.tag.is_empty() {
+                out.add(TAG, &s.tag);
+            }
+            if !s.id.is_empty() {
+                out.add(ID, &s.id);
+            }
+            s.classes.iter().for_each(|c| out.add(CLASS, c));
+        }
+    }
+    out
+}
+
+const TAG: usize = 0;
+const CLASS: usize = 1;
+const ID: usize = 2;
+
+#[derive(Default)]
+pub struct Sheet {
+    selectors: Vec<(Selector, usize)>,
+    blocks: Vec<Vec<Declaration>>,
+    /// Selectors by the id, class or tag that their last part needs.
+    index: [BTreeMap<String, Vec<usize>>; 3],
+    /// The same for those that add text.
+    text_index: [BTreeMap<String, Vec<usize>>; 3],
+    /// `--name: value`, as far as they are for the whole page.
+    pub variables: BTreeMap<String, String>,
+}
+
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("/*") {
+        out.push_str(before);
+        rest = after.split_once("*/").map_or("", |(_, r)| r);
+    }
+    out + rest
+}
+
+/// The position of the first of `wanted` that is not in a string or in brackets.
+fn find_outside(text: &str, wanted: &[u8]) -> Option<usize> {
+    let (mut quote, mut depth, mut escaped) = (0, 0, false);
+    for (i, b) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if depth == 0 && wanted.contains(&b) {
+            return Some(i);
+        } else {
+            match b {
+                b'"' | b'\'' => quote = b,
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Splits after `{` into the content of the block and the rest.
+fn block(text: &str) -> (&str, &str) {
+    let (mut depth, mut from) = (0, 0);
+    while let Some(i) = find_outside(&text[from..], b"{}") {
+        let at = from + i;
+        match (text.as_bytes()[at], depth) {
+            (b'{', _) => depth += 1,
+            (_, 0) => return (&text[..at], &text[at + 1..]),
+            _ => depth -= 1,
+        }
+        from = at + 1;
+    }
+    (text, "")
+}
+
+/// Whether a media query fits a light screen of this width.
+pub fn media(query: &str, width: i32) -> bool {
+    query.split(',').any(|q| {
+        let q = q.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        if let Some(q) = q.strip_prefix("not ") {
+            return !media(q, width);
+        }
+        q.split(" and ").all(|part| {
+            let part = part.trim().trim_start_matches("only ").trim();
+            let Some(feature) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) else {
+                return matches!(part, "" | "all" | "screen");
+            };
+            let Some((name, value)) = feature.split_once(':') else {
+                // `(width >= 600px)`
+                let limit = |op: &str| feature.split_once(op).and_then(|(n, v)| (n.trim() == "width").then(|| pixels(v))?);
+                return match (limit(">="), limit("<=")) {
+                    (Some(min), _) => width >= min,
+                    (_, Some(max)) => width <= max,
+                    _ => matches!(feature.trim(), "color" | "hover"),
+                };
+            };
+            match (name.trim(), value.trim()) {
+                ("min-width", v) => pixels(v).is_some_and(|v| width >= v),
+                ("max-width", v) => pixels(v).is_some_and(|v| width <= v),
+                ("prefers-color-scheme", v) => v == "light",
+                ("prefers-reduced-motion", v) => v == "reduce",
+                _ => false,
+            }
+        })
+    })
+}
+
+fn pixels(v: &str) -> Option<i32> {
+    let v = v.trim();
+    let end = v.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-').unwrap_or(v.len());
+    let n: f32 = v[..end].parse().ok()?;
+    match &v[end..] {
+        "px" | "" => Some(n as i32),
+        "em" | "rem" => Some((n * 16.0) as i32),
+        _ => None,
+    }
+}
+
+pub fn declarations(text: &str) -> Vec<Declaration> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.trim().is_empty() && out.len() < 1000 {
+        let (one, after) = match find_outside(rest, b";") {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        rest = after;
+        let Some((name, value)) = one.split_once(':') else { continue };
+        let (name, value) = (name.trim(), value.trim());
+        let important = value.to_ascii_lowercase().ends_with("important");
+        let value = if important { value[..value.len() - 9].trim_end().trim_end_matches('!').trim_end() } else { value };
+        if name.is_ascii() && value.len() < 2000 {
+            let name = if name.starts_with("--") { name.into() } else { name.to_ascii_lowercase() };
+            out.push((name, value.into(), important));
+        }
+    }
+    out
+}
+
+impl Sheet {
+    /// Adds the rules of a style sheet, for a window of this width.
+    pub fn add(&mut self, text: &str, width: i32) {
+        self.add_rules(&without_comments(text), width, 0);
+    }
+
+    fn add_rules(&mut self, mut rest: &str, width: i32, depth: usize) {
+        while let Some(at) = find_outside(rest, b"{;}") {
+            let (head, after) = (rest[..at].trim(), &rest[at + 1..]);
+            if rest.as_bytes()[at] != b'{' {
+                rest = after; // `@import ...;` and the like, or a stray bracket.
+                continue;
+            }
+            let (content, after) = block(after);
+            rest = after;
+            if self.selectors.len() > MAX_RULES {
+                return;
+            }
+            if let Some(rule) = head.strip_prefix('@') {
+                let (name, about) = rule.split_at(rule.find([' ', '(']).unwrap_or(rule.len()));
+                let enter = match name {
+                    "media" => media(about, width),
+                    "supports" => !about.contains("not ") && !about.contains("grid"),
+                    "layer" => true,
+                    _ => false,
+                };
+                if enter && depth < 8 {
+                    self.add_rules(content, width, depth + 1);
+                }
+                continue;
+            }
+            let declared = declarations(content);
+            for d in declared.iter().filter(|d| d.0.starts_with("--")) {
+                if head.split(',').any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host")) {
+                    self.variables.insert(d.0.clone(), d.1.clone());
+                }
+            }
+            if declared.iter().all(|d| d.0.starts_with("--")) {
+                continue;
+            }
+            self.blocks.push(declared);
+            let mut heads = head;
+            while !heads.is_empty() {
+                let end = find_outside(heads, b",").unwrap_or(heads.len());
+                if let Some(s) = selector(&heads[..end]).filter(|s| !s.parts.iter().any(|p| p.1.never)) {
+                    let first = &s.parts[0].1;
+                    let index = if first.text.is_some() { &mut self.text_index } else { &mut self.index };
+                    let (which, name) = key(first);
+                    index[which].entry(name.into()).or_default().push(self.selectors.len());
+                    self.selectors.push((s, self.blocks.len() - 1));
+                }
+                heads = heads.get(end + 1..).unwrap_or("");
+            }
+        }
+    }
+
+    /// All declarations for an element, the strongest last. Important ones follow the rest.
+    pub fn matching(&self, doc: &Document, n: usize, around: &Around) -> Vec<&Declaration> {
+        self.matching_for(doc, n, around, None)
+    }
+
+    /// Text that rules add before or after what is in an element.
+    pub fn text(&self, doc: &Document, n: usize, around: &Around, after: bool) -> Option<String> {
+        let all = self.matching_for(doc, n, around, Some(after));
+        let (_, value, _) = all.iter().filter(|d| d.0 == "content").max_by_key(|d| d.2)?;
+        let hidden = |d: &&&Declaration| d.0 == "display" && d.1 == "none" || d.0 == "position" && d.1 != "relative";
+        if all.iter().any(|d| hidden(&d)) {
+            return None;
+        }
+        let quote = value.chars().next().filter(|q| "\"'".contains(*q))?;
+        let inside = value[1..].split(quote).next()?;
+        let mut out = String::new();
+        let mut rest = inside.chars().peekable();
+        while let Some(c) = rest.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let mut code = 0;
+            let mut digits = 0;
+            while let Some(d) = rest.peek().and_then(|c| c.to_digit(16)).filter(|_| digits < 6) {
+                (code, digits) = (code * 16 + d, digits + 1);
+                rest.next();
+            }
+            rest.next_if(|c| digits > 0 && *c == ' ');
+            out.extend(if digits > 0 { char::from_u32(code) } else { rest.next() });
+        }
+        // Letters for private use are pictures of a font that is not there.
+        let fine = |c: char| !('\u{E000}'..='\u{F8FF}').contains(&c) && !c.is_control();
+        (!out.is_empty() && out.len() < 200 && out.chars().all(fine)).then_some(out)
+    }
+
+    fn matching_for(&self, doc: &Document, n: usize, around: &Around, text: Option<bool>) -> Vec<&Declaration> {
+        let mut found: Vec<(u32, usize, usize)> = Vec::new();
+        let index = if text.is_some() { &self.text_index } else { &self.index };
+        let mut look = |which: usize, key: &str| {
+            for i in index[which].get(key).into_iter().flatten() {
+                let (s, block) = &self.selectors[*i];
+                if s.parts[0].1.text != text {
+                    continue;
+                }
+                if around.has(&s.needed) && matches(&s.parts, doc, n, &mut 5000) {
+                    found.push((s.weight, *i, *block));
+                }
+            }
+        };
+        look(TAG, "*");
+        look(TAG, doc.tag(n));
+        if let Some(id) = doc.attr(n, "id") {
+            look(ID, id);
+        }
+        for c in doc.attr(n, "class").unwrap_or("").split_ascii_whitespace() {
+            look(CLASS, c);
+        }
+        found.sort_unstable();
+        found.iter().flat_map(|f| &self.blocks[f.2]).collect()
+    }
+}
+
+/// Which index has a selector, and under which name.
+fn key(s: &Simple) -> (usize, &str) {
+    if !s.id.is_empty() {
+        return (ID, &s.id);
+    }
+    match s.classes.first() {
+        Some(c) => (CLASS, c),
+        None if s.root => (TAG, "html"),
+        None if s.tag.is_empty() => (TAG, "*"),
+        None => (TAG, &s.tag),
+    }
+}
+
+/// `steps` ends the search for selectors that are made to take forever.
+fn matches(parts: &[(Link, Simple)], doc: &Document, n: usize, steps: &mut u32) -> bool {
+    if *steps == 0 {
+        return false;
+    }
+    *steps -= 1;
+    let Some(((link, simple), left)) = parts.split_first() else { return true };
+    if !simple.matches(doc, n) {
+        return false;
+    }
+    if left.is_empty() {
+        return true;
+    }
+    let parent = doc.nodes[n].parent;
+    match link {
+        Link::Child => parent != 0 && matches(left, doc, parent, steps),
+        Link::Inside => {
+            let mut up = parent;
+            while up != 0 {
+                if matches(left, doc, up, steps) {
+                    return true;
+                }
+                up = doc.nodes[up].parent;
+            }
+            false
+        }
+        Link::Next | Link::After => {
+            let before = &doc.nodes[parent].children[..doc.nodes[n].place];
+            let mut before = before.iter().rev().filter(|c| !doc.is_text(**c));
+            match link {
+                Link::Next => before.next().is_some_and(|b| matches(left, doc, *b, steps)),
+                _ => before.take(50).any(|b| matches(left, doc, *b, steps)),
+            }
+        }
+    }
+}
+
+impl Simple {
+    fn matches(&self, doc: &Document, n: usize) -> bool {
+        let tag = doc.tag(n);
+        if !self.tag.is_empty() && self.tag != tag || self.root && tag != "html" {
+            return false;
+        }
+        if self.never || self.not.iter().any(|s| s.matches(doc, n)) {
+            return false;
+        }
+        if !self.any.iter().all(|list| list.iter().any(|s| s.matches(doc, n))) {
+            return false;
+        }
+        if let Some((step, start)) = self.nth {
+            let before = &doc.nodes[doc.nodes[n].parent].children[..=doc.nodes[n].place];
+            if before.len() > 5000 {
+                return false; // Counting for each of very many would take too long.
+            }
+            let at = before.iter().filter(|c| !doc.is_text(**c)).count() as i32 - start;
+            if if step == 0 { at != 0 } else { at % step != 0 || at / step < 0 } {
+                return false;
+            }
+        }
+        if !self.id.is_empty() && doc.attr(n, "id") != Some(&self.id) {
+            return false;
+        }
+        if !self.classes.is_empty() {
+            let has = doc.attr(n, "class").unwrap_or("");
+            if !self.classes.iter().all(|c| has.split_ascii_whitespace().any(|h| h == c)) {
+                return false;
+            }
+        }
+        for (name, test) in &self.attrs {
+            let Some(value) = doc.attr(n, name) else { return false };
+            let fits = match test {
+                None => true,
+                Some((b'=', v)) => value == v,
+                Some((b'~', v)) => value.split_ascii_whitespace().any(|w| w == v),
+                Some((b'^', v)) => value.starts_with(v.as_str()),
+                Some((b'$', v)) => value.ends_with(v.as_str()),
+                Some((b'|', v)) => value.strip_prefix(v.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('-')),
+                Some((_, v)) => value.contains(v.as_str()),
+            };
+            if !fits {
+                return false;
+            }
+        }
+        if self.first || self.last {
+            let mut elements = doc.nodes[doc.nodes[n].parent].children.iter().filter(|c| !doc.is_text(**c));
+            let end = if self.first { elements.next() } else { elements.next_back() };
+            return end == Some(&n);
+        }
+        true
+    }
+}
+
+/// `None` if it uses something not known; then it applies to nothing.
+fn selector(text: &str) -> Option<Selector> {
+    let mut parts: Vec<(Link, Simple)> = Vec::new();
+    let mut weight = 0;
+    let mut link = Link::Inside;
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let end = find_outside(rest, b" >+~\t\r\n").unwrap_or(rest.len());
+        if end > 0 {
+            let (s, w) = simple(&rest[..end], 0)?;
+            weight += w;
+            if let Some(last) = parts.last_mut() {
+                last.0 = link; // How the next one is related to this.
+            }
+            parts.push((Link::Inside, s));
+            link = Link::Inside;
+        }
+        rest = &rest[end..];
+        while let Some(b) = rest.bytes().next().filter(|b| b" >+~\t\r\n".contains(b)) {
+            match b {
+                b'>' => link = Link::Child,
+                b'+' => link = Link::Next,
+                b'~' => link = Link::After,
+                _ => {}
+            }
+            rest = &rest[1..];
+        }
+        if parts.len() > 20 {
+            return None;
+        }
+    }
+    // Stored so that each part knows the relation to the one on its left.
+    let links: Vec<Link> = parts.iter().map(|p| p.0).collect();
+    parts.reverse();
+    for (i, p) in parts.iter_mut().enumerate() {
+        let left = links.len().checked_sub(i + 2);
+        p.0 = left.map_or(Link::Inside, |l| links[l]);
+    }
+    (!parts.is_empty()).then(|| Selector { needed: needed(&parts), parts, weight })
+}
+
+/// Splits after `(` into what is inside of the brackets and the rest.
+fn brackets(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('(')?;
+    let mut depth = 0;
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some((&text[..i], &text[i + 1..])),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `odd`, `3` or `2n+1`
+fn nth(text: &str) -> Option<(i32, i32)> {
+    let text: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let number = |t: &str| t.trim_start_matches('+').parse::<i32>().ok().filter(|n| n.abs() < 100_000);
+    match text.as_str() {
+        "odd" => Some((2, 1)),
+        "even" => Some((2, 0)),
+        t => match t.split_once('n') {
+            None => Some((0, number(t)?)),
+            Some((step, start)) => {
+                let step = match step {
+                    "" | "+" => 1,
+                    "-" => -1,
+                    s => number(s)?,
+                };
+                Some((step, if start.is_empty() { 0 } else { number(start)? }))
+            }
+        },
+    }
+}
+
+fn simple(text: &str, depth: usize) -> Option<(Simple, u32)> {
+    let mut s = Simple::default();
+    let mut weight = 0;
+    let mut rest = text;
+    let name_end = |t: &str| {
+        let mut escaped = false;
+        t.char_indices()
+            .find(|(_, c)| {
+                let ends = !escaped && !(c.is_alphanumeric() || "-_\\".contains(*c) || !c.is_ascii());
+                escaped = !escaped && *c == '\\';
+                ends
+            })
+            .map_or(t.len(), |(i, _)| i)
+    };
+    while let Some(first) = rest.chars().next() {
+        let skip = if ".#[:*".contains(first) { 1 } else { 0 };
+        let after = &rest[skip..];
+        let end = name_end(after);
+        let name = after[..end].replace('\\', "");
+        rest = &after[end..];
+        match first {
+            '*' => rest = after,
+            '.' if end > 0 => {
+                s.classes.push(name);
+                weight += 1 << 10;
+            }
+            '#' if end > 0 => {
+                s.id = name;
+                weight += 1 << 20;
+            }
+            '[' => {
+                let (inside, left) = after.split_once(']')?;
+                rest = left;
+                weight += 1 << 10;
+                s.attrs.push(match inside.split_once('=') {
+                    None => (inside.trim().to_ascii_lowercase(), None),
+                    Some((name, value)) => {
+                        let how = name.bytes().last().filter(|b| b"~^$*|".contains(b));
+                        let name = name.trim_end_matches(['~', '^', '$', '*', '|']).trim();
+                        let value = value.trim().trim_matches(['"', '\'']).to_string();
+                        (name.to_ascii_lowercase(), Some((how.unwrap_or(b'='), value)))
+                    }
+                });
+            }
+            // `::after`, and `:after` as it was written before.
+            ':' if name.is_empty() && matches!(rest, ":before" | ":after") || rest.is_empty() && matches!(name.as_str(), "before" | "after") => {
+                s.text = Some(name == "after" || rest == ":after");
+                rest = "";
+            }
+            ':' => {
+                weight += 1 << 10;
+                match name.as_str() {
+                    "link" => s.attrs.push(("href".into(), None)),
+                    "root" => s.root = true,
+                    "first-child" => s.first = true,
+                    "last-child" => s.last = true,
+                    "nth-child" | "not" | "is" | "where" => {
+                        let (inside, left) = brackets(rest)?;
+                        rest = left;
+                        if depth > 2 {
+                            return None;
+                        }
+                        if name == "nth-child" {
+                            s.nth = Some(nth(inside)?);
+                            continue;
+                        }
+                        let mut list = Vec::new();
+                        let mut inside = inside;
+                        while !inside.trim().is_empty() {
+                            let end = find_outside(inside, b",").unwrap_or(inside.len());
+                            let (one, w) = simple(inside[..end].trim(), depth + 1)?;
+                            list.push(one);
+                            weight += if name == "where" || !inside[end..].is_empty() { 0 } else { w };
+                            inside = inside.get(end + 1..).unwrap_or("");
+                        }
+                        if name == "not" { s.not.append(&mut list) } else { s.any.push(list) }
+                    }
+                    "hover" | "focus" | "active" | "focus-visible" | "focus-within" | "target" | "visited" => s.never = true,
+                    _ => return None,
+                }
+            }
+            _ if end > 0 => {
+                s.tag = name.to_ascii_lowercase();
+                weight += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some((s, weight))
+}

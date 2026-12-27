@@ -65,6 +65,7 @@ impl Url {
             Some(b'?') => format!("{path}{location}"),
             _ => format!("{}/{location}", &path[..path.rfind('/')?]),
         };
+        let path = without_dots(&path);
         Self::parse(&format!("{scheme}://{}:{}{path}", self.host, self.port))
     }
 
@@ -78,15 +79,39 @@ impl Url {
         }
     }
 
-    pub fn request(&self) -> String {
+    pub fn request(&self, compressed: bool) -> String {
         let usual = if self.secure { 443 } else { 80 };
         let port = if self.port == usual { String::new() } else { format!(":{}", self.port) };
         format!(
             "GET {} HTTP/1.1\r\nHost: {}{port}\r\nUser-Agent: VayraOS\r\nAccept: */*\r\n\
-             Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-            self.path, self.host
+             Accept-Encoding: {}\r\nConnection: close\r\n\r\n",
+            self.path,
+            self.host,
+            if compressed { "gzip" } else { "identity" }
         )
     }
+}
+
+/// Follows `.` and `..` in a path. What is after `?` stays as it is.
+fn without_dots(path: &str) -> String {
+    let (path, query) = path.split_at(path.find('?').unwrap_or(path.len()));
+    let mut parts: Vec<&str> = Vec::new();
+    let mut left = path.split('/').skip(1).peekable();
+    while let Some(part) = left.next() {
+        let last = left.peek().is_none();
+        match part {
+            ".." => drop(parts.pop()),
+            "." => {}
+            _ => {
+                parts.push(part);
+                continue;
+            }
+        }
+        if last {
+            parts.push(""); // It was a folder.
+        }
+    }
+    format!("/{}{query}", parts.join("/"))
 }
 
 impl core::fmt::Display for Url {
@@ -113,6 +138,10 @@ pub struct Head {
     pub status: u16,
     pub location: Option<String>,
     pub length: Option<u64>,
+    /// As the server wrote it; empty if it did not say.
+    pub content_type: String,
+    /// The body is compressed.
+    pub gzip: bool,
     pub body: Body,
 }
 
@@ -130,6 +159,7 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
     let status = first.next().filter(|s| s.len() == 3).and_then(|s| s.parse().ok());
     let status = status.filter(|_| version.starts_with("HTTP/1.")).ok_or(HttpError::Invalid)?;
     let (mut location, mut length, mut chunked) = (None, None, false);
+    let (mut content_type, mut gzip) = (String::new(), false);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(HttpError::Invalid)?;
         let value = value.trim();
@@ -147,8 +177,13 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
                 return Err(HttpError::Invalid);
             }
             chunked = true;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value.to_string();
         } else if name.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case("identity") {
-            return Err(HttpError::Invalid);
+            if !value.eq_ignore_ascii_case("gzip") {
+                return Err(HttpError::Invalid);
+            }
+            gzip = true;
         }
     }
     let body = match (status, chunked, length) {
@@ -161,6 +196,8 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
         status,
         location,
         length: length.filter(|_| !chunked),
+        content_type,
+        gzip,
         body,
     };
     Ok(Some((head, end + 4)))
@@ -314,6 +351,29 @@ mod tests {
     }
 
     #[test]
+    fn follows_dots() {
+        let u = Url::parse("https://a.b/x/y/z?q=/../1").unwrap();
+        let cases = [
+            ("../c", "https://a.b/x/c"),
+            ("../../../../c?d=../e", "https://a.b/c?d=../e"),
+            ("./", "https://a.b/x/y/"),
+            ("..", "https://a.b/x/"),
+            ("/a/./b/../c/", "https://a.b/a/c/"),
+            ("a//b", "https://a.b/x/y/a//b"),
+            ("?new", "https://a.b/x/y/z?new"),
+        ];
+        for (to, result) in cases {
+            assert_eq!(u.join(to).unwrap().to_string(), result);
+        }
+    }
+
+    #[test]
+    fn says_what_the_body_is() {
+        let (head, _) = parse_head(b"HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=x\r\nContent-Encoding: GZIP\r\n\r\n").unwrap().unwrap();
+        assert_eq!((head.content_type.as_str(), head.gzip), ("text/html; charset=x", true));
+    }
+
+    #[test]
     fn refuses_what_is_wrong() {
         for bad in [
             "SSH-2.0-x\r\n\r\n",
@@ -321,7 +381,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n",
             "HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFF\r\n",

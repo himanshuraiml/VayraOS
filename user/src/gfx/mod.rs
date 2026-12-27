@@ -210,6 +210,45 @@ impl Canvas {
         }
     }
 
+    /// Draws `color` where a picture of coverage, one byte per pixel, says so.
+    pub fn mask(&mut self, r: Rect, coverage: &[u8], color: u32) {
+        for (y, line) in (r.y..r.bottom()).zip(coverage.chunks_exact(r.w.max(1) as usize)) {
+            let (start, pixels) = self.row(r.x, r.right(), y);
+            for (p, a) in pixels.iter_mut().zip(line.iter().skip((start - r.x) as usize)) {
+                if *a > 0 {
+                    *p = mix(color, *p, *a as u32);
+                }
+            }
+        }
+    }
+
+    /// Draws a picture of `w` x `h` pixels (`0xAARRGGBB`), stretched to fill `r`.
+    pub fn picture(&mut self, r: Rect, pixels: &[u32], w: i32, h: i32) {
+        if r.is_empty() || w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
+            return;
+        }
+        // Where a quarter and three quarters of each pixel fall in the picture.
+        let at = |i: i32, part: i64, from: i32, to: i32| ((i as i64 * 4 + part) * from as i64 / (to as i64 * 4)) as usize;
+        for y in r.y.max(self.clip.y)..r.bottom().min(self.clip.bottom()) {
+            let rows = [1, 3].map(|part| &pixels[at(y - r.y, part, h, r.h) * w as usize..][..w as usize]);
+            let (start, line) = self.row(r.x, r.right(), y);
+            for (x, p) in (start - r.x..).zip(line) {
+                let (a, b) = (at(x, 1, w, r.w), at(x, 3, w, r.w));
+                let color = if r.w == w && r.h == h {
+                    rows[0][a]
+                } else {
+                    let half = |a: u32, b: u32| (a & b) + ((a ^ b) >> 1 & 0x7F7F_7F7F);
+                    half(half(rows[0][a], rows[0][b]), half(rows[1][a], rows[1][b]))
+                };
+                *p = match color >> 24 {
+                    255 => color & 0xFF_FFFF,
+                    0 => *p,
+                    alpha => mix(color, *p, alpha),
+                };
+            }
+        }
+    }
+
     /// Calls `f(x, y, coverage)` for the edge pixels of the four corners, and `span` for
     /// the full part of each row.
     fn rounded(&mut self, r: Rect, radius: i32, mut row: impl FnMut(&mut Self, i32, i32, i32, u32)) {
@@ -362,6 +401,13 @@ impl Canvas {
                 self.round(at(13, 16, 12, 8), 2, WHITE);
                 self.round(at(13, 20, 26, 17), 3, WHITE);
             }
+            Icon::Browser => {
+                self.round(at(13, 13, 26, 26), 13 * r.w / 52, WHITE);
+                self.round(at(16, 16, 20, 20), 10 * r.w / 52, bottom);
+                self.round(at(21, 13, 10, 26), 5 * r.w / 52, WHITE);
+                self.round(at(23, 16, 6, 20), 3 * r.w / 52, bottom);
+                self.fill(at(15, 25, 22, 2), WHITE);
+            }
             Icon::Terminal => {
                 for i in 0..6 {
                     self.fill(at(14 + i, 18 + i, 3, 2), 0x34_D399);
@@ -398,6 +444,7 @@ pub enum Icon {
     Calculator,
     Activity,
     Settings,
+    Browser,
 }
 
 impl Icon {
@@ -409,6 +456,7 @@ impl Icon {
             Icon::Terminal => (0x33_4155, 0x0F_172A),
             Icon::Calculator => (0xFB_923C, 0xEA_580C),
             Icon::Activity => (0x34_D399, 0x05_9669),
+            Icon::Browser => (0x2D_D4BF, 0x0D_9488),
             Icon::Settings => (0x64_748B, 0x47_5569),
         }
     }

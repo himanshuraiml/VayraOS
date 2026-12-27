@@ -952,7 +952,8 @@ fn load(
             }
         }
     }
-    (1..=layout::STACK_SIZE / PAGE_SIZE as u64).all(|i| {
+    let stack = elf.stack_size().unwrap_or(0).clamp(layout::STACK_SIZE, layout::MAX_STACK_SIZE);
+    (1..=stack.div_ceil(PAGE_SIZE as u64)).all(|i| {
         let va = layout::STACK_TOP - i * PAGE_SIZE as u64;
         space.map_new(frames, va, Access::ReadWrite).is_some()
     })

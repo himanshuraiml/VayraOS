@@ -286,7 +286,7 @@ impl Settings {
             self.entering = None;
         }
         if !self.link.trouble.is_empty() {
-            let text = format!("Not available: {}", self.link.trouble);
+            let text = format!("Sutra Link: {}", self.link.trouble);
             ui.canvas.label(area.cut_top(32), &text, Font::Ui, ui.theme.text);
         } else if !self.link.partner.is_empty() {
             self.partner(ui, area);
@@ -309,7 +309,7 @@ impl Settings {
         let color = if self.link.connected { 0x28_C840 } else { t.border };
         ui.canvas.circle(line.x + 7, line.y + 15, 5, color);
         let text = match self.link.connected {
-            true => format!("Connected to {}", self.link.partner),
+            true => format!("Connected to {} with Sutra Link", self.link.partner),
             false => format!("Looking for {} ...", self.link.partner),
         };
         ui.canvas.label(Rect::new(line.x + 22, line.y, line.w - 22, 30), &text, Font::Ui, t.text);
@@ -344,7 +344,7 @@ impl Settings {
 
     fn find_device(&mut self, ui: &mut Ui, area: &mut Rect) {
         let t = ui.theme;
-        for text in ["Connect your phone and your laptop: show a code", "on one of them and enter it on the other."] {
+        for text in ["Sutra Link connects your phone and your laptop:", "show a code on one of them, enter it on the other."] {
             ui.canvas.label(area.cut_top(24), text, Font::Ui, t.text);
         }
         area.cut_top(8);

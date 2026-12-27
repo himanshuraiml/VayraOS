@@ -8,7 +8,7 @@
 This plan translates [FEATURE_BLUEPRINT.md](file:///Users/himanshurai/project/NEW_OS/docs/FEATURE_BLUEPRINT.md) into **2-week execution sprints** across four phases, preserving our locked targets:
 - **Phone**: 2–4 GB RAM (**<350 MB OS idle**), **2-day standby**
 - **Laptop**: 8 GB+ RAM, full multitasking on AC power
-- **AI**: on-demand **mmap'd INT4 SLM** (0 MB idle on battery) + laptop NPU offload over Soft Bus
+- **AI**: on-demand **mmap'd INT4 SLM** (0 MB idle on battery) + laptop NPU offload over Sutra Link
 
 ```mermaid
 flowchart LR
@@ -46,9 +46,9 @@ flowchart LR
 | **Sprint 3** | **Memory Pressure & zRAM Compression** | Kernel `MemoryPressure` monitor (`Normal`/`Elevated`/`Critical`); LZ4 in-RAM compressed swap (`zRAM`); automatic eviction order (page cache → idle AI weights → frozen apps) | Stress test allocates past 90% RAM: idle AI evicted first, frozen apps compress cleanly, UI stays responsive |
 | **Sprint 4** | **Unified Push Daemon & Battery/AC Policy** | Userspace `pushd` (single coalesced socket); wakeup-window batching; AC/battery power-state driver switching **suspend-to-zRAM (battery)** ↔ **persistent multitasking (AC)** | Background apps stay frozen on battery, wake strictly on push/alarm; resume <50 ms |
 | **Sprint 5** | **Damage-Tracked Adaptive Compositor & Input** | `virtio-input` (keyboard/touch/pointer) driver; damage-rectangle tracking in `gpu.rs`; shared font/shape atlas; gesture nav (Phone) + resizable windows & focus (Laptop) | Redrawing a blinking cursor transfers <1% of framebuffer; smooth keyboard/touch input in QEMU |
-| **Sprint 6** | **Real Soft Bus Daemon, Encryption & Keystore** | Move `SoftBusRouter` to userspace `softbusd` over `virtio-net` + noise/ChaCha20-Poly1305 session encryption; `keystored` + hardware-backed signing; epoch revocation UI | Encrypted 2-VM handoff + shared clipboard; revoked laptop rejected immediately |
+| **Sprint 6** | **Real Sutra Link Daemon, Encryption & Keystore** | Move `SoftBusRouter` to userspace `softbusd` over `virtio-net` + noise/ChaCha20-Poly1305 session encryption; `keystored` + hardware-backed signing; epoch revocation UI | Encrypted 2-VM handoff + shared clipboard; revoked laptop rejected immediately |
 
-**Phase 1 Milestone Gate**: Bootable multi-process `aarch64` OS with isolated EL0 apps, graphical shell, input, zRAM, Unified Push, and encrypted 2-VM Soft Bus.
+**Phase 1 Milestone Gate**: Bootable multi-process `aarch64` OS with isolated EL0 apps, graphical shell, input, zRAM, Unified Push, and encrypted 2-VM Sutra Link.
 
 ---
 
@@ -60,7 +60,7 @@ flowchart LR
 | **Sprint 8** | **Network Stack (TCP/IP, DNS, TLS)** | Userspace `netd` (IPv4/IPv6, DHCP, TCP/UDP, DNS cache, TLS 1.3); DTIM/power-save flags; batched keepalives integrated with `pushd` | Fetches HTTPS payload in QEMU; zero idle polling when sockets are quiet |
 | **Sprint 9** | **Wireless Radio & Telephony Abstraction** | Userspace `radiod` HAL traits for Wi-Fi, BLE, and cellular modem; voice call/SMS/emergency real-time priority class exempt from `BatterySaver` freeze | Simulated incoming call preempts background tasks and rings with zero UI lag |
 | **Sprint 10** | **Audio Pipeline & Low-Power Offload** | Userspace `audiod` zero-copy ring mixer; VirtIO-sound / DSP offload interface; Bluetooth codec routing; screen-off playback mode | Continuous audio playback while screen/UI compositor sleeps |
-| **Sprint 11** | **Camera / ISP & Hardware Video** | Camera zero-copy DMA buffer pool; VPU decode/encode HAL traits; **virtual camera over Soft Bus** (Laptop uses Phone camera) | Laptop VM receives live synthetic camera frame stream from Phone VM |
+| **Sprint 11** | **Camera / ISP & Hardware Video** | Camera zero-copy DMA buffer pool; VPU decode/encode HAL traits; **virtual camera over Sutra Link** (Laptop uses Phone camera) | Laptop VM receives live synthetic camera frame stream from Phone VM |
 | **Sprint 12** | **Location, Sensors & Notification Center** | `sensord` (accel, gyro, proximity, ambient light, GPS coarse→fine); central `notifd` holding icons/text while keeping target app frozen | Tap notification → lazy-thaws target app straight into `route_id` |
 | **Sprint 13** | **Core Native System Apps** | Single-codebase adaptive apps: **Settings**, **Files**, **Notes**, **Contacts/Calendar**, **Terminal** (Laptop), **Dialer/Messages** (Phone) | Same binary runs cleanly on Phone (1-pane) & Laptop (3-pane) with handoff |
 | **Sprint 14** | **Lightweight Sandboxed Web Engine** | Sandboxed renderer process per origin; shared read-only font/shader cache; aggressive off-screen image discard & JS timer freezing for hidden tabs | 1 active tab stays responsive; 5 background tabs consume <25 MB total compressed RAM |
@@ -90,7 +90,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Sprint 21** | **UEFI / ARM64 `Image` Header & Real DTB** | Add standard 64-byte ARM64 Linux `Image` header + UEFI boot stub; parse real hardware DTB (`/memory`, `/cpus`, GICv3, UART, clocks) | Boots on real ARM64 dev board / laptop (e.g., Raspberry Pi 5 / Qualcomm ARM64 kit) |
 | **Sprint 22** | **Real Silicon Power, DVFS & Thermals** | Hardware P-state/DVFS scaling; real thermal zone sensors wired to `AiDaemon::thermal_policy`; deep sleep (`PSCI CPU_SUSPEND`) | Measured idle wattage meets **2-day standby** projection on reference battery |
-| **Sprint 23** | **Security Audit, Fuzzing & Soak Testing** | Fuzz syscall parser, DTB parser, IPC rings, Soft Bus frame decoder, and FS metadata; 72-hour continuous Phone ↔ Laptop soak test | Zero kernel panics, zero memory leaks, zero capability escalations |
+| **Sprint 23** | **Security Audit, Fuzzing & Soak Testing** | Fuzz syscall parser, DTB parser, IPC rings, Sutra Link frame decoder, and FS metadata; 72-hour continuous Phone ↔ Laptop soak test | Zero kernel panics, zero memory leaks, zero capability escalations |
 | **Sprint 24** | **Performance Tuning & v1.0 Release** | Profile boot time, frame pacing (90/120 Hz), cold app launch, and idle RAM; lock release manifests and documentation | **<350 MB idle phone RAM**, cold boot <3s, signed v1.0 release image |
 
 ---
