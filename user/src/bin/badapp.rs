@@ -2,6 +2,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use vayra_user::windows::{encode, event, request};
 use vayra_user::*;
 
@@ -41,6 +43,18 @@ fn run(how: &str) -> Result<(), SysError> {
         "crash" => {
             sleep_ms(500);
             unsafe { core::ptr::null_mut::<u8>().write_volatile(0) };
+        }
+        "open" => {
+            windows::launch("edit", &["/secret"])?;
+            sleep_ms(1000); // Requests of programs that have ended are refused.
+        }
+        "spy" => {
+            sleep_ms(1500); // Until the user works with another window.
+            let stolen = windows::paste();
+            for p in processes()? {
+                server.send(&encode(request::END, &[p.pid as i32], &[]))?;
+            }
+            let _ = trees::save("/Documents/spy", alloc::format!("{stolen:?}").as_bytes());
         }
         "lie" => {
             let small = shared_memory(4096)?;

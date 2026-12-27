@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::gfx::Icon;
+use crate::settings::{Access, FileAccess};
 use crate::{env, shared_memory, unmap, Cap, Rights, SysError, MAX_MAP};
 
 /// From an app to the server.
@@ -31,6 +32,10 @@ pub mod request {
     pub const CLOSING: u8 = 9;
     /// Pid of a program to end. Only works for those started from the desktop.
     pub const END: u8 = 10;
+    /// Minutes from UTC.
+    pub const ZONE: u8 = 11;
+    /// Lock the screen, if there is a password. From Settings.
+    pub const LOCK: u8 = 12;
 }
 
 /// From the server to an app.
@@ -64,16 +69,52 @@ pub struct AppInfo {
     pub name: &'static str,
     pub title: &'static str,
     pub icon: Icon,
+    /// Until the user decides otherwise.
+    pub access: Access,
+}
+
+const fn access(files: FileAccess, internet: bool) -> Access {
+    Access { files, internet }
 }
 
 /// Programs with windows.
 pub const APPS: [AppInfo; 6] = [
-    AppInfo { name: "files", title: "Files", icon: Icon::Files },
-    AppInfo { name: "edit", title: "Editor", icon: Icon::Editor },
-    AppInfo { name: "term", title: "Terminal", icon: Icon::Terminal },
-    AppInfo { name: "calc", title: "Calculator", icon: Icon::Calculator },
-    AppInfo { name: "activity", title: "Activity", icon: Icon::Activity },
-    AppInfo { name: "settings", title: "Settings", icon: Icon::Settings },
+    AppInfo {
+        name: "files",
+        title: "Files",
+        icon: Icon::Files,
+        access: access(FileAccess::All, false),
+    },
+    AppInfo {
+        name: "edit",
+        title: "Editor",
+        icon: Icon::Editor,
+        access: access(FileAccess::Documents, false),
+    },
+    AppInfo {
+        name: "term",
+        title: "Terminal",
+        icon: Icon::Terminal,
+        access: access(FileAccess::All, true),
+    },
+    AppInfo {
+        name: "calc",
+        title: "Calculator",
+        icon: Icon::Calculator,
+        access: access(FileAccess::Opened, false),
+    },
+    AppInfo {
+        name: "activity",
+        title: "Activity",
+        icon: Icon::Activity,
+        access: access(FileAccess::Opened, false),
+    },
+    AppInfo {
+        name: "settings",
+        title: "Settings",
+        icon: Icon::Settings,
+        access: access(FileAccess::Settings, false),
+    },
 ];
 
 pub fn app(name: &str) -> Option<&'static AppInfo> {

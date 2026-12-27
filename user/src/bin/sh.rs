@@ -12,7 +12,8 @@ entry!(main);
 
 const HELP: &str = "\
 Files:   ls  cat  cp  mv  rm  mkdir  touch  echo
-System:  ps  free  df  sync  check  uname
+System:  ps  free  df  sync  check  uname  net
+Network: get URL [FILE]   (FILE - shows it)
 Shell:   cd  pwd  clear  help  exit
 Windows: edit FILE   files FOLDER
 Demo:    hello  crash
@@ -21,7 +22,26 @@ Demo:    hello  crash
 \"a b\"    a name with spaces          Ctrl-C   stop a program
 Ctrl-D   end of typed input          Page Up  scroll back";
 
+/// Returns once the user is known, if there is a password.
+fn login() {
+    while files::disk_state().is_ok_and(|s| s.has_password) {
+        env::output(b"Password: ");
+        let Some(line) = env::read_secret() else {
+            println!();
+            continue;
+        };
+        match files::unlock(line.trim_end_matches('\n')) {
+            Ok(()) => return,
+            Err(FileError::Fs(FsError::Denied)) => println!("Wrong password."),
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+}
+
 fn main(_: u64) -> u32 {
+    if env::args().get(1).is_some_and(|a| a == "login") {
+        login();
+    }
     println!("VayraOS shell. Type help for a list of commands.");
     loop {
         env::output(alloc::format!("{}$ ", env::folder()).as_bytes());

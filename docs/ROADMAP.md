@@ -10,7 +10,7 @@ only passes unit tests does not count.
 | **1. Real kernel** | Process memory, multitasking, program loader, system calls | Two separate apps run together; one crashes and the other continues | **Done** in QEMU |
 | **2. Storage** | Real filesystem, folders, user library, shell | Files survive a restart and a sudden power cut | **Done** in QEMU |
 | **3. Desktop** | Window server, laptop and phone layouts, Files, text editor, Terminal, Settings | Create, edit, copy and delete files using separate apps | **Done** in QEMU |
-| **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | Not started |
+| **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | **Done** in QEMU |
 | **5. Phone-laptop link** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | Not started |
 | **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | Not started |
 | **7. Product** | App installer, updates, crash reports, one real laptop, then one real phone | A new user can install it and use it daily | Not started |
@@ -75,7 +75,45 @@ only passes unit tests does not count.
   the new content.
 - `user/src/ui.rs` is the toolkit for new apps; `user/src/bin/calc.rs` is a small example.
 
+## Stage 4 checklist
+
+- [x] Network server (`netd`): address by DHCP, names, up to 10 TCP connections; the only user of the network card
+- [x] HTTP and HTTPS downloads: `get URL [FILE]` in the shell; `net` shows the connection
+- [x] Random numbers from the hardware source; without one there is no network and no encryption
+- [x] New disks are encrypted; a password protects the disk, the desktop and the serial port
+- [x] Lock screen, at the start and with Windows key + L
+- [x] Files and Internet can be allowed for each app in Settings
+- [x] The made-up "encryption" and "signatures" of the prototype are gone
+- [x] Tests use servers that cheat: wrong, expired and unknown certificates, changed and cut off data
+
+### How the network is kept safe
+
+- TLS 1.2 and 1.3 come from `rustls` and `ring`, TCP/IP from `smoltcp`: no home-made cryptography.
+- Encryption happens inside the app that downloads, so `netd` never sees the content.
+- `get` saves under a temporary name. The file appears under its own name only once it is complete.
+- A secure address never leads to one that is not secure. Plain `http` works, with a warning.
+
+### How files are kept secret
+
+- The disk is encrypted with AES-256-XTS and a random key. The key is stored next to the data:
+  as it is while there is no password, else locked with the password (Argon2id, 19 MiB).
+- So without a password the encryption protects nothing. Setting one takes effect at once.
+- A forgotten password cannot be recovered.
+- This protects a machine that is switched off. While it is only locked, the key is in memory.
+
+### How apps are limited
+
+- `wm` gives each app capabilities for only the files and the network that Settings allows.
+  `fsd` checks every request; an app cannot name a file outside of what it was given.
+- Files opened from Files are added for that one start. `/System` can be changed only by Settings.
+- A program started from Terminal may do what Terminal may. The serial port has full access.
+
 ## Known limits
+
+- `netd` is not started again if it stops, and there is no IPv6 yet.
+- Changed app permissions count from the next start of the app.
+- Disks from Stage 3 keep working but are not encrypted and cannot have a password.
+- Encryption hides content but does not prove that nobody changed the disk while it was off.
 
 - Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
 - Text is shown in ASCII only. Other characters appear as `?` but are kept when a file is saved.
@@ -83,12 +121,11 @@ only passes unit tests does not count.
 - Deleting in Files is final: there is no trash.
 - QEMU emulates every instruction, so drawing is slower than on real hardware. The kernel does not
   start with QEMU's hardware acceleration (`-accel hvf`) yet.
-- No users or file permissions yet: every program started from the shell can use all files (Stage 4).
+- One user. There are no separate accounts.
 - If `fsd` itself stops, files are unavailable until a restart.
 - The shell has no pipes and no `*` patterns.
-- Soft Bus "encryption", `.apx` "signatures" and the filesystem cipher are placeholders with **no real
-  security**, and the session key is in the source. Do not rely on them. Replaced in Stage 4.
-- The phone sends its demo frame once, at start, so the laptop must already be running.
+- There is no link between phone and laptop. The demo of the prototype had no real security and was
+  removed; Stage 5 builds the real one, with pairing.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
 - Programs cannot return memory before they exit, use at most 512 MiB each, and have one thread.
 - Only the first RAM bank in the device tree is used.
@@ -96,7 +133,7 @@ only passes unit tests does not count.
 ## Test
 
 ```bash
-rustup target add aarch64-unknown-none && brew install qemu   # once
+brew install qemu openssl    # once; rustup reads the rest from rust-toolchain.toml
 cargo test                                                    # portable logic, on the host
 python3 scripts/boot_test.py                                  # boots the real kernel in QEMU
 python3 scripts/boot_test.py power-cut files                  # only some of the tests

@@ -8,6 +8,9 @@ pub mod env;
 pub mod files;
 pub mod gfx;
 mod heap;
+pub mod http;
+pub mod net;
+pub mod tls;
 pub mod settings;
 pub mod time;
 pub mod trees;
@@ -17,7 +20,7 @@ pub mod windows;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use new_os_abi::syscall::{
-    fault_class, layout, notice, ProcInfo, SysError, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_MESSAGE,
+    fault_class, layout, notice, ProcInfo, SysError, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_FRAME, MAX_LABEL, MAX_MESSAGE, MAX_RANDOM,
     STATUS_KILLED,
 };
 pub use new_os_abi::Rights;
@@ -73,7 +76,14 @@ pub fn time_ms() -> u64 {
     call(SyscallNumber::TimeNs, 0, 0, 0).unwrap_or(0) / 1_000_000
 }
 
-/// Seconds since 1970, in the time zone the machine is set to.
+/// Fills `out` with random bytes that nobody can guess. Fails without a random source.
+pub fn random(out: &mut [u8]) -> Result<(), SysError> {
+    out.chunks_mut(MAX_RANDOM).try_for_each(|part| {
+        call(SyscallNumber::Random, part.as_mut_ptr() as u64, part.len() as u64, 0).map(drop)
+    })
+}
+
+/// Seconds since 1970 (UTC).
 pub fn unix_time() -> u64 {
     syscall(SyscallNumber::TimeNs as u64, [0; 4]).map_or(0, |r| r[1])
 }
@@ -136,6 +146,8 @@ pub fn shared_memory(bytes: usize) -> Result<Cap, SysError> {
 }
 
 pub struct Received {
+    /// Label of the capability it was sent with, or 0 (see [`Cap::label`]).
+    pub label: u32,
     pub len: usize,
     pub cap: Option<Cap>,
     pub sender: u64,
@@ -154,6 +166,11 @@ impl Cap {
     /// Queues a message, waiting while the queue is full.
     pub fn send(self, data: &[u8]) -> Result<(), SysError> {
         self.send_with(data, Cap(0))
+    }
+
+    /// A capability to send here whose messages carry `label`. Needs the right to receive.
+    pub fn label(self, label: u32) -> Result<Cap, SysError> {
+        call(SyscallNumber::Label, self.0, label as u64, 0).map(Cap)
     }
 
     /// Also gives the receiver a copy of `attached`.
@@ -185,7 +202,8 @@ impl Cap {
         Ok(Received {
             len: len as usize,
             cap: (cap != 0).then_some(Cap(cap)),
-            sender,
+            sender: sender & 0xFFFF_FFFF,
+            label: (sender >> 33) as u32,
         })
     }
 
@@ -214,6 +232,17 @@ impl Cap {
         call(SyscallNumber::ScreenFlush, self.0, pack(x, y), pack(width, height)).map(drop)
     }
 
+    /// Sends an Ethernet frame through a network device.
+    pub fn send_frame(self, frame: &[u8]) -> Result<(), SysError> {
+        call(SyscallNumber::NetSend, self.0, frame.as_ptr() as u64, frame.len() as u64).map(drop)
+    }
+
+    /// Sends received frames to `endpoint` (see `notice::FRAMES`). Returns the MAC address.
+    pub fn listen_to_network(self, endpoint: Cap) -> Result<[u8; 6], SysError> {
+        let mac = call(SyscallNumber::NetListen, self.0, endpoint.0, 0)?.to_le_bytes();
+        Ok([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]])
+    }
+
     /// Sends keyboard and mouse input to `endpoint` (see `notice::INPUT`).
     pub fn listen_to_input(self, endpoint: Cap) -> Result<(), SysError> {
         call(SyscallNumber::InputListen, self.0, endpoint.0, 0).map(drop)
@@ -231,6 +260,20 @@ pub unsafe fn unmap(address: *mut u8) -> Result<(), SysError> {
 /// Announces the end of every child on `endpoint` from now on (see `notice::ENDED`).
 pub fn watch_children(endpoint: Cap) -> Result<(), SysError> {
     call(SyscallNumber::WatchChildren, endpoint.0, 0, 0).map(drop)
+}
+
+/// Whether `pid` was started by `ancestor`, directly or through others.
+pub fn descends(mut pid: u64, ancestor: u64) -> bool {
+    let Ok(all) = processes() else { return false };
+    // A chain cannot be longer than the list.
+    for _ in 0..all.len() {
+        match all.iter().find(|p| p.pid as u64 == pid) {
+            Some(p) if p.parent as u64 == ancestor => return true,
+            Some(p) => pid = p.parent as u64,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// If `message` came from the kernel and says that a child ended: its pid and status.
@@ -270,8 +313,9 @@ pub fn receive_any(
         len: len as usize,
         cap: (cap != 0).then_some(Cap(cap)),
         sender: sender & 0xFFFF_FFFF,
+        label: (sender >> 33) as u32,
     };
-    Ok((received, sender >> 32 != 0))
+    Ok((received, sender >> 32 & 1 != 0))
 }
 
 /// The raw disk, addressed in [`DISK_BLOCK`]-byte blocks.

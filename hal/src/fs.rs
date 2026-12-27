@@ -62,6 +62,12 @@ pub enum FsError {
     Blank = 11,
     /// Mount: the disk holds something else and must not be touched.
     Foreign = 12,
+    /// The program was not given access to this.
+    Denied = 13,
+    /// The disk is encrypted and the password was not entered yet.
+    Locked = 14,
+    /// There is too little memory for this at the moment.
+    NoMemory = 15,
 }
 
 impl FsError {
@@ -69,7 +75,7 @@ impl FsError {
         use FsError::*;
         [
             NotFound, Exists, NotADirectory, IsADirectory, NotEmpty, InvalidName, NoSpace, TooBig,
-            Io, Corrupt, Blank, Foreign,
+            Io, Corrupt, Blank, Foreign, Denied, Locked, NoMemory,
         ]
         .into_iter()
         .find(|e| *e as u8 == code)

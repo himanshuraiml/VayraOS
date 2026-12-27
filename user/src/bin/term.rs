@@ -16,6 +16,7 @@ use vayra_user::*;
 entry!(main);
 
 struct Terminal {
+    shell: u64,
     input: Input<Cap>,
     shown: Shown,
     /// Rows hidden below the window.
@@ -37,9 +38,9 @@ impl Backend for Shown {
         let _ = reader.close();
     }
 
-    fn interrupt(&mut self, _: u32, pid: u32) -> bool {
-        // The kernel refuses programs that were not started from here.
-        kill(pid as u64).is_ok()
+    fn interrupt(&mut self, sender: u32, pid: u32) -> bool {
+        // A program may only name one that it started itself.
+        descends(pid as u64, sender as u64) && kill(pid as u64).is_ok()
     }
 
     fn echo(&mut self, text: &[u8]) {
@@ -52,8 +53,8 @@ fn main(_: u64) -> u32 {
         let both = endpoint()?;
         let to_us = both.restrict(Rights::WRITE)?;
         let messages = both.restrict(Rights::READ)?;
+        watch_children(both)?;
         both.close()?;
-        watch_children(to_us)?;
         if files::stat("/Documents").is_ok() {
             env::set_folder("/Documents".into());
         }
@@ -61,11 +62,11 @@ fn main(_: u64) -> u32 {
             console: Some(to_us),
             ..Command::new("sh", &[])
         };
-        shell.start()?;
+        let shell = shell.start()?;
         to_us.close()?;
-        Ok(messages)
+        Ok((messages, shell))
     };
-    let messages = match start() {
+    let (messages, shell) = match start() {
         Ok(m) => m,
         Err(e) => {
             let e: SysError = e;
@@ -74,6 +75,7 @@ fn main(_: u64) -> u32 {
         }
     };
     let mut app = Terminal {
+        shell,
         input: Input::new(),
         shown: Shown(Screen::new()),
         scroll: 0,
@@ -83,8 +85,8 @@ fn main(_: u64) -> u32 {
 
 impl App for Terminal {
     fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, sender: u64) {
-        if ended_child(sender, data).is_some() {
-            ui.quit = true; // The shell was left with `exit`.
+        if let Some((pid, _)) = ended_child(sender, data) {
+            ui.quit |= pid == self.shell; // It was left with `exit`.
             return;
         }
         match (data.split_first(), cap) {
@@ -92,7 +94,9 @@ impl App for Terminal {
                 self.shown.echo(text);
                 cap.map(Cap::close);
             }
-            (Some((&console::READ, _)), Some(reader)) => self.input.read(reader, &mut self.shown),
+            (Some((&(console::READ | console::READ_SECRET), _)), Some(reader)) => {
+                self.input.read(reader, data[0] == console::READ_SECRET, &mut self.shown)
+            }
             (Some((&console::FOREGROUND, pid)), _) => {
                 if let Ok(pid) = pid.try_into() {
                     self.input.set_foreground(sender as u32, u32::from_le_bytes(pid));
@@ -126,7 +130,9 @@ impl App for Terminal {
                     (_, Some(b'c')) => CTRL_C,
                     (_, Some(b'd')) => CTRL_D,
                     (_, Some(b'v')) => {
+                        // Pasting must not run anything: only Enter does.
                         for b in windows::paste().unwrap_or_default().bytes() {
+                            let b = if b.is_ascii_control() { b' ' } else { b };
                             self.input.key(b, &mut self.shown);
                         }
                         0

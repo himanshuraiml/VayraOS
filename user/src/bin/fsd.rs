@@ -3,10 +3,18 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::string::String;
 use alloc::vec::Vec;
+use new_os_hal::access::{self, allowed, Grant};
 use new_os_hal::fs::{BlockDevice, Fs, FsError};
-use vayra_user::files::{encode_entry, encode_stat, encode_usage, Op, Request, CHUNK};
+use vayra_user::env::Command;
+use vayra_user::files::{
+    encode_entry, encode_stat, encode_usage, DiskState, Op, Request, CHUNK, SYSTEM,
+};
 use vayra_user::*;
+use vayra_vault::{Encrypted, Header, Key, HEADER, KEY, MAX_PASSWORD, SALT};
 
 entry!(main);
 
@@ -14,7 +22,10 @@ entry!(main);
 const COMMIT_AFTER_MS: u64 = 500;
 /// Taken at the start, so the server keeps working when other programs use up memory.
 const WORKING_MEMORY: usize = 5 << 20;
+/// Different sets of grants in use at a time. The one not used for longest is forgotten.
+const MAX_GRANTS: usize = 128;
 
+#[derive(Clone, Copy)]
 struct Disk {
     cap: Cap,
     blocks: u64,
@@ -38,23 +49,108 @@ impl BlockDevice for Disk {
     }
 }
 
-fn open(cap: Cap) -> Result<Fs<Disk>, FsError> {
-    let blocks = cap.disk_blocks().map_err(|_| FsError::Io)?;
-    let disk = || Disk { cap, blocks };
-    match Fs::mount(disk()) {
-        Err(FsError::Blank) => {
-            println!("[fsd] new disk: creating a filesystem");
-            Fs::format(disk())
+/// Disks from before there was encryption stay as they are.
+enum Volume {
+    Plain(Disk),
+    Encrypted(Encrypted<Disk>),
+}
+
+impl BlockDevice for Volume {
+    fn blocks(&self) -> u64 {
+        match self {
+            Self::Plain(d) => d.blocks(),
+            Self::Encrypted(d) => d.blocks(),
         }
-        result => result,
+    }
+
+    fn read(&mut self, block: u64, out: &mut [u8]) -> Result<(), FsError> {
+        match self {
+            Self::Plain(d) => d.read(block, out),
+            Self::Encrypted(d) => d.read(block, out),
+        }
+    }
+
+    fn write(&mut self, block: u64, data: &[u8]) -> Result<(), FsError> {
+        match self {
+            Self::Plain(d) => d.write(block, data),
+            Self::Encrypted(d) => d.write(block, data),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), FsError> {
+        match self {
+            Self::Plain(d) => d.flush(),
+            Self::Encrypted(d) => d.flush(),
+        }
     }
 }
 
+struct Server {
+    disk: Disk,
+    /// How the key is kept, if the disk is encrypted.
+    header: Option<Header>,
+    /// `None` until the password was entered.
+    fs: Option<Fs<Volume>>,
+    wrong_passwords: u64,
+    /// Label, what it allows, and when it was used last. Labels are never used again.
+    grants: Vec<(u32, Vec<Grant>, u64)>,
+    last_label: u32,
+}
+
+fn open(cap: Cap) -> Result<Server, FsError> {
+    let mut disk = Disk {
+        cap,
+        blocks: cap.disk_blocks().map_err(|_| FsError::Io)?,
+    };
+    let mut header = Header::load(&mut disk)?;
+    let fs = match &header {
+        Some(h) if h.has_password() => None,
+        // Opening one without password takes neither time nor memory.
+        Some(h) => {
+            let key = h.unlock(&[], &mut []).ok_or(FsError::Corrupt)?;
+            Some(Fs::mount(Volume::Encrypted(Encrypted::new(disk, &key)))?)
+        }
+        None => match Fs::mount(Volume::Plain(disk)) {
+            Err(FsError::Blank) => {
+                println!("[fsd] new disk: creating a filesystem");
+                let (fs, new) = create(disk)?;
+                header = new;
+                Some(fs)
+            }
+            result => Some(result?),
+        },
+    };
+    Ok(Server {
+        disk,
+        header,
+        fs,
+        wrong_passwords: 0,
+        grants: Vec::new(),
+        last_label: 0,
+    })
+}
+
+fn create(mut disk: Disk) -> Result<(Fs<Volume>, Option<Header>), FsError> {
+    let mut key = Key::new([0; KEY]);
+    if random(&mut key[..]).is_err() {
+        eprintln!("No source of random numbers: the disk will not be encrypted.");
+        return Ok((Fs::format(Volume::Plain(disk))?, None));
+    }
+    // The header comes last: until then the disk counts as new.
+    let fs = Fs::format(Volume::Encrypted(Encrypted::new(disk, &key)))?;
+    let header = Header::new(&key);
+    header.store(&mut disk)?;
+    Ok((fs, Some(header)))
+}
+
 fn main(_: u64) -> u32 {
+    if env::args().get(1).is_some_and(|a| a == PASSWORD_HELPER) {
+        return password_helper().is_none() as u32;
+    }
     drop(Vec::<u8>::with_capacity(WORKING_MEMORY));
     let (Some(disk), Some(ready)) = (env::disk(), env::ready()) else { return 2 };
-    let mut fs = match open(disk) {
-        Ok(fs) => fs,
+    let mut server = match open(disk) {
+        Ok(s) => s,
         Err(FsError::Foreign) => {
             eprintln!("The disk holds data VayraOS does not know. It was not changed.");
             return 1;
@@ -76,14 +172,16 @@ fn main(_: u64) -> u32 {
     let mut commit_at = None;
     loop {
         let now = time_ms();
-        if commit_at.is_some_and(|at| at <= now) {
-            if let Err(e) = fs.commit() {
-                eprintln!("[fsd] saving failed, will try again: {e:?}");
+        if let Some(fs) = &mut server.fs {
+            if commit_at.is_some_and(|at| at <= now) {
+                if let Err(e) = fs.commit() {
+                    eprintln!("[fsd] saving failed, will try again: {e:?}");
+                }
+                commit_at = None;
             }
-            commit_at = None;
-        }
-        if commit_at.is_none() && fs.has_changes() {
-            commit_at = Some(now + COMMIT_AFTER_MS);
+            if commit_at.is_none() && fs.has_changes() {
+                commit_at = Some(now + COMMIT_AFTER_MS);
+            }
         }
         let timeout = commit_at.map_or(0, |at| (at - now).max(1));
         let received = match requests.receive_within(&mut buf, timeout) {
@@ -96,40 +194,249 @@ fn main(_: u64) -> u32 {
             }
         };
         let Some(reply_to) = received.cap else { continue };
+        let mut carried = None;
         let result = match Request::decode(&buf[..received.len]) {
-            Some(request) => handle(&mut fs, request),
+            Some(r) if r.op == Op::Grant && received.label == 0 => {
+                server.grant(r.data).and_then(|label| {
+                    carried = Some(requests.label(label).map_err(|_| FsError::NoMemory)?);
+                    Ok(Vec::from([0]))
+                })
+            }
+            Some(request) => server.handle(request, received.label),
             None => Err(FsError::InvalidName),
         };
         let answer = result.unwrap_or_else(|e| Vec::from([e as u8]));
         // A client that does not wait for its answer loses it.
-        let _ = reply_to.try_send(&answer);
+        let _ = match carried {
+            Some(cap) => reply_to.try_send_with(&answer, cap).and(cap.close()),
+            None => reply_to.try_send(&answer),
+        };
         let _ = reply_to.close();
     }
 }
 
-/// Returns the answer, starting with a zero for success.
-fn handle(fs: &mut Fs<Disk>, r: Request) -> Result<Vec<u8>, FsError> {
-    let mut answer = Vec::from([0]);
-    match r.op {
-        Op::Stat => encode_stat(fs.stat(r.path)?, &mut answer),
-        Op::MakeFolder => fs.mkdir(r.path)?,
-        Op::Create => fs.create(r.path)?,
-        Op::Read => {
-            answer.resize(1 + r.b.min(CHUNK as u64) as usize, 0);
-            let n = fs.read(r.path, r.a, &mut answer[1..])?;
-            answer.truncate(1 + n);
+impl Server {
+    /// Remembers what a label allows. The same grants get the same label.
+    fn grant(&mut self, data: &[u8]) -> Result<u32, FsError> {
+        let grants = access::decode(data).ok_or(FsError::InvalidName)?;
+        let now = time_ms();
+        if let Some(known) = self.grants.iter_mut().find(|g| g.1 == grants) {
+            known.2 = now;
+            return Ok(known.0);
         }
-        Op::Write => fs.write(r.path, r.a, r.data)?,
-        Op::Remove => fs.remove(r.path)?,
-        Op::Rename => {
-            let to = core::str::from_utf8(r.data).map_err(|_| FsError::InvalidName)?;
-            fs.rename(r.path, to)?;
+        if self.last_label as u64 == MAX_LABEL {
+            return Err(FsError::NoMemory);
         }
-        // An entry takes at most 141 bytes, so 32 always fit.
-        Op::List => fs.list(r.path, r.a, 32)?.iter().for_each(|e| encode_entry(e, &mut answer)),
-        Op::Usage => answer.extend(encode_usage(fs.usage()?)),
-        Op::Sync => fs.commit()?,
-        Op::Check => answer.extend(encode_usage(fs.check()?)),
+        if self.grants.len() == MAX_GRANTS {
+            let oldest = (0..MAX_GRANTS).min_by_key(|i| self.grants[*i].2).unwrap_or(0);
+            self.grants.swap_remove(oldest);
+        }
+        self.last_label += 1;
+        self.grants.push((self.last_label, grants, now));
+        Ok(self.last_label)
     }
-    Ok(answer)
+
+    /// Checks what the sender may do with a path. Label 0 has full access.
+    fn check(&mut self, label: u32, path: &str, write: bool) -> Result<(), FsError> {
+        if label == 0 {
+            return Ok(());
+        }
+        let known = self.grants.iter_mut().find(|g| g.0 == label).ok_or(FsError::Denied)?;
+        known.2 = time_ms();
+        match allowed(&known.1, path) {
+            Some(may_write) if may_write || !write => Ok(()),
+            _ => Err(FsError::Denied),
+        }
+    }
+
+    /// Returns the answer, starting with a zero for success.
+    fn handle(&mut self, r: Request, label: u32) -> Result<Vec<u8>, FsError> {
+        let mut answer = Vec::from([0]);
+        match r.op {
+            Op::State => {
+                let has_password = self.header.as_ref().is_some_and(Header::has_password);
+                let state = DiskState {
+                    encrypted: self.header.is_some(),
+                    has_password,
+                    locked: self.fs.is_none(),
+                };
+                answer.push(state.encode());
+                return Ok(answer);
+            }
+            Op::Unlock if label == 0 => return self.unlock(r.data).map(|_| answer),
+            Op::SetPassword => {
+                self.check(label, SYSTEM, true)?;
+                return self.set_password(r.data).map(|_| answer);
+            }
+            Op::Grant | Op::Unlock => return Err(FsError::Denied),
+            Op::Stat | Op::Read | Op::List => self.check(label, r.path, false)?,
+            Op::MakeFolder | Op::Create | Op::Write | Op::Remove | Op::Rename => {
+                self.check(label, r.path, true)?
+            }
+            Op::Check => self.check(label, "/", false)?,
+            Op::Usage | Op::Sync => {}
+        }
+        if r.op == Op::Rename {
+            let to = core::str::from_utf8(r.data).map_err(|_| FsError::InvalidName)?;
+            self.check(label, to, true)?;
+        }
+        let fs = self.fs.as_mut().ok_or(FsError::Locked)?;
+        match r.op {
+            Op::Stat => encode_stat(fs.stat(r.path)?, &mut answer),
+            Op::MakeFolder => fs.mkdir(r.path)?,
+            Op::Create => fs.create(r.path)?,
+            Op::Read => {
+                answer.resize(1 + r.b.min(CHUNK as u64) as usize, 0);
+                let n = fs.read(r.path, r.a, &mut answer[1..])?;
+                answer.truncate(1 + n);
+            }
+            Op::Write => fs.write(r.path, r.a, r.data)?,
+            Op::Remove => fs.remove(r.path)?,
+            Op::Rename => {
+                let to = core::str::from_utf8(r.data).map_err(|_| FsError::InvalidName)?;
+                fs.rename(r.path, to)?;
+            }
+            // An entry takes at most 141 bytes, so 32 always fit.
+            Op::List => {
+                fs.list(r.path, r.a, 32)?.iter().for_each(|e| encode_entry(e, &mut answer))
+            }
+            Op::Usage => answer.extend(encode_usage(fs.usage()?)),
+            Op::Sync => fs.commit()?,
+            Op::Check => answer.extend(encode_usage(fs.check()?)),
+            Op::Grant | Op::State | Op::Unlock | Op::SetPassword => return Err(FsError::Denied),
+        }
+        Ok(answer)
+    }
+
+    /// Slows down whoever tries many passwords.
+    fn count_password(&mut self, right: bool) {
+        self.wrong_passwords = if right { 0 } else { self.wrong_passwords + 1 };
+        if self.wrong_passwords > 3 {
+            sleep_ms(1000);
+        }
+    }
+
+    fn unlock(&mut self, password: &[u8]) -> Result<(), FsError> {
+        let Some(header) = self.header.as_ref().filter(|h| h.has_password()) else {
+            return Ok(());
+        };
+        let result = ask_helper(header, password, None);
+        self.count_password(result.is_ok());
+        let (key, _) = result?;
+        if self.fs.is_none() {
+            let volume = Volume::Encrypted(Encrypted::new(self.disk, &key));
+            self.fs = Some(Fs::mount(volume)?);
+        }
+        Ok(())
+    }
+
+    fn set_password(&mut self, data: &[u8]) -> Result<(), FsError> {
+        let (len, rest) = data.split_first_chunk::<2>().ok_or(FsError::InvalidName)?;
+        let len = u16::from_le_bytes(*len) as usize;
+        let (old, new) = rest.split_at_checked(len).ok_or(FsError::InvalidName)?;
+        let header = self.header.as_ref().ok_or(FsError::Denied)?;
+        let result = ask_helper(header, old, Some(new));
+        self.count_password(result.is_ok());
+        let new = result?.1.ok_or(FsError::Io)?;
+        new.store(&mut self.disk)?;
+        self.header = Some(new);
+        Ok(())
+    }
+}
+
+// --- Passwords ---
+//
+// Making a key from a password takes 19 MiB of memory on purpose. A second process does it,
+// so that the memory is free again afterwards.
+
+const PASSWORD_HELPER: &str = "password";
+
+/// Checks a password. With `new`, also makes the header for that password (empty: none).
+fn ask_helper(
+    header: &Header,
+    password: &[u8],
+    new: Option<&[u8]>,
+) -> Result<(Key, Option<Header>), FsError> {
+    if password.len() > MAX_PASSWORD || new.is_some_and(|n| n.len() > MAX_PASSWORD) {
+        return Err(FsError::Denied);
+    }
+    let mut job = header.encode();
+    let mut salt = [0; SALT];
+    if new.is_some_and(|n| !n.is_empty()) {
+        random(&mut salt).map_err(|_| FsError::Io)?;
+    }
+    job.extend_from_slice(&salt);
+    job.push(new.is_some() as u8);
+    job.extend_from_slice(&(password.len() as u16).to_le_bytes());
+    job.extend_from_slice(password);
+    job.extend_from_slice(new.unwrap_or(&[]));
+
+    let mut answer = [0; 1 + KEY + HEADER];
+    let mut ask = || {
+        let both = endpoint()?;
+        let (listen, theirs) = (both.restrict(Rights::READ)?, both.restrict(Rights::WRITE)?);
+        both.close()?;
+        let args = [String::from(PASSWORD_HELPER)];
+        let started = Command {
+            ready: Some(theirs),
+            ..Command::new("fsd", &args)
+        }
+        .start();
+        // If the helper fails, receiving does too.
+        theirs.close()?;
+        let mut receive = || {
+            let pid = started?;
+            let to = listen.receive(&mut answer)?.cap.ok_or(SysError::Closed)?;
+            to.send(&job)?;
+            to.close()?;
+            let len = listen.receive(&mut answer)?.len;
+            wait(pid)?;
+            Ok(len)
+        };
+        let result = receive();
+        listen.close()?;
+        result
+    };
+    let len = ask().map_err(|_: SysError| FsError::NoMemory)?;
+    if len < 1 + KEY {
+        return Err(FsError::Denied);
+    }
+    let key = Key::new(answer[1..1 + KEY].try_into().expect("checked"));
+    Ok((key, Header::decode(&answer[1 + KEY..len])))
+}
+
+fn password_helper() -> Option<()> {
+    let reply = env::ready()?;
+    let both = endpoint().ok()?;
+    let send = both.restrict(Rights::WRITE).ok()?;
+    let job = both.restrict(Rights::READ).ok()?;
+    both.close().ok()?;
+    reply.send_with(&[], send).ok()?;
+    send.close().ok()?;
+    let mut buf = [0; MAX_MESSAGE];
+    let len = job.receive(&mut buf).ok()?.len;
+
+    let (header, rest) = buf[..len].split_at_checked(HEADER)?;
+    let header = Header::decode(header)?;
+    let (salt, rest) = rest.split_first_chunk::<SALT>()?;
+    let (change, rest) = rest.split_first()?;
+    let (password_len, rest) = rest.split_first_chunk::<2>()?;
+    let (password, new) = rest.split_at_checked(u16::from_le_bytes(*password_len) as usize)?;
+
+    let blocks = header.memory();
+    let memory = map_mem(blocks * size_of::<vayra_vault::Block>()).ok()?;
+    // Zeroed, aligned to a page, and any bits make a valid block.
+    let memory = unsafe { core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), blocks) };
+    let mut answer = Vec::from([1]);
+    match header.unlock(password, memory) {
+        None => answer[0] = 0,
+        Some(key) => {
+            answer.extend_from_slice(&key[..]);
+            if *change != 0 {
+                let new = (!new.is_empty()).then_some(new);
+                answer.extend(header.change(&key, new, *salt, memory)?.encode());
+            }
+        }
+    }
+    reply.send(&answer).ok()
 }

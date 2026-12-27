@@ -529,6 +529,68 @@ fn two_endpoints() -> Result<bool, SysError> {
     Ok(ok && closed == Some(SysError::Closed))
 }
 
+/// The receiver learns which capability was used, and nobody can choose that himself.
+fn labels() -> Result<bool, SysError> {
+    let (own, other) = (endpoint()?, endpoint()?);
+    let (five, last) = (own.label(5)?, own.label(MAX_LABEL as u32)?);
+    let mut buf = [0; 8];
+    let mut ok = true;
+    for (cap, label) in [(five, 5), (own, 0), (last, MAX_LABEL as u32)] {
+        cap.send(b"x")?;
+        let r = own.receive_within(&mut buf, 1000)?;
+        ok &= r.label == label && r.sender == pid();
+        cap.send(b"x")?;
+        let (r, second) = receive_any(other, own, &mut buf, Wait::Ms(1000))?;
+        ok &= r.label == label && r.sender == pid() && second;
+    }
+    // A label cannot be removed, replaced or used to receive.
+    ok &= five.label(6).is_err() && five.receive_within(&mut buf, 1).is_err();
+    let nothing = five.restrict(Rights::READ)?;
+    ok &= nothing.receive_within(&mut buf, 1).is_err() && nothing.label(6).is_err();
+    ok &= nothing.send(b"x").is_err();
+    nothing.close()?;
+    ok &= own.restrict(Rights::WRITE)?.label(6).is_err();
+    ok &= own.label(0).is_err() && own.label(MAX_LABEL as u32 + 1).is_err();
+    // Passed on in a message it stays what it is.
+    other.send_with(b"", five)?;
+    let passed = other.receive_within(&mut buf, 1000)?.cap.ok_or(SysError::Invalid)?;
+    passed.send(b"x")?;
+    ok &= own.receive_within(&mut buf, 1000)?.label == 5;
+    for cap in [five, last, passed, other, own] {
+        cap.close()?;
+    }
+    Ok(ok)
+}
+
+/// Who may only send to an endpoint cannot make the kernel send there on his behalf.
+fn no_forged_notices() -> Result<bool, SysError> {
+    let own = endpoint()?;
+    let send = own.restrict(Rights::WRITE)?;
+    let refused = watch_children(send).is_err();
+    own.close()?;
+    send.close()?;
+    Ok(refused)
+}
+
+/// There may be no source of random numbers; then there must be no numbers at all.
+fn random_rules() -> bool {
+    let (mut a, mut b) = ([0; 100], [0; 100]);
+    let fine = match (random(&mut a), random(&mut b)) {
+        (Ok(()), Ok(())) => a != b && a[50..].iter().any(|x| *x != a[50]),
+        (Err(_), Err(_)) => a == b,
+        _ => false,
+    };
+    let kernel = syscall(new_os_abi::syscall::SyscallNumber::Random as u64, [KERNEL_DATA, 8, 0, 0]);
+    fine && kernel.is_err()
+}
+
+fn network_rules() -> Result<bool, SysError> {
+    let not_a_card = [endpoint()?, shared_memory(4096)?, Cap(0), Cap(12345)];
+    Ok(not_a_card
+        .iter()
+        .all(|c| c.send_frame(&[0; 60]).is_err() && c.listen_to_network(*c).is_err()))
+}
+
 fn screen_rules() -> Result<bool, SysError> {
     let not_a_screen = [endpoint()?, shared_memory(4096)?, Cap(0), Cap(12345)];
     Ok(not_a_screen.iter().all(|c| {
@@ -790,6 +852,10 @@ fn run_all() -> u32 {
         }
     }
     let list = syscall(21, [KERNEL_DATA, 4096, 0, 0]);
+    r.check("labelled capabilities", labels() == Ok(true));
+    r.check("kernel notices cannot be forged", no_forged_notices() == Ok(true));
+    r.check("random numbers", random_rules());
+    r.check("only the network card is one", network_rules() == Ok(true));
     r.check("process list rejects kernel pointer", list == Err(SysError::Fault));
     let me = processes().is_ok_and(|l| {
         l.iter().any(|p| p.pid as u64 == pid() && p.name.starts_with(b"selftest\0") && p.active == 1)

@@ -7,7 +7,7 @@ use vayra_user::gfx::{mix, Canvas, Font, Icon, Rect, WHITE};
 use vayra_user::windows::APPS;
 use vayra_user::*;
 
-use crate::{Desktop, Window, BAR, RADIUS, SHADOW, TITLE};
+use crate::{Desktop, Lock, Window, BAR, RADIUS, SHADOW, TITLE};
 
 /// Rows put together at a time.
 const TILE_ROWS: i32 = 64;
@@ -121,8 +121,8 @@ pub fn paint(d: &mut Desktop) {
 
 fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
     // Nothing below a window that covers this part can be seen.
-    let windows = match d.phone && d.launcher.is_some() {
-        true => &[][..], // The home screen
+    let windows = match d.lock.is_some() || d.phone && d.launcher.is_some() {
+        true => &[][..], // The home screen, or locked
         false => &d.windows,
     };
     let covering = |w: &Window| {
@@ -150,6 +150,10 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
             window(d, c, w, i + 1 == windows.len());
         }
     }
+    if let Some(lock) = &d.lock {
+        lock_screen(d, c, lock);
+        return cursor(d, c);
+    }
     if d.launcher.is_some() {
         launcher(d, c);
     }
@@ -164,6 +168,39 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
         c.outline(r, 10, d.theme.amber);
         c.centered(r.inset(10), text, Font::Ui, d.theme.text);
     }
+    cursor(d, c);
+}
+
+fn lock_screen(d: &Desktop, c: &mut Canvas, lock: &Lock) {
+    let t = d.theme;
+    let card = d.lock_card();
+    c.round(card, 16, t.window);
+    c.outline(card, 16, t.border);
+    let mut r = card.inset(24);
+    let now = time::local(d.zone);
+    c.centered(r.cut_top(34), &time::clock(now), Font::Title, t.text);
+    c.centered(r.cut_top(30), &time::date(now), Font::Ui, t.muted);
+    r.cut_top(12);
+    let field = r.cut_top(38);
+    c.round(field, 8, t.sidebar);
+    c.outline(field, 8, t.accent);
+    match lock.typed.len() {
+        0 => c.centered(field, "Password", Font::Ui, t.muted),
+        n => {
+            let shown = n.min(24) as i32;
+            let left = field.x + (field.w - shown * 12) / 2 + 6;
+            (0..shown).for_each(|i| c.circle(left + i * 12, field.y + field.h / 2, 4, t.text));
+        }
+    }
+    let (text, color) = match lock.checking {
+        true => ("Checking ...", t.muted),
+        false => (lock.message, t.amber),
+    };
+    r.cut_top(8);
+    c.centered(r.cut_top(30), text, Font::Ui, color);
+}
+
+fn cursor(d: &Desktop, c: &mut Canvas) {
     for (y, row) in CURSOR.iter().enumerate() {
         for (x, dot) in row.iter().enumerate().filter(|(_, dot)| **dot != b' ') {
             let at = Rect::new(d.mouse.0 + x as i32, d.mouse.1 + y as i32, 1, 1);
@@ -228,7 +265,7 @@ fn bar(d: &Desktop, c: &mut Canvas) {
     c.fill(r, t.bar);
     c.fill(Rect::new(0, BAR - 1, r.w, 1), t.border);
     let y = (BAR - Font::Ui.height()) / 2;
-    let now = unix_time();
+    let now = time::local(d.zone);
     let clock = match d.phone {
         true => time::clock(now),
         false => alloc::format!("{}   {}", time::date(now), time::clock(now)),

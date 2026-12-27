@@ -8,10 +8,10 @@
 
 extern crate alloc;
 
+pub mod access;
 pub mod agent;
 pub mod ai_daemon;
 pub mod apps;
-pub mod apx;
 pub mod audio;
 pub mod buddy;
 pub mod camera;
@@ -24,8 +24,8 @@ pub mod frames;
 pub mod fs;
 pub mod fuzz;
 pub mod heap;
+pub mod http;
 pub mod image_hdr;
-pub mod keystore;
 pub mod legacy;
 pub mod net;
 pub mod notif;

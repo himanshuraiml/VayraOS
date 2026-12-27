@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Builds the kernel, boots it in QEMU and checks what Stages 1 to 3 promise.
+"""Builds the kernel, boots it in QEMU and checks what Stages 1 to 4 promise.
 
-Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarch64)
+Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarch64, openssl)
 Independent virtual machines run at the same time.
 Uses temporary disks only; never touches vayraos_disk.img.
 """
-import json, os, random, re, select, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
+import tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,6 +67,11 @@ def cpu_seconds(pid):
     return total
 
 
+# The guest reaches this computer at 10.0.2.2.
+NETWORK = ["-netdev", "user,id=n", "-device", "virtio-net-device,netdev=n"]
+RANDOM = ["-device", "virtio-rng-device"]
+
+
 def file_disk_args(path, log=None):
     if not log:
         return ["-drive", f"file={path},if=none,format=raw,id=f",
@@ -78,7 +84,7 @@ def file_disk_args(path, log=None):
 
 
 def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), settle=0.0,
-           machine="virt,gic-version=3", net="user,id=n", mac="02", idle=None, files=None):
+           machine="virt,gic-version=3", idle=None, files=None):
     """Boots, waits for `until` in the serial log, types `keys`, returns the log."""
     with tempfile.TemporaryDirectory() as tmp:
         log_path = os.path.join(tmp, "serial.log")
@@ -90,9 +96,7 @@ def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), s
             cmd += ["-device", "virtio-gpu-device", "-device", "virtio-keyboard-device",
                     "-device", "virtio-tablet-device",
                     "-drive", f"file={disk},if=none,format=raw,id=h",
-                    "-device", "virtio-blk-device,drive=h",
-                    "-device", f"virtio-net-device,netdev=n,mac=52:54:00:00:00:{mac}",
-                    "-netdev", net]
+                    "-device", "virtio-blk-device,drive=h", *NETWORK, *RANDOM]
         if files:
             cmd += file_disk_args(files)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
@@ -135,26 +139,6 @@ def memory_size(mem, want):
           want in log and "/$ " in log and "PANIC" not in log, log)
 
 
-def phone_to_laptop():
-    """The phone may show up long after the laptop has started."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, \
-            ThreadPoolExecutor(2) as pool:
-        budget.take(2)  # For both at once, so that the phone cannot get ahead.
-        try:
-            laptop = pool.submit(run_vm, kernel, r"RX AUTH\+DECRYPT ok|PANIC", 1, timeout=15,
-                                 disk=new_disk(a), net=f"socket,id=n,listen=127.0.0.1:{port}")
-            time.sleep(3)
-            phone = pool.submit(run_vm, kernel, r"sent=OK|PANIC", 1, timeout=15, disk=new_disk(b),
-                                mac="01", settle=1, net=f"socket,id=n,connect=127.0.0.1:{port}")
-            log = laptop.result() + phone.result()
-        finally:
-            budget.give(2)
-        check("laptop receives from a phone started 3 s later", "RX AUTH+DECRYPT ok" in log, log)
-
-
 def new_disk(tmp, mib=1):
     disk = os.path.join(tmp, f"disk{mib}.img")
     with open(disk, "wb") as f:
@@ -165,13 +149,13 @@ def new_disk(tmp, mib=1):
 class Shell:
     """A machine without display, driven through the shell on its serial port."""
 
-    def __init__(self, files=None, log=None, cpus=2, extra=()):
+    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True):
         self.cpus = cpus
         budget.take(cpus)
         cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-smp", str(cpus),
                "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57", "-m", "128M",
                "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
-               *extra]
+               *(RANDOM if random else []), *extra]
         if files:
             cmd += file_disk_args(files, log)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
@@ -386,8 +370,8 @@ def power_cuts(tmp, start, seed):
     yield f"log has enough entries ({total})", total > 60
     if total <= 60:
         return
-    # Superblock writes are the interesting moments: try right after some of them, too.
-    heads = [i for i, (_, w) in enumerate(replay(log, 8 << 20)) if w and w[-1][0] < 8192]
+    # Writes of the header and the superblocks are the interesting moments: try right after some of them, too.
+    heads = [i for i, (_, w) in enumerate(replay(log, 8 << 20)) if w and w[-1][0] < 16384]
     cuts = {total - 1} | set(rng.sample(range(total), 3)) | set(rng.sample(heads, 3))
     for i, (image, pending) in enumerate(replay(log, 8 << 20)):
         if i not in cuts:
@@ -411,8 +395,8 @@ def power_cuts(tmp, start, seed):
 class Desktop(Shell):
     """A machine with display, keyboard and mouse. Its console is still on the serial port."""
 
-    KEYS = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
-    SHIFTED = {">": "dot", "*": "8"}
+    KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "/": "slash", ".": "dot", "-": "minus"}
+    SHIFTED = {">": "dot", "*": "8", ":": "semicolon"}
 
     def __init__(self, files, tmp, state=None, size=(1280, 720), **options):
         state_disk = ["-drive", f"file={state},if=none,format=raw,id=h,readonly=on",
@@ -423,8 +407,7 @@ class Desktop(Shell):
         super().__init__(files, extra=[
             "-device", f"virtio-gpu-device,xres={size[0]},yres={size[1]}",
             "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
-            *state_disk, "-netdev", "user,id=n",
-            "-device", "virtio-net-device,netdev=n,mac=52:54:00:00:00:02",
+            *state_disk, *NETWORK,
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off"], **options)
 
     def command(self, name, **arguments):
@@ -528,6 +511,401 @@ def state_disk(path, theme, notes):
             s = s.ljust(508, b"\0")
             f.write(s + struct.pack("<I", zlib.crc32(s)))
         f.truncate(1 << 20)
+
+
+class Site:
+    """A web server on this computer: `url` is encrypted, `plain` is not, and `changed` leads
+    to `url` through someone who alters the data. `wrong` has a certificate for another name."""
+
+    TEXT = "".join(f"line {i} of the test page\n" for i in range(3000)).encode()
+    LARGE = 6 << 20
+
+    def __init__(self, tmp):
+        self.tmp = tmp
+        ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
+        with open(f"{tmp}/openssl.cnf", "w") as f:  # The usual one makes everybody an authority.
+            f.write("[req]\ndistinguished_name=name\n[name]\n")
+        self.certificate("ca", "basicConstraints=critical,CA:TRUE")
+        self.certificate("good", "subjectAltName=IP:10.0.2.2", ca)
+        self.certificate("other", "subjectAltName=DNS:other.example", ca)
+        subprocess.run(["openssl", "x509", "-in", f"{tmp}/ca.pem", "-outform", "DER",
+                        "-out", f"{tmp}/ca.der"], check=True, capture_output=True)
+        self.servers = []
+        good = self.serve("good")
+        self.url, self.plain, self.wrong, self.changed = (
+            f"https://10.0.2.2:{good}", f"http://10.0.2.2:{self.serve()}",
+            f"https://10.0.2.2:{self.serve('other')}", f"https://10.0.2.2:{self.meddler(good)}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+
+    def certificate(self, name, extension, signed_by=()):
+        subprocess.run(["openssl", "req", "-config", f"{self.tmp}/openssl.cnf", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1", "-nodes", "-days", "30", "-subj",
+                        f"/CN={name}", "-addext", extension, "-keyout", f"{self.tmp}/{name}.key",
+                        "-out", f"{self.tmp}/{name}.pem", *signed_by],
+                       check=True, capture_output=True)
+
+    def start(self, server):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.servers.append(server)
+        return server.server_address[1]
+
+    def serve(self, certificate=None):
+        site = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def answer(self, status, body=b"", length=None, **headers):
+                self.send_response(status)
+                self.send_header("Content-Length", length or len(body))
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.close_connection = True
+                if self.path == "/text":
+                    self.answer(200, site.TEXT)
+                elif self.path == "/large":
+                    self.answer(200, random.Random(1).randbytes(site.LARGE))
+                elif self.path == "/ca":
+                    self.answer(200, open(f"{site.tmp}/ca.der", "rb").read())
+                elif self.path == "/moved":
+                    self.answer(302, Location="/text")
+                elif self.path == "/exposed":
+                    self.answer(302, Location=f"{site.plain}/text")
+                elif self.path == "/loop":
+                    self.answer(302, Location="/loop")
+                elif self.path == "/cut":
+                    self.answer(200, site.TEXT, length=len(site.TEXT) + 1)
+                elif self.path in ("/chunks", "/cut-chunks"):
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for at in range(0, len(site.TEXT), 1000):
+                        part = site.TEXT[at:at + 1000]
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                    if self.path == "/chunks":
+                        self.wfile.write(b"0\r\n\r\n")
+                else:
+                    self.answer(404)
+
+        class Server(socketserver.ThreadingTCPServer):  # HTTPServer looks up its name: slow.
+            daemon_threads = True
+
+            def handle_error(self, *_):
+                pass  # Guests that hang up are part of the test.
+
+        server = Server(("127.0.0.1", 0), Handler)
+        if certificate:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(f"{self.tmp}/{certificate}.pem", f"{self.tmp}/{certificate}.key")
+            server.socket = context.wrap_socket(server.socket, server_side=True,
+                                                do_handshake_on_connect=False)
+        return self.start(server)
+
+    def meddler(self, port):
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                with socket.create_connection(("127.0.0.1", port)) as server:
+                    seen = 0
+                    while ready := select.select([self.request, server], [], [], 30)[0]:
+                        for s in ready:
+                            data = bytearray(s.recv(65536))
+                            if not data:
+                                return
+                            if s is server:
+                                # Far behind the handshake: in the middle of the page.
+                                if seen <= 20000 < seen + len(data):
+                                    data[20000 - seen] ^= 1
+                                seen += len(data)
+                            (self.request if s is server else server).sendall(data)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+            def handle_error(self, *_):
+                pass
+
+        return self.start(Server(("127.0.0.1", 0), Handler))
+
+
+def downloads(tmp, start):
+    """Good downloads arrive completely; anything suspicious fails and leaves no file."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site:
+        text = site.TEXT.decode()
+        with start(disk, extra=NETWORK) as s:
+            get = lambda what, timeout=30: s.run(f"get -c /ca {what}", timeout)
+            s.prompt()
+            s.run(f"get {site.plain}/ca /ca")
+            yield "status", "Address  10.0.2.15/24" in s.run("net")
+            shown = s.run(f"get {site.plain}/text -")
+            yield "without encryption: complete, with a warning", (
+                shown.startswith("Not encrypted") and shown.endswith(text))
+            yield "the usual authorities do not vouch for this server", (
+                "nobody trustworthy" in s.run(f"get {site.url}/text /bad1"))
+            yield "encrypted", "Not encrypted" not in get(f"{site.url}/text") \
+                and s.content("/text") == text
+            yield "in chunks", get(f"{site.url}/chunks -") == text
+            yield "redirected", get(f"{site.url}/moved -") == text
+            yield "large", f"{site.LARGE >> 20} MiB" in get(f"{site.url}/large /large", 60)
+            for name, what, reason in [
+                    ("certificate of another site", f"{site.wrong}/text", "belongs to another"),
+                    ("data changed on the way", f"{site.changed}/text", "not safe"),
+                    ("cut off", f"{site.url}/cut", "cut off"),
+                    ("cut off in chunks", f"{site.url}/cut-chunks", "cut off"),
+                    ("cut off without encryption", f"{site.plain}/cut", "too early"),
+                    ("redirected to an unencrypted address", f"{site.url}/exposed", "not secure"),
+                    ("redirected forever", f"{site.url}/loop", "too many"),
+                    ("missing page", f"{site.url}/nothing", "404"),
+                    ("unknown name", "https://nothing.invalid", "no computer with this name"),
+                    ("nobody listens", "https://10.0.2.2:1", "10.0.2.2: ")]:
+                out = get(f"{what} /bad2")
+                yield f"{name}: {reason}", reason in out
+            yield "no remains of failed downloads", "bad" not in s.run("ls /")
+            # A client that is ended in the middle must not harm others.
+            s.type(f"get -c /ca {site.url}/large /ended\n")
+            time.sleep(1)
+            s.type("\x03")
+            s.prompt()
+            yield "after an interrupted download", get(f"{site.url}/text -") == text
+            s.run("sync")
+        for year, reason in ("2060", "has expired"), ("2020", "not valid yet"):
+            with start(disk, extra=[*NETWORK, "-rtc", f"base={year}-01-01"]) as s:
+                s.prompt()
+                yield f"in {year}: {reason}", reason in s.run(f"get -c /ca {site.url}/text -")
+    with start(disk, extra=NETWORK, random=False) as s:
+        s.prompt()
+        yield "no source of random numbers: no network", "get: " in s.run("get example.com -")
+    with start(disk) as s:
+        s.prompt()
+        yield "no network card", "no network" in s.run("get example.com -")
+
+
+def tab(s, name, before=0):
+    """Shows a part of the Settings app. Each window opened `before` it moved its place."""
+    at = {"look": 330, "apps": 406, "password": 510, "about": 616}[name]
+    s.click(at + 30 * before, 111 + 30 * before)
+    s.settle()
+
+
+def login(tmp, start):
+    """A password protects the desktop, the serial port and the disk itself."""
+    disk = new_disk(tmp, 32)
+    secret = b"nobody else may read this"
+    on_disk = lambda: open(disk, "rb").read()
+
+    def boot():
+        s = start(disk, tmp, kind=Desktop)
+        s.until("Desktop ready.")
+        s.at = 0  # The serial port may have been faster.
+        return s
+
+    def enter(s, password):
+        """On the lock screen; returns once the password was checked."""
+        s.keyboard(password + "\n")
+        time.sleep(0.5)
+        return s.settle()
+
+    with boot() as s:
+        s.prompt()
+        s.run(f"echo {secret.decode()} > /Documents/secret.txt")
+        desktop = s.settle()
+        s.open("settings")
+        tab(s, "password")
+        s.keyboard("first pass\tfirst pasS\n")
+        s.settle("password-different")
+        s.run("sync")
+        for _ in "first pasS":
+            s.press("backspace")
+        s.keyboard("first pass\n")
+        s.settle("password-set")
+        s.run("sync")
+    yield "file name and content are not readable on the disk", (
+        secret not in on_disk() and b"secret.txt" not in on_disk())
+
+    with boot() as s:
+        locked = s.settle("locked")
+        yield "the lock screen covers everything", pixel(locked, 640, 710) != pixel(desktop, 640, 700)
+        s.until("Password: ")
+        s.type("guess\n")
+        s.until("Wrong password.\nPassword: ")
+        yield "typed passwords are not shown", "guess" not in s.text
+        wrong = enter(s, "First pass")
+        s.screenshot("wrong-password")
+        yield "a wrong password is refused", pixel(wrong, 502, 681) == pixel(locked, 502, 681)
+        # Nothing behind the lock screen can be used.
+        s.click(480 + 54 * APPS.index("term"), 681)
+        s.press("meta_l")
+        s.press("esc")
+        after = enter(s, "first pass")
+        s.screenshot("unlocked")
+        yield "the right one opens the desktop", pixel(after, 502, 681) == pixel(desktop, 502, 681)
+        s.type("ps\n")
+        s.until("Wrong password.\nPassword: ")
+        yield "the serial port still asks", "PARENT" not in s.text
+        s.type("first pass\n")
+        s.prompt()
+        listing = s.run("ps")
+        yield "nothing was started while locked", " term" not in listing
+        memory = int(re.search(r"(\d+) K +\w+ +fsd$", listing, re.M)[1])
+        yield f"the memory for the password is free again ({memory} KiB)", memory < 8000
+        yield "files are there", s.content("/Documents/secret.txt") == secret.decode() + "\n"
+
+        s.open("edit")
+        s.keyboard("before ")
+        s.press("meta_l", "l")
+        time.sleep(0.3)
+        s.settle("locked-again")
+        s.keyboard("not for the editor")
+        s.press("esc")
+        enter(s, "first pass")
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard("/Documents/typed.txt\n")
+        s.settle()
+        yield "keys do not reach apps while locked", s.content("/Documents/typed.txt") == "before "
+
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        s.open("settings")
+        tab(s, "password", 1)
+        s.keyboard("wrong\tsecond\tsecond\n")
+        time.sleep(0.5)
+        s.settle("old-password-wrong")
+        s.keyboard("first pass\tsecond\tsecond\n")
+        time.sleep(0.5)
+        s.settle("password-changed")
+        s.run("sync")
+
+    with boot() as s:
+        s.until("Password: ")
+        s.type("first pass\n")
+        s.until("Wrong password.\nPassword: ")
+        s.type("second\n")
+        s.prompt()
+        yield "changed", s.content("/Documents/secret.txt") == secret.decode() + "\n"
+        enter(s, "second")
+        s.open("settings")
+        tab(s, "password")
+        s.keyboard("second")
+        s.click(567, 310)  # Remove
+        time.sleep(0.5)
+        s.settle("password-removed")
+        s.run("sync")
+    with boot() as s:
+        s.prompt()
+        yield "removed", "Password" not in s.text
+        yield "files survive that", s.content("/Documents/secret.txt") == secret.decode() + "\n"
+
+
+def old_disk(tmp, start):
+    """Disks without encryption, as Stage 3 made them, keep working."""
+    disk = new_disk(tmp, 16)
+    with start(disk, random=False) as s:
+        s.prompt()
+        s.run("echo from before > /Documents/old.txt")
+        s.run("sync")
+    yield "it is not encrypted", b"from before" in open(disk, "rb").read()
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        yield "still there", s.content("/Documents/old.txt") == "from before\n"
+        s.run("echo new > /Documents/new.txt")
+        s.open("settings")
+        tab(s, "password")
+        s.settle("old-disk")
+        s.keyboard("password\tpassword\n")
+        s.settle()
+        s.run("sync")
+    with start(disk) as s:
+        s.prompt()
+        yield "no password was set", s.content("/Documents/new.txt") == "new\n"
+
+
+def permissions(tmp, start):
+    """Apps reach only the files and the network that Settings allows."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site, start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        yield "restricted capabilities hold", "fstest: OK" in s.run("fstest grants")
+
+        def in_terminal(*commands):
+            s.open("term")
+            for c in commands:
+                s.keyboard(c + "\n")
+                time.sleep(0.6)
+            s.settle("in-terminal")
+            s.press("alt", "f4")
+            s.running("term", 0)
+
+        def save_as(path, name):
+            s.press("ctrl", "s")
+            s.settle()
+            s.keyboard(path + "\n")
+            s.settle(name)
+
+        address = f"{site.plain}/text"
+        in_terminal(f"get {address} /one", "echo x > /System/evil", "rm /System/settings")
+        yield "Terminal may use the internet", s.content("/one") == site.TEXT.decode()
+        yield "but not change the settings", s.run("ls /System") == "settings\n"
+
+        s.open("edit")
+        s.keyboard("text")
+        save_as("/outside.txt", "editor-refused")
+        yield "Editor cannot save outside of Documents", "outside" not in s.run("ls /")
+        save_as("/Documents/inside.txt", "editor-saved")
+        yield "but in it", s.content("/Documents/inside.txt") == "text"
+        s.press("alt", "f4")
+        s.running("edit", 0)
+
+        s.open("settings")
+        tab(s, "apps", 2)
+        s.settle("apps")
+        s.click(840, 311)  # Terminal, Internet: No
+        s.click(594, 273)  # Editor, Files: Documents -> All
+        s.settle("apps-changed")
+        settings = s.content("/System/settings")
+        yield "kept", "access.term=All\n" in settings and "access.edit=All\n" in settings
+        s.press("alt", "f4")
+        s.running("settings", 0)
+        in_terminal(f"get {address} /two")
+        yield "Terminal may not any more", "two" not in s.run("ls /")
+        s.open("edit")
+        s.keyboard("text")
+        save_as("/outside.txt", "editor-allowed")
+        yield "Editor may now", s.content("/outside.txt") == "text"
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        s.open("term")
+        s.keyboard("badapp open\n")
+        s.running("edit")
+        yield "an app can have a file opened that it may use", True
+        s.running("badapp", 0)
+        s.settle()
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        s.press("alt", "f4")
+        s.running("term", 0)
+        s.run("mv /System/settings /old")  # The serial port may do this.
+        s.run("echo access.term=Opened > /System/settings")
+        s.open("term")
+        s.keyboard("badapp open\n")
+        s.running("badapp")
+        s.running("badapp", 0)
+        s.settle("open-refused")
+        yield "but no other", not re.search(r" edit$", s.run("ps"), re.M)
 
 
 def app_files(tmp, start):
@@ -704,9 +1082,25 @@ def bad_apps(tmp, start):
         while not (works := "still-here" in s.content("/Documents/seen")) and time.time() < end:
             time.sleep(0.1)
         yield "the terminal still works", works
-        s.keyboard("exit\n")
-        s.running("term", 0)
-        s.running("sh")  # Only the one on the serial port.
+        s.open("edit")
+        s.keyboard("echo > pasted\necho > pasted\n")
+        s.press("ctrl", "a")
+        s.press("ctrl", "c")
+        s.settle()
+        s.press("alt", "tab")
+        s.settle()
+        s.press("ctrl", "v")
+        s.settle("pasted")
+        yield "pasting runs nothing", "pasted" not in s.run("ls /Documents")
+        s.press("ctrl", "c")
+        s.keyboard("badapp spy\n")
+        s.running("badapp")
+        s.settle()
+        s.press("alt", "tab")
+        s.running("badapp", 0)
+        yield "an app in the background cannot read the clipboard", s.content("/Documents/spy") == "None"
+        s.running("term")
+        yield "nor end others", " edit" in s.run("ps")
 
 
 def terminal_window(tmp, start):
@@ -730,11 +1124,15 @@ def terminal_window(tmp, start):
         yield "one shell for each console", len(re.findall(r" sh$", s.run("ps"), re.M)) == 2
         for _ in range(3):
             s.keyboard("help\n")
-        newest = s.settle()
+        s.keyboard("echo > shown\n")
+        while "shown" not in s.run("ls /Documents"):
+            time.sleep(0.1)
+        below_clock = lambda picture: picture[34:]
+        newest = below_clock(s.settle())
         s.press("pgup")
-        yield "Page Up scrolls", s.settle("scrolled") != newest
+        yield "Page Up scrolls", below_clock(s.settle("scrolled")) != newest
         s.press("pgdn")
-        yield "Page Down returns", s.see(lambda p: p == newest)
+        yield "Page Down returns", s.see(lambda p: below_clock(p) == newest)
         s.keyboard("edit docs/a.txt\n")
         s.running("edit")
         s.settle()
@@ -860,13 +1258,16 @@ if __name__ == "__main__":
         "selftest-2": (selftest, 2),
         "selftest-desktop": (selftest_desktop,),
         "idle": (storage, "the CPU sleeps while nothing happens", idle_desktop),
-        "phone": (phone_to_laptop,),
         "old-state": (storage, "note and theme of the old desktop are taken over", old_state),
         "apps": (storage, "files handled with Files, Editor and Settings", app_files),
         "windows": (storage, "moving, resizing and switching windows", window_handling),
         "bad-apps": (storage, "crashing, hanging and lying apps", bad_apps),
         "terminal": (storage, "Terminal window", terminal_window),
         "mobile": (storage, "phone layout", phone_layout),
+        "downloads": (storage, "downloads from good and bad servers", downloads),
+        "login": (storage, "password, lock screen and encrypted disk", login),
+        "old-disk": (storage, "a disk without encryption", old_disk),
+        "permissions": (storage, "what apps may use", permissions),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
         "full-disk": (storage, "full disk", full_disk),

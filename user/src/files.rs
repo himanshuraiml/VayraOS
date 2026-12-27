@@ -9,7 +9,9 @@ use core::fmt;
 
 pub use new_os_hal::fs::{Entry, FsError, Kind, Stat, Usage};
 
-use crate::{env, SysError, MAX_MESSAGE};
+pub use new_os_hal::access::Grant;
+
+use crate::{env, Cap, SysError, MAX_MESSAGE};
 
 /// Largest amount of file data in one message.
 pub const CHUNK: usize = 4096;
@@ -34,14 +36,44 @@ pub enum Op {
     Usage = 9,
     Sync = 10,
     Check = 11,
+    /// Data: grants (see `new_os_hal::access`). The answer carries a capability that
+    /// reaches only these. For programs with full access.
+    Grant = 12,
+    /// Answer: see [`DiskState`].
+    State = 13,
+    /// Data: the password. Also works to check it later. For programs with full access.
+    Unlock = 14,
+    /// Data: length of the old password (`u16`), old password, new password; nothing at
+    /// all if there is or should be none. For programs that may change the settings.
+    SetPassword = 15,
+}
+
+/// Holds the settings. Only the system changes what is in it.
+pub const SYSTEM: &str = "/System";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskState {
+    pub encrypted: bool,
+    pub has_password: bool,
+    /// The password was not entered since the start.
+    pub locked: bool,
+}
+
+impl DiskState {
+    pub fn encode(self) -> u8 {
+        self.encrypted as u8 | (self.has_password as u8) << 1 | (self.locked as u8) << 2
+    }
 }
 
 impl Op {
     fn from_code(code: u8) -> Option<Self> {
         use Op::*;
-        [Stat, MakeFolder, Create, Read, Write, Remove, Rename, List, Usage, Sync, Check]
-            .into_iter()
-            .find(|op| *op as u8 == code)
+        [
+            Stat, MakeFolder, Create, Read, Write, Remove, Rename, List, Usage, Sync, Check,
+            Grant, State, Unlock, SetPassword,
+        ]
+        .into_iter()
+        .find(|op| *op as u8 == code)
     }
 }
 
@@ -111,6 +143,9 @@ impl fmt::Display for FileError {
                 FsError::TooBig => "file too big",
                 FsError::Io => "disk error",
                 FsError::Corrupt => "data on disk is damaged",
+                FsError::Denied => "not allowed (see Settings, Apps)",
+                FsError::Locked => "the disk is locked",
+                FsError::NoMemory => "not enough memory",
                 FsError::Blank | FsError::Foreign => "not a VayraOS disk",
             },
             Self::NoFiles => "no storage available",
@@ -123,15 +158,21 @@ impl fmt::Display for FileError {
 type Result<T> = core::result::Result<T, FileError>;
 
 fn call(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<Vec<u8>> {
+    let (answer, cap) = call_cap(op, path, a, b, data)?;
+    cap.map_or(Ok(()), Cap::close)?;
+    Ok(answer)
+}
+
+fn call_cap(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<(Vec<u8>, Option<Cap>)> {
     let to = env::files().ok_or(FileError::NoFiles)?;
     if path.len() > MAX_PATH || data.len() > CHUNK {
         return Err(FileError::PathTooLong);
     }
     let message = Request { op, a, b, path, data }.encode();
     let mut answer = [0; MAX_MESSAGE];
-    let n = env::request(to, &message, &mut answer)?;
-    match answer[..n].split_first() {
-        Some((0, result)) => Ok(result.to_vec()),
+    let r = env::request_cap(to, &message, &mut answer)?;
+    match answer[..r.len].split_first() {
+        Some((0, result)) => Ok((result.to_vec(), r.cap)),
         Some((code, _)) => Err(FileError::Fs(FsError::from_code(*code))),
         None => Err(FileError::NoFiles),
     }
@@ -295,4 +336,30 @@ pub fn file_name(path: &str) -> &str {
 
 pub fn join(folder: &str, name: &str) -> String {
     alloc::format!("{}/{}", folder.trim_end_matches('/'), name)
+}
+
+/// A capability for the filesystem that reaches only what `grants` say.
+pub fn grant(grants: &[Grant]) -> Result<Cap> {
+    let data = new_os_hal::access::encode(grants);
+    call_cap(Op::Grant, "/", 0, 0, &data)?.1.ok_or(FileError::NoFiles)
+}
+
+pub fn disk_state() -> Result<DiskState> {
+    let bits = call(Op::State, "/", 0, 0, &[])?.first().copied().unwrap_or(0);
+    Ok(DiskState {
+        encrypted: bits & 1 != 0,
+        has_password: bits & 2 != 0,
+        locked: bits & 4 != 0,
+    })
+}
+
+/// Fails with `Denied` if the password is wrong. Takes a moment on purpose.
+pub fn unlock(password: &str) -> Result<()> {
+    call(Op::Unlock, "/", 0, 0, password.as_bytes()).map(drop)
+}
+
+/// An empty password means none, before or after. `Denied` if the old one is wrong.
+pub fn set_password(old: &str, new: &str) -> Result<()> {
+    let data = [&(old.len() as u16).to_le_bytes(), old.as_bytes(), new.as_bytes()].concat();
+    call(Op::SetPassword, "/", 0, 0, &data).map(drop)
 }

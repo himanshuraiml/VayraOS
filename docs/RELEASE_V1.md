@@ -14,9 +14,9 @@
 | Phase | Scope | Key Modules |
 | :--- | :--- | :--- |
 | **Sprint 0** | Boot, W^X MMU, GICv3, Tickless Timer, EL0 `SVC #0` | `kernel/src/{boot.S, mmu.rs, gic.rs, timer.rs, interrupts.rs, proc.rs, virtio.rs, gpu.rs}` |
-| **Phase 1 (Sprints 1–6)** | Buddy Allocator, Syscall ABI, SpinLock, zRAM, Unified Push, Damage Compositor, Keystore | `abi/src/{caps.rs, ipc.rs, syscall.rs}`, `hal/src/{buddy.rs, sync.rs, zram.rs, push.rs, compositor.rs, keystore.rs}` |
+| **Phase 1 (Sprints 1–6)** | Buddy Allocator, Syscall ABI, SpinLock, zRAM, Unified Push, Damage Compositor, Keystore | `abi/src/{caps.rs, ipc.rs, syscall.rs}`, `hal/src/{buddy.rs, sync.rs, zram.rs, push.rs, compositor.rs}` |
 | **Phase 2 (Sprints 7–14)** | Encrypted CoW FS, `netd`, `radiod`, `audiod`, Virtual Camera, `notifd`, `.apx` Apps, Web Engine | `hal/src/{fs.rs, net.rs, telephony.rs, audio.rs, camera.rs, notif.rs, apps.rs, web.rs}` |
-| **Phase 3 (Sprints 15–20)** | INT4 SLM Math, AI Agent Guardrails, A/B OTA Rollback, `.apx` Signing, Cloud Sync Policy | `hal/src/{slm.rs, agent.rs, ota.rs, apx.rs, sync_policy.rs}` |
+| **Phase 3 (Sprints 15–20)** | INT4 SLM Math, AI Agent Guardrails, A/B OTA Rollback, `.apx` Signing, Cloud Sync Policy | `hal/src/{slm.rs, agent.rs, ota.rs, sync_policy.rs}` |
 | **Phase 4 (Sprints 21–24)** | ARM64 `Image` Header, PSCI/DVFS, Deterministic Fuzz Suite, v1.0 Release Manifest | `hal/src/{image_hdr.rs, psci.rs, fuzz.rs}` |
 
 ---
@@ -49,22 +49,5 @@ scripts/run.sh
 ```
 Builds, creates `vayraos_data.img` for your files on first use, and opens VayraOS in a window.
 
-### 3. Boot Dual-VM Encrypted Soft Bus + Graphical UI (macOS Cocoa)
-**Terminal 1 — Laptop (`mac=...:02`, 3-pane UI):**
-```bash
-qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy=false \
-  -cpu cortex-a57 -smp 4 -m 128M -display cocoa -serial stdio \
-  -device virtio-gpu-device \
-  -device virtio-net-device,netdev=n0,mac=52:54:00:00:00:02 \
-  -netdev socket,id=n0,listen=127.0.0.1:12346 \
-  -kernel target/aarch64-unknown-none/release/new_os_kernel
-```
-**Terminal 2 — Phone (`mac=...:01`, 1-pane UI):**
-```bash
-qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy=false \
-  -cpu cortex-a57 -smp 4 -m 128M -display cocoa -serial stdio \
-  -device virtio-gpu-device \
-  -device virtio-net-device,netdev=n0,mac=52:54:00:00:00:01 \
-  -netdev socket,id=n0,connect=127.0.0.1:12346 \
-  -kernel target/aarch64-unknown-none/release/new_os_kernel
-```
+### 3. Phone link
+The two-machine demo was removed: it had no real security. See Stage 5 in `ROADMAP.md`.

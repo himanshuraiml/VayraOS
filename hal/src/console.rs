@@ -35,7 +35,8 @@ pub struct Input<R> {
     edit: Vec<u8>,
     /// Lines typed ahead of the program that will read them.
     typed: VecDeque<Vec<u8>>,
-    readers: VecDeque<R>,
+    /// With `true` for those that want a secret.
+    readers: VecDeque<(R, bool)>,
     foreground: Option<(u32, u32)>,
     history: Vec<Vec<u8>>,
     history_at: usize,
@@ -57,12 +58,16 @@ impl<R> Input<R> {
         self.foreground = Some((sender, pid));
     }
 
-    pub fn read(&mut self, reader: R, backend: &mut impl Backend<Reader = R>) {
+    pub fn read(&mut self, reader: R, secret: bool, backend: &mut impl Backend<Reader = R>) {
         if self.readers.len() == MAX_READERS {
             return backend.dismiss(reader);
         }
-        self.readers.push_back(reader);
+        self.readers.push_back((reader, secret));
         self.deliver(backend);
+    }
+
+    fn is_secret(&self) -> bool {
+        self.readers.front().is_some_and(|r| r.1)
     }
 
     pub fn key(&mut self, key: u8, backend: &mut impl Backend<Reader = R>) {
@@ -78,10 +83,11 @@ impl<R> Input<R> {
             }
             CTRL_D if self.edit.is_empty() => self.enter(Vec::new(), backend),
             BACKSPACE | DELETE => {
-                if self.edit.pop().is_some() {
+                if self.edit.pop().is_some() && !self.is_secret() {
                     backend.echo(b"\x08 \x08");
                 }
             }
+            PREVIOUS_LINE | NEXT_LINE if self.is_secret() => {}
             PREVIOUS_LINE if self.history_at > 0 => self.recall(self.history_at - 1, backend),
             NEXT_LINE if self.history_at < self.history.len() => {
                 self.recall(self.history_at + 1, backend)
@@ -89,7 +95,8 @@ impl<R> Input<R> {
             b'\n' => {
                 backend.echo(b"\n");
                 let mut line = core::mem::take(&mut self.edit);
-                if !line.is_empty() && self.history.last() != Some(&line) {
+                let forget = line.is_empty() || self.is_secret();
+                if !forget && self.history.last() != Some(&line) {
                     if self.history.len() == MAX_HISTORY {
                         self.history.remove(0);
                     }
@@ -101,7 +108,9 @@ impl<R> Input<R> {
             }
             b' '..=b'~' if self.edit.len() < MAX_LINE / 2 => {
                 self.edit.push(key);
-                backend.echo(&[key]);
+                if !self.is_secret() {
+                    backend.echo(&[key]);
+                }
             }
             _ => {}
         }
@@ -125,7 +134,7 @@ impl<R> Input<R> {
 
     fn deliver(&mut self, backend: &mut impl Backend<Reader = R>) {
         while !self.typed.is_empty() && !self.readers.is_empty() {
-            let reader = self.readers.pop_front().expect("checked");
+            let (reader, _) = self.readers.pop_front().expect("checked");
             // If that program ended meanwhile, the next one gets the line.
             if backend.answer(reader, &self.typed[0]) {
                 self.typed.pop_front();
@@ -249,10 +258,10 @@ mod tests {
         typed(&mut input, &mut fake, b"lx\x08s\nsecond\n");
         fake.gone.push(1);
         for reader in 1..=3 {
-            input.read(reader, &mut fake); // 1 is gone, so its line goes to 2.
+            input.read(reader, false, &mut fake); // 1 is gone, so its line goes to 2.
         }
         typed(&mut input, &mut fake, &[PREVIOUS_LINE, PREVIOUS_LINE, PREVIOUS_LINE, b'!', b'\n']);
-        input.read(4, &mut fake);
+        input.read(4, false, &mut fake);
         assert_eq!(
             fake.answers,
             [(2, b"ls\n".to_vec()), (3, b"second\n".to_vec()), (4, b"ls!\n".to_vec())]
@@ -268,11 +277,23 @@ mod tests {
     fn interrupt_ends_the_program_or_gives_a_new_prompt() {
         let (mut input, mut fake) = (Input::new(), Fake::default());
         input.set_foreground(7, 9);
-        input.read(1, &mut fake);
+        input.read(1, false, &mut fake);
         typed(&mut input, &mut fake, &[b'x', CTRL_C]);
         assert_eq!((fake.ended.len(), fake.answers.len()), (1, 0));
         typed(&mut input, &mut fake, &[CTRL_C]);
         assert_eq!(fake.answers, [(1, b"\n".to_vec())]);
+    }
+
+    #[test]
+    fn secrets_are_not_shown_or_remembered() {
+        let (mut input, mut fake) = (Input::new(), Fake::default());
+        input.read(1, true, &mut fake);
+        typed(&mut input, &mut fake, b"pasx\x08s\n");
+        assert_eq!(fake.answers, [(1, b"pass\n".to_vec())]);
+        assert_eq!(fake.shown, b"\n");
+        input.read(2, false, &mut fake);
+        typed(&mut input, &mut fake, &[PREVIOUS_LINE, b'\n']);
+        assert_eq!(fake.answers[1], (2, b"\n".to_vec()));
     }
 
     #[test]

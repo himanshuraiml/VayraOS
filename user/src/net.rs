@@ -1,0 +1,156 @@
+//! Connections to other computers. The network server (`netd`) does the work; programs
+//! that were not given access to it have no way out.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::*;
+
+/// From a program to the server. The first byte is the operation.
+pub mod request {
+    /// Port (`u16`), then host name or address. Attached: where to send events.
+    pub const CONNECT: u8 = 1;
+    /// Connection (`u32`), then data. Attached: where to answer (empty) once it was taken.
+    pub const SEND: u8 = 2;
+    /// Connection (`u32`).
+    pub const CLOSE: u8 = 3;
+    /// Attached: where to send the status as text.
+    pub const STATUS: u8 = 4;
+}
+
+/// From the server to a program, about one connection.
+pub mod event {
+    /// Connection number (`u32`).
+    pub const OPENED: u8 = 1;
+    /// Followed by the data.
+    pub const DATA: u8 = 2;
+    /// The other side will send nothing more.
+    pub const ENDED: u8 = 3;
+    /// Reason, see [`super::NetError`].
+    pub const FAILED: u8 = 4;
+}
+
+/// Data per message.
+pub const CHUNK: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NetError {
+    /// This program may not use the network, or there is none.
+    Unavailable,
+    NoAddress,
+    UnknownHost,
+    Refused,
+    /// No answer, or the connection broke.
+    Lost,
+    TooMany,
+}
+
+impl NetError {
+    fn from_code(code: u8) -> Self {
+        use NetError::*;
+        let all = [Unavailable, NoAddress, UnknownHost, Refused, Lost, TooMany];
+        all.into_iter().find(|e| *e as u8 == code).unwrap_or(Lost)
+    }
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "no permission to use the network, or no network",
+            Self::NoAddress => "not connected to a network",
+            Self::UnknownHost => "there is no computer with this name",
+            Self::Refused => "the other computer refused the connection",
+            Self::Lost => "the connection was lost",
+            Self::TooMany => "too many connections",
+        })
+    }
+}
+
+/// A TCP connection. Not encrypted: see `tls.rs`.
+pub struct Stream {
+    server: Cap,
+    events: Cap,
+    id: u32,
+    ended: bool,
+}
+
+impl Stream {
+    pub fn connect(host: &str, port: u16, timeout_ms: u64) -> Result<Self, NetError> {
+        let server = env::network().ok_or(NetError::Unavailable)?;
+        let open = || {
+            let both = endpoint()?;
+            let (events, theirs) = (both.restrict(Rights::READ)?, both.restrict(Rights::WRITE)?);
+            both.close()?;
+            let m = [&[request::CONNECT], &port.to_le_bytes()[..], host.as_bytes()].concat();
+            let sent = server.send_with(&m, theirs);
+            theirs.close()?;
+            sent.map(|_| events)
+        };
+        let events = open().map_err(|_: SysError| NetError::Unavailable)?;
+        let mut stream = Self {
+            server,
+            events,
+            id: 0,
+            ended: false,
+        };
+        let mut buf = [0; 8];
+        let n = stream.event(&mut buf, timeout_ms)?;
+        match (buf[0], buf[1..n].try_into()) {
+            (event::OPENED, Ok(id)) => stream.id = u32::from_le_bytes(id),
+            _ => return Err(NetError::Lost),
+        }
+        Ok(stream)
+    }
+
+    fn event(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, NetError> {
+        let r = self.events.receive_within(buf, timeout_ms).map_err(|_| NetError::Lost)?;
+        match buf[..r.len] {
+            [event::FAILED, code, ..] => Err(NetError::from_code(code)),
+            [] => Err(NetError::Lost),
+            _ => Ok(r.len),
+        }
+    }
+
+    pub fn send(&mut self, data: &[u8]) -> Result<(), NetError> {
+        for part in data.chunks(CHUNK) {
+            let m = [&[request::SEND], &self.id.to_le_bytes()[..], part].concat();
+            // No answer means that the connection is gone.
+            match env::request(self.server, &m, &mut [0; 1]) {
+                Ok(0) => {}
+                _ => return Err(NetError::Lost),
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds received data to `out`. `false` if the other side has ended the connection.
+    pub fn receive(&mut self, out: &mut Vec<u8>, timeout_ms: u64) -> Result<bool, NetError> {
+        if self.ended {
+            return Ok(false);
+        }
+        let mut buf = [0; CHUNK + 1];
+        let n = self.event(&mut buf, timeout_ms)?;
+        self.ended = buf[0] != event::DATA;
+        if !self.ended {
+            out.extend_from_slice(&buf[1..n]);
+        }
+        Ok(!self.ended)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.server.send(&[&[request::CLOSE], &self.id.to_le_bytes()[..]].concat());
+        let _ = self.events.close();
+    }
+}
+
+/// Address, gateway and name server, one per line.
+pub fn status() -> Result<String, NetError> {
+    let server = env::network().ok_or(NetError::Unavailable)?;
+    let mut buf = [0; 512];
+    let n = env::request(server, &[request::STATUS], &mut buf).map_err(|_| NetError::Unavailable)?;
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}

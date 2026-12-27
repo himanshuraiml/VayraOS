@@ -56,6 +56,7 @@ fn main(_: u64) -> u32 {
             println!("No errors found.");
             print_usage(u);
         }),
+        "net" => net::status().map(|s| env::output(s.as_bytes())).map_err(|e| format!("{e}")),
         "uname" => {
             println!("VayraOS 0.2 aarch64, {} CPU(s)", cpu_count());
             Ok(())

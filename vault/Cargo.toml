@@ -1,0 +1,13 @@
+[package]
+name = "vayra_vault"
+version = "0.1.0"
+edition = "2021"
+description = "Disk encryption of VayraOS: published algorithms put together, nothing invented."
+
+[dependencies]
+new_os_hal = { path = "../hal" }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+xts-mode = { version = "0.5", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }

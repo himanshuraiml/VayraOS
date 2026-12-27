@@ -8,6 +8,24 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Offsets from UTC that are in use, in minutes.
+pub const ZONES: [i32; 38] = [
+    -720, -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120,
+    180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 525, 540, 570, 600, 630, 660, 720, 765,
+    780, 840,
+];
+
+/// `UTC+5:30`
+pub fn zone(offset: i32) -> String {
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!("UTC{sign}{}:{:02}", offset.abs() / 60, offset.abs() % 60)
+}
+
+/// Seconds since 1970 as a clock shows them `offset` minutes from UTC.
+pub fn local(offset: i32) -> u64 {
+    crate::unix_time().saturating_add_signed(offset as i64 * 60)
+}
+
 /// `Sun 27 Dec 2026`
 pub fn date(unix: u64) -> String {
     let days = unix / 86_400;

@@ -1,6 +1,6 @@
 //! The console on the serial port. (The Terminal app has its own.)
 
-use new_os_abi::syscall::console::{FOREGROUND, READ, WRITE};
+use new_os_abi::syscall::console::{FOREGROUND, READ, READ_SECRET, WRITE};
 use new_os_hal::console::{Backend, Input, CLEAR_SCREEN};
 use new_os_hal::objects::{Cap, Message};
 use new_os_hal::SerialPort;
@@ -71,9 +71,9 @@ impl Console {
         let mut cap = message.cap;
         match message.data.split_first() {
             Some((&WRITE, text)) => Serial.echo(text),
-            Some((&READ, _)) => {
+            Some((&(READ | READ_SECRET), _)) => {
                 if let Some(reader) = cap.take() {
-                    self.input.read(reader, &mut Serial);
+                    self.input.read(reader, message.data[0] == READ_SECRET, &mut Serial);
                 }
             }
             Some((&FOREGROUND, pid)) => {

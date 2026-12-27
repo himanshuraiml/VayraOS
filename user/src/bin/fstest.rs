@@ -6,7 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use vayra_user::files::{self, FileError};
+use vayra_user::files::{self, FileError, FsError, Grant};
 use vayra_user::*;
 
 entry!(main);
@@ -19,8 +19,9 @@ fn main(_: u64) -> u32 {
     let result = match args.get(1).map(String::as_str) {
         Some("write") => write_until(number(2)),
         Some("verify") => verify(number(2)),
+        Some("grants") => grants(),
         _ => {
-            eprintln!("usage: fstest write ROUNDS | verify LAST_SYNCED_ROUND");
+            eprintln!("usage: fstest write ROUNDS | verify LAST_SYNCED_ROUND | grants");
             return 2;
         }
     };
@@ -30,6 +31,61 @@ fn main(_: u64) -> u32 {
         Err(e) => println!("fstest: FAILED: {e}"),
     }
     (result != Ok(true)) as u32
+}
+
+/// Tries to get out of what a restricted capability allows.
+fn grants() -> Result<bool, FileError> {
+    const DENIED: Result<(), FileError> = Err(FileError::Fs(FsError::Denied));
+    let full = env::files();
+    let grant = |path: &str, write| Grant { path: path.into(), write };
+    let use_grants = |g: &[Grant]| -> Result<(), FileError> {
+        env::set_files(full);
+        env::set_files(Some(files::grant(g)?));
+        Ok(())
+    };
+    for path in ["/secret", "/read", "/mine/a"] {
+        if let Some(folder) = path.strip_suffix("/a") {
+            files::make_folder(folder)?;
+        }
+        files::create(path)?;
+        files::write(path, 0, b"text")?;
+    }
+
+    use_grants(&[grant("/mine", true), grant("/read", false)])?;
+    let mut ok = files::read_all("/mine/a")? == b"text" && files::read_all("/read")? == b"text";
+    files::create("/mine/b")?;
+    files::rename("/mine/b", "/mine/c")?;
+    files::remove("/mine/c")?;
+    ok &= files::usage().is_ok() && files::sync().is_ok();
+    for path in ["/", "/secret", "/System/settings", "/mine/../secret", "//secret", "/mine2", ""] {
+        ok &= files::stat(path).map(drop) == DENIED && files::list(path).map(drop) == DENIED;
+        ok &= files::read(path, 0).map(drop) == DENIED && files::create(path) == DENIED;
+        ok &= files::rename("/mine/a", path) == DENIED && files::rename(path, "/mine/x") == DENIED;
+        ok &= files::make_folder(path) == DENIED && files::remove(path) == DENIED;
+    }
+    ok &= files::write("/read", 0, b"x") == DENIED && files::remove("/read") == DENIED;
+    ok &= files::rename("/read", "/mine/x") == DENIED && files::rename("/mine/a", "/read") == DENIED;
+    // Nor can it get more, or touch the password.
+    ok &= files::grant(&[grant("/", true)]).map(drop) == DENIED && files::check().is_err();
+    ok &= files::unlock("x") == DENIED && files::set_password("", "mine now") == DENIED;
+
+    use_grants(&[grant("/", true), grant("/System", false)])?;
+    ok &= files::read_all("/secret")? == b"text" && files::stat("/System/settings").is_ok();
+    ok &= files::remove("/System/settings") == DENIED && files::set_password("", "x") == DENIED;
+    ok &= files::rename("/System", "/old") == DENIED && files::rename("/secret", "/System/x") == DENIED;
+
+    use_grants(&[])?;
+    ok &= files::stat("/mine/a").map(drop) == DENIED;
+    let first = env::files();
+    // Old capabilities may stop working, but never mean something else.
+    env::set_files(full);
+    for i in 0..300 {
+        files::grant(&[grant(&format!("/secret{i}"), true), grant("/secret", true)])?.close()?;
+    }
+    env::set_files(first);
+    ok &= files::stat("/secret").map(drop) == DENIED;
+    env::set_files(full);
+    Ok(ok && !files::disk_state()?.has_password)
 }
 
 /// The round number, then bytes that depend on it. The length also depends on it.

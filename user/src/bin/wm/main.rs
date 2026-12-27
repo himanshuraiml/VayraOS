@@ -16,6 +16,8 @@ use alloc::vec::Vec;
 use keys::Keyboard;
 use paint::{Screen, CURSOR_SIZE};
 use vayra_user::env::Command;
+use new_os_hal::access::allowed;
+use vayra_user::files::{FileError, FsError, Grant};
 use vayra_user::gfx::theme::{theme, Theme, THEMES};
 use vayra_user::gfx::{Font, Rect};
 use vayra_user::ui::key;
@@ -138,7 +140,7 @@ pub struct Desktop {
     /// The window that was told it has the keyboard.
     focused: Option<u64>,
     /// Programs started from here.
-    children: Vec<(u64, &'static str)>,
+    children: Vec<Child>,
     /// The selected app while the launcher is open.
     launcher: Option<usize>,
     notice: Option<(String, u64)>,
@@ -148,6 +150,27 @@ pub struct Desktop {
     keyboard: Keyboard,
     clipboard: Option<(Cap, i32)>,
     opened: i32,
+    super_held: bool,
+    /// Minutes from UTC.
+    zone: i32,
+    lock: Option<Lock>,
+}
+
+/// A program started from here.
+struct Child {
+    pid: u64,
+    title: &'static str,
+    /// The files it may use.
+    grants: Vec<Grant>,
+}
+
+/// The screen is locked: nothing but this is shown or can be used.
+#[derive(Default)]
+pub struct Lock {
+    typed: String,
+    /// The password is about to be checked, which takes a moment.
+    checking: bool,
+    message: &'static str,
 }
 
 fn main(_: u64) -> u32 {
@@ -163,19 +186,13 @@ fn main(_: u64) -> u32 {
 fn run() -> Result<u32, String> {
     let fail = |e: SysError| format!("cannot start: {e:?}");
     let screen = Screen::open().ok_or("no screen")?;
-    let pair = || {
-        let both = endpoint()?;
-        let ends = (both.restrict(Rights::READ)?, both.restrict(Rights::WRITE)?);
-        both.close()?;
-        Ok(ends)
-    };
-    let (system, to_system) = pair().map_err(fail)?;
-    let (clients, to_clients) = pair().map_err(fail)?;
-    watch_children(to_system).map_err(fail)?;
+    // Only the kernel sends to `system`, only apps to `clients`.
+    let (system, clients) = (endpoint().map_err(fail)?, endpoint().map_err(fail)?);
+    watch_children(system).map_err(fail)?;
     if let Some((device, _)) = env::screen() {
-        device.listen_to_input(to_system).map_err(fail)?;
+        device.listen_to_input(system).map_err(fail)?;
     }
-    env::set_windows(to_clients);
+    env::set_windows(clients.restrict(Rights::WRITE).map_err(fail)?);
 
     let phone = screen.area.w < PHONE_WIDTH;
     let mut d = Desktop {
@@ -194,8 +211,12 @@ fn run() -> Result<u32, String> {
         keyboard: Keyboard::default(),
         clipboard: None,
         opened: 0,
+        super_held: false,
+        zone: 0,
+        lock: None,
     };
-    d.set_theme(settings::load_theme());
+    d.lock();
+    d.load_settings();
     paint::paint(&mut d);
     println!("Desktop ready.");
 
@@ -234,6 +255,10 @@ fn run() -> Result<u32, String> {
         }
         d.update_focus();
         paint::paint(&mut d);
+        if d.lock.as_ref().is_some_and(|l| l.checking) {
+            d.check_password();
+            paint::paint(&mut d);
+        }
     }
 }
 
@@ -254,6 +279,41 @@ impl Desktop {
             until(now + RETRY_MS);
         }
         Wait::Ms(ms)
+    }
+
+    fn load_settings(&mut self) {
+        self.zone = settings::load_zone();
+        self.set_theme(settings::load_theme());
+    }
+
+    // --- Lock ---
+
+    fn lock(&mut self) {
+        if self.lock.is_none() && files::disk_state().is_ok_and(|s| s.has_password) {
+            self.set_launcher(self.phone.then_some(0));
+            self.release();
+            self.lock = Some(Lock::default());
+            self.screen.add_damage(self.screen.area);
+        }
+    }
+
+    fn check_password(&mut self) {
+        let Some(lock) = &mut self.lock else { return };
+        let result = files::unlock(&lock.typed);
+        self.screen.add_damage(self.screen.area);
+        if result.is_ok() {
+            self.lock = None;
+            self.load_settings();
+            return;
+        }
+        *lock = Lock {
+            message: match result {
+                Err(FileError::Fs(FsError::Denied)) => "Wrong password",
+                Err(FileError::Fs(FsError::NoMemory)) => "Not enough memory, try again",
+                _ => "The disk cannot be read",
+            },
+            ..Lock::default()
+        };
     }
 
     fn set_theme(&mut self, number: usize) {
@@ -342,7 +402,8 @@ impl Desktop {
 
     /// The window that has the keyboard.
     fn top(&self) -> Option<&Window> {
-        self.windows.last().filter(|w| w.shown() && (self.launcher.is_none() || !self.phone))
+        let covered = self.lock.is_some() || self.launcher.is_some() && self.phone;
+        self.windows.last().filter(|w| w.shown() && !covered)
     }
 
     fn update_focus(&mut self) {
@@ -459,7 +520,25 @@ impl Desktop {
     // --- Programs ---
 
     fn is_child(&self, pid: u64) -> bool {
-        self.children.iter().any(|(p, _)| *p == pid)
+        self.children.iter().any(|c| c.pid == pid)
+    }
+
+    fn is_app(&self, pid: u64, title: &str) -> bool {
+        self.children.iter().any(|c| c.pid == pid && c.title == title)
+    }
+
+    /// The files among `args`, with the access that `sender` has to them itself, so that
+    /// an app cannot have others open what it may not use. `None` if there is such a file.
+    fn passed_on(&self, args: &[String], sender: u64) -> Option<Vec<Grant>> {
+        let mut paths = args.iter().filter(|a| a.starts_with('/')).peekable();
+        if paths.peek().is_none() {
+            return Some(Vec::new());
+        }
+        // What an app starts has at most the access of that app.
+        let from = self.children.iter().find(|c| c.pid == sender || descends(sender, c.pid))?;
+        paths
+            .map(|p| allowed(&from.grants, p).map(|write| Grant { path: p.clone(), write }))
+            .collect()
     }
 
     fn has_strangers(&self) -> bool {
@@ -480,7 +559,7 @@ impl Desktop {
     }
 
     /// Starts an app, or shows it if it is one that needs only one window.
-    fn launch(&mut self, name: &str, args: &[String]) {
+    fn launch(&mut self, name: &str, args: &[String], opened: &[Grant]) {
         self.set_launcher(None);
         let Some(info) = app(name) else { return };
         let single = self.phone && args.is_empty()
@@ -489,8 +568,25 @@ impl Desktop {
             self.raise(i);
             return;
         }
-        match Command::new(info.name, args).start() {
-            Ok(pid) => self.children.push((pid, info.title)),
+        let access = settings::load_access(info);
+        // Without files if there is no disk, or it is locked.
+        let grants = access.files.grants(opened);
+        let files = files::grant(&grants).ok();
+        let started = Command {
+            files,
+            network: env::network().filter(|_| access.internet),
+            ..Command::new(info.name, args)
+        }
+        .start();
+        if let Some(cap) = files {
+            let _ = cap.close();
+        }
+        match started {
+            Ok(pid) => self.children.push(Child {
+                pid,
+                title: info.title,
+                grants,
+            }),
             Err(_) => self.show_notice(format!("Not enough memory to start {}", info.title)),
         }
     }
@@ -543,16 +639,26 @@ impl Desktop {
                 let text = core::str::from_utf8(m.get(1..)?).ok()?;
                 let mut parts = text.split('\0');
                 let name = parts.next()?;
-                self.launch(name, &parts.map(String::from).collect::<Vec<_>>());
+                let args: Vec<_> = parts.map(String::from).collect();
+                match self.passed_on(&args, sender) {
+                    Some(opened) => self.launch(name, &args, &opened),
+                    None => self.show_notice("An app tried to open a file it may not use".into()),
+                }
             }
             (request::THEME, ..) => self.set_theme(a.max(0) as usize),
-            (request::COPY, _, Some(memory)) => {
+            (request::ZONE, ..) if time::ZONES.contains(&a) => {
+                self.zone = a;
+                self.damage_bar();
+            }
+            (request::LOCK, ..) if self.is_app(sender, "Settings") => self.lock(),
+            // The clipboard belongs to the program the user is working with.
+            (request::COPY, Some(_), Some(memory)) if self.focused == Some(sender) => {
                 if let Some((old, _)) = self.clipboard.replace((memory, a)) {
                     let _ = old.close();
                 }
                 return None;
             }
-            (request::PASTE, _, Some(answer)) => {
+            (request::PASTE, Some(_), Some(answer)) if self.focused == Some(sender) => {
                 let _ = match self.clipboard {
                     Some((memory, len)) => answer.try_send_with(&encode(0, &[len], &[]), memory),
                     None => answer.try_send(&[0]),
@@ -560,8 +666,10 @@ impl Desktop {
                 return Some(answer);
             }
             (request::CLOSING, Some(i), _) => self.windows[i].close_by = None,
-            // Refused by the kernel unless the program was started from this desktop.
-            (request::END, ..) => drop(kill(a as u32 as u64)),
+            // The kernel refuses programs that were not started from this desktop.
+            (request::END, ..) if self.is_app(sender, "Activity") => {
+                let _ = kill(a as u32 as u64);
+            }
             (_, _, cap) => return cap,
         }
         cap
@@ -625,11 +733,11 @@ impl Desktop {
 
     fn system_message(&mut self, m: &[u8], sender: u64) {
         if let Some((pid, status)) = ended_child(sender, m) {
-            let title = self.children.iter().find(|(p, _)| *p == pid).map_or("An app", |c| c.1);
+            let title = self.children.iter().find(|c| c.pid == pid).map_or("An app", |c| c.title);
             if fault_class(status).is_some() {
                 self.show_notice(format!("{title} stopped working"));
             }
-            self.children.retain(|(p, _)| *p != pid);
+            self.children.retain(|c| c.pid != pid);
             if let Some(i) = self.find(pid) {
                 self.remove(i);
             }
@@ -733,6 +841,9 @@ impl Desktop {
     }
 
     fn wheel(&mut self, steps: i32) {
+        if self.lock.is_some() {
+            return;
+        }
         let (x, y) = self.mouse;
         if self.launcher.is_none() && self.work_area().contains(x, y) {
             if let Some(i) = self.window_at(x, y, 0) {
@@ -763,6 +874,9 @@ impl Desktop {
     }
 
     fn press(&mut self) {
+        if self.lock.is_some() {
+            return;
+        }
         let (x, y) = self.mouse;
         let clicks = self.count_click();
         if self.phone && y >= self.screen.area.h - NAVIGATION {
@@ -789,7 +903,7 @@ impl Desktop {
         }
         if self.launcher.is_some() {
             match (0..APPS.len()).find(|i| self.launcher_cell(*i).contains(x, y)) {
-                Some(i) => self.launch(APPS[i].name, &[]),
+                Some(i) => self.launch(APPS[i].name, &[], &[]),
                 None if self.phone || self.launcher_area().contains(x, y) => {}
                 None => self.set_launcher(None),
             }
@@ -840,7 +954,7 @@ impl Desktop {
         let last = self.windows.len().wrapping_sub(1);
         let mut of_app = (0..self.windows.len()).filter(|i| self.windows[*i].app == name);
         match (of_app.next(), of_app.next()) {
-            (None, _) => self.launch(name, &[]),
+            (None, _) => self.launch(name, &[], &[]),
             (Some(i), None) if i == last && self.windows[i].shown() && self.launcher.is_none() => {
                 self.minimize(i)
             }
@@ -849,12 +963,22 @@ impl Desktop {
     }
 
     fn key(&mut self, code: i32, down: bool) {
+        if code == keys::SUPER {
+            self.super_held = down;
+        }
         if self.keyboard.track(code, down) || !down {
             return;
+        }
+        if self.lock.is_some() {
+            return self.lock_key(code);
         }
         let modifiers = self.keyboard.modifiers();
         match code {
             keys::SUPER => return self.toggle_launcher(),
+            keys::L if self.super_held => {
+                self.set_launcher(None);
+                return self.lock();
+            }
             keys::TAB if modifiers & ALT != 0 => return self.switch(),
             keys::F4 if modifiers & ALT != 0 => {
                 if self.top().is_some() {
@@ -867,7 +991,7 @@ impl Desktop {
         if let Some(selected) = self.launcher {
             let last = APPS.len() - 1;
             let to = match code {
-                key::ENTER => return self.launch(APPS[selected].name, &[]),
+                key::ENTER => return self.launch(APPS[selected].name, &[], &[]),
                 key::ESC if !self.phone => None,
                 key::LEFT => Some(selected.saturating_sub(1)),
                 key::RIGHT => Some((selected + 1).min(last)),
@@ -887,6 +1011,29 @@ impl Desktop {
             // Its app has just ended: the key is for the window below.
             self.remove(last);
         }
+    }
+}
+
+impl Desktop {
+    fn lock_key(&mut self, code: i32) {
+        let char = self.keyboard.character(code);
+        let Some(lock) = self.lock.as_mut().filter(|l| !l.checking) else { return };
+        lock.message = "";
+        match code {
+            key::ENTER => lock.checking = !lock.typed.is_empty(),
+            key::BACKSPACE => drop(lock.typed.pop()),
+            key::ESC => lock.typed.clear(),
+            _ if char >= b' ' && lock.typed.len() < 256 => lock.typed.push(char as char),
+            _ => {}
+        }
+        let card = self.lock_card();
+        self.screen.add_damage(card);
+    }
+
+    fn lock_card(&self) -> Rect {
+        let s = self.screen.area;
+        let w = 360.min(s.w - 32);
+        Rect::new((s.w - w) / 2, s.h / 2 - 130, w, 220)
     }
 }
 

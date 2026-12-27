@@ -21,7 +21,9 @@ mod interrupts;
 mod kalloc;
 mod lock;
 mod mmu;
+mod net;
 mod proc;
+mod random;
 mod serial;
 mod smp;
 mod syscall;
@@ -33,6 +35,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use new_os_abi::caps::CapabilityTable;
 use new_os_abi::ipc::IpcRing;
+use new_os_abi::syscall::MAX_MESSAGE;
 use new_os_abi::{
     AiBackend, AiInferenceRequest, CrossDeviceCapability, DeviceClass, DistributedServiceKind,
     IpcMessageHeader, MemoryPressure, PowerProfile, Rights,
@@ -40,14 +43,14 @@ use new_os_abi::{
 use new_os_hal::agent::{AgentAction, AgentDecision};
 use new_os_hal::ai_daemon::{AiDaemon, AiDaemonState};
 use new_os_hal::apps::SystemApp;
-use new_os_hal::apx::ApxManifest;
 use new_os_hal::audio::{AudioPath, AudioSession};
 use new_os_hal::buddy::BuddyArena;
 use new_os_hal::camera::permit_virtual_camera;
 use new_os_hal::compositor::{DamageRect, DamageTracker};
-use new_os_hal::dtb::{dtb_total_size, parse_cpus, parse_memory_region, psci_uses_smc, DtbError};
+use new_os_hal::dtb::{
+    dtb_total_size, parse_cpus, parse_memory_region, parse_options, psci_uses_smc, DtbError,
+};
 use new_os_hal::image_hdr::{Arm64ImageHeader, IMAGE_HEADER_LEN};
-use new_os_hal::keystore::{SessionKey, TAG_LEN};
 use new_os_hal::net::{DnsCache, EthHeader, ETHERTYPE_SOFTBUS};
 use new_os_hal::legacy;
 use new_os_hal::notif::{Notification, NotificationCenter};
@@ -79,6 +82,8 @@ struct Machine {
     cpus: [u64; smp::MAX_CPUS],
     cpu_count: usize,
     psci_smc: Option<bool>,
+    /// Stays in place: that memory is never given to anyone.
+    options: &'static str,
 }
 
 fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
@@ -93,7 +98,7 @@ fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
     if size > MAX_DTB {
         return Err(DtbError::Truncated);
     }
-    let dtb = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+    let dtb: &'static [u8] = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
     let ram = parse_memory_region(dtb)?;
     kprintln!("[boot] DTB memory: base={:#x} size={:#x}", ram.base, ram.size);
     let mut cpus = [0; smp::MAX_CPUS];
@@ -103,6 +108,7 @@ fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
         cpu_count: parse_cpus(dtb, &mut cpus)?,
         cpus,
         psci_smc: psci_uses_smc(dtb)?,
+        options: parse_options(dtb)?,
     })
 }
 
@@ -137,6 +143,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             cpus: [0; smp::MAX_CPUS],
             cpu_count: 0,
             psci_smc: None,
+            options: "",
         }
     });
     let ram_end = machine.ram_end.min(mmu::RAM_LIMIT) & !(mmu::BLOCK - 1);
@@ -334,8 +341,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 
     // 10.5 Step 4 & 5: Scan VirtIO MMIO bus, init VirtIO-Net v2 & VirtIO-GPU v2,
     //       and run live two-VM Soft Bus handoff (Phone mac=...:01 -> Laptop mac=...:02).
-    let mut net_base: Option<usize> = None;
-    let mut net_mac = [0u8; 6];
+    let mut network: Option<net::Receiver> = None;
     let mut display: Option<gpu::Display> = None;
     let mut state_disk: Option<blk::Disk> = None;
     let mut file_disk: Option<blk::Disk> = None;
@@ -364,23 +370,14 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                     }
                 }
             }
-            if dev.kind == virtio::VirtioDeviceKind::Net && dev.version == 2 {
-                if let Some(info) = virtio::init_net_v2(dev.base) {
-                    net_base = Some(dev.base);
-                    net_mac = info.mac;
-                    serial.write_str("[virtio-net] DRIVER_OK qsize=");
-                    serial.write_dec_u64(info.queue_size as u64);
-                    serial.write_str(" mac=");
-                    for (i, b) in info.mac.iter().enumerate() {
-                        if i > 0 {
-                            serial.write_str(":");
-                        }
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
-                        serial.write_byte(HEX[(b >> 4) as usize]);
-                        serial.write_byte(HEX[(b & 0xF) as usize]);
-                    }
-                    serial.write_str("\n");
+            if dev.kind == virtio::VirtioDeviceKind::Net && dev.version == 2 && network.is_none() {
+                network = net::Receiver::start(dev.base);
+                if let Some(n) = &network {
+                    kprintln!("[virtio-net] ready, address {:02x?}", n.mac);
                 }
+            }
+            if dev.kind == virtio::VirtioDeviceKind::Rng && dev.version == 2 {
+                kprintln!("[virtio-rng] ready={}", random::start(dev.base));
             }
             if dev.kind == virtio::VirtioDeviceKind::Gpu && dev.version == 2 {
                 display = gpu::init(dev.base);
@@ -401,14 +398,6 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_str("[virtio] total attached devices=");
     serial.write_dec_u64(virtio_count as u64);
     serial.write_str("\n");
-
-    // Live cross-VM ENCRYPTED Ethernet Soft Bus handoff + GPU UI rendering based on MAC last byte.
-    const SOFTBUS_ETHERTYPE: [u8; 2] = [0x88, 0xB5];
-    const SESSION_KEY_BYTES: [u8; 16] = [
-        0x56, 0x61, 0x79, 0x72, 0x61, 0x4F, 0x53, 0x21, 0x91, 0xA2, 0xB3, 0xC4, 0xD5, 0xE6, 0xF7,
-        0x08,
-    ];
-    let session_key = SessionKey::new(SESSION_KEY_BYTES, 1);
 
     // Phase 1 Sprints 1–5 live kernel verification summary.
     let mut buddy = BuddyArena::new(alloc_base, 16);
@@ -456,7 +445,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let mut eth_buf = [0u8; 20];
     let hdr = EthHeader {
         dst: [0xFF; 6],
-        src: net_mac,
+        src: [2; 6],
         ethertype: ETHERTYPE_SOFTBUS,
     };
     let net_ok = hdr.encode(&mut eth_buf) && dns.lookup(1, 20) == Some([10, 0, 2, 2]);
@@ -517,8 +506,6 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let _ = ota.on_boot_attempt();
     let _ = ota.on_boot_attempt();
     let ota_ok = ota.on_boot_attempt() == BootSlot::A;
-    let apx_payload = b"vayraos-apx-v1";
-    let apx_ok = ApxManifest::sign(100, 1, Rights::READ, apx_payload).verify(apx_payload);
     let sync_ok = !(SyncConditions {
         on_wifi: false,
         is_charging: true,
@@ -532,8 +519,6 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_str(if agent_ok { "OK" } else { "FAIL" });
     serial.write_str(" ab_ota=");
     serial.write_str(if ota_ok { "OK" } else { "FAIL" });
-    serial.write_str(" apx_sig=");
-    serial.write_str(if apx_ok { "OK" } else { "FAIL" });
     serial.write_str(" cloud_sync=");
     serial.write_str(if sync_ok { "OK\n" } else { "FAIL\n" });
 
@@ -564,44 +549,43 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         proc::spawn_selftest(file_disk)
     } else {
         let old_state = state_disk.as_mut().and_then(read_old_state);
-        proc::spawn_init(file_disk, display.as_ref(), old_state.as_ref().map(|s| &s[..]))
+        proc::spawn_init(
+            file_disk,
+            display.as_ref(),
+            old_state.as_ref().map(|s| &s[..]),
+            network.as_ref().map(|n| n.mac),
+            machine.options,
+        )
     };
     if let Err(e) = started {
         kprintln!("[proc] could not start the first program: {:?}", e);
     }
     let mut console = Console::new();
 
-    if net_mac[5] == 0x01 {
-        if let Some(nb) = net_base {
-            let mut plain = [0u8; 12];
-            plain[0..4].copy_from_slice(&handoff_state.app_id.to_le_bytes());
-            plain[4..6].copy_from_slice(&handoff_state.route_id.to_le_bytes());
-            plain[6..8].copy_from_slice(&handoff_state.draft_len.to_le_bytes());
-            plain[8..12].copy_from_slice(&handoff_state.scroll_offset_px.to_le_bytes());
-
-            let mut frame = [0u8; 60];
-            frame[0..6].copy_from_slice(&[0xFF; 6]); // Broadcast dst
-            frame[6..12].copy_from_slice(&net_mac); // Src MAC
-            frame[12..14].copy_from_slice(&SOFTBUS_ETHERTYPE);
-            let sealed_len = session_key.seal(&plain, &mut frame[14..]).unwrap_or(0);
-            let target = timer.now_ns().saturating_add(400_000_000);
-            while timer.now_ns() < target {
-                core::hint::spin_loop();
-            }
-            let sent = sealed_len == 12 + TAG_LEN && unsafe { virtio::net_send_frame(nb, &frame) };
-            serial.write_str("[softbus-net] Phone TX ENCRYPTED EtherType=0x88b5 sent=");
-            serial.write_str(if sent { "OK\n" } else { "FAIL\n" });
-        }
-    }
-
     // What remains is the service task for devices that have no other owner.
-    let wake_on = input_irqs | net_base.map_or(0, virtio::irq_bit) | SERVICE_EVENTS;
-    let mut rx = [0u8; virtio::NET_BUF_SIZE];
+    let wake_on = input_irqs | network.as_ref().map_or(0, |n| virtio::irq_bit(n.base)) | SERVICE_EVENTS;
+    let mut frames: Vec<u8> = Vec::new();
     let mut input_events: Vec<u8> = Vec::new();
     loop {
         let more = console.poll();
-        while let Some(n) = net_base.and_then(|nb| unsafe { virtio::net_poll_rx(nb, &mut rx) }) {
-            receive_handoff(&session_key, &rx[..n]);
+        let mut frames_wait = false;
+        while let Some(n) = network.as_mut().filter(|_| !frames_wait) {
+            // As many as fit in one message.
+            while let Some(frame) = n.peek() {
+                if frames.len() + 2 + frame.len() > MAX_MESSAGE - 8 {
+                    break;
+                }
+                frames.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+                frames.extend_from_slice(frame);
+                n.take();
+            }
+            if frames.is_empty() {
+                break;
+            }
+            frames_wait = !proc::send_frames(&frames);
+            if !frames_wait {
+                frames.clear();
+            }
         }
         while let Some(ev) = unsafe { input::poll_any_event() } {
             if input_events.len() < MAX_INPUT_EVENTS * 8 {
@@ -619,8 +603,12 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             }
         }
         if !more {
-            // The window server is busy: offer the input again soon.
-            let timeout = if input_events.is_empty() { u64::MAX } else { 5_000_000 };
+            // A receiver is busy: offer it again soon.
+            let timeout = match (frames_wait, input_events.is_empty()) {
+                (true, _) => 1_000_000,
+                (_, false) => 5_000_000,
+                _ => u64::MAX,
+            };
             proc::wait_devices(wake_on, timeout);
         }
     }
@@ -642,24 +630,6 @@ fn holds_files(disk: &mut blk::Disk) -> bool {
     let readable = disk.read_sector(0, &mut first);
     let has_state = legacy::is_state(&first);
     readable && !has_state && disk.sectors >= blk::MIN_FS_SECTORS
-}
-
-/// Logs an app handoff sent by the phone; ignores every other frame.
-fn receive_handoff(key: &SessionKey, frame: &[u8]) {
-    let mut plain = [0u8; 12];
-    if frame.len() < 14 + 12 + TAG_LEN
-        || frame[12..14] != ETHERTYPE_SOFTBUS.to_be_bytes()
-        || key.open(&frame[14..14 + 12 + TAG_LEN], &mut plain).is_none()
-    {
-        return;
-    }
-    kprintln!(
-        "[softbus-net] Laptop RX AUTH+DECRYPT ok app_id={} route={} draft={} scroll={}",
-        u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]),
-        u16::from_le_bytes([plain[4], plain[5]]),
-        u16::from_le_bytes([plain[6], plain[7]]),
-        u32::from_le_bytes([plain[8], plain[9], plain[10], plain[11]]),
-    );
 }
 
 #[panic_handler]

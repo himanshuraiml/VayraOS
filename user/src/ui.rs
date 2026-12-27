@@ -17,6 +17,7 @@ pub mod key {
     pub const ESC: i32 = 1;
     pub const BACKSPACE: i32 = 14;
     pub const ENTER: i32 = 28;
+    pub const TAB: i32 = 15;
     pub const F2: i32 = 60;
     pub const HOME: i32 = 102;
     pub const UP: i32 = 103;
@@ -364,23 +365,31 @@ impl Ui {
                 _ => field.key(k),
             }
         }
+        self.draw_field(r, field, true);
+        false
+    }
+
+    /// Draws a field; `active` if it gets the keyboard.
+    pub fn draw_field(&mut self, r: Rect, field: &Field, active: bool) {
         let t = self.theme;
+        let text = field.shown();
         self.canvas.round(r, 6, t.sidebar);
-        self.canvas.outline(r, 6, t.accent);
+        self.canvas.outline(r, 6, if active { t.accent } else { t.border });
         let inner = r.inset(8);
-        let before = Font::Ui.width(&field.text[..field.cursor]);
+        let before = Font::Ui.width(&text[..field.cursor]);
         let left = inner.x - (before - inner.w + 4).max(0);
         let y = r.y + (r.h - Font::Ui.height()) / 2;
         let clip = self.canvas.clip();
         self.canvas.set_clip(inner.inset(-3).intersect(clip));
         if field.replace {
-            let w = Font::Ui.width(&field.text);
+            let w = Font::Ui.width(&text);
             self.canvas.fill(Rect::new(left, y, w, Font::Ui.height()), t.accent_soft);
         }
-        self.canvas.text(left, y, &field.text, Font::Ui, t.text);
-        self.canvas.fill(Rect::new(left + before, y, 2, Font::Ui.height()), t.accent);
+        self.canvas.text(left, y, &text, Font::Ui, t.text);
+        if active {
+            self.canvas.fill(Rect::new(left + before, y, 2, Font::Ui.height()), t.accent);
+        }
         self.canvas.set_clip(clip);
-        false
     }
 
     /// Darkens the window and draws a box in the middle. Returns the space inside.
@@ -452,14 +461,29 @@ pub struct Field {
     cursor: usize,
     /// Everything is selected: typing replaces it.
     replace: bool,
+    secret: bool,
 }
 
 impl Field {
+    /// For a password: shows only how long it is.
+    pub fn secret() -> Self {
+        Self {
+            secret: true,
+            ..Self::default()
+        }
+    }
+
+    /// What is drawn; as many bytes as the text.
+    fn shown(&self) -> String {
+        if self.secret { "*".repeat(self.text.len()) } else { self.text.clone() }
+    }
+
     pub fn new(text: &str) -> Self {
         Self {
             text: text.into(),
             cursor: text.len(),
             replace: !text.is_empty(),
+            secret: false,
         }
     }
 

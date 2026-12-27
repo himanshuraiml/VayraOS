@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use new_os_abi::syscall::{
-    layout, ProcInfo, SysError, SyscallNumber, DISK_BLOCK, MAX_DISK_RUN, MAX_MAP, MAX_MESSAGE,
-    NAME_LEN,
+    layout, ProcInfo, SysError, SyscallNumber, DISK_BLOCK, MAX_DISK_RUN, MAX_FRAME, MAX_LABEL,
+    MAX_MAP, MAX_MESSAGE, MAX_RANDOM, NAME_LEN,
 };
 use new_os_abi::{CapabilityHandle, Rights};
 use new_os_hal::frames::PAGE_SIZE;
@@ -18,7 +18,7 @@ use crate::kalloc::FRAMES;
 use crate::mmu::{alloc_zeroed, Access};
 use crate::proc::{self, cpu_count, Kernel, Mapping, MAX_PROCS, NOBODY};
 use crate::serial::{self, Pl011Serial};
-use crate::timer;
+use crate::{net, random, timer};
 
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
@@ -122,9 +122,17 @@ impl Kernel {
                 }),
                 Some(SyscallNumber::ScreenFlush) => self.flush(a0, a1, a2).map(|_| one(0)),
                 Some(SyscallNumber::InputListen) => self.screen(a0).and_then(|_| {
-                    let to = self.endpoint(a1, Rights::WRITE)?;
+                    let to = self.own_endpoint(a1)?;
                     self.listen_to_input(to);
                     Ok(one(0))
+                }),
+                Some(SyscallNumber::Label) => self.label(a0, a1).map(one),
+                Some(SyscallNumber::Random) => self.random(a0, a1).map(|_| one(0)),
+                Some(SyscallNumber::NetSend) => self.send_frame(a0, a1, a2).map(|_| one(0)),
+                Some(SyscallNumber::NetListen) => self.network(a0).and_then(|_| {
+                    let to = self.own_endpoint(a1)?;
+                    self.listen_to_network(to);
+                    Ok(one(self.mac))
                 }),
                 Some(SyscallNumber::CapDerive) => self.derive(a0, a1).map(one),
                 Some(SyscallNumber::CapClose) => self.close(a0).map(|_| one(0)),
@@ -222,19 +230,58 @@ impl Kernel {
         Ok(())
     }
 
-    fn endpoint(&mut self, handle: u64, needed: Rights) -> Result<Cap, SysError> {
-        let cap = self.cap(handle, needed)?;
+    /// An endpoint for messages from the kernel, as a capability to send to it. Only
+    /// whoever receives there may ask for them; others could use them to mislead it.
+    fn own_endpoint(&mut self, handle: u64) -> Result<Cap, SysError> {
+        let cap = self.cap(handle, Rights::READ.union(Rights::WRITE))?;
         match self.objects.can_send(cap.object) {
             Err(IpcError::WrongKind) => Err(SysError::Invalid),
             _ => Ok(Cap {
-                rights: needed,
+                rights: Rights::WRITE,
                 ..cap
             }),
         }
     }
 
+    fn label(&mut self, handle: u64, label: u64) -> Result<u64, SysError> {
+        let endpoint = self.cap(handle, Rights::READ)?.object;
+        if !(1..=MAX_LABEL).contains(&label) {
+            return Err(SysError::Invalid);
+        }
+        if self.current_proc().caps.is_full() {
+            return Err(SysError::NoMemory);
+        }
+        let cap = self.objects.create_label(endpoint, label as u32).ok_or(SysError::Invalid)?;
+        self.add_cap(cap)
+    }
+
+    fn random(&mut self, ptr: u64, len: u64) -> Result<(), SysError> {
+        let mut bytes = [0; MAX_RANDOM];
+        let bytes = bytes.get_mut(..len as usize).ok_or(SysError::Invalid)?;
+        if !random::fill(bytes) {
+            return Err(SysError::Unsupported);
+        }
+        let space = self.current_proc().space.as_ref();
+        let copied = space.is_some_and(|s| s.copy_out(ptr, bytes));
+        copied.then_some(()).ok_or(SysError::Fault)
+    }
+
+    fn network(&mut self, handle: u64) -> Result<(), SysError> {
+        let id = self.cap(handle, Rights::WRITE)?.object;
+        let ok = self.objects.is_device(id, Device::Network);
+        ok.then_some(()).ok_or(SysError::Invalid)
+    }
+
+    fn send_frame(&mut self, handle: u64, ptr: u64, len: u64) -> Result<(), SysError> {
+        self.network(handle)?;
+        let mut frame = [0; MAX_FRAME];
+        let frame = frame.get_mut(..len as usize).ok_or(SysError::Invalid)?;
+        self.copy_in(ptr, frame)?;
+        net::send(frame).then_some(()).ok_or(SysError::WouldBlock)
+    }
+
     fn watch_children(&mut self, handle: u64) -> Result<(), SysError> {
-        let to = self.endpoint(handle, Rights::WRITE)?;
+        let to = self.own_endpoint(handle)?;
         if !self.objects.reserve(to.object, MAX_PROCS) {
             return Err(SysError::NoMemory);
         }
@@ -548,7 +595,8 @@ impl Kernel {
     }
 
     fn send(&mut self, handle: u64, ptr: u64, len: u64, attach: u64) -> Result<(), Stop> {
-        let to = self.cap(handle, Rights::WRITE)?.object;
+        let through = self.cap(handle, Rights::WRITE)?.object;
+        let (to, label) = self.objects.destination(through);
         if len > MAX_MESSAGE as u64 {
             return Err(SysError::Invalid.into());
         }
@@ -573,7 +621,15 @@ impl Kernel {
             self.objects.retain(cap);
         }
         let sender = self.current_proc().pid;
-        self.objects.send(to, Message { sender, data, cap });
+        self.objects.send(
+            to,
+            Message {
+                sender,
+                label,
+                data,
+                cap,
+            },
+        );
         self.wake_blocked(Some(to));
         self.note_sent(to);
         Ok(())
@@ -618,7 +674,8 @@ impl Kernel {
                 space.copy_out(ptr, &message.data);
             }
             self.wake_blocked(Some(from));
-            return Ok([size as u64, cap, message.sender as u64 | (index as u64) << 32]);
+            let sender = message.sender as u64 | (index as u64) << 32 | (message.label as u64) << 33;
+            return Ok([size as u64, cap, sender]);
         }
         Err(stop)
     }

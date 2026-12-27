@@ -17,6 +17,8 @@ pub enum SyscallNumber {
     /// optionally handing over a copy of a capability. Blocks while the queue is full.
     SendIpc = 5,
     /// `(endpoint, ptr, len, timeout_ns)` -> `(message_len, cap_or_0, sender_pid)`.
+    /// Bits 33 and up of the sender hold the label of the capability it used (see
+    /// [`Self::Label`]), or 0.
     /// Blocks while empty; a timeout of 0 means forever.
     RecvIpc = 6,
     /// `(shared_memory, writable)` -> `(address, bytes)`.
@@ -65,7 +67,7 @@ pub enum SyscallNumber {
     /// the first one preferred. Bit 32 of the sender is set for the second. A timeout
     /// below 1000 only looks whether something is there.
     RecvAny = 27,
-    /// `(endpoint)`: from now on ended children need no [`Self::Wait`]; each is announced
+    /// `(endpoint)`, with the right to send and receive: from now on ended children need no [`Self::Wait`]; each is announced
     /// there with a [`notice::ENDED`] message.
     WatchChildren = 28,
     /// `(screen)` -> `(width, height)` in pixels.
@@ -73,8 +75,19 @@ pub enum SyscallNumber {
     /// `(screen, x << 32 | y, width << 32 | height)`: shows a changed part of the
     /// framebuffer. Returns before it is done.
     ScreenFlush = 30,
-    /// `(screen, endpoint)`: sends keyboard and mouse input there as [`notice::INPUT`].
+    /// `(screen, endpoint)`, the latter with both rights: sends keyboard and mouse input there as [`notice::INPUT`].
     InputListen = 31,
+    /// `(endpoint, label)` -> new capability that can send to it. Messages sent with it
+    /// carry the label (1 to [`MAX_LABEL`]), so the receiver knows what it allowed. Needs
+    /// the right to receive.
+    Label = 32,
+    /// `(ptr, len)`: fills at most [`MAX_RANDOM`] bytes with random data for cryptography.
+    Random = 33,
+    /// `(network, ptr, len)`: sends one Ethernet frame. `WouldBlock` if the device is busy.
+    NetSend = 34,
+    /// `(network, endpoint)` -> MAC address in the low 48 bits. Received frames go to the
+    /// endpoint from now on, as [`notice::FRAMES`].
+    NetListen = 35,
 }
 
 impl SyscallNumber {
@@ -111,6 +124,10 @@ impl SyscallNumber {
             29 => Some(Self::ScreenSize),
             30 => Some(Self::ScreenFlush),
             31 => Some(Self::InputListen),
+            32 => Some(Self::Label),
+            33 => Some(Self::Random),
+            34 => Some(Self::NetSend),
+            35 => Some(Self::NetListen),
             _ => None,
         }
     }
@@ -118,6 +135,10 @@ impl SyscallNumber {
 
 /// Largest message: one disk block plus room for a header and a path.
 pub const MAX_MESSAGE: usize = 4096 + 1024;
+pub const MAX_LABEL: u64 = (1 << 30) - 1; // Shifted by 33 it must not look like an error.
+pub const MAX_RANDOM: usize = 64;
+/// Largest Ethernet frame, without checksum.
+pub const MAX_FRAME: usize = 1514;
 pub const DISK_BLOCK: usize = 4096;
 pub const MAX_DISK_RUN: usize = 16;
 /// Largest single memory request, so one call never holds up other CPUs for long.
@@ -193,6 +214,8 @@ pub mod notice {
     /// Seven zero bytes, then events of 8 bytes: type and code (`u16`), value (`u32`),
     /// as defined by Linux evdev. Absolute positions go from 0 to 32767.
     pub const INPUT: u8 = 2;
+    /// Seven zero bytes, then for each frame its length (`u16`) and content.
+    pub const FRAMES: u8 = 3;
 }
 
 /// Messages understood by the console endpoint. The first byte selects the operation.
@@ -202,6 +225,8 @@ pub mod console {
     /// The attached endpoint receives one line including its newline, or an empty
     /// message for end of input (Ctrl-D).
     pub const READ: u8 = 2;
+    /// Like `READ`, but what is typed is not shown or remembered.
+    pub const READ_SECRET: u8 = 4;
     /// Followed by a pid (`u32`, little endian): started by the sender, to end on Ctrl-C.
     pub const FOREGROUND: u8 = 3;
 }
@@ -230,6 +255,12 @@ pub mod startup {
     pub const WINDOWS: u8 = 9;
     /// Followed by the newest sector of an old desktop state disk.
     pub const OLD_STATE: u8 = 10;
+    /// Attached: the raw network device.
+    pub const NETWORK_DEVICE: u8 = 11;
+    /// Attached: the network server.
+    pub const NETWORK: u8 = 12;
+    /// Followed by the options given to the kernel, such as `tz=330`.
+    pub const OPTIONS: u8 = 13;
 }
 
 /// The ARM exception class that killed the task, or `None` for a normal exit.

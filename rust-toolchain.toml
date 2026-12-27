@@ -1,0 +1,5 @@
+# llvm-tools: `ar` for the C parts of `ring`; the one of macOS cannot handle ELF files.
+[toolchain]
+channel = "stable"
+components = ["llvm-tools", "clippy", "rustfmt"]
+targets = ["aarch64-unknown-none"]

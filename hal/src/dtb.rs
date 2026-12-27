@@ -179,6 +179,20 @@ pub fn psci_uses_smc(dtb: &[u8]) -> Result<Option<bool>, DtbError> {
     Ok(found)
 }
 
+/// The options given to the kernel at start (`-append` in QEMU).
+pub fn parse_options(dtb: &[u8]) -> Result<&str, DtbError> {
+    let mut found = "";
+    walk(dtb, |p| {
+        let is_it = p.depth == 2 && p.node == b"chosen" && p.name == b"bootargs";
+        if is_it {
+            let text = core::str::from_utf8(p.data).unwrap_or("");
+            found = text.trim_end_matches('\0');
+        }
+        is_it
+    })?;
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

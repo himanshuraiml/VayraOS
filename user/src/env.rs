@@ -22,6 +22,9 @@ struct Env {
     screen: Option<Cap>,
     framebuffer: Option<Cap>,
     old_state: Vec<u8>,
+    network_device: Option<Cap>,
+    network: Option<Cap>,
+    options: String,
     output: Option<FileOutput>,
 }
 
@@ -47,6 +50,9 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     screen: None,
     framebuffer: None,
     old_state: Vec::new(),
+    network_device: None,
+    network: None,
+    options: String::new(),
     output: None,
 }));
 
@@ -82,6 +88,9 @@ pub fn start(arg: u64, cap: u64) -> u64 {
             startup::SCREEN => e.screen = r.cap,
             startup::FRAMEBUFFER => e.framebuffer = r.cap,
             startup::OLD_STATE => e.old_state = data.to_vec(),
+            startup::NETWORK_DEVICE => e.network_device = r.cap,
+            startup::NETWORK => e.network = r.cap,
+            startup::OPTIONS => e.options = String::from_utf8_lossy(data).into_owned(),
             startup::OUTPUT => {
                 let path = String::from_utf8_lossy(data).into_owned();
                 let offset = files::stat(&path).map_or(0, |s| s.size);
@@ -147,6 +156,26 @@ pub fn set_windows(cap: Cap) {
 /// The screen device and its framebuffer.
 pub fn screen() -> Option<(Cap, Cap)> {
     env().screen.zip(env().framebuffer)
+}
+
+/// The network card.
+pub fn network_device() -> Option<Cap> {
+    env().network_device
+}
+
+/// The network server, if this program may use the network.
+pub fn network() -> Option<Cap> {
+    env().network
+}
+
+pub fn set_network(cap: Option<Cap>) {
+    env().network = cap;
+}
+
+/// The value of an option given to the kernel as `name=value`.
+pub fn option(name: &str) -> Option<&'static str> {
+    let mut all = env().options.split_whitespace();
+    all.find_map(|o| o.strip_prefix(name)?.strip_prefix('='))
 }
 
 /// A sector of an old desktop state disk (see `new_os_hal::legacy`).
@@ -227,9 +256,18 @@ pub fn raw_error(line: &[u8]) {
 /// Reads a line from the console, including its newline. `None` at the end of input.
 /// Ends the program if the console is gone.
 pub fn read_line() -> Option<String> {
+    read(console::READ)
+}
+
+/// Like [`read_line`], for passwords: what is typed is not shown.
+pub fn read_secret() -> Option<String> {
+    read(console::READ_SECRET)
+}
+
+fn read(how: u8) -> Option<String> {
     let cap = env().console?;
     let mut buf = [0; 1024];
-    let n = match request(cap, &[console::READ], &mut buf) {
+    let n = match request(cap, &[how], &mut buf) {
         Err(SysError::Closed) => exit(1),
         result => result.ok()?,
     };
@@ -262,7 +300,7 @@ pub fn request_cap(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<Received, 
     result
 }
 
-/// Starts a program with this program's folder, console, files and windows.
+/// Starts a program with this program's folder, console, windows and options.
 pub struct Command<'a> {
     pub name: &'a str,
     pub args: &'a [String],
@@ -273,6 +311,10 @@ pub struct Command<'a> {
     pub ready: Option<Cap>,
     /// The screen and its framebuffer.
     pub screen: Option<(Cap, Cap)>,
+    pub network_device: Option<Cap>,
+    /// What the program may reach; this program's own files and network unless changed.
+    pub files: Option<Cap>,
+    pub network: Option<Cap>,
 }
 
 impl<'a> Command<'a> {
@@ -285,6 +327,9 @@ impl<'a> Command<'a> {
             disk: None,
             ready: None,
             screen: None,
+            network_device: None,
+            files: files(),
+            network: network(),
         }
     }
 
@@ -303,10 +348,12 @@ impl<'a> Command<'a> {
         let start = || {
             let caps = [
                 (startup::CONSOLE, self.console.or(console())),
-                (startup::FILES, files()),
+                (startup::FILES, self.files),
                 (startup::DISK, self.disk),
                 (startup::READY, self.ready),
                 (startup::WINDOWS, windows()),
+                (startup::NETWORK, self.network),
+                (startup::NETWORK_DEVICE, self.network_device),
                 (startup::SCREEN, self.screen.map(|s| s.0)),
                 (startup::FRAMEBUFFER, self.screen.map(|s| s.1)),
             ];
@@ -316,6 +363,10 @@ impl<'a> Command<'a> {
                 }
             }
             to.send(&text)?;
+            // No more than 8 messages in all: nobody receives them yet.
+            if !env().options.is_empty() {
+                to.send(&[&[startup::OPTIONS], env().options.as_bytes()].concat())?;
+            }
             if self.output.is_some() {
                 to.send(&output)?;
             }

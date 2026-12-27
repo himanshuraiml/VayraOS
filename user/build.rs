@@ -1,6 +1,71 @@
+//! Sets the memory layout of programs and adds the assembly files of `ring`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::{env, fs};
+
 fn main() {
-    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let root = env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg-bins=-T{root}/user.ld");
     println!("cargo:rustc-link-arg-bins=-zmax-page-size=4096");
     println!("cargo:rerun-if-changed=user.ld");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    add_ring_assembly();
+}
+
+/// `ring` comes with assembly for this processor, but its build script only includes it
+/// for operating systems that it knows. The files are the same for all with ELF.
+fn add_ring_assembly() {
+    let ring = ring_folder();
+    let version = ring.file_name().unwrap().to_str().unwrap().strip_prefix("ring-").unwrap();
+    let prefix = format!("ring_core_{}__", version.replace('.', "_"));
+    let mut files: Vec<PathBuf> = fs::read_dir(ring.join("pregenerated"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|f| {
+            let name = f.file_name().unwrap().to_str().unwrap();
+            name.contains("armv8") && name.ends_with("-linux64.S") || name == "aesv8-armx-linux64.S"
+                || name == "ghashv8-armx-linux64.S"
+        })
+        .collect();
+    files.sort();
+
+    // Like ring's own build script: names get a prefix with the version.
+    let mut names = String::new();
+    for file in &files {
+        let text = fs::read_to_string(file).unwrap();
+        for name in text.lines().filter_map(|l| l.strip_prefix(".globl")) {
+            let name = name.trim();
+            // Rust and assembly disagree about some names; ring's script knows these too.
+            let known_as = match name.strip_prefix("ecp_nistz256_") {
+                Some("ord_mul_mont") => "p256_scalar_mul_mont",
+                Some("ord_sqr_mont") => "p256_scalar_sqr_rep_mont",
+                Some(n) if n.starts_with("point_") || n.ends_with("_mont") => &format!("p256_{n}"),
+                _ => name,
+            };
+            names += &format!("#define {name} {prefix}{known_as}\n");
+        }
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let headers = out.join("ring_core_generated");
+    fs::create_dir_all(&headers).unwrap();
+    fs::write(headers.join("prefix_symbols_asm.h"), names).unwrap();
+    cc::Build::new().include(ring.join("include")).include(&out).files(&files).compile("ring_asm");
+}
+
+/// Where cargo keeps the source of the version in use.
+fn ring_folder() -> PathBuf {
+    let out = Command::new(env::var("CARGO").unwrap())
+        .args(["metadata", "--format-version=1", "--offline", "--locked"])
+        .output()
+        .expect("could not run cargo metadata");
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.split('"')
+        .map(Path::new)
+        .filter(|p| p.ends_with("Cargo.toml"))
+        .filter_map(Path::parent)
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ring-0.")))
+        .expect("ring is not among the dependencies")
+        .into()
 }

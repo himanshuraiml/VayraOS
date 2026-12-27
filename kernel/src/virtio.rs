@@ -36,7 +36,7 @@ const REG_QUEUE_USED_HIGH: usize = 0x0A4;
 const REG_QUEUE_NOTIFY: usize = 0x050;
 const REG_INTERRUPT_STATUS: usize = 0x060;
 const REG_INTERRUPT_ACK: usize = 0x064;
-const REG_CONFIG: usize = 0x100;
+pub const REG_CONFIG: usize = 0x100;
 /// Slot 0's interrupt on QEMU `virt`; the other slots follow in order.
 const FIRST_IRQ: u32 = 48;
 
@@ -45,21 +45,13 @@ const STATUS_DRIVER: u32 = 2;
 const STATUS_DRIVER_OK: u32 = 4;
 const STATUS_FEATURES_OK: u32 = 8;
 
-const VIRTQ_DESC_F_WRITE: u16 = 2;
-const VIRTIO_NET_HDR_LEN: usize = 12;
-pub const NET_BUF_SIZE: usize = 256;
-
-const NET_QUEUE_SIZE: usize = 16;
-static mut NET_RX_QUEUE: SplitVirtqueue<NET_QUEUE_SIZE> = SplitVirtqueue::new();
-static mut NET_TX_QUEUE: SplitVirtqueue<NET_QUEUE_SIZE> = SplitVirtqueue::new();
-static mut NET_RX_BUF: [u8; NET_BUF_SIZE] = [0; NET_BUF_SIZE];
-static mut NET_TX_BUF: [u8; NET_BUF_SIZE] = [0; NET_BUF_SIZE];
-static mut NET_LAST_USED_RX: u16 = 0;
+pub const VIRTQ_DESC_F_WRITE: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioDeviceKind {
     Net,
     Blk,
+    Rng,
     Console,
     Gpu,
     Input,
@@ -71,6 +63,7 @@ impl VirtioDeviceKind {
         match id {
             1 => Self::Net,
             2 => Self::Blk,
+            4 => Self::Rng,
             3 => Self::Console,
             16 => Self::Gpu,
             18 => Self::Input,
@@ -82,6 +75,7 @@ impl VirtioDeviceKind {
         match self {
             Self::Net => "Net",
             Self::Blk => "Blk",
+            Self::Rng => "Rng",
             Self::Console => "Console",
             Self::Gpu => "Gpu",
             Self::Input => "Input",
@@ -99,159 +93,90 @@ pub struct VirtioDevice {
     pub vendor_id: u32,
 }
 
-/// Result of bringing up a modern VirtIO MMIO v2 network interface.
-pub struct NetInitInfo {
-    pub mac: [u8; 6],
-    pub queue_size: u32,
-}
-
-unsafe fn setup_queue_v2(base: usize, queue_idx: u32, queue: &SplitVirtqueue<NET_QUEUE_SIZE>) -> bool {
-    write_volatile((base + REG_QUEUE_SEL) as *mut u32, queue_idx);
-    let max_num = read_volatile((base + REG_QUEUE_NUM_MAX) as *const u32);
-    if max_num == 0 || max_num < NET_QUEUE_SIZE as u32 {
-        return false;
-    }
-    write_volatile((base + REG_QUEUE_NUM) as *mut u32, NET_QUEUE_SIZE as u32);
-    let desc = queue.desc_addr();
-    let avail = queue.avail_addr();
-    let used = queue.used_addr();
-    write_volatile((base + REG_QUEUE_DESC_LOW) as *mut u32, desc as u32);
-    write_volatile((base + REG_QUEUE_DESC_HIGH) as *mut u32, (desc >> 32) as u32);
-    write_volatile((base + REG_QUEUE_AVAIL_LOW) as *mut u32, avail as u32);
-    write_volatile((base + REG_QUEUE_AVAIL_HIGH) as *mut u32, (avail >> 32) as u32);
-    write_volatile((base + REG_QUEUE_USED_LOW) as *mut u32, used as u32);
-    write_volatile((base + REG_QUEUE_USED_HIGH) as *mut u32, (used >> 32) as u32);
-    write_volatile((base + REG_QUEUE_READY) as *mut u32, 1);
-    true
-}
-
-/// Initializes a modern VirtIO MMIO v2 network device (queues 0=RX, 1=TX) and reads its MAC.
+/// Starts a device: agrees on `VIRTIO_F_VERSION_1` and those of `features` it has, then
+/// sets up its queues.
 ///
 /// # Safety
-/// `base` must point to a valid VirtIO MMIO v2 Net device mapped as Device-nGnRnE.
-pub unsafe fn init_net_v2(base: usize) -> Option<NetInitInfo> {
-    // 1. Reset device.
-    write_volatile((base + REG_STATUS) as *mut u32, 0);
-    // 2. Acknowledge & claim driver.
+/// `base` must be a device found by [`scan`], and the queues must live forever.
+pub unsafe fn start<const N: usize>(
+    base: usize,
+    features: u32,
+    queues: &[*const SplitVirtqueue<N>],
+) -> bool {
+    let write = |reg: usize, value: u32| write_volatile((base + reg) as *mut u32, value);
+    let read = |reg: usize| read_volatile((base + reg) as *const u32);
+    write(REG_STATUS, 0);
     let mut status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
-    write_volatile((base + REG_STATUS) as *mut u32, status);
-
-    // 3. Negotiate minimal features: VIRTIO_NET_F_MAC (bit 5) + VIRTIO_F_VERSION_1 (bit 32).
-    write_volatile((base + REG_DEVICE_FEATURES_SEL) as *mut u32, 0);
-    let dev_feat_lo = read_volatile((base + REG_DEVICE_FEATURES) as *const u32);
-    write_volatile((base + REG_DRIVER_FEATURES_SEL) as *mut u32, 0);
-    write_volatile((base + REG_DRIVER_FEATURES) as *mut u32, dev_feat_lo & (1 << 5));
-
-    write_volatile((base + REG_DEVICE_FEATURES_SEL) as *mut u32, 1);
-    let dev_feat_hi = read_volatile((base + REG_DEVICE_FEATURES) as *const u32);
-    write_volatile((base + REG_DRIVER_FEATURES_SEL) as *mut u32, 1);
-    write_volatile((base + REG_DRIVER_FEATURES) as *mut u32, dev_feat_hi & 1);
-
+    write(REG_STATUS, status);
+    for (half, wanted) in [(0, features), (1, 1)] {
+        write(REG_DEVICE_FEATURES_SEL, half);
+        let offered = read(REG_DEVICE_FEATURES);
+        write(REG_DRIVER_FEATURES_SEL, half);
+        write(REG_DRIVER_FEATURES, offered & wanted);
+    }
     status |= STATUS_FEATURES_OK;
-    write_volatile((base + REG_STATUS) as *mut u32, status);
-    if (read_volatile((base + REG_STATUS) as *const u32) & STATUS_FEATURES_OK) == 0 {
-        return None;
-    }
-
-    // 4. Configure RX (queue 0) and TX (queue 1) split virtqueues.
-    let rx_q = &*core::ptr::addr_of!(NET_RX_QUEUE);
-    let tx_q = &*core::ptr::addr_of!(NET_TX_QUEUE);
-    if !setup_queue_v2(base, 0, rx_q) || !setup_queue_v2(base, 1, tx_q) {
-        return None;
-    }
-
-    // 5. Mark device live (`DRIVER_OK`).
-    status |= STATUS_DRIVER_OK;
-    write_volatile((base + REG_STATUS) as *mut u32, status);
-
-    // 6. Read 6-byte MAC address from device config space (`0x100..0x106`).
-    let mut mac = [0u8; 6];
-    for (i, byte) in mac.iter_mut().enumerate() {
-        *byte = read_volatile((base + REG_CONFIG + i) as *const u8);
-    }
-
-    // 7. Pre-post one RX buffer on queue 0 so incoming frames are captured immediately.
-    net_post_rx(base);
-
-    Some(NetInitInfo {
-        mac,
-        queue_size: NET_QUEUE_SIZE as u32,
-    })
-}
-
-/// Posts `NET_RX_BUF` to VirtIO-Net RX queue 0 so the host can deliver an Ethernet frame.
-///
-/// # Safety
-/// Must be called only after `init_net_v2(base)` succeeds.
-pub unsafe fn net_post_rx(base: usize) {
-    let rx_q = &mut *core::ptr::addr_of_mut!(NET_RX_QUEUE);
-    let buf_ptr = core::ptr::addr_of_mut!(NET_RX_BUF) as u64;
-    rx_q.desc[0].addr = buf_ptr;
-    rx_q.desc[0].len = NET_BUF_SIZE as u32;
-    rx_q.desc[0].flags = VIRTQ_DESC_F_WRITE;
-    rx_q.desc[0].next = 0;
-
-    let avail_idx = rx_q.avail.idx;
-    rx_q.avail.ring[(avail_idx as usize) % NET_QUEUE_SIZE] = 0;
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    rx_q.avail.idx = avail_idx.wrapping_add(1);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
-}
-
-/// Sends a raw Ethernet frame over VirtIO-Net TX queue 1 (prepending 12-byte virtio_net_hdr).
-///
-/// # Safety
-/// Must be called only after `init_net_v2(base)` succeeds.
-pub unsafe fn net_send_frame(base: usize, frame: &[u8]) -> bool {
-    let total_len = VIRTIO_NET_HDR_LEN + frame.len();
-    if total_len > NET_BUF_SIZE {
+    write(REG_STATUS, status);
+    if read(REG_STATUS) & STATUS_FEATURES_OK == 0 {
         return false;
     }
-    let tx_buf = &mut *core::ptr::addr_of_mut!(NET_TX_BUF);
-    // Zero 12-byte virtio_net_hdr_v1.
-    for b in tx_buf[..VIRTIO_NET_HDR_LEN].iter_mut() {
-        *b = 0;
+    for (index, queue) in queues.iter().enumerate() {
+        write(REG_QUEUE_SEL, index as u32);
+        if read(REG_QUEUE_NUM_MAX) < N as u32 {
+            return false;
+        }
+        write(REG_QUEUE_NUM, N as u32);
+        let queue = &**queue;
+        for (low, high, addr) in [
+            (REG_QUEUE_DESC_LOW, REG_QUEUE_DESC_HIGH, queue.desc_addr()),
+            (REG_QUEUE_AVAIL_LOW, REG_QUEUE_AVAIL_HIGH, queue.avail_addr()),
+            (REG_QUEUE_USED_LOW, REG_QUEUE_USED_HIGH, queue.used_addr()),
+        ] {
+            write(low, addr as u32);
+            write(high, (addr >> 32) as u32);
+        }
+        write(REG_QUEUE_READY, 1);
     }
-    tx_buf[VIRTIO_NET_HDR_LEN..total_len].copy_from_slice(frame);
-
-    let tx_q = &mut *core::ptr::addr_of_mut!(NET_TX_QUEUE);
-    tx_q.desc[0].addr = tx_buf.as_ptr() as u64;
-    tx_q.desc[0].len = total_len as u32;
-    tx_q.desc[0].flags = 0;
-    tx_q.desc[0].next = 0;
-
-    let avail_idx = tx_q.avail.idx;
-    tx_q.avail.ring[(avail_idx as usize) % NET_QUEUE_SIZE] = 0;
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    tx_q.avail.idx = avail_idx.wrapping_add(1);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 1);
+    write(REG_STATUS, status | STATUS_DRIVER_OK);
     true
 }
 
-/// Copies the next received Ethernet frame into `out` and returns its length.
-/// The device buffer is always handed back, so bad frames cannot block later ones.
+/// Hands descriptor `id` to the device.
 ///
 /// # Safety
-/// Must be called only after `init_net_v2(base)` succeeds.
-pub unsafe fn net_poll_rx(base: usize, out: &mut [u8; NET_BUF_SIZE]) -> Option<usize> {
-    let rx_q = &*core::ptr::addr_of!(NET_RX_QUEUE);
-    let used_idx = read_volatile(&rx_q.used.idx as *const u16);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-    if used_idx == NET_LAST_USED_RX {
+/// `queue` must be queue `index` of the started device at `base`, and the descriptor must
+/// describe memory that stays valid until the device has used it.
+pub unsafe fn offer<const N: usize>(
+    base: usize,
+    index: u32,
+    queue: *mut SplitVirtqueue<N>,
+    id: usize,
+) {
+    use core::sync::atomic::{fence, Ordering};
+    let avail = core::ptr::addr_of_mut!((*queue).avail);
+    let at = read_volatile(core::ptr::addr_of!((*avail).idx));
+    write_volatile(core::ptr::addr_of_mut!((*avail).ring[at as usize % N]), id as u16);
+    fence(Ordering::Release);
+    write_volatile(core::ptr::addr_of_mut!((*avail).idx), at.wrapping_add(1));
+    fence(Ordering::SeqCst);
+    write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, index);
+}
+
+/// The next descriptor the device has finished with, and how many bytes it wrote.
+///
+/// # Safety
+/// `queue` must belong to a started device.
+pub unsafe fn take_used<const N: usize>(
+    queue: *const SplitVirtqueue<N>,
+    last: &mut u16,
+) -> Option<(usize, usize)> {
+    let used = core::ptr::addr_of!((*queue).used);
+    if read_volatile(core::ptr::addr_of!((*used).idx)) == *last {
         return None;
     }
-    let elem = read_volatile(&rx_q.used.ring[(NET_LAST_USED_RX as usize) % NET_QUEUE_SIZE]);
-    NET_LAST_USED_RX = NET_LAST_USED_RX.wrapping_add(1);
-    let len = elem.len as usize;
-    let valid = len > VIRTIO_NET_HDR_LEN && len <= NET_BUF_SIZE;
-    if valid {
-        let buf = &*core::ptr::addr_of!(NET_RX_BUF);
-        out[..len - VIRTIO_NET_HDR_LEN].copy_from_slice(&buf[VIRTIO_NET_HDR_LEN..len]);
-    }
-    net_post_rx(base);
-    valid.then(|| len - VIRTIO_NET_HDR_LEN)
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    let elem = read_volatile(core::ptr::addr_of!((*used).ring[*last as usize % N]));
+    *last = last.wrapping_add(1);
+    Some((elem.id as usize % N, elem.len as usize))
 }
 
 /// Scans all 32 VirtIO MMIO slots and invokes `on_device` for every attached device.

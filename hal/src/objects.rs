@@ -19,6 +19,8 @@ pub struct Cap {
 
 pub struct Message {
     pub sender: u32,
+    /// Label of the capability it was sent with, or 0.
+    pub label: u32,
     pub data: Vec<u8>,
     /// Owns one reference to the object.
     pub cap: Option<Cap>,
@@ -39,12 +41,19 @@ enum Object {
         kind: Device,
         refs: u32,
     },
+    /// Leads to an endpoint and marks what is sent through it. Holds one right to send.
+    Label {
+        target: u32,
+        label: u32,
+        refs: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
     Disk,
     Screen,
+    Network,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +137,30 @@ impl ObjectStore {
         })
     }
 
+    /// Creates a way to send to `endpoint` that marks messages with `label`.
+    pub fn create_label(&mut self, endpoint: u32, label: u32) -> Option<Cap> {
+        if !matches!(self.get(endpoint), Some(Object::Endpoint { .. })) {
+            return None;
+        }
+        let object = self.insert(Object::Label { target: endpoint, label, refs: 1 }).ok()?;
+        self.retain(Cap {
+            object: endpoint,
+            rights: Rights::WRITE,
+        });
+        Some(Cap {
+            object,
+            rights: Rights::WRITE,
+        })
+    }
+
+    /// The endpoint that sending to `id` reaches, and the label to put on the message.
+    pub fn destination(&mut self, id: u32) -> (u32, u32) {
+        match self.get(id) {
+            Some(Object::Label { target, label, .. }) => (*target, *label),
+            _ => (id, 0),
+        }
+    }
+
     pub fn is_device(&mut self, id: u32, wanted: Device) -> bool {
         matches!(self.get(id), Some(Object::Device { kind, .. }) if *kind == wanted)
     }
@@ -160,13 +193,16 @@ impl ObjectStore {
                 *senders += cap.rights.contains(Rights::WRITE) as u32;
                 *receivers += cap.rights.contains(Rights::READ) as u32;
             }
-            Object::Shared { refs, .. } | Object::Device { refs, .. } => *refs += 1,
+            Object::Shared { refs, .. }
+            | Object::Device { refs, .. }
+            | Object::Label { refs, .. } => *refs += 1,
         }
     }
 
     /// Drops one holder of `cap`, destroying the object after the last one.
     pub fn release(&mut self, cap: Cap, free_page: &mut dyn FnMut(usize)) {
         let mut undelivered = VecDeque::new();
+        let mut led_to = None;
         let refs = match self.get(cap.object).expect("live object") {
             Object::Endpoint {
                 queue,
@@ -196,11 +232,20 @@ impl ObjectStore {
                 *refs -= 1;
                 *refs
             }
+            Object::Label { target, refs, .. } => {
+                *refs -= 1;
+                led_to = (*refs == 0).then_some(*target);
+                *refs
+            }
         };
         if refs == 0 {
             self.slots[cap.object as usize] = None;
         }
-        for cap in undelivered.into_iter().filter_map(|m| m.cap) {
+        let sender = led_to.map(|object| Cap {
+            object,
+            rights: Rights::WRITE,
+        });
+        for cap in undelivered.into_iter().filter_map(|m| m.cap).chain(sender) {
             self.release(cap, free_page);
         }
     }
@@ -276,6 +321,7 @@ mod tests {
     fn msg(n: u8, cap: Option<Cap>) -> Message {
         Message {
             sender: 1,
+            label: 0,
             data: vec![n],
             cap,
         }
@@ -305,6 +351,28 @@ mod tests {
             assert_eq!(s.receive(id).unwrap().data[0], i as u8);
         }
         assert_eq!(s.peek(id), Err(IpcError::Closed));
+        s.release(rx, &mut |_| {});
+        assert_eq!(s.live(), 0);
+    }
+
+    #[test]
+    fn labels_lead_to_their_endpoint_and_keep_it_open() {
+        let mut s = ObjectStore::new();
+        let both = s.create_endpoint().unwrap();
+        let label = s.create_label(both.object, 7).unwrap();
+        assert!(s.create_label(label.object, 8).is_none(), "a label cannot be changed");
+        assert_eq!(s.destination(label.object), (both.object, 7));
+        assert_eq!(s.destination(both.object), (both.object, 0));
+        assert!(s.may_travel(label));
+        let rx = only(both, Rights::READ);
+        s.retain(rx);
+        s.release(both, &mut |_| {});
+        assert_eq!(s.peek(rx.object), Err(IpcError::WouldBlock));
+        s.retain(label);
+        s.release(label, &mut |_| {});
+        assert_eq!(s.peek(rx.object), Err(IpcError::WouldBlock));
+        s.release(label, &mut |_| {});
+        assert_eq!(s.peek(rx.object), Err(IpcError::Closed));
         s.release(rx, &mut |_| {});
         assert_eq!(s.live(), 0);
     }

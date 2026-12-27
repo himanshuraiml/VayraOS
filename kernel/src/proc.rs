@@ -123,6 +123,10 @@ pub(crate) struct Kernel {
     changed: Option<Area>,
     /// Who gets keyboard and mouse input.
     input: Option<Cap>,
+    /// Where received network frames go.
+    frames: Option<Cap>,
+    /// Address of the network card.
+    pub mac: u64,
 }
 
 pub const NOBODY: u32 = 0;
@@ -152,6 +156,8 @@ static KERNEL: KernelCell = KernelCell(UnsafeCell::new(Kernel {
     screen_size: (0, 0),
     changed: None,
     input: None,
+    frames: None,
+    mac: 0,
 }));
 
 static RAM_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -268,6 +274,8 @@ pub fn spawn_init(
     disk: Option<Disk>,
     display: Option<&Display>,
     old_state: Option<&[u8]>,
+    mac: Option<[u8; 6]>,
+    options: &str,
 ) -> Result<u32, SysError> {
     with_kernel(|k| {
         let console = k.objects.create_endpoint().ok_or(SysError::NoMemory)?;
@@ -284,18 +292,22 @@ pub fn spawn_init(
             Some(display) => k.attach_display(display)?,
             None => (None, None),
         };
+        let network = k.attach_network(mac)?;
         for (tag, cap, data) in [
             (startup::CONSOLE, Some(write_only), &[][..]),
             (startup::DISK, disk, &[]),
             (startup::SCREEN, screen, &[]),
             (startup::FRAMEBUFFER, framebuffer, &[]),
             (startup::OLD_STATE, None, old_state.unwrap_or(&[])),
+            (startup::NETWORK_DEVICE, network, &[]),
+            (startup::OPTIONS, None, options.as_bytes()),
         ] {
             if cap.is_none() && data.is_empty() {
                 continue;
             }
             let message = Message {
                 sender: SERVICE_PID,
+                label: 0,
                 data: [&[tag], data].concat(),
                 cap,
             };
@@ -324,15 +336,17 @@ pub fn console_receive() -> Option<Message> {
 /// Sends `data` to `to` and drops that capability. `false` if nobody can receive it.
 pub fn reply(to: Cap, data: Vec<u8>) -> bool {
     with_kernel(|k| {
-        let ok = to.rights.contains(Rights::WRITE) && k.objects.can_send(to.object).is_ok();
+        let (object, label) = k.objects.destination(to.object);
+        let ok = to.rights.contains(Rights::WRITE) && k.objects.can_send(object).is_ok();
         if ok {
             let message = Message {
                 sender: SERVICE_PID,
+                label,
                 data,
                 cap: None,
             };
-            k.objects.send(to.object, message);
-            k.wake_blocked(Some(to.object));
+            k.objects.send(object, message);
+            k.wake_blocked(Some(object));
         }
         k.release(to);
         ok
@@ -355,30 +369,12 @@ pub fn take_changed() -> Option<Area> {
 
 /// Passes on `events` (see `notice::INPUT`). `false` if they must be sent again later.
 pub fn send_input(events: &[u8]) -> bool {
-    with_kernel(|k| {
-        let Some(to) = k.input else { return true };
-        match k.objects.can_send(to.object) {
-            Ok(()) => {
-                let mut data = alloc::vec![0; 8];
-                data[0] = notice::INPUT;
-                data.extend_from_slice(events);
-                let message = Message {
-                    sender: 0,
-                    data,
-                    cap: None,
-                };
-                k.objects.send(to.object, message);
-                k.wake_blocked(Some(to.object));
-                true
-            }
-            Err(IpcError::WouldBlock) => false,
-            Err(_) => {
-                k.input = None;
-                k.release(to);
-                true
-            }
-        }
-    })
+    with_kernel(|k| k.send_notice(k.input, notice::INPUT, events))
+}
+
+/// Passes on network frames (see `notice::FRAMES`). `false` as for [`send_input`].
+pub fn send_frames(frames: &[u8]) -> bool {
+    with_kernel(|k| k.send_notice(k.frames, notice::FRAMES, frames))
 }
 
 /// Sleeps until a device in `mask` (see `virtio::irq_bit`) has interrupted since the
@@ -728,6 +724,55 @@ impl Kernel {
         }
     }
 
+    pub fn listen_to_network(&mut self, to: Cap) {
+        self.objects.retain(to);
+        if let Some(old) = self.frames.replace(to) {
+            self.release(old);
+        }
+    }
+
+    /// `false` if the receiver is busy.
+    fn send_notice(&mut self, to: Option<Cap>, kind: u8, content: &[u8]) -> bool {
+        let Some(to) = to else { return true };
+        match self.objects.can_send(to.object) {
+            Ok(()) => {
+                let mut data = Vec::new();
+                if data.try_reserve_exact(8 + content.len()).is_err() {
+                    return false;
+                }
+                data.resize(8, 0);
+                data[0] = kind;
+                data.extend_from_slice(content);
+                let message = Message {
+                    sender: 0,
+                    label: 0,
+                    data,
+                    cap: None,
+                };
+                self.objects.send(to.object, message);
+                self.wake_blocked(Some(to.object));
+                true
+            }
+            Err(IpcError::WouldBlock) => false,
+            Err(_) => {
+                for listener in [&mut self.input, &mut self.frames] {
+                    if *listener == Some(to) {
+                        *listener = None;
+                    }
+                }
+                self.release(to);
+                true
+            }
+        }
+    }
+
+    fn attach_network(&mut self, mac: Option<[u8; 6]>) -> Result<Option<Cap>, SysError> {
+        let Some(mac) = mac else { return Ok(None) };
+        self.mac = mac.iter().rev().fold(0, |all, b| all << 8 | *b as u64);
+        let cap = self.objects.create_device(Device::Network).ok_or(SysError::NoMemory)?;
+        Ok(Some(cap))
+    }
+
     /// Tells the console task that a message is waiting for it.
     pub fn note_sent(&mut self, endpoint: u32) {
         if self.console.is_some_and(|c| c.object == endpoint) {
@@ -863,6 +908,7 @@ impl Kernel {
                     last_words.extend_from_slice(&status.to_le_bytes());
                     let message = Message {
                         sender: 0,
+                        label: 0,
                         data: last_words,
                         cap: None,
                     };

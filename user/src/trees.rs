@@ -63,9 +63,14 @@ pub fn make_folders(path: &str) -> Outcome {
     Ok(())
 }
 
+/// The name [`save`] uses until the file is complete.
+pub fn saving_name(path: &str) -> String {
+    format!("{path}.saving~")
+}
+
 /// Replaces a file so that a power cut leaves either the old or the new content.
 pub fn save(path: &str, content: &[u8]) -> Outcome {
-    let new = format!("{path}.saving~");
+    let new = saving_name(path);
     let written = files::create(&new)
         .and_then(|_| files::write(&new, 0, content))
         .and_then(|_| files::rename(&new, path))

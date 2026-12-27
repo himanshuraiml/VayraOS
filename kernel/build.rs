@@ -1,20 +1,32 @@
 //! Links the kernel with its own memory layout, then builds the user programs
 //! and embeds the resulting ELF files.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 15] = [
+const APPS: [&str; 17] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
-    "calc", "activity", "settings", "badapp",
+    "calc", "activity", "settings", "badapp", "netd", "get",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
-const TOOLS: [&str; 14] = [
+const TOOLS: [&str; 15] = [
     "ls", "cat", "cp", "mv", "rm", "mkdir", "touch", "echo", "ps", "free", "df", "sync", "check",
-    "uname",
+    "uname", "net",
 ];
 const TARGET: &str = "aarch64-unknown-none";
+
+/// `llvm-ar` of the Rust toolchain.
+fn archiver() -> Option<PathBuf> {
+    let rustc = env::var("RUSTC").unwrap();
+    let out = Command::new(rustc).args(["--print", "sysroot"]).output().ok()?;
+    let host = env::var("HOST").unwrap();
+    let ar = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim())
+        .join("lib/rustlib")
+        .join(host)
+        .join("bin/llvm-ar");
+    ar.exists().then_some(ar)
+}
 
 fn main() {
     let root = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -25,6 +37,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user");
     println!("cargo:rerun-if-changed=../abi/src");
     println!("cargo:rerun-if-changed=../hal/src");
+    println!("cargo:rerun-if-changed=../vault/src");
 
     let target_dir = Path::new(&out).join("user-target");
     let status = Command::new(env::var("CARGO").unwrap())
@@ -34,6 +47,13 @@ fn main() {
         .arg(&target_dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // The C parts of `ring` expect two standard headers, which this target lacks.
+        .env(
+            "CFLAGS_aarch64_unknown_none",
+            format!("-I{}", Path::new(&root).join("../user/c-headers").display()),
+        )
+        // Not found: the compiler of the host is tried, which is fine on Linux.
+        .envs(archiver().map(|ar| ("AR_aarch64_unknown_none", ar)))
         .status()
         .expect("could not start cargo for user programs");
     assert!(status.success(), "building user programs failed");
