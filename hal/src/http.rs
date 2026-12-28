@@ -102,7 +102,7 @@ impl Url {
             line("Origin", &extras.origin);
             line("Referer", &if extras.origin.is_empty() { String::new() } else { format!("{}/", extras.origin) });
             line("Content-Type", &form.kind);
-            line("Content-Length", &form.data.len().to_string());
+            line("Content-Length", &form.len().to_string());
         } else if extras.raw {
             line("Origin", &extras.origin);
         }
@@ -128,6 +128,24 @@ impl Url {
 pub struct Form {
     pub kind: String,
     pub data: Vec<u8>,
+    /// Files that belong into the data: where, and how long they are. The one who sends it
+    /// has their content.
+    pub files: Vec<(usize, u64)>,
+}
+
+impl Form {
+    pub fn new(kind: &str, data: Vec<u8>) -> Self {
+        Self { kind: kind.into(), data, files: Vec::new() }
+    }
+
+    /// With the files.
+    pub fn len(&self) -> u64 {
+        self.files.iter().fold(self.data.len() as u64, |sum, f| sum.saturating_add(f.1))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// What a request says besides the address.
@@ -143,6 +161,19 @@ pub struct Extras {
     pub headers: Vec<(String, String)>,
     /// For a script, which gets every answer, errors too.
     pub raw: bool,
+    /// What is to become of the answer.
+    pub save: Save,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Save {
+    /// It is a part of a page.
+    #[default]
+    Never,
+    /// It is a page, unless it can only be saved.
+    Perhaps,
+    /// The user wants a file.
+    Always,
 }
 
 /// Whether this can be the name of a header or a method.
@@ -167,24 +198,33 @@ impl Extras {
     pub fn encode(&self) -> Vec<u8> {
         let kind = self.form.as_ref().map_or("", |f| &f.kind);
         let headers: Vec<String> = self.headers.iter().filter(|(k, v)| !k.contains(['\0', '\n']) && !v.contains(['\0', '\n'])).map(|(k, v)| format!("{k}\0{v}")).collect();
-        let raw = self.raw as u8;
-        let mut out = format!("{}\n{}\n{}\n{raw}\n{}\n{kind}\n", self.cookies, self.origin, self.method, headers.join("\0")).into_bytes();
+        let files = self.form.as_ref().map_or(&[][..], |f| &f.files);
+        let files: Vec<String> = files.iter().map(|(at, len)| format!("{at} {len}")).collect();
+        let (raw, save, files) = (self.raw as u8, self.save as u8, files.join(" "));
+        let mut out = format!("{}\n{}\n{}\n{raw}{save}\n{}\n{kind}\n{files}\n", self.cookies, self.origin, self.method, headers.join("\0")).into_bytes();
         out.extend_from_slice(self.form.as_ref().map_or(&[], |f| &f.data));
         out
     }
 
     pub fn decode(data: &[u8]) -> Option<Self> {
-        let mut parts = data.splitn(7, |b| *b == b'\n');
+        let mut parts = data.splitn(8, |b| *b == b'\n');
         let mut text = || parts.next().and_then(|p| String::from_utf8(p.into()).ok());
-        let (cookies, origin, method, raw, headers, kind) = (text()?, text()?, text()?, text()? == "1", text()?, text()?);
+        let (cookies, origin, method, how, headers, kind, files) = (text()?, text()?, text()?, text()?, text()?, text()?, text()?);
+        let raw = how.starts_with('1');
+        let save = [Save::Never, Save::Perhaps, Save::Always].into_iter().find(|s| how.ends_with((b'0' + *s as u8) as char))?;
         let mut parts_of = headers.split('\0');
         let mut headers = Vec::new();
         while let (Some(k), Some(v)) = (parts_of.next(), parts_of.next()) {
             headers.push((k.into(), v.into()));
         }
         let data = parts.next()?.to_vec();
-        let form = (!kind.is_empty()).then_some(Form { kind, data });
-        Some(Self { cookies, origin, form, method, headers, raw })
+        let numbers: Vec<u64> = files.split_ascii_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let files = numbers.chunks_exact(2).map(|n| (n[0] as usize, n[1])).collect::<Vec<_>>();
+        if files.iter().any(|f| f.0 > data.len()) || files.windows(2).any(|f| f[0].0 > f[1].0) {
+            return None;
+        }
+        let form = (!kind.is_empty()).then_some(Form { kind, data, files });
+        Some(Self { cookies, origin, form, method, headers, raw, save })
     }
 }
 
@@ -242,6 +282,8 @@ pub struct Head {
     pub cookies: Vec<String>,
     /// Which other sites may read this: an origin, `*` or nothing.
     pub allowed: String,
+    /// `Content-Disposition` (see [`crate::saved::disposition`]).
+    pub disposition: String,
     pub body: Body,
 }
 
@@ -260,7 +302,7 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
     let status = status.filter(|_| version.starts_with("HTTP/1.")).ok_or(HttpError::Invalid)?;
     let (mut location, mut length, mut chunked) = (None, None, false);
     let (mut content_type, mut gzip) = (String::new(), false);
-    let (mut cookies, mut allowed) = (Vec::new(), String::new());
+    let (mut cookies, mut allowed, mut disposition) = (Vec::new(), String::new(), String::new());
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(HttpError::Invalid)?;
         let value = value.trim();
@@ -283,6 +325,8 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
         } else if name.eq_ignore_ascii_case("access-control-allow-origin") {
             // Said twice counts as not said.
             allowed = if allowed.is_empty() { value.to_string() } else { "null".into() };
+        } else if name.eq_ignore_ascii_case("content-disposition") {
+            disposition = value.to_string();
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = value.to_string();
         } else if name.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case("identity") {
@@ -306,6 +350,7 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
         gzip,
         cookies,
         allowed,
+        disposition,
         body,
     };
     Ok(Some((head, end + 4)))
@@ -414,14 +459,14 @@ mod tests {
         let url = Url::parse("http://a.com:8080/x?y").unwrap();
         let plain = url.request(true, &Extras::default());
         assert!(plain.starts_with("GET /x?y HTTP/1.1\r\nHost: a.com:8080\r\n") && plain.ends_with("close\r\n\r\n"));
-        let form = Form { kind: "text/x".into(), data: b"a=1\n\n&b\xFF".to_vec() };
+        let form = Form { files: Vec::from([(3, 5), (3, 1 << 40)]), ..Form::new("text/x", b"a=1\n\n&b\xFF".to_vec()) };
         let all = Extras { cookies: "s=1; t=2".into(), origin: "https://a.com".into(), form: Some(form), ..Extras::default() };
         assert_eq!(Extras::decode(&all.encode()), Some(all.clone()));
         assert_eq!(Extras::decode(&Extras::default().encode()), Some(Extras::default()));
         assert_eq!(Extras::decode(b"a\nb\nc"), None);
         let text = url.request(false, &all);
         assert!(text.starts_with("POST ") && text.ends_with("\r\n\r\n"));
-        for line in ["Cookie: s=1; t=2", "Origin: https://a.com", "Referer: https://a.com/", "Content-Type: text/x", "Content-Length: 8"] {
+        for line in ["Cookie: s=1; t=2", "Origin: https://a.com", "Referer: https://a.com/", "Content-Type: text/x", "Content-Length: 1099511627789"] {
             assert!(text.contains(&format!("\r\n{line}\r\n")), "{line}");
         }
         let bad = Extras { cookies: "a=1\r\nEvil: 1".into(), ..Extras::default() };
@@ -525,7 +570,7 @@ mod tests {
     #[test]
     fn requests_of_scripts() {
         let headers = [("X-A", "b c"), ("bad name", "x"), ("X-B", "1\r\nEvil: 1")].map(|(k, v)| (k.to_string(), v.to_string()));
-        let form = Some(Form { kind: "application/json".into(), data: b"{\n\0}".to_vec() });
+        let form = Some(Form::new("application/json", b"{\n\0}".to_vec()));
         let extras = Extras { origin: "https://a.com".into(), method: "PUT".into(), headers: headers[..2].to_vec(), raw: true, form, ..Extras::default() };
         assert_eq!(Extras::decode(&extras.encode()), Some(extras.clone()));
         let extras = Extras { headers: headers.to_vec(), ..extras };

@@ -9,6 +9,7 @@
 //! - `mark/light`, `mark/dark`: the same without its tile.
 //! - `cursor/light/NAME`, ...: 32 x 32 pixels as `0xAARRGGBB`; the kit says which point clicks.
 //! - `wall/NAME`, `small/NAME`: wallpapers as JPEG files, for the screen and to choose from.
+//! - `splash`: the boot splash as a JPEG file, without the progress in its bar.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,14 @@ const LOGO: u32 = 128;
 const NAME: usize = 24;
 
 fn draw(svg: &str, w: u32, h: u32, part: (f32, f32, f32)) -> Pixmap {
-    let tree = Tree::from_str(svg, &Options::default()).expect("a drawing");
+    let mut options = Options::default();
+    // The same letters on every computer, and free ones.
+    for font in ["LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/fonts").join(font);
+        options.fontdb_mut().load_font_data(fs::read(path).expect("a font"));
+    }
+    options.font_family = "Liberation Sans".into();
+    let tree = Tree::from_str(svg, &options).expect("a drawing");
     let mut pixels = Pixmap::new(w, h).unwrap();
     // `part`: the square of the drawing to show.
     let scale = w as f32 / part.2;
@@ -55,6 +63,12 @@ fn drawings(folder: &Path) -> Vec<(String, String)> {
     paths.sort();
     let name = |p: &PathBuf| p.file_stem().unwrap().to_str().unwrap().to_string();
     paths.iter().map(|p| (name(p), fs::read_to_string(p).unwrap())).collect()
+}
+
+/// `from` must be there, else the kit has changed and this has to follow.
+fn replace(svg: &str, from: &str, to: &str) -> String {
+    assert_eq!(svg.matches(from).count(), 1, "{from}");
+    svg.replace(from, to)
 }
 
 fn main() {
@@ -95,6 +109,18 @@ fn main() {
         all.push((format!("wall/{name}"), jpeg(&draw(&svg, 1280, 720, (0.0, 0.0, 1920.0)), 95)));
         all.push((format!("small/{name}"), jpeg(&draw(&svg, 192, 108, (0.0, 0.0, 1920.0)), 92)));
     }
+
+    let splash = fs::read_to_string(kit.join("boot-splash.svg")).unwrap();
+    // The system is called VayraOS; one word, as in `design/vayraos-logo.svg`.
+    let splash = replace(&splash, ">Sutra<", ">Vayra<");
+    let splash = replace(&splash, "dx=\"10\"", "dx=\"4\"");
+    let (first, second) = splash.split_once("</tspan>").expect("two parts of the name");
+    let splash = format!("{first}</tspan>{}", second.trim_start());
+    let bar = splash.lines().find(|l| l.contains("url(#progress-grad)")).expect("the progress").to_string();
+    let splash = replace(&splash, &bar, "");
+    let family = splash.split("font-family=\"").nth(1).and_then(|s| s.split('"').next()).unwrap().to_string();
+    let splash = splash.replace(&family, "Liberation Sans");
+    all.push(("splash".into(), jpeg(&draw(&splash, 1280, 720, (0.0, 0.0, 1920.0)), 95)));
 
     let mut head = (all.len() as u32).to_le_bytes().to_vec();
     let mut body: Vec<u8> = Vec::new();

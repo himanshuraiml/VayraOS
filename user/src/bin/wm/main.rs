@@ -27,7 +27,7 @@ use vayra_user::link::role;
 use vayra_user::ui::key;
 use vayra_user::gfx::kit;
 use vayra_user::windows::{Cursor, MAX_CURSORS};
-use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS, DOCK_APPS};
+use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS, CHOOSE, DOCK_APPS, DOWNLOADS};
 use vayra_user::*;
 
 entry!(main);
@@ -185,6 +185,8 @@ pub struct Desktop {
     theme: &'static Theme,
     theme_number: usize,
     phone: bool,
+    /// A Files in which the user chooses a file, and the app that gets it.
+    choosing: Option<(u64, u64)>,
     /// From back to front. The last one gets the keyboard unless it is minimized.
     windows: Vec<Window>,
     /// The window that was told it has the keyboard.
@@ -279,6 +281,7 @@ fn run() -> Result<u32, String> {
         theme: theme(0),
         theme_number: 0,
         phone,
+        choosing: None,
         windows: Vec::new(),
         focused: None,
         children: Vec::new(),
@@ -721,7 +724,10 @@ impl Desktop {
         }
         let access = settings::load_access(info);
         // Without files if there is no disk, or it is locked.
-        let grants = access.files.grants(opened);
+        let mut grants = access.files.grants(opened);
+        if info.name == "browser" {
+            grants.push(Grant { path: DOWNLOADS.into(), write: true });
+        }
         let mut all = grants.clone();
         if info.keeps_data && trees::make_folders(&info.own_folder()).is_ok() {
             // Not in `grants`: it cannot let others in.
@@ -952,6 +958,20 @@ impl Desktop {
                     self.notify(name, pid, text);
                 }
             }
+            // Only if the user is looking, and one after the other.
+            (request::CHOOSE, Some(_), _) if self.focused == Some(sender) && self.is_child(sender) => {
+                match self.choosing.and_then(|(files, _)| self.find(files)) {
+                    Some(i) => self.raise(i),
+                    None => {
+                        let files = self.launch_with("files", &[CHOOSE.into()], &[], None);
+                        self.choosing = files.map(|files| (files, sender));
+                    }
+                }
+            }
+            (request::CHOSEN, ..) if self.choosing.is_some_and(|c| c.0 == sender) => {
+                let path = core::str::from_utf8(m.get(1..)?).ok()?;
+                self.give_file(sender, path);
+            }
             (request::STATE, Some(i), Some(memory)) => self.send_state(i, memory, a),
             (request::CLOSING, Some(i), _) => self.windows[i].close_by = None,
             // The kernel refuses programs that were not started from this desktop.
@@ -961,6 +981,23 @@ impl Desktop {
             (_, _, cap) => return cap,
         }
         cap
+    }
+
+    /// Lets the app that asked for a file read the one that the user has chosen in Files.
+    fn give_file(&mut self, files_app: u64, path: &str) {
+        let Some((_, to)) = self.choosing.take() else { return };
+        let may_read = self.children.iter().any(|c| c.pid == files_app && allowed(&c.grants, path).is_some());
+        let Some(i) = self.find(to).filter(|_| may_read) else { return };
+        let given = files::grant(&[Grant { path: path.into(), write: false }]).is_ok_and(|file| {
+            let message = encode(event::CHOSEN, &[], path.as_bytes());
+            let sent = self.windows[i].events.is_some_and(|e| e.try_send_with(&message, file).is_ok());
+            let _ = file.close();
+            sent
+        });
+        self.raise(i);
+        if !given {
+            self.show_notice("The file could not be handed over, try again".into());
+        }
     }
 
     fn open(&mut self, pid: u64, events: Cap, size: (i32, i32), text: &[u8]) {
@@ -1030,6 +1067,7 @@ impl Desktop {
                 self.show_notice(format!("{title} stopped working"));
             }
             self.children.retain(|c| c.pid != pid);
+            self.choosing.take_if(|c| c.0 == pid || c.1 == pid);
             if let Some(i) = self.find(pid) {
                 self.remove(i);
             }

@@ -5,28 +5,38 @@
 
 extern crate alloc;
 
+mod downloads;
+mod keep;
 mod letters;
 mod live;
+mod own;
 mod page;
 
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use downloads::Download;
+use keep::Doing;
 use letters::Letters;
 use live::{After, Live};
-use page::{escape, Need, Picture, View};
+use own::{Find, Offered, Selection, NARROW, OWN};
+use page::{escape, Entries, Need, Picture, View};
 use vayra_user::gfx::theme::THEMES;
 use vayra_user::gfx::{Canvas, Font, Rect, WHITE};
 use new_os_hal::cookies::{self, From, Jar};
-use vayra_user::http::{Extras, Form, Url};
+use new_os_hal::saved::{self, Bookmarks, Passwords};
+use vayra_user::files::Chosen;
+use vayra_user::http::{Extras, Form, Save, Url};
 use vayra_user::load::{self, Loaded};
 use vayra_user::ui::{self, key, App, Event, Field, Key, Ui};
 use vayra_user::windows::{ALT, CTRL, SHIFT};
 use vayra_user::*;
 use vayra_script::codes::{ask, tell};
-use vayra_web::{Document, Item};
+use vayra_web::style::{Fit, Ground, Length};
+use vayra_web::{Document, Item, Measure};
 
 entry!(main);
 
@@ -83,6 +93,8 @@ enum Focus {
     Page,
     Address,
     Field(usize),
+    /// The row for finding text.
+    Find,
 }
 
 /// A download.
@@ -98,11 +110,16 @@ struct Fetch {
     extras: Extras,
     /// It came by another site, so that must allow the page to read it.
     crossed: bool,
+    /// The files of the form, and the name for a file that is to be saved.
+    files: Vec<Rc<Chosen>>,
+    name: String,
 }
 
 impl Fetch {
     fn new(url: Url, job: Job, from: Option<Url>) -> Self {
-        let mut fetch = Self { url, job, moved: 0, form: None, from, extras: Extras::default(), crossed: false };
+        let save = if matches!(job, Job::Page(_)) { Save::Perhaps } else { Save::Never };
+        let extras = Extras { save, ..Extras::default() };
+        let mut fetch = Self { url, job, moved: 0, form: None, from, extras, crossed: false, files: Vec::new(), name: String::new() };
         fetch.crossed = fetch.is_from_other_origin();
         fetch
     }
@@ -198,6 +215,13 @@ struct Tab {
     status: String,
     /// Where the mouse went down in the page, the scroll position then, and whether it moved.
     held: Option<((i32, i32), (i32, i32), bool)>,
+    /// Moving the mouse selects text; else it moves the page.
+    selects: bool,
+    selected: Option<Selection>,
+    /// What was found is to be scrolled to.
+    reveal: bool,
+    /// The number of the element for which the user is choosing a file.
+    choosing: Option<u32>,
     /// The page would be lost if it had to be loaded again: the user wrote something in it,
     /// or it is the answer to a form.
     unique: bool,
@@ -235,6 +259,10 @@ impl Tab {
             resume: 0,
             status: String::new(),
             held: None,
+            selects: false,
+            selected: None,
+            reveal: false,
+            choosing: None,
             unique: false,
             from: None,
             told_scroll: 0,
@@ -298,6 +326,21 @@ struct Browser {
     wanted: Option<usize>,
     /// Tabs that were closed, as [`Tab::write`] describes them.
     closed: Vec<String>,
+    /// The user is moving the tab that is shown.
+    moves_tab: bool,
+    bookmarks: Bookmarks,
+    passwords: Passwords,
+    can_keep_passwords: bool,
+    /// The user is asked whether to save it.
+    offered: Option<Offered>,
+    find: Option<Find>,
+    downloads: Vec<Download>,
+    asks_to_close: bool,
+    /// The tabs of this window come back the next time, and when they are to be saved.
+    owns_session: bool,
+    session_due: Option<u64>,
+    /// Of the page that was visited last.
+    visited: String,
 }
 
 fn main(_: u64) -> u32 {
@@ -313,20 +356,41 @@ fn main(_: u64) -> u32 {
         now: 0,
         wanted: None,
         closed: Vec::new(),
+        moves_tab: false,
+        bookmarks: keep::bookmarks(),
+        passwords: keep::passwords(),
+        can_keep_passwords: keep::can_keep_passwords(),
+        offered: None,
+        find: None,
+        downloads: Vec::new(),
+        asks_to_close: false,
+        owns_session: false,
+        session_due: None,
+        visited: String::new(),
         jar,
         pages: 0,
         scripts,
         reports,
     };
     let state = env::take_state().and_then(|s| String::from_utf8(s).ok());
-    if let Some(tabs) = state.as_deref().and_then(|s| s.strip_prefix(SLEPT)) {
-        app.wake(tabs);
+    if let Some(state) = state.as_deref().and_then(|s| s.strip_prefix(SLEPT)) {
+        let tabs = state.strip_prefix(OWNER);
+        app.owns_session = tabs.is_some();
+        app.wake(tabs.unwrap_or(state), false);
+        app.save_session(Doing::Open);
     } else if let Some(Visit { scroll, address, from, .. }) = state.as_deref().and_then(Visit::read) {
         // From another device.
         app.open_for(from, &address, None, How::New);
         app.tab.resume = scroll;
     } else if let Some(address) = env::args().get(1) {
         app.enter(address);
+    } else {
+        let (owns, last) = keep::take_session();
+        app.owns_session = owns;
+        if let Some((tabs, crashed)) = last {
+            app.wake(&tabs, crashed);
+        }
+        app.save_session(Doing::Open);
     }
     ui::run("browser", (900, 560), Some(reports), &mut app)
 }
@@ -335,10 +399,17 @@ fn main(_: u64) -> u32 {
 /// [`Tab::write`]) with [`NEXT_TAB`] before each.
 const NEXT_TAB: char = '\u{c}';
 const SLEPT: &str = "slept ";
+/// Follows if the tabs of the window are kept for the next time.
+const OWNER: &str = "owner ";
 
 /// The page on which the user can begin.
 fn start_page(jar: &Jar, scripts: bool) -> View {
     let mut text = String::from(START);
+    let marked = keep::bookmarks().0;
+    for b in marked.iter().rev().take(6) {
+        text += &format!("<p><a href=\"{}\">{}</a></p>", escape(&b.address), escape(if b.title.is_empty() { &b.address } else { &b.title }));
+    }
+    text += &format!("<p><a href='{}'>Bookmarks</a> &middot; <a href='{}'>History</a> &middot; <a href='{}'>Passwords</a></p>", own::BOOKMARKS, own::HISTORY, own::PASSWORDS);
     let sites = jar.sites(unix_time());
     if !sites.is_empty() {
         let names: Vec<String> = sites.iter().take(20).map(|s| escape(s)).collect();
@@ -386,6 +457,9 @@ fn save_cookies(jar: &mut Jar) {
 /// What a text in the address field means.
 fn meaning(text: &str) -> String {
     let text = text.trim();
+    if text.starts_with(OWN) {
+        return text.into();
+    }
     let is_address = !text.contains(' ') && (text.contains('.') || text.contains("://") || text.starts_with("localhost"));
     if is_address {
         text.into()
@@ -402,6 +476,11 @@ impl Browser {
         if !text.trim().is_empty() {
             self.open(&meaning(text), How::New);
         }
+    }
+
+    /// The page on which the user can begin.
+    fn start(&self) -> View {
+        start_page(&self.jar, self.scripts)
     }
 
     fn stop(&mut self) {
@@ -438,6 +517,7 @@ impl Browser {
             self.reload();
         }
         self.limit_awake();
+        self.tabs_changed();
     }
 
     /// Opens a tab after the others. `None`: with the page on which the user can begin.
@@ -449,7 +529,7 @@ impl Browser {
         }
         let here = self.now;
         self.tabs.push(match address {
-            None => Tab::new(start_page(&self.jar, self.scripts)),
+            None => Tab::new(self.start()),
             Some(_) => Tab::empty(),
         });
         let new = self.tabs.len() - 1;
@@ -464,8 +544,16 @@ impl Browser {
 
     fn close_tab(&mut self, i: usize, ui: &mut Ui) {
         if self.tabs.len() == 1 {
+            if self.downloads.iter().any(Download::runs) {
+                self.asks_to_close = true;
+                return;
+            }
             self.stop();
             self.end_scripts();
+            // The user is done with it.
+            self.tab = Tab::empty();
+            self.save_session(Doing::Closed);
+            self.owns_session = false;
             ui.quit = true;
             return;
         }
@@ -554,8 +642,9 @@ impl Browser {
         }
     }
 
-    /// Goes on where [`App::rest`] ended. Only the tab that is shown is loaded.
-    fn wake(&mut self, tabs: &str) {
+    /// Goes on where [`App::rest`] ended. Only the tab that is shown is loaded; not even that
+    /// if the Browser `crashed` with it.
+    fn wake(&mut self, tabs: &str, crashed: bool) {
         let mut parts = tabs.split(NEXT_TAB);
         let now = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
         let tabs: Vec<Tab> = parts.filter_map(Tab::read).take(MAX_TABS).collect();
@@ -565,6 +654,12 @@ impl Browser {
         self.tabs = tabs;
         self.now = 0;
         self.tab = core::mem::replace(&mut self.tabs[0], Tab::empty());
+        if crashed {
+            self.tabs.push(Tab::new(self.start()));
+            self.look_at(self.tabs.len() - 1);
+            self.tab.status = "The Browser stopped working. The other tabs are loaded when you look at them".into();
+            return;
+        }
         self.look_at(now.min(self.tabs.len() - 1));
     }
 
@@ -575,6 +670,11 @@ impl Browser {
 
     /// Opens an address, perhaps for a page. The old page stays until the new one is there.
     fn open_for(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How) {
+        self.open_with(from, address, form, how, Vec::new());
+    }
+
+    /// `files`: those of the form.
+    fn open_with(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How, files: Vec<Rc<Chosen>>) {
         self.stop();
         self.tab.how = how;
         self.tab.from = from.clone();
@@ -582,7 +682,11 @@ impl Browser {
         self.tab.target = None;
         if address.is_empty() {
             load_cookies(&mut self.jar);
-            return self.show(start_page(&self.jar, self.scripts), String::new());
+            return self.show(self.start(), String::new());
+        }
+        // Only for the user: other pages get here with their own address.
+        if let Some(page) = own::page(address).filter(|_| from.is_none()) {
+            return self.show(page, address.into());
         }
         self.tab.address = Field::new(&self.tab.history[self.tab.at].address);
         self.tab.pending = address.into();
@@ -592,7 +696,7 @@ impl Browser {
         };
         self.tab.status = format!("Loading {} ...", url.host);
         load_cookies(&mut self.jar);
-        self.tab.waiting.push_back(Fetch { form, ..Fetch::new(url, Job::Page(part.into()), from) });
+        self.tab.waiting.push_back(Fetch { form, files, ..Fetch::new(url, Job::Page(part.into()), from) });
         self.load_more();
     }
 
@@ -679,15 +783,26 @@ impl Browser {
         self.tab.title = title_of(&view);
         self.tab.view = view;
         self.tab.unique = false;
-        self.tab.held = None;
+        (self.tab.held, self.tab.selected, self.tab.choosing) = (None, None, None);
         self.tab.focus = if address.is_empty() { Focus::Address } else { Focus::Page };
         if !self.tab.status.starts_with("Loading") {
             self.tab.status.clear();
         }
+        self.passwords = keep::passwords();
+        self.tabs_changed();
+    }
+
+    /// Adds the page that is shown to the history of the user.
+    fn note_visit(&mut self) {
+        let address = &self.tab.history[self.tab.at].address;
+        if *address != self.visited {
+            self.visited = address.clone();
+            keep::add_visit(address, &self.tab.view.doc.title());
+        }
     }
 
     fn arrived(&mut self, fetch: Fetch, what: Option<Loaded>, ui: &mut Ui) {
-        let Fetch { url, job, moved, form, from, mut extras, mut crossed } = fetch;
+        let Fetch { url, job, moved, form, from, mut extras, mut crossed, files, name } = fetch;
         let what = match what {
             Some(Loaded::Moved(to, again)) => {
                 let next = http::follow(&url, &to).and_then(|n| if moved < http::MAX_REDIRECTS { Ok(n) } else { Err(http::TOO_MANY) });
@@ -701,7 +816,7 @@ impl Browser {
                         if !again && extras.method != "GET" {
                             extras.method.clear();
                         }
-                        return self.tab.waiting.push_front(Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed });
+                        return self.tab.waiting.push_front(Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, files, name });
                     }
                     Err(why) => Some(Loaded::Failed(format!("{}: {why}", url.host))),
                 }
@@ -716,7 +831,7 @@ impl Browser {
                 let start = &data[..data.len().min(1000)];
                 if start.contains(&0) {
                     let kind = if kind.is_empty() { "unknown" } else { &kind };
-                    let why = format!("The Browser cannot show this kind of file ({kind}). In the Terminal, \"get\" with this address downloads it.");
+                    let why = format!("The Browser cannot show this kind of file ({kind}).");
                     return self.fail(None, &shown, &why);
                 }
                 let mut view = View::new(Some(url), &data, &kind);
@@ -736,6 +851,7 @@ impl Browser {
                 ui.wake_in(SHEETS_MS);
                 self.tab.waiting.extend(sheets.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), view.url.clone())));
                 self.show(view, shown);
+                self.note_visit();
                 self.tab.unique = is_answer;
                 if scripts {
                     self.start_scripts(ui);
@@ -746,6 +862,7 @@ impl Browser {
             }
             (Job::Page(_), Some(Loaded::Picture(pixels, (w, h), natural))) => {
                 self.show(View::of_picture(Some(url), Picture { pixels, w, h }, natural), address);
+                self.note_visit();
             }
             (Job::Page(_), other) => {
                 let why = match other {
@@ -818,6 +935,9 @@ impl Browser {
 
     fn follow(&mut self, node: usize) {
         let doc = &self.tab.view.doc;
+        if is_file_field(doc, node) {
+            return self.choose_file(node);
+        }
         if doc.tag(node) != "a" {
             if self.tab.view.doc.press(node) {
                 self.tab.view.changed();
@@ -840,7 +960,10 @@ impl Browser {
         }
         let address = doc.attr(node, "href").unwrap_or("").trim().to_string();
         // Only the page that the Browser made itself has neither of these addresses.
-        let own = self.tab.view.url.is_none() && self.tab.history[self.tab.at].address.is_empty();
+        let own = self.is_own();
+        if own && self.follow_own(&address) {
+            return;
+        }
         if own && (address == FORGET || address == SCRIPTS) {
             let result = if address == FORGET {
                 self.jar = Jar::default();
@@ -855,7 +978,7 @@ impl Browser {
             if let Err(e) = result {
                 self.tab.status = e;
             }
-            return self.show(start_page(&self.jar, self.scripts), String::new());
+            return self.show(self.start(), String::new());
         }
         if let Some(part) = address.strip_prefix('#').filter(|_| !self.tab.apart) {
             self.tab.target = Some(part.into());
@@ -866,6 +989,17 @@ impl Browser {
                 let part = address.split_once('#').map_or(String::new(), |(_, p)| format!("#{p}"));
                 let address = format!("{url}{part}");
                 let from = self.tab.view.url.clone();
+                if let Some(name) = self.tab.view.doc.attr(node, "download") {
+                    // Of another site it is only a page, whatever this one says.
+                    let own = from.as_ref().is_some_and(|f| f.origin() == url.origin());
+                    let mut fetch = Fetch { name: name.into(), ..Fetch::new(url, Job::Page(String::new()), from) };
+                    fetch.extras.save = if own { Save::Always } else { Save::Perhaps };
+                    self.stop();
+                    (self.tab.how, self.tab.from, self.tab.pending) = (How::New, fetch.from.clone(), address);
+                    self.tab.status = format!("Loading {} ...", fetch.url.host);
+                    self.tab.waiting.push_back(fetch);
+                    return self.load_more();
+                }
                 if core::mem::take(&mut self.tab.apart) {
                     let _ = self.new_tab(Some((from, &address)));
                 } else if self.tab.view.doc.attr(node, "target") == Some("_blank") {
@@ -880,15 +1014,25 @@ impl Browser {
     }
 
     fn submit(&mut self, node: usize) {
-        let fields = &self.tab.view.fields;
-        let result = self.tab.view.doc.submit(node, &|n| fields.get(&n).map(|f| f.text.clone()));
+        self.note_password(node);
+        let mut line = [0; 16];
+        let _ = random(&mut line);
+        let line = format!("----VayraOSForm{:032x}", u128::from_le_bytes(line));
+        let result = self.tab.view.doc.submit(node, &Entries(&self.tab.view), &line);
         match result.map(|s| (self.tab.view.resolve(&s.address), s.post)) {
             Ok((Some(url), Some(_))) if !url.secure && self.tab.view.url.as_ref().is_some_and(|u| u.secure) => {
                 self.tab.status = "Not sent: others could read it on the way".into();
             }
             Ok((Some(url), post)) => {
-                let form = post.map(|(kind, data)| Form { kind, data: data.into_bytes() });
-                self.open_for(self.tab.view.url.clone(), &url.to_string(), form, How::New);
+                let view = &self.tab.view;
+                let mut files = Vec::new();
+                let form = post.map(|p| {
+                    let known = p.files.iter().filter_map(|(at, node)| Some((*at, view.files.get(&view.keys[*node])?.clone())));
+                    let (places, chosen) = known.map(|(at, file)| ((at, file.size), file)).unzip();
+                    files = chosen;
+                    Form { files: places, ..Form::new(&p.kind, p.data.into_bytes()) }
+                });
+                self.open_with(self.tab.view.url.clone(), &url.to_string(), form, How::New, files);
             }
             Ok((None, _)) => self.tab.status = "This form leads nowhere".into(),
             Err(why) => self.tab.status = format!("Not sent: {why}"),
@@ -921,15 +1065,30 @@ impl Browser {
     fn mouse(&mut self, ui: &Ui, view: Rect) {
         match ui.event {
             Event::Wheel(steps) => self.scroll_by(0, steps * 60),
-            Event::Down { x, y, .. } if view.contains(x, y) => {
+            Event::Down { x, y, clicks } if view.contains(x, y) => {
+                if !self.tab.is_busy() {
+                    self.tab.status.clear(); // It was read by now.
+                }
                 self.tab.focus = Focus::Page;
                 self.tab.held = Some(((x, y), self.tab.scroll, false));
+                let place = (x - view.x + self.tab.scroll.0, y - view.y + self.tab.scroll.1);
+                let selected = self.begin_selection(place, clicks, ui.modifiers & SHIFT != 0);
+                // With a finger one moves the page, except after choosing a word.
+                self.tab.selects = selected || view.w >= NARROW;
             }
             Event::Drag { x, y } => {
                 if let Some((from, scroll, moved)) = &mut self.tab.held {
                     *moved |= (x - from.0).abs() > SLOP || (y - from.1).abs() > SLOP;
-                    if *moved {
+                    let moved = *moved;
+                    if moved && !self.tab.selects {
                         self.tab.scroll = (scroll.0 + from.0 - x, scroll.1 + from.1 - y);
+                    } else if moved {
+                        // Beyond the edge the page follows.
+                        let edge = 12;
+                        let by = (y - view.bottom() + edge).max(0) + (y - view.y - edge).min(0);
+                        let most = (self.tab.view.page.height - view.h).max(0);
+                        self.tab.scroll.1 = (self.tab.scroll.1 + by.clamp(-60, 60)).clamp(0, most);
+                        self.extend_selection((x - view.x + self.tab.scroll.0, y - view.y + self.tab.scroll.1));
                     }
                 }
             }
@@ -939,6 +1098,9 @@ impl Browser {
                 let link = self.tab.view.page.link_at(x, y);
                 self.tab.apart = ui.modifiers & CTRL != 0;
                 if self.tab.live.is_some() {
+                    if let Some(n) = link.filter(|n| !self.is_text_field(*n)) {
+                        self.note_password(n); // Scripts often send it themselves.
+                    }
                     let hit = self.tab.view.page.node_at(x, y).or(link).or(self.tab.view.doc.find("body")).or(self.tab.view.doc.find("html"));
                     let typing = link.is_some_and(|n| self.is_text_field(n));
                     let after = link.filter(|_| !typing).map_or(After::Nothing, |n| After::Follow(self.tab.view.keys[n]));
@@ -965,7 +1127,7 @@ impl Browser {
         let doc = &self.tab.view.doc;
         match doc.tag(n) {
             "textarea" => true,
-            "input" => vayra_web::style::is_field(doc, n) && !matches!(doc.field_kind(n), "checkbox" | "radio"),
+            "input" => vayra_web::style::is_field(doc, n) && !matches!(doc.field_kind(n).to_ascii_lowercase().as_str(), "checkbox" | "radio" | "file"),
             _ => false,
         }
     }
@@ -1027,7 +1189,11 @@ impl Browser {
         if ui.button(Rect::new(bar.right() - 38, bar.y + 8, 30, 30), "+", self.tabs.len() < MAX_TABS) {
             self.wanted = self.new_tab(None);
         }
-        let r = Rect::new(x, bar.y + 8, bar.right() - x - 44, 30);
+        let marked = self.is_marked();
+        if ui.button(Rect::new(bar.right() - 74, bar.y + 8, 30, 30), if marked { "\u{2605}" } else { "\u{2606}" }, self.tab.view.url.is_some()) {
+            self.toggle_mark();
+        }
+        let r = Rect::new(x, bar.y + 8, bar.right() - x - 80, 30);
         if ui.pressed(r).is_some() {
             self.tab.focus = Focus::Address;
             self.tab.address = Field::new(&self.tab.address.text);
@@ -1082,7 +1248,17 @@ impl Browser {
             ui.hold_event();
         } else if let Some(i) = shown {
             self.look_at(i);
+            self.moves_tab = true;
             ui.hold_event();
+        }
+        match ui.event {
+            Event::Drag { x, .. } if self.moves_tab => {
+                let to = ((x - row.x - 4).max(0) / w.max(1)) as usize;
+                self.move_tab(to.min(self.tabs.len() - 1));
+                ui.hold_event();
+            }
+            Event::Up => self.moves_tab = false,
+            _ => {}
         }
     }
 
@@ -1098,14 +1274,18 @@ impl Browser {
     }
 
     fn draw_page(&mut self, ui: &mut Ui, view: Rect) {
+        let marks = self.marks(view);
+        // Taken out while it is drawn, as fields change what was entered.
+        let items = core::mem::take(&mut self.tab.view.page.items);
         let page = &self.tab.view.page;
         let ground = if page.background >> 24 == 255 { page.background & 0xFF_FFFF } else { WHITE };
         ui.canvas.fill(view, ground);
-        let place = |r: &vayra_web::layout::Rect| Rect::new(r.x - self.tab.scroll.0 + view.x, r.y - self.tab.scroll.1 + view.y, r.w, r.h);
+        let scroll = self.tab.scroll;
+        let place = |r: &vayra_web::layout::Rect| Rect::new(r.x - scroll.0 + view.x, r.y - scroll.1 + view.y, r.w, r.h);
         let clip = ui.canvas.set_clip(view);
         let seen = ui.canvas.clip();
-        let mut fields = Vec::new();
-        for item in &page.items {
+        let mut done = Entry::default();
+        for (i, item) in items.iter().enumerate() {
             match item {
                 Item::Fill { rect, color, radius } => {
                     let r = place(rect);
@@ -1121,7 +1301,7 @@ impl Browser {
                         }
                     }
                 }
-                Item::Text { x, y, w, text, font, color, underline, strike } => {
+                Item::Text { x, y, w, text, font, color, underline, strike, .. } => {
                     let (x, y) = (x - self.tab.scroll.0 + view.x, y - self.tab.scroll.1 + view.y);
                     let size = font.size as i32;
                     if y + size < seen.y || y - size * 2 > seen.bottom() {
@@ -1136,14 +1316,30 @@ impl Browser {
                     if *strike {
                         ui.canvas.fill(Rect::new(x, y - size * 3 / 10, *w, thick), color);
                     }
+                    for (part, ground) in marks.get(&i).into_iter().flatten() {
+                        let (from, to) = (self.letters.width(&text[..part.start], *font), self.letters.width(&text[..part.end], *font));
+                        let r = Rect::new(x + from, y - size, to - from, size + size * 3 / 10);
+                        ui.canvas.fill(r, *ground);
+                        // Dark letters can be read on all of these colors.
+                        let clip = ui.canvas.set_clip(r.intersect(seen));
+                        self.letters.text(&mut ui.canvas, x, y, text, *font, 0x1A_1A1A);
+                        ui.canvas.set_clip(clip);
+                    }
                 }
                 Item::Image { node, rect } => {
                     let r = place(rect);
                     if r.intersect(seen).is_empty() {
                         continue;
                     }
-                    match self.tab.view.picture(*node) {
-                        Some(p) => ui.canvas.picture(r, &p.pixels, p.w, p.h),
+                    let fit = self.tab.view.fit(*node);
+                    let picture = if self.tab.view.doc.tag(*node) == "svg" { self.tab.view.drawing(*node, (r.w, r.h)) } else { self.tab.view.picture(*node) };
+                    match picture {
+                        Some(p) => {
+                            let clip = ui.canvas.set_clip(r.intersect(seen));
+                            let (w, h) = fitted(fit, (p.w, p.h), (r.w, r.h), (r.w, r.h));
+                            ui.canvas.picture(Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), &p.pixels, p.w, p.h);
+                            ui.canvas.set_clip(clip);
+                        }
                         None if r.w > 12 && r.h > 12 => {
                             ui.canvas.outline(r, 0, 0xD0_D4DA);
                             if let (Some(alt), true) = (self.tab.view.doc.attr(*node, "alt"), r.w > 60 && r.h > 20) {
@@ -1153,64 +1349,82 @@ impl Browser {
                         None => {}
                     }
                 }
-                Item::Field { node, rect, .. } => fields.push((*node, place(rect))),
+                Item::Ground { node, rect, .. } => {
+                    let r = place(rect);
+                    let view = &self.tab.view;
+                    if let (Some(p), Some(own), Some(g), false) = (view.picture(*node), view.natural(*node), view.ground(*node), r.intersect(seen).is_empty()) {
+                        draw_ground(&mut ui.canvas, r, p, own, g);
+                    }
+                }
+                Item::Field { node, rect, .. } => self.draw_field(ui, *node, place(rect), &mut done),
                 Item::Link { rect, .. } => ui.cursor(place(rect), windows::Cursor::Pointer),
-                Item::Anchor { .. } | Item::Box { .. } => {}
+                Item::Anchor { .. } | Item::Box { .. } | Item::Mark(_) => {}
             }
         }
-        // Fields look the same on every page: light, as most pages are.
-        let theme = core::mem::replace(&mut ui.theme, &THEMES[1]);
-        let (mut enter, mut typed) = (None, None);
-        for (node, r) in fields {
-            let active = self.tab.focus == Focus::Field(node);
-            if r.intersect(seen).is_empty() && !active {
-                continue;
-            }
-            if self.is_text_field(node) {
-                let hint = self.tab.view.doc.attr(node, "placeholder").map(String::from);
-                let field = self.entered(node);
-                if active {
-                    let before = field.text.clone();
-                    if ui.field(r, field) {
-                        enter = Some(node);
-                    }
-                    if field.text != before {
-                        typed = Some((node, field.text.clone()));
-                        self.tab.unique = true;
-                    }
-                } else {
-                    ui.draw_field(r, field, false);
-                    if let (Some(hint), true) = (hint, field.text.is_empty()) {
-                        ui.canvas.label(r.inset(8), &hint, Font::Ui, THEMES[1].muted);
-                    }
-                }
-                continue;
-            }
-            let doc = &self.tab.view.doc;
-            ui.canvas.round(r, 4, WHITE);
-            ui.canvas.outline(r, 4, 0x80_8890);
-            if doc.tag(node) == "select" {
-                let chosen = doc.chosen(node).map_or(String::new(), |o| doc.text(o));
-                ui.canvas.label(Rect::new(r.x + 8, r.y, r.w - 26, r.h), chosen.trim(), Font::Ui, 0x1A_1A1A);
-                for i in 0..5 {
-                    ui.canvas.fill(Rect::new(r.right() - 18 + i, r.y + r.h / 2 - 2 + i, 10 - 2 * i, 1), 0x1A_1A1A);
-                }
-            } else if doc.attr(node, "checked").is_some() {
-                ui.canvas.round(r.inset(4), 2, THEMES[1].accent);
-            }
-        }
-        ui.theme = theme;
+        self.tab.view.page.items = items;
         ui.canvas.set_clip(clip);
-        if let (Some(live), Some((node, text))) = (&mut self.tab.live, typed) {
+        if let (Some(live), Some((node, text))) = (&mut self.tab.live, done.typed) {
             live.tell(tell::INPUT, format!("{}\0{}", self.tab.view.keys[node], text.replace('\0', "")));
         }
-        match (enter, &mut self.tab.live) {
-            (Some(node), Some(live)) => {
+        match (done.enter, &self.tab.live) {
+            (Some(node), Some(_)) => {
+                self.note_password(node);
+                let Some(live) = &mut self.tab.live else { return };
                 let key = self.tab.view.keys[node];
                 live.ask(tell::ENTER, key.to_string(), After::Submit(key));
             }
             (Some(node), None) => self.submit(node),
             _ => {}
+        }
+    }
+
+    fn draw_field(&mut self, ui: &mut Ui, node: usize, r: Rect, done: &mut Entry) {
+        let seen = ui.canvas.clip();
+        let active = self.tab.focus == Focus::Field(node);
+        if r.intersect(seen).is_empty() && !active {
+            return;
+        }
+        // Fields look the same on every page: light, as most pages are.
+        let theme = core::mem::replace(&mut ui.theme, &THEMES[1]);
+        self.draw_light_field(ui, node, r, active, done);
+        ui.theme = theme;
+    }
+
+    fn draw_light_field(&mut self, ui: &mut Ui, node: usize, r: Rect, active: bool, done: &mut Entry) {
+        if self.is_text_field(node) {
+            let hint = self.tab.view.doc.attr(node, "placeholder").map(String::from);
+            let field = self.entered(node);
+            if active {
+                let before = field.text.clone();
+                if ui.field(r, field) {
+                    done.enter = Some(node);
+                }
+                if field.text != before {
+                    done.typed = Some((node, field.text.clone()));
+                    self.tab.unique = true;
+                }
+            } else {
+                ui.draw_field(r, field, false);
+                if let (Some(hint), true) = (hint, field.text.is_empty()) {
+                    ui.canvas.label(r.inset(8), &hint, Font::Ui, THEMES[1].muted);
+                }
+            }
+            return;
+        }
+        let doc = &self.tab.view.doc;
+        ui.canvas.round(r, 4, WHITE);
+        ui.canvas.outline(r, 4, 0x80_8890);
+        if is_file_field(doc, node) {
+            let name = self.tab.view.files.get(&self.tab.view.keys[node]).map_or("Choose a file ...", |f| f.name());
+            ui.canvas.label(Rect::new(r.x + 8, r.y, r.w - 12, r.h), name, Font::Ui, 0x1A_1A1A);
+        } else if doc.tag(node) == "select" {
+            let chosen = doc.chosen(node).map_or(String::new(), |o| doc.text(o));
+            ui.canvas.label(Rect::new(r.x + 8, r.y, r.w - 26, r.h), chosen.trim(), Font::Ui, 0x1A_1A1A);
+            for i in 0..5 {
+                ui.canvas.fill(Rect::new(r.right() - 18 + i, r.y + r.h / 2 - 2 + i, 10 - 2 * i, 1), 0x1A_1A1A);
+            }
+        } else if doc.attr(node, "checked").is_some() {
+            ui.canvas.round(r.inset(4), 2, THEMES[1].accent);
         }
     }
 
@@ -1227,6 +1441,7 @@ impl Browser {
             self.load_parts();
         }
         self.tab.view.arrange(&self.letters, (view.w, view.h));
+        self.tab.view.page.scrolled(self.tab.scroll.1);
         self.mouse(ui, view);
         match (self.tab.focus, ui.key()) {
             (Focus::Page, Some(k)) => {
@@ -1246,6 +1461,7 @@ impl Browser {
         let page = &self.tab.view.page;
         self.tab.scroll.0 = self.tab.scroll.0.clamp(0, (page.width - view.w).max(0));
         self.tab.scroll.1 = self.tab.scroll.1.clamp(0, (page.height - view.h).max(0));
+        self.tab.view.page.scrolled(self.tab.scroll.1);
         self.draw_page(ui, view);
         self.tell_boxes((view.w, view.h));
         let (first, total) = (self.tab.scroll.1 as usize, self.tab.view.page.height as usize);
@@ -1253,6 +1469,68 @@ impl Browser {
         ui.scrollbar(view, first, view.h as usize, total);
         ui.theme = bar;
     }
+}
+
+fn is_file_field(doc: &Document, n: usize) -> bool {
+    doc.tag(n) == "input" && doc.field_kind(n).eq_ignore_ascii_case("file")
+}
+
+/// What the fields of a page did while they were drawn.
+#[derive(Default)]
+struct Entry {
+    enter: Option<usize>,
+    typed: Option<(usize, String)>,
+}
+
+/// How large a picture is drawn. `own`: its size, `usual`: if nothing else is said.
+fn fitted(fit: Fit, own: (i32, i32), place: (i32, i32), usual: (i32, i32)) -> (i32, i32) {
+    let (w, h) = (own.0.max(1) as i64, own.1.max(1) as i64);
+    let (pw, ph) = (place.0 as i64, place.1 as i64);
+    let by_width = (pw, pw * h / w);
+    let by_height = (ph * w / h, ph);
+    let size = match fit {
+        Fit::None => return usual,
+        Fit::Cover => if by_width.1 >= ph { by_width } else { by_height },
+        Fit::Contain => if by_width.1 <= ph { by_width } else { by_height },
+        Fit::Size(want_w, want_h) => match (want_w.of(place.0), want_h.of(place.1)) {
+            (Some(w), Some(h)) => (w as i64, h as i64),
+            (Some(to), None) => (to as i64, to as i64 * h / w),
+            (None, Some(to)) => (to as i64 * w / h, to as i64),
+            (None, None) => (w, h),
+        },
+    };
+    (size.0.clamp(1, 50_000) as i32, size.1.clamp(1, 50_000) as i32)
+}
+
+fn draw_ground(canvas: &mut Canvas, r: Rect, p: &Picture, own: (i32, i32), g: &Ground) {
+    let (w, h) = fitted(g.fit, own, (r.w, r.h), own);
+    let clip = canvas.clip();
+    canvas.set_clip(r.intersect(clip));
+    let seen = canvas.clip();
+    // Percents: so far of what is left over.
+    let start = |i: usize, room: i32| match g.at[i] {
+        Length::Is { px, percent } => px + (room as f32 * percent / 100.0) as i32,
+        Length::Auto => 0,
+    };
+    let places = |i: usize, from: i32, whole: i32, size: i32, seen: (i32, i32)| {
+        let first = from + start(i, whole - size);
+        if !g.repeat[i] {
+            return (first, 1);
+        }
+        let first = first + (seen.0 - first).div_euclid(size) * size;
+        (first, (seen.1 - first + size - 1) / size)
+    };
+    let (x, across) = places(0, r.x, r.w, w, (seen.x, seen.right()));
+    let (y, down) = places(1, r.y, r.h, h, (seen.y, seen.bottom()));
+    if across as i64 * down as i64 > 20_000 {
+        // Tiny ones are only a colour or a fine pattern.
+        canvas.picture(r, &p.pixels, p.w, p.h);
+    } else {
+        for i in 0..across * down {
+            canvas.picture(Rect::new(x + i % across * w, y + i / across * h, w, h), &p.pixels, p.w, p.h);
+        }
+    }
+    canvas.set_clip(clip);
 }
 
 fn fill(canvas: &mut Canvas, r: Rect, radius: i32, color: u32) {
@@ -1510,6 +1788,10 @@ impl Browser {
                     self.tab.at = self.tab.history.len() - 1;
                 }
                 live.url = url;
+                self.visited = first.into();
+                keep::add_visit(first, &self.tab.view.doc.title());
+                self.tabs_changed();
+                let Some(live) = &mut self.tab.live else { return };
                 self.tab.view.url = Some(live.url.clone());
                 if self.tab.focus != Focus::Address {
                     self.tab.address = Field::new(first);
@@ -1592,14 +1874,33 @@ impl Browser {
                 if fetch.has_cookies() {
                     self.jar.set(&fetch.url, line, unix_time());
                 }
+            } else if let Some(Loaded::Want(file, from)) = what {
+                let fetch = &self.tab.loading[i].1;
+                if let (Some(file), Some(cap)) = (fetch.files.get(file), cap) {
+                    self.tab.status = format!("Sending {}: {} of {}", file.name(), ui::size(from.min(file.size)), ui::size(file.size));
+                    load::give_part(cap, &file.read(from, load::FILE_PART));
+                }
             } else {
                 if self.jar.has_changes() {
                     save_cookies(&mut self.jar);
                     self.tell_cookies();
                 }
-                let (_, fetch) = self.tab.loading.remove(i);
-                self.arrived(fetch, what, ui);
-                self.load_more();
+                let (pid, fetch) = self.tab.loading.remove(i);
+                if fetch.files.iter().any(|f| f.size > 0) && self.tab.status.starts_with("Sending") {
+                    self.tab.status.clear();
+                }
+                if let Some(Loaded::File(name, _, length)) = what {
+                    // What the server says, then the page, then the address.
+                    let own = Some(name).filter(|n| !n.is_empty()).unwrap_or(fetch.name);
+                    let name = if own.is_empty() { saved::from_percent(&fetch.url.file_name()) } else { own };
+                    if fetch.extras.save != Save::Never {
+                        self.begin_download(pid, &name, length);
+                    }
+                    self.load_more();
+                } else {
+                    self.arrived(fetch, what, ui);
+                    self.load_more();
+                }
             }
         }
         if let Some(cap) = cap {
@@ -1612,7 +1913,18 @@ impl Browser {
 impl App for Browser {
     fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, from: &Received) {
         let sender = from.sender;
-        let from = ended_child(sender, data).map_or(sender, |(pid, _)| pid);
+        let ended = ended_child(sender, data).map(|(pid, _)| pid);
+        let from = ended.unwrap_or(sender);
+        if let Some(d) = self.downloads.iter_mut().find(|d| d.pid == from && d.runs()) {
+            d.receive(if ended.is_some() { None } else { load::read(data, cap) });
+            if !d.runs() {
+                let _ = windows::notify(&d.describe());
+            }
+            if let Some(cap) = cap {
+                let _ = cap.close();
+            }
+            return;
+        }
         let is_for = |t: &Tab| t.live.as_ref().is_some_and(|l| l.pid == from) || t.loading.iter().any(|l| l.0 == from);
         let here = self.now;
         let to = if is_for(&self.tab) { here } else { self.tabs.iter().position(is_for).unwrap_or(here) };
@@ -1635,14 +1947,14 @@ impl App for Browser {
 
     fn state(&self) -> Option<Vec<u8>> {
         let visit = &self.tab.history[self.tab.at];
-        (!visit.address.is_empty()).then(|| visit.write(self.tab.scroll.1).into_bytes())
+        (!visit.address.is_empty() && !visit.address.starts_with(OWN)).then(|| visit.write(self.tab.scroll.1).into_bytes())
     }
 
     fn rest(&mut self) -> Option<Vec<u8>> {
         let here = self.now;
         self.turn_to(0);
-        let mut state = format!("{SLEPT}{here}");
-        let mut can = true;
+        let mut state = format!("{SLEPT}{}{here}", if self.owns_session { OWNER } else { "" });
+        let mut can = !self.downloads.iter().any(Download::runs) && self.offered.is_none();
         for i in 0..self.tabs.len() {
             self.turn_to(i);
             can &= self.tab.can_sleep();
@@ -1650,26 +1962,84 @@ impl App for Browser {
             state += &self.tab.write();
         }
         self.turn_to(here);
-        (can && state.len() <= MAX_STATE).then(|| state.into_bytes())
+        can &= state.len() <= MAX_STATE;
+        if can {
+            self.save_session(Doing::Asleep);
+            // Closing the window now is not what the user does.
+            self.owns_session = false;
+        }
+        can.then(|| state.into_bytes())
+    }
+
+    fn chosen(&mut self, _: &mut Ui, file: Chosen) {
+        let here = self.now;
+        let to = if self.tab.choosing.is_some() { here } else { self.tabs.iter().position(|t| t.choosing.is_some()).unwrap_or(here) };
+        self.turn_to(to);
+        self.put_file(file);
+        self.turn_to(here);
     }
 
     fn close(&mut self, _: &mut Ui) -> bool {
+        if self.downloads.iter().any(Download::runs) {
+            self.asks_to_close = true;
+            return false;
+        }
+        self.end_all();
+        true
+    }
+
+    fn frame(&mut self, ui: &mut Ui) {
+        let held = self.asks_to_close.then(|| ui.hold_event());
+        self.draw(ui);
+        if let Some(held) = held {
+            ui.event = held;
+            self.ask_to_close(ui);
+        }
+    }
+}
+
+impl Browser {
+    /// Before the window closes.
+    fn end_all(&mut self) {
+        self.save_session(Doing::Closed);
         for i in 0..self.tabs.len() {
             self.turn_to(i);
             self.stop();
             self.end_scripts();
         }
-        true
     }
 
-    fn frame(&mut self, ui: &mut Ui) {
+    fn draw(&mut self, ui: &mut Ui) {
         if let Some(i) = self.wanted.take() {
             self.look_at(i);
         }
         self.look_after_scripts(ui);
         self.look_after_tabs(ui);
+        self.look_after_session(ui);
         if let Some(k) = ui.key() {
             let taken = match k.shortcut() {
+                _ if k.ctrl() && k.shift() && matches!(k.code, key::PAGE_UP | key::PAGE_DOWN) => {
+                    let to = if k.code == key::PAGE_UP { self.now.saturating_sub(1) } else { self.now + 1 };
+                    self.move_tab(to);
+                    true
+                }
+                Some(b'f') => {
+                    self.open_find();
+                    true
+                }
+                Some(b'd') => {
+                    self.toggle_mark();
+                    true
+                }
+                Some(b'h') => {
+                    self.open(own::HISTORY, How::New);
+                    true
+                }
+                Some(b'c') if self.tab.focus == Focus::Page => self.copy_selection(),
+                Some(b'a') if self.tab.focus == Focus::Page => {
+                    self.select_all();
+                    true
+                }
                 _ if k.ctrl() && matches!(k.code, key::TAB | key::PAGE_UP | key::PAGE_DOWN) => {
                     let back = k.code == key::PAGE_UP || k.code == key::TAB && k.modifiers & SHIFT != 0;
                     let count = self.tabs.len();
@@ -1716,8 +2086,10 @@ impl App for Browser {
             self.tab_row(ui, row);
         }
         let bar = area.cut_top(BAR);
-        let status = (!self.tab.status.is_empty()).then(|| area.cut_bottom(26));
         self.bar(ui, bar);
+        self.strips(ui, &mut area);
+        self.find_row(ui, &mut area);
+        let status = (!self.tab.status.is_empty()).then(|| area.cut_bottom(26));
         self.frame_page(ui, area);
         if let Some(r) = status {
             ui.canvas.fill(r, ui.theme.sidebar);

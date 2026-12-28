@@ -1,4 +1,4 @@
-//! Music: plays the MP3 and WAV files in the documents.
+//! Music: plays the MP3, FLAC and WAV files in the documents.
 #![no_std]
 #![no_main]
 
@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 
 use vayra_user::files::{file_name, full_path, join, Kind};
 use vayra_user::gfx::{Font, Rect};
-use vayra_user::sound::{is_sound, Player};
+use vayra_user::pictures;
+use vayra_user::sound::{is_sound, tags, Player, Tags};
+use vayra_user::thread;
 use vayra_user::ui::{self, key, App, Event, Ui};
 use vayra_user::*;
 
@@ -21,11 +23,22 @@ const MAX_SONGS: usize = 1000;
 /// Folders within folders that are looked at.
 const MAX_DEPTH: usize = 5;
 const ROW: i32 = 32;
+/// The picture of the music is this high and wide.
+const COVER: usize = 118;
+/// Of a picture in a file.
+const MAX_PIXELS: usize = 4_000_000;
+/// In one go, so that the window reacts while names are read.
+const READ_MS: u64 = 30;
 /// How often the player gets more. It has enough for a second.
 const FILL_MS: u64 = 200;
 
 struct Music {
     songs: Vec<String>,
+    /// What each says about itself, once somebody saw it.
+    names: Vec<Option<(String, String)>>,
+    /// Of the one that is played.
+    cover: Option<Vec<u32>>,
+    album: String,
     /// The one that is played or paused.
     current: Option<usize>,
     selected: usize,
@@ -38,6 +51,9 @@ struct Music {
 fn main(_: u64) -> u32 {
     let mut app = Music {
         songs: Vec::new(),
+        names: Vec::new(),
+        cover: None,
+        album: String::new(),
         current: None,
         selected: 0,
         player: None,
@@ -46,10 +62,12 @@ fn main(_: u64) -> u32 {
         message: String::new(),
     };
     collect(FOLDER, MAX_DEPTH, &mut app.songs);
+    app.names.resize(app.songs.len(), None);
     if let Some(path) = env::args().get(1).map(|a| full_path(a)) {
         let at = app.songs.iter().position(|s| *s == path);
         let at = at.unwrap_or_else(|| {
             app.songs.insert(0, path);
+            app.names.insert(0, None);
             0
         });
         app.start(at);
@@ -72,6 +90,11 @@ fn collect(folder: &str, depth: usize, songs: &mut Vec<String>) {
 fn title(path: &str) -> &str {
     let name = file_name(path);
     name.rsplit_once('.').map_or(name, |n| n.0)
+}
+
+/// Title and artist to show.
+fn names(path: &str, about: Tags) -> (String, String) {
+    (if about.title.is_empty() { title(path).into() } else { about.title }, about.artist)
 }
 
 fn clock(seconds: u64) -> String {
@@ -100,6 +123,15 @@ impl Music {
         self.current = (at < self.songs.len()).then_some(at);
         let Some(path) = self.songs.get(at) else { return };
         self.selected = at;
+        let mut about = tags(path);
+        // Threads have the larger stack that this needs.
+        let picture = core::mem::take(&mut about.picture);
+        let solid = |pixels: Vec<u32>| pixels.into_iter().map(|p| p | 0xFF00_0000).collect();
+        let unpack = move || pictures::decode(&picture, MAX_PIXELS).flatten().map(|p| solid(p.covering(COVER, COVER)));
+        self.cover = thread::spawn(unpack).ok().and_then(|t| t.join());
+        self.album.clone_from(&about.album);
+        self.names[at] = Some(names(path, about));
+        let path = &self.songs[at];
         let started = Player::open(path).and_then(|mut p| p.play(true).map(|_| p));
         match started {
             Ok(p) => self.player = Some(p),
@@ -158,12 +190,20 @@ impl Music {
 
     fn controls(&mut self, ui: &mut Ui, mut area: Rect) {
         let t = ui.theme;
+        if let (Some(cover), true) = (&self.cover, area.w > 380) {
+            let size = COVER as i32;
+            ui.canvas.picture(Rect::new(area.x, area.y + 4, size, size), cover, size, size);
+            area = Rect::new(area.x + size + 14, area.y, area.w - size - 14, area.h);
+        }
         let line = area.cut_top(34);
-        let name = match self.current.and_then(|c| self.songs.get(c)) {
-            Some(path) => fit(title(path), Font::Title, line.w),
-            None => "Music".into(),
-        };
+        let (name, artist) = self.current.and_then(|c| self.names.get(c)?.clone()).unwrap_or(("Music".into(), String::new()));
+        let name = fit(&name, Font::Title, line.w);
         ui.canvas.label(line, &name, Font::Title, t.text);
+        let by = [&*artist, &*self.album].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  \u{2022}  ");
+        let x = line.x + Font::Title.width(&name) + 14;
+        if self.current.is_some() && x < line.right() - 40 {
+            ui.canvas.label(Rect::new(x, line.y + 2, line.right() - x, line.h), &fit(&by, Font::Ui, line.right() - x), Font::Ui, t.muted);
+        }
         let bar = area.cut_top(26);
         let track = Rect::new(bar.x, bar.y + 8, bar.w, 8);
         let (at, length) = self.player.as_ref().map_or((0, None), |p| (p.position(), p.length()));
@@ -202,6 +242,18 @@ impl Music {
         let t = ui.theme;
         self.visible = (area.h / ROW).max(1) as usize;
         ui::scroll(ui, &mut self.first, self.visible, self.songs.len());
+        // Only of those that are seen; some files are slow to read.
+        let until = time_ms() + READ_MS;
+        for i in self.first..(self.first + self.visible).min(self.songs.len()) {
+            if self.names[i].is_some() {
+                continue;
+            }
+            if time_ms() > until {
+                ui.wake_in(10);
+                break;
+            }
+            self.names[i] = Some(names(&self.songs[i], tags(&self.songs[i])));
+        }
         let mut chosen = None;
         for (row, (i, path)) in self.songs.iter().enumerate().skip(self.first).take(self.visible).enumerate() {
             let r = Rect::new(area.x, area.y + row as i32 * ROW, area.w, ROW);
@@ -217,11 +269,14 @@ impl Music {
             if self.current == Some(i) {
                 ui.canvas.circle(r.x + 14, r.y + ROW / 2, 4, t.accent);
             }
+            // At the right who made it, or else where it is.
             let folder = path.strip_prefix(FOLDER).unwrap_or(path);
-            let folder = fit(folder.rsplit_once('/').map_or("", |f| f.0).trim_start_matches('/'), Font::Ui, r.w / 3);
-            let folder_w = Font::Ui.width(&folder);
-            ui.text(r.x + 28, y, &fit(title(path), Font::Ui, r.w - 60 - folder_w));
-            ui.muted(r.right() - 16 - folder_w, y, &folder);
+            let folder = folder.rsplit_once('/').map_or("", |f| f.0).trim_start_matches('/');
+            let (name, artist) = self.names[i].as_ref().map_or((title(path), ""), |n| (&n.0, &n.1));
+            let side = fit(if artist.is_empty() { folder } else { artist }, Font::Ui, r.w / 3);
+            let side_w = Font::Ui.width(&side);
+            ui.text(r.x + 28, y, &fit(name, Font::Ui, r.w - 60 - side_w));
+            ui.muted(r.right() - 16 - side_w, y, &side);
         }
         if let Some((i, play)) = chosen {
             self.selected = i;
@@ -262,7 +317,7 @@ impl App for Music {
             ui.canvas.label(Rect::new(line.x + 14, line.y, line.w - 28, 30), &self.message, Font::Ui, t.amber);
         }
         if self.songs.is_empty() {
-            for text in ["No music here yet.", "Put MP3 or WAV files into Documents."] {
+            for text in ["No music here yet.", "Put MP3, FLAC or WAV files into Documents."] {
                 let line = area.cut_top(28);
                 ui.canvas.centered(line, text, Font::Ui, t.muted);
             }

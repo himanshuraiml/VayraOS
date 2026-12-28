@@ -10,6 +10,16 @@ use crate::html::Document;
 
 const MAX_RULES: usize = 60_000;
 
+/// Every `step`th child, beginning with the `start`th.
+#[derive(Debug, Clone)]
+struct Count {
+    step: i32,
+    start: i32,
+    /// Only those with the same tag count.
+    alike: bool,
+    from_end: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 struct Simple {
     tag: String,
@@ -18,8 +28,7 @@ struct Simple {
     attrs: Vec<(String, Option<(u8, String)>)>,
     first: bool,
     last: bool,
-    /// Every `.0`th child, beginning with the `.1`th.
-    nth: Option<(i32, i32)>,
+    counts: Vec<Count>,
     root: bool,
     /// Something that is never so here, such as being under the mouse.
     never: bool,
@@ -45,6 +54,19 @@ struct Selector {
     parts: Vec<(Link, Simple)>,
     weight: u32,
     needed: Around,
+}
+
+/// Where the next address in `url(...)` starts and ends, without quotes.
+pub fn address_ends(text: &str) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let at = b.windows(4).position(|w| w.eq_ignore_ascii_case(b"url("))? + 4;
+    let at = at + text[at..].len() - text[at..].trim_start().len();
+    let (from, end) = match b.get(at)? {
+        q @ (b'"' | b'\'') => (at + 1, *q as char),
+        _ => (at, ')'),
+    };
+    let to = from + text[from..].find(end).unwrap_or(text.len() - from);
+    Some((from, from + text[from..to].trim_end().len()))
 }
 
 pub type Declaration = (String, String, bool);
@@ -271,7 +293,7 @@ impl Sheet {
                 let (name, about) = rule.split_at(rule.find([' ', '(']).unwrap_or(rule.len()));
                 let enter = match name {
                     "media" => media(about, width),
-                    "supports" => !about.contains("not ") && !about.contains("grid"),
+                    "supports" => !about.contains("not ") && !about.contains("subgrid"),
                     "layer" => true,
                     _ => false,
                 };
@@ -445,12 +467,13 @@ impl Simple {
         if !self.any.iter().all(|list| list.iter().any(|s| s.matches(doc, n))) {
             return false;
         }
-        if let Some((step, start)) = self.nth {
-            let before = &doc.nodes[doc.nodes[n].parent].children[..=doc.nodes[n].place];
+        for Count { step, start, alike, from_end } in self.counts.iter().cloned() {
+            let (all, place) = (&doc.nodes[doc.nodes[n].parent].children, doc.nodes[n].place);
+            let before = if from_end { &all[place..] } else { &all[..=place] };
             if before.len() > 5000 {
                 return false; // Counting for each of very many would take too long.
             }
-            let at = before.iter().filter(|c| !doc.is_text(**c)).count() as i32 - start;
+            let at = before.iter().filter(|c| !doc.is_text(**c) && (!alike || doc.tag(**c) == doc.tag(n))).count() as i32 - start;
             if if step == 0 { at != 0 } else { at % step != 0 || at / step < 0 } {
                 return false;
             }
@@ -621,14 +644,20 @@ fn simple(text: &str, depth: usize) -> Option<(Simple, u32)> {
                     "root" => s.root = true,
                     "first-child" => s.first = true,
                     "last-child" => s.last = true,
-                    "nth-child" | "not" | "is" | "where" => {
+                    "only-child" => (s.first, s.last) = (true, true),
+                    "first-of-type" | "last-of-type" | "only-of-type" => {
+                        let ends = [false, true].into_iter().filter(|end| !name.starts_with(if *end { "first" } else { "last" }));
+                        s.counts.extend(ends.map(|from_end| Count { step: 0, start: 1, alike: true, from_end }));
+                    }
+                    "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" | "not" | "is" | "where" => {
                         let (inside, left) = brackets(rest)?;
                         rest = left;
                         if depth > 2 {
                             return None;
                         }
-                        if name == "nth-child" {
-                            s.nth = Some(nth(inside)?);
+                        if name.starts_with("nth-") {
+                            let (step, start) = nth(inside)?;
+                            s.counts.push(Count { step, start, alike: name.ends_with("type"), from_end: name.contains("last") });
                             continue;
                         }
                         let mut list = Vec::new();

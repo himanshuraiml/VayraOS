@@ -559,7 +559,15 @@ class Desktop(Shell):
         if "error" in answer:
             raise EOFError(str(answer))
 
+    def wait_for_desktop(self):
+        """The shell is ready earlier. What `until` finds next stays the same."""
+        if "Desktop ready." not in self.text:
+            at, self.at = self.at, 0
+            self.until("Desktop ready.")
+            self.at = at
+
     def events(self, *events):
+        self.wait_for_desktop()
         self.command("input-send-event", events=[{"type": t, "data": d} for t, d in events])
         time.sleep(0.03)
 
@@ -659,6 +667,8 @@ class Site:
         self.tmp = tmp
         self.asked = []
         self.pages = {}
+        self.headers = {}
+        self.uploads = []
         ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
         with open(f"{tmp}/openssl.cnf", "w") as f:  # The usual one makes everybody an authority.
             f.write("[req]\ndistinguished_name=name\n[name]\n")
@@ -712,7 +722,11 @@ class Site:
 
             def do_POST(self):
                 self.close_connection = True
-                data = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/upload":
+                    site.uploads.append((self.headers["Content-Type"], data))
+                    return self.answer(200, b"<body bgcolor=#0000ff>", **{"Content-Type": "text/html"})
+                data = data.decode()
                 site.asked.append(f"{self.path} {data}")
                 if self.path == "/again":
                     return self.answer(307, Location="/login")
@@ -744,16 +758,17 @@ class Site:
                 if self.path in site.pages:
                     kind, body = site.pages[self.path]
                     self.answer(200, body, **{"Content-Type": kind.split()[0]},
-                                **({"Content-Encoding": "gzip"} if "gzip" in kind else {}))
+                                **({"Content-Encoding": "gzip"} if "gzip" in kind else {}),
+                                **site.headers.get(self.path, {}))
                 elif self.path == "/open":
                     self.answer(200, b"for everybody", **{"Access-Control-Allow-Origin": "*"})
                 elif self.path == "/text":
                     self.answer(200, site.TEXT)
                 elif self.path == "/large":
                     self.answer(200, random.Random(1).randbytes(site.LARGE))
-                elif self.path == "/endless":
+                elif self.path in ("/endless", "/slowly"):
                     self.send_response(200)
-                    self.send_header("Content-Length", 1 << 30)
+                    self.send_header("Content-Length", 1 << 30 if self.path == "/endless" else 8 << 20)
                     self.end_headers()
                     while True:  # Until the guest hangs up.
                         self.wfile.write(bytes(4096))
@@ -1332,6 +1347,38 @@ def settings_pages(tmp, start):
         yield "an unknown wallpaper is not used", pixel(s.settle(), 60, 100) == pixel(midnight, 60, 100)
 
 
+def boot_splash(tmp, start):
+    """What the screen shows until the desktop is ready."""
+    for size, disk in [((1280, 720), new_disk(tmp, 32)), ((400, 800), new_disk(tmp, 33))]:
+        name = "phone" if size[0] < 600 else "laptop"
+        w, h = size
+        # The kit's drawing has 1920 x 1080 pixels; it covers the screen.
+        scale = max(w / 1920, h / 1080)
+        at = lambda x, y: (int(w / 2 + (x - 960) * scale), int(h / 2 + (y - 540) * scale))
+        dot, bar = at(960, 469), at(846, 741)
+        with start(disk, tmp, size=size, kind=Desktop) as s:
+            shown, begin = [], time.time()
+            while "Desktop ready." not in s.text and time.time() < begin + 30:
+                try:
+                    picture = s.screenshot()
+                except (OSError, EOFError):  # Not started yet
+                    continue
+                if len(picture) == h and min(pixel(picture, *dot)) > 200:
+                    shown.append((time.time() - begin, picture))
+                if select.select([s.p.stdout], [], [], 0)[0]:
+                    s.text += s.decoder.decode(os.read(s.p.stdout.fileno(), 65536)).replace("\r", "")
+            seconds = shown[-1][0] - shown[0][0] if shown else 0
+            yield f"{name}: it can be seen, for {seconds:.2f} s", seconds > 0.6
+            last = shown[-1][1]
+            if keep := os.environ.get("SCREENSHOTS"):
+                with open(f"{keep}/splash-{name}.ppm", "wb") as f:
+                    f.write(b"P6\n%d %d\n255\n" % size + b"".join(last))
+            filled = [sum(max(pixel(p, x, bar[1])) > 120 for x in range(bar[0], w - bar[0])) for _, p in shown]
+            yield f"{name}: the bar fills: {filled}", filled == sorted(filled) and filled[0] < filled[-1] / 2 and (
+                filled[-1] > 0.85 * 228 * scale)
+            yield f"{name}: the desktop follows", min(pixel(s.settle(), *dot)) < 100
+
+
 def login(tmp, start):
     """A password protects the desktop, the serial port and the disk itself."""
     disk = new_disk(tmp, 32)
@@ -1818,7 +1865,7 @@ def sound(tmp, start):
         began = time.time()
         yield "play", s.run("play /Documents/a.wav") == ""
         yield "it takes as long as the sound", 0.8 < time.time() - began < 6
-        yield "what cannot be played", "not an MP3 or WAV file" in s.run("play /System/settings")
+        yield "what cannot be played", "not an MP3, FLAC or WAV file" in s.run("play /System/settings")
         lies = s.run("badapp noise")
         yield f"a program gets only so much: {lies!r}", lies == "4 opened\n"
         yield "the server survives lies", "soundd" in s.run("ps")
@@ -1844,6 +1891,16 @@ def sound(tmp, start):
         s.running("music", 0)
         time.sleep(1)
         yield "closing it ends the sound", not growing()
+        # A song with a title, an artist and a red picture.
+        site.pages["/song.flac"] = "audio/flac", open("media/src/samples/stereo.flac", "rb").read()
+        s.run(f"get {site.plain}/song.flac /Documents/song.flac")
+        s.press("audiomute")  # What is heard is looked at below.
+        s.open("music")
+        for _ in range(3):
+            s.press("down")
+        s.press("ret")
+        yield "FLAC, with its picture", s.see(lambda p: sum(row.count(bytes((252, 0, 0))) for row in p) > 5000)
+        s.settle("music-cover")
         s.command("quit")
         s.p.wait()
         with open(heard, "rb") as f:
@@ -1932,6 +1989,7 @@ def web_login(tmp, start):
             s.running("browser", 0)
             s.open("browser")
             s.click(640, 60, times=2)
+            s.press("ctrl", "t")
             s.click(*small_links(s.settle("web-start"))[-2])
             s.settle("web-forgotten")
             go(s, f"{site.plain}/inside")
@@ -2020,6 +2078,7 @@ def web_scripts(tmp, start):
             yield "scripts end with the Browser", True
             s.open("browser")
             s.click(640, 60, times=2)
+            s.press("ctrl", "t")
             s.click(*small_links(s.settle("web-start-scripts"))[-1])
             s.settle("web-no-scripts")
             go(s, f"{site.plain}/js")
@@ -2028,6 +2087,334 @@ def web_scripts(tmp, start):
 
 def free_kib(s):
     return int(re.search(r"(\d+) KiB free", s.run("free"))[1])
+
+
+def web_hindi(tmp, start):
+    """Devanagari on web pages: letters are joined, and signs stand where they belong."""
+    with Site(tmp) as site:
+        # The first two differ in a sign that keeps the letters apart; the third has no sign above.
+        word = lambda text, color: f"<div><span style='background:{color}'>{text}</span></div>"
+        body = ("<meta charset=utf-8><title>Hindi</title><body style='margin:0;font:40px/60px sans-serif;color:#000'>"
+                + word("क्ष", "#ff00ff") + word("क्\u200cष", "#00ffff") + "<div style='color:#ff0000'>कि</div><div style='color:#0000ff'>क</div>"
+                "<p style='font-size:20px;line-height:1.4'>सभी मनुष्यों को गौरव और अधिकारों के मामले में <b>जन्मजात स्वतन्त्रता</b> और समानता प्राप्त है। VayraOS 2026, हिन्दी में।</p>")
+        site.pages["/hindi"] = "text/html", body.encode()
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            Daily.browse(s)
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/hindi\n")
+            wide = lambda p, color: max(sum(row[i:i + 3] == bytes(color) for i in range(0, len(row), 3)) for row in p[114:240])
+            yield "a page", s.see(lambda p: wide(p, (255, 0, 255)) > 10, 20)
+            p = s.settle("web-hindi")
+            joined, apart = wide(p, (255, 0, 255)), wide(p, (0, 255, 255))
+            yield f"letters are joined: {joined} and {apart} wide", joined + 5 < apart
+            # The sign of `i` is spoken after its letter, but written before it.
+            left = lambda test: min(x for row in p[234:354] for x in range(0, 200) if test(row[3 * x:3 * x + 3]))
+            red, blue = left(lambda c: c[0] > 200 and c[1] < 80), left(lambda c: c[2] > 200 and c[1] < 80)
+            ink = lambda test: sum(test(row[3 * x:3 * x + 3]) for row in p[234:354] for x in range(0, 200))
+            yield "with their signs", ink(lambda c: c[0] > 200 and c[1] < 80) > 1.2 * ink(lambda c: c[2] > 200 and c[1] < 80) and red <= blue + 6
+
+
+def gif(color):
+    """A picture of 2 x 2 pixels."""
+    return b"GIF89a\x02\0\x02\0\x80\0\0" + bytes(color) + b"\0\0\0" + b"\x2c\0\0\0\0\x02\0\x02\0\0\x02\x02\x84\x51\0\x3b"
+
+
+def moving_gif(colors, time):
+    """One picture of 2 x 2 pixels after the other, each shown for `time` hundredths of a second."""
+    picture = lambda c: (b"\x21\xf9\x04\0" + struct.pack("<H", time) + b"\0\0" + b"\x2c\0\0\0\0\x02\0\x02\0\x80" + bytes(c) + b"\0\0\0"
+                         + b"\x02\x02\x84\x51\0")
+    return b"GIF89a\x02\0\x02\0\0\0\0" + b"".join(map(picture, colors)) + b"\x3b"
+
+
+# Orange, 16 x 16 pixels: without loss and with loss.
+WEBP = [bytes.fromhex(h) for h in (
+    "524946461c000000574542505650384c100000002f0fc0030007d0bff647ff0311d1ff00",
+    "524946463e0000005745425056503820320000001002009d012a1000100000c01225a00274ba01f801fa0003c800feeebd9fff72f69fa27c3feea2bffd6c06c8029bfeb40000")]
+
+LOOK = b"""<!DOCTYPE html><meta charset=utf-8><title>Look</title><link rel=stylesheet href='css/look.css'>
+<header>Always here</header>
+<img src=/a.webp><img src=/b.webp><img src=/c.gif><img src=/d.svg width=50 height=50>
+<svg class=icon viewBox='0 0 10 10'><path d='M0 0h10v10z'/></svg>
+<div class=hero><div class=middle></div><div class=below></div><span class=corner></span></div>
+<div class=grid><i class=side></i><i class=top></i><i class=main></i></div>
+<div style='height:2000px'></div>"""
+
+LOOK_CSS = """body{margin:0} header{position:fixed;top:0;left:0;right:0;height:30px;background:#102030;color:#fff;z-index:9}
+img,.icon{position:absolute;top:40px;width:50px;height:50px} img:nth-of-type(2){left:60px} img:nth-of-type(3){left:120px} img:nth-of-type(4){left:180px}
+.icon{left:240px;fill:currentColor;color:#00c0c0}
+.hero{position:relative;margin-top:100px;height:100px;background:url('../tile.svg') center/cover}
+.middle{position:absolute;left:50%;top:50%;width:40px;height:40px;transform:translate(-50%,-50%);background:#ff0000}
+.below{position:absolute;inset:0;z-index:-1;background:#0000ff} .corner{position:absolute;right:0;bottom:0;width:30px;height:30px;background:#ffff00}
+.grid{display:grid;grid-template:'t t' 20px 's m' 60px / 100px 1fr} .side{grid-area:s;background:#804000} .top{grid-area:t;background:#008040} .main{grid-area:m;background:#400080}""".encode()
+
+
+def web_look(tmp, start):
+    """Kinds of pictures, places by hand and grids: is everything where it belongs?"""
+    with Site(tmp) as site:
+        svg = lambda color: f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 4'><rect width='8' height='4' fill='{color}'/></svg>".encode()
+        for path, kind, body in [("/x/look", "text/html", LOOK), ("/x/css/look.css", "text/css", LOOK_CSS), ("/a.webp", "image/webp", WEBP[0]),
+                                 ("/b.webp", "image/webp", WEBP[1]), ("/c.gif", "image/gif", gif((128, 0, 255))),
+                                 ("/d.svg", "image/svg+xml", svg("#00aa00")), ("/x/tile.svg", "image/svg+xml", svg("#c0c0ff"))]:
+            site.pages[path] = kind, body
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            Daily.browse(s)
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/x/look\n")
+            near = lambda p, x, y, color: all(abs(a - b) < 8 for a, b in zip(p[TOP + y][3 * x:3 * x + 3], color))
+            TOP = 114
+            wanted = {
+                "WebP without loss": (25, 65, (255, 128, 0)), "WebP with loss": (85, 65, (255, 128, 0)), "GIF": (145, 65, (128, 0, 255)),
+                "SVG": (205, 65, (0, 170, 0)), "a drawing in the page": (280, 50, (0, 192, 192)), "a picture behind an element": (100, 150, (192, 192, 255)),
+                "in the middle": (640, 150, (255, 0, 0)), "in a corner": (1255, 190, (255, 255, 0)), "the fixed head": (600, 15, (16, 32, 48)),
+                "a grid: top": (600, 210, (0, 128, 64)), "a grid: side": (50, 250, (128, 64, 0)), "a grid: main": (600, 250, (64, 0, 128))}
+            s.see(lambda p: all(near(p, *w) for w in wanted.values()), 25)
+            p = s.settle("web-look")
+            for name, place in wanted.items():
+                yield name, near(p, *place)
+            yield "half of a drawing is free", near(p, 250, 85, (255, 255, 255))
+            s.keyboard(" ")
+            p = s.settle("web-look-scrolled")
+            yield "the head stays", near(p, 600, 15, (16, 32, 48)) and near(p, 600, 150, (255, 255, 255))
+
+
+class Daily:
+    """A site to do ordinary things with, and what the tests of that share."""
+
+    WHITE, GREEN, BLUE, YELLOW, PINK = (255, 255, 255), (0, 128, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255)
+    SELECTED, FOUND, FOUND_NOW = (0xB4, 0xD5, 0xFE), (0xFF, 0xE5, 0x8A), (0xFF, 0xA7, 0x33)
+    OWN = "/System/private/browser"
+
+    def __init__(self, site):
+        self.site = site
+        self.large = large = random.Random(3).randbytes(3_000_001)
+        self.photo = photo = png(40, 40, self.PINK) + bytes(random.Random(4).randbytes(700_000))
+        block = "style='display:block;width:600px;height:100px;background:#808080'"
+        text = ("<title>Long \t<b>text</title><body style='margin:0;font:20px sans-serif'><p style='margin:0'>First words of this page</p>"
+                "<p style='margin:0'>second <b>line</b></p><div style='height:3000px'></div><p style='margin:0'>The needle is here</p>"
+                "<div style='height:900px;background:#008000'></div><p>Another NEEDLE</p>")
+        login = (f"<title>Login</title><body style='margin:0;background:#008000'><form method=post action=/upload>"
+                 "<input name=user style='display:block;width:300px;height:40px;margin:0'>"
+                 "<input type=password name=pw style='display:block;width:300px;height:40px;margin:0'></form>")
+        for name, kind, body in [
+            ("text", "text/html", text), ("enter", "text/html", login), ("one", "text/html", "<title>One</title><body bgcolor=#0000ff>"),
+            ("two", "text/html", "<title>Two</title><body bgcolor=#ffff00>"), ("three", "text/html", "<title>Three</title><body bgcolor=#ff00ff>"),
+            ("files", "text/html", f"<body style='margin:0;background:#008000'><a href=/large.bin {block}></a><a href=/note.txt download='../my:note.txt' {block}></a>"
+                                   f"<a href=/endless {block}></a><a href=/slowly target=_blank {block}></a>"),
+            ("form", "text/html", "<body style='margin:0;background:#008000'><form method=post action=/upload enctype=multipart/form-data><input type=hidden name=a value=1>"
+                                  "<input type=file name=f style='display:block;width:300px;height:40px;margin:0'><input type=submit style='display:block;width:300px;height:60px;margin:0'></form>"),
+            ("large.bin", "application/octet-stream", large), ("note.txt", "text/plain", "a note"),
+        ]:
+            site.pages["/" + name] = kind, body if isinstance(body, bytes) else body.encode()
+        site.headers["/large.bin"] = {"Content-Disposition": 'attachment; filename="../../System/big file.bin"'}
+        site.pages["/photo.png"] = "image/png", photo
+        site.headers["/photo.png"] = {"Content-Disposition": "attachment"}
+
+    @staticmethod
+    def shows(s, color):
+        return s.see(lambda p: pixel(p, 900, 500) == color, 20)
+
+    def go(self, s, name):
+        s.press("ctrl", "l")
+        s.keyboard(f"{self.site.plain}/{name}\n")
+
+    @staticmethod
+    def count(p, color, top=34, end=640):
+        return sum(row[i:i + 3] == bytes(color) for row in p[top:end] for i in range(0, len(row), 3))
+
+    @staticmethod
+    def browse(s):
+        s.until("Desktop ready.")
+        s.open("browser")
+        s.click(640, 60, times=2)
+        s.settle()
+
+    @staticmethod
+    def content(s, path, expect, seconds=20):
+        """Of a file, as the shell says it; waits until it is as expected."""
+        end = time.time() + seconds
+        while not expect(said := s.run(f"cat {path}")) and time.time() < end:
+            time.sleep(0.3)
+        return expect(said)
+
+
+def web_daily_text(tmp, start):
+    """Bookmarks, history, finding and copying."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site:
+        d = Daily(site)
+        with start(disk, tmp, kind=Desktop) as s:
+            d.browse(s)
+            d.go(s, "one")
+            yield "a page", d.shows(s, d.BLUE)
+            d.go(s, "text")
+            yield "another one", d.shows(s, d.WHITE)
+            s.settle()
+            s.press("ctrl", "d")
+            s.settle("daily-bookmark")
+            yield "a bookmark", d.content(s, f"{d.OWN}/bookmarks", lambda t: f"{site.plain}/text\tLong" in t)
+            yield "the history", d.content(s, f"{d.OWN}/history", lambda t: 0 < t.find(f"{site.plain}/one\tOne") < t.find(f"{site.plain}/text\t"))
+
+            s.press("ctrl", "f")
+            s.keyboard("needle")
+            yield "found, and scrolled to", s.see(lambda p: d.count(p, d.FOUND_NOW) > 300 and pixel(p, 900, 500) == d.GREEN)
+            s.settle("daily-find")
+            s.press("ret")
+            yield "the next one", s.see(lambda p: d.count(p, d.FOUND_NOW) > 300 and d.count(p, d.FOUND) == 0)
+            s.keyboard("x")
+            yield "nothing any more", s.see(lambda p: d.count(p, d.FOUND_NOW) == 0)
+            s.press("esc")
+            s.press("home")
+            s.settle()
+
+            s.move(40, 125)
+            s.button(True)
+            s.move(120, 128)
+            s.move(400, 150)
+            s.button(False)
+            yield "text is selected with the mouse", s.see(lambda p: d.count(p, d.SELECTED) > 1000)
+            s.settle("daily-selected")
+            s.click(80, 125, times=2)
+            s.press("ctrl", "c")
+            s.settle()
+            s.press("ctrl", "f")
+            s.press("ctrl", "a")
+            s.press("ctrl", "v")
+            yield "a word is copied with two clicks", s.see(lambda p: d.count(p, d.FOUND_NOW) > 300)
+            s.settle("daily-copied")
+            s.press("esc")
+
+
+def web_daily_files(tmp, start):
+    """Downloads, and files that are sent."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site:
+        d = Daily(site)
+        with start(disk, tmp, kind=Desktop) as s:
+            d.browse(s)
+            d.go(s, "files")
+            yield "a page with files", d.shows(s, d.GREEN)
+            s.settle()
+            s.click(300, 164)
+            yield "a file is saved under a harmless name", d.content(s, '"/Documents/Downloads/big file.bin" | wc', lambda t: "3000001" in t)
+            s.settle("daily-download")
+            yield "the page is still there", d.shows(s, d.GREEN)
+            s.click(300, 264)
+            yield "a link that is meant for saving", (
+                d.content(s, '"/Documents/Downloads/my:note.txt" | wc', lambda t: t.split()[-1:] == ["6"])
+                and s.content('"/Documents/Downloads/my:note.txt"') == "a note")
+            s.settle()
+            s.click(300, 364)
+            s.running("webload", 0)
+            s.settle("daily-too-large")
+            yield "one that does not fit on the disk is refused", "endless" not in s.run("ls /Documents/Downloads")
+            s.click(300, 440)
+            s.running("webload")
+            time.sleep(1)
+            yield "one that does not end is there under another name", ".saving~" in s.run("ls /Documents/Downloads")
+            s.press("alt", "f4")
+            time.sleep(0.5)
+            s.screenshot("daily-close")
+            s.running("browser")
+            yield "the user is asked before it is lost", True
+            s.press("ret")
+            s.running("browser", 0)
+            left = s.run("ls /Documents/Downloads")
+            yield "and nothing is left of it", ".saving~" not in left and "endless" not in left
+
+            s.open("browser")
+            s.click(640, 60, times=2)
+            d.go(s, "photo.png")
+            d.content(s, "/Documents/Downloads/photo.png | wc", lambda t: str(len(d.photo)) in t)
+            d.go(s, "form")
+            yield "a form for files", d.shows(s, d.GREEN)
+            s.settle()
+            s.click(100, 134)
+            s.running("files")
+            s.settle("daily-choose")
+            s.press("ctrl", "l")
+            s.keyboard("/Documents/Downloads\n")
+            s.settle()
+            s.keyboard("p")
+            s.settle("daily-photo")
+            s.press("ret")
+            s.running("files", 0)
+            s.settle("daily-chosen")
+            s.click(100, 184)
+            yield "the form was sent", d.shows(s, d.BLUE)
+            kind, data = site.uploads[-1]
+            line = kind.split("boundary=")[1].encode()
+            parts = data.split(b"--" + line)
+            yield "with the file exactly as it is", (len(parts) == 4 and parts[1].endswith(b'name="a"\r\n\r\n1\r\n')
+                and b'filename="photo.png"\r\nContent-Type: image/png\r\n' in parts[2] and parts[2].endswith(b"\r\n\r\n" + d.photo + b"\r\n"))
+
+
+def web_daily_login(tmp, start):
+    """Passwords, moving tabs and those of the last time."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site:
+        d = Daily(site)
+        with start(disk, tmp, kind=Desktop) as s:
+            d.browse(s)
+            d.go(s, "enter")
+            yield "a form to log in", d.shows(s, d.GREEN)
+            s.settle()
+            s.click(100, 134)
+            s.keyboard("me")
+            s.click(100, 174)
+            s.keyboard("s3 cret")
+            s.press("ret")
+            yield "logged in", d.shows(s, d.BLUE)
+            s.settle("daily-offer")
+            yield "nothing is saved without asking", "s3" not in s.run(f"cat {d.OWN}/passwords")
+            s.click(1235, 621)
+            yield "the password is saved", d.content(s, f"{d.OWN}/passwords", lambda t: f"{site.plain}\tme\ts3 cret" in t)
+            d.go(s, "enter")
+            d.shows(s, d.GREEN)
+            s.settle()
+            s.click(100, 174)
+            s.settle("daily-fill")
+            s.click(1245, 621)
+            s.settle("daily-filled")
+            s.press("ret")
+            d.shows(s, d.BLUE)
+            yield "and filled in after a click", site.uploads[-1][1] == b"user=me&pw=s3+cret" and len(site.uploads) == 2
+
+            for name, color in [("two", d.YELLOW), ("three", d.PINK)]:
+                s.press("ctrl", "t")
+                s.settle()
+                s.keyboard(f"{site.plain}/{name}\n")
+                yield f"tab {name}", d.shows(s, color)
+            s.settle("daily-tabs")
+            s.move(500, 50)
+            s.move(500, 86)
+            s.button(True)
+            s.move(300, 88)
+            s.move(100, 88)
+            s.button(False)
+            s.settle("daily-moved")
+            s.press("ctrl", "2")
+            yield "a tab was moved to the front", d.shows(s, d.BLUE)
+            s.press("ctrl", "1")
+            yield "with its page", d.shows(s, d.PINK)
+            s.press("alt", "f4")
+            s.running("browser", 0)
+            s.run("sync")
+        with start(disk, tmp, kind=Desktop) as s:
+            d.browse(s)
+            yield "the same tabs after a restart", d.shows(s, d.PINK)
+            s.press("ctrl", "3")
+            yield "all of them", d.shows(s, d.YELLOW)
+            s.settle("daily-restored")
+            s.press("ctrl", "h")
+            s.settle("daily-history")
+            s.press("ctrl", "t")
+            s.settle("daily-start")
+            s.open("term")
+            s.settle()
+            s.keyboard(f"cat {d.OWN}/passwords > /Documents/stolen\n")
+            s.keyboard("echo end > /Documents/end\n")
+            s.settle()
+            yield "other apps cannot read passwords", d.content(s, "/Documents/end", lambda t: "end" in t) and s.run("cat /Documents/stolen") == ""
 
 
 def web_sleep(tmp, start):
@@ -2063,13 +2450,22 @@ def web_sleep(tmp, start):
             s.running("webscript", 0)
             left = before - free_kib(s)
             print(f"[web-sleep] {left} KiB while asleep")
-            # Most of it is what the servers keep for the next time; it does not grow.
-            yield f"nothing runs and next to no memory is used: {left} KiB", left < 200
+            # The servers keep what they got for the next time: 68 KiB at once, two or three times.
+            yield f"nothing runs and next to no memory is used: {left} KiB", left < 300
             asked = len(site.asked)
             s.open("browser")
             yield "the same place of the page", shows(s, GREEN)
             s.running("browser")
             yield "loaded again only now", site.asked[asked:] == ["/long"]
+            for _ in range(3):
+                s.settle()
+                s.click(*dock)
+                s.running("browser", 0)
+                s.running("webscript", 0)
+                again = before - free_kib(s)
+                s.open("browser")
+                yield "the same place once more", shows(s, GREEN)
+            yield f"sleeping again takes no more: {again} KiB", again <= left + 68
             s.press("alt", "left")
             yield "with the pages before it", shows(s, BLUE)
             go(s, f"{site.plain}/long")
@@ -2340,7 +2736,10 @@ def pictures(tmp, start):
     turned = JPEG[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + JPEG[2:]
     row = bytes((0, 0, 255)) * 50 + bytes((255, 0, 0)) * 50
     bmp = b"BM" + struct.pack("<IIIIiiHHIIiiII", 54 + 300 * 100, 0, 54, 40, 100, 100, 1, 24, 0, 0, 0, 0, 0, 0) + row * 100
-    files = {"a.png": png(3000, 1000, GREEN), "b.jpg": turned, "c.bmp": bmp, "d.png": png(300, 100, GREEN)[:60]}
+    film = moving_gif([(255, 0, 0), (0, 0, 255)], 50)
+    files = {"a.png": png(3000, 1000, GREEN), "b.jpg": turned, "c.bmp": bmp, "d.png": png(300, 100, GREEN)[:60],
+             "e.svg": b"<svg viewBox='0 0 40 20'><path fill='red' d='M0 0h20v20H0z'/><path fill='blue' d='M20 0h20v20H20z'/></svg>",
+             "f.webp": WEBP[1], "g.gif": film}
     with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
         site.pages = {f"/{name}": ("image/any", data) for name, data in files.items()}
         s.until("Desktop ready.")
@@ -2380,6 +2779,32 @@ def pictures(tmp, start):
         yield "a damaged one does no harm", "view" in s.run("ps") and shows(0, -100, pixel(s.screenshot(), x, y + 150))
         s.press("left")
         yield "back", shows(-30, 0, RED)
+        for _ in range(2):
+            s.press("right")
+        yield "SVG", shows(-200, 0, RED) and shows(200, 0, BLUE)
+        s.press("c")
+        s.settle()
+        s.move(x - 100, y - 100)
+        s.button(True)
+        s.move(x + 50, y + 50)
+        s.button(False)
+        s.settle("picture-crop")
+        s.press("ret")
+        yield "cropped", shows(-100, 0, RED) and shows(130, 0, BLUE)
+        s.press("ctrl", "s")
+        saved = lambda: "e edited.png" in s.run("ls /Documents")
+        for _ in range(20):
+            if saved():
+                break
+            time.sleep(0.5)
+        yield "saved as another file", saved()
+        s.settle("picture-saved")
+        s.press("right")
+        yield "WebP", shows(0, 0, (255, 128, 0))
+        s.press("right")
+        for _ in range(16):
+            s.press("equal")
+        yield "GIF that moves", all(s.see(lambda p: near(pixel(p, x, y), c), 6) for c in [RED, BLUE, RED])
 
 
 def archives(tmp, start):
@@ -2892,6 +3317,7 @@ if __name__ == "__main__":
         "terminal": (storage, "Terminal window", terminal_window),
         "mobile": (storage, "phone layout", phone_layout),
         "downloads": (storage, "downloads from good and bad servers", downloads),
+        "splash": (storage, "the picture while starting", boot_splash),
         "login": (storage, "password, lock screen and encrypted disk", login),
         "link": (storage, "pairing two devices and sending files", link_devices, 3),
         "link-strangers": (storage, "strangers on the network", link_strangers, 3),
@@ -2899,6 +3325,11 @@ if __name__ == "__main__":
         "browser": (storage, "web pages", browser),
         "sound": (storage, "playing sound", sound),
         "web-login": (storage, "logging in to a website", web_login),
+        "web-hindi": (storage, "Hindi on web pages", web_hindi),
+        "web-look": (storage, "pictures and places on web pages", web_look),
+        "web-daily-text": (storage, "bookmarks, history and text in the Browser", web_daily_text),
+        "web-daily-files": (storage, "downloads and files that are sent", web_daily_files),
+        "web-daily-login": (storage, "passwords and the tabs of the last time", web_daily_login),
         "web-sleep": (storage, "pages that nobody sees", web_sleep),
         "web-tabs": (storage, "several pages in one window", web_tabs),
         "web-scripts": (storage, "pages with scripts", web_scripts),

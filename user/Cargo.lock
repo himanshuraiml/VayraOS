@@ -921,6 +921,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_picture"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "vayra_web",
+]
+
+[[package]]
 name = "vayra_script"
 version = "0.1.0"
 dependencies = [
@@ -945,6 +953,7 @@ dependencies = [
  "smoltcp",
  "vayra_link",
  "vayra_media",
+ "vayra_picture",
  "vayra_script",
  "vayra_vault",
  "vayra_web",

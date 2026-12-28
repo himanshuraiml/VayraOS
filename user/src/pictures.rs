@@ -1,8 +1,10 @@
-//! Pictures from files: PNG, JPEG and BMP. Pixels are `0xAARRGGBB`.
+//! Pictures from files: PNG, JPEG, WebP, GIF, SVG and BMP. Pixels are `0xAARRGGBB`.
 
 use alloc::vec::Vec;
 
 use crate::gfx::mix;
+pub use vayra_picture::gif;
+use vayra_picture::{svg, webp};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
@@ -16,7 +18,7 @@ pub struct Picture {
 /// Whether a file can probably be shown, by its name.
 pub fn is_picture(name: &str) -> bool {
     let end = name.rsplit('.').next().unwrap_or("");
-    ["png", "jpg", "jpeg", "bmp"].iter().any(|e| end.eq_ignore_ascii_case(e))
+    ["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"].iter().any(|e| end.eq_ignore_ascii_case(e))
 }
 
 fn is_png(data: &[u8]) -> bool {
@@ -27,12 +29,42 @@ fn is_jpeg(data: &[u8]) -> bool {
     data.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
+/// Whether [`decode`] knows this kind of file.
+pub fn is_known(data: &[u8]) -> bool {
+    is_png(data) || is_jpeg(data) || webp::is(data) || gif::is(data) || svg::is(data) || data.starts_with(b"BM")
+}
+
+impl From<vayra_picture::Picture> for Picture {
+    fn from(p: vayra_picture::Picture) -> Self {
+        Self { pixels: p.pixels, w: p.w, h: p.h }
+    }
+}
+
+/// Like [`decode`], and tells the size that a picture has by itself. A drawing is drawn as
+/// large as `wanted`, where 0 is no wish.
+pub fn decode_for(data: &[u8], wanted: (usize, usize), most: usize) -> Option<Option<(Picture, (usize, usize))>> {
+    if svg::is(data) {
+        return Some(svg::decode(data, wanted, most).map(|(p, own)| (p.into(), own)));
+    }
+    let picture = decode(data, most)?;
+    Some(picture.map(|p| {
+        let own = (p.w, p.h);
+        (p, own)
+    }))
+}
+
 /// `None` if it is another kind of file; `Some(None)` if it is damaged or has more than
-/// `most` pixels.
+/// `most` pixels. Of a film, the first picture.
 pub fn decode(data: &[u8], most: usize) -> Option<Option<Picture>> {
     match data {
         _ if is_png(data) => Some(png(data, most)),
         _ if is_jpeg(data) => Some(jpeg(data, most).map(|p| p.turned(orientation(data)))),
+        _ if webp::is(data) => Some(webp::decode(data, most).map(Picture::from)),
+        _ if gif::is(data) => Some(gif::Gif::new(data, most).and_then(|mut film| {
+            film.next()?;
+            Some(film.into_shown().into())
+        })),
+        _ if svg::is(data) => Some(svg::decode(data, (0, 0), most).map(|p| p.0.into())),
         [b'B', b'M', ..] => Some(new_os_hal::bmp::decode(data, most).map(|(pixels, w, h)| Picture { pixels, w, h })),
         _ => None,
     }
@@ -141,6 +173,48 @@ impl Picture {
                 mix(below, top, part_y)
             }));
         }
+        out
+    }
+
+    /// Only a part of it.
+    pub fn part(&self, x: usize, y: usize, w: usize, h: usize) -> Self {
+        self.rebuilt(w, h, |px, py| (px + x, py + y))
+    }
+
+    /// As a PNG file.
+    pub fn to_png(&self) -> Vec<u8> {
+        let clear = self.pixels.iter().any(|p| p >> 24 != 255);
+        let bytes = if clear { 4 } else { 3 };
+        // Each row as the difference to the pixels at the left, which can be packed better.
+        let mut raw = Vec::with_capacity((self.w * bytes + 1) * self.h);
+        for row in self.pixels.chunks_exact(self.w) {
+            raw.push(1);
+            let mut last = [0u8; 4];
+            for p in row {
+                let [a, r, g, b] = p.to_be_bytes();
+                let now = [r, g, b, a];
+                raw.extend((0..bytes).map(|i| now[i].wrapping_sub(last[i])));
+                last = now;
+            }
+        }
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 4);
+        drop(raw);
+        let mut out = Vec::from(*b"\x89PNG\r\n\x1a\n");
+        let mut add = |name: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let from = out.len();
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            let sum = new_os_hal::crc::crc32(&out[from..]);
+            out.extend_from_slice(&sum.to_be_bytes());
+        };
+        let mut head = Vec::new();
+        head.extend_from_slice(&(self.w as u32).to_be_bytes());
+        head.extend_from_slice(&(self.h as u32).to_be_bytes());
+        head.extend_from_slice(&[8, if clear { 6 } else { 2 }, 0, 0, 0]);
+        add(b"IHDR", &head);
+        add(b"IDAT", &packed);
+        add(b"IEND", &[]);
         out
     }
 

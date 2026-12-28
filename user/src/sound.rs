@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub use vayra_media::{Pair, RATE};
+pub use vayra_media::{Pair, Tags, RATE};
 use vayra_media::Source;
 
 use crate::*;
@@ -179,6 +179,12 @@ impl Source for File {
     }
 }
 
+/// What a file says about its music.
+pub fn tags(path: &str) -> Tags {
+    let Ok(stat) = files::stat(path) else { return Tags::default() };
+    vayra_media::tags(&mut File { path: path.into(), size: stat.size })
+}
+
 /// Plays a file. [`Self::fill`] must be called several times a second.
 pub struct Player {
     output: Output,
@@ -277,5 +283,5 @@ impl Output {
 /// Whether a file can probably be played, by its name.
 pub fn is_sound(name: &str) -> bool {
     let end = name.rsplit('.').next().unwrap_or("");
-    ["mp3", "wav"].iter().any(|e| end.eq_ignore_ascii_case(e))
+    ["mp3", "flac", "wav"].iter().any(|e| end.eq_ignore_ascii_case(e))
 }

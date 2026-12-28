@@ -2,6 +2,7 @@ extern crate std;
 use super::*;
 use crate::css::Sheet;
 use crate::layout::{plain, Rect};
+use crate::select::PageText;
 use crate::style::Styles;
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -126,6 +127,10 @@ fn hostile_pages_end_soon() {
         ("fields", format!("<form>{}", many("<input name=a>", 30_000))),
         ("inline boxes", many("<b style='padding:1px;border:1px solid'>x", 3_000)),
         ("high", many("<p style='height:99999999px;margin:99999999px'>x", 50_000)),
+        ("placed in each other", many("<div style='position:absolute;z-index:1;inset:0'>", 90) + &many("<p style='position:absolute;top:50%'>x</p>", 20_000)),
+        ("many placed", many("<div style='position:fixed;overflow:hidden'><b style='position:sticky;top:0'>x</b></div>", 10_000)),
+        ("wide grid", format!("<div style='display:grid;grid-template-columns:repeat(24,auto)'>{}", many("<i style='grid-row:span 24;grid-column:span 23'>x</i>", 5_000))),
+        ("grid lines", many("<div style='display:grid;grid-template-areas:\"a a\"'><i style='grid-area:999/999/1/1'></i><i style='grid-row:999/-1'>x</i></div>", 300)),
         ("unclosed", many("<", 1_000_000)),
         ("attributes", format!("<a {}>", many("b=c ", 200_000))),
     ];
@@ -324,6 +329,10 @@ fn images() {
     assert_eq!(plain(&page("<img src=a alt=words>")), "words");
 }
 
+fn nothing(_: usize) -> Option<String> {
+    None
+}
+
 #[test]
 fn forms() {
     let (mut doc, p) = page_with(
@@ -333,24 +342,71 @@ fn forms() {
     let go = find(&doc, "submit");
     let place = p.items.iter().find_map(|i| if let Item::Link { node, rect } = i { (*node == go).then_some(*rect) } else { None }).unwrap();
     assert_eq!(p.link_at(place.x + 5, place.y + 5), Some(go));
-    assert_eq!(doc.submit(go, &|_| None).unwrap().address, "/find?q=a+b&h=%C3%A9&s=1&go=Go");
+    assert_eq!(doc.submit(go, &nothing, "x").unwrap().address, "/find?q=a+b&h=%C3%A9&s=1&go=Go");
     let q = doc.find("input").unwrap();
     let (c, s) = (find(&doc, "checkbox"), doc.find("select").unwrap());
     assert!(doc.press(c) && doc.press(s) && !doc.press(q));
-    assert_eq!(doc.submit(q, &|n| (n == q).then(|| "x&y".to_string())).unwrap().address, "/find?q=x%26y&h=%C3%A9&c=on&s=Two&go=Go");
-    assert!(doc.submit(doc.find("button").unwrap(), &|_| None).is_err());
+    assert_eq!(doc.submit(q, &|n| (n == q).then(|| "x&y".to_string()), "x").unwrap().address, "/find?q=x%26y&h=%C3%A9&c=on&s=Two&go=Go");
+    assert!(doc.submit(doc.find("button").unwrap(), &nothing, "x").is_err());
     let send = |html: &str| {
         let doc = Document::parse(html);
-        doc.submit(find(&doc, "submit"), &|_| None).unwrap()
+        doc.submit(find(&doc, "submit"), &nothing, "LINE").unwrap()
     };
-    let sent = |address: &str, kind: &str, data: &str| Submission { address: address.into(), post: Some((kind.into(), data.into())) };
+    let sent = |address: &str, kind: &str, data: &str| Submission { address: address.into(), post: Some(Post { kind: kind.into(), data: data.into(), files: vec![] }) };
     let usual = "application/x-www-form-urlencoded";
     let login = "<form id=f method=POST action='/in?a=1#x'><input name=user value=me><input type=password name=pw value='a&b'><textarea name=t>1\n2</textarea></form>";
     assert_eq!(send(&(login.to_string() + "<input type=submit form=f>")), sent("/in?a=1", usual, "user=me&pw=a%26b&t=1%0D%0A2"));
     assert_eq!(send("<form><input name=q value=1><button type=submit formmethod=post formaction=/x>"), sent("/x", usual, "q=1"));
-    assert_eq!(send("<form method=post enctype=multipart/form-data><input name='a\"' value='----VayraOSForm'><input type=submit>"),
-        sent("", "multipart/form-data; boundary=----VayraOSForm1",
-            "------VayraOSForm1\r\nContent-Disposition: form-data; name=\"a%22\"\r\n\r\n----VayraOSForm\r\n------VayraOSForm1--\r\n"));
+    let parts = "multipart/form-data; boundary=LINE";
+    assert_eq!(send("<form method=post enctype=multipart/form-data><input name='a\"' value=b><input type=submit>"),
+        sent("", parts, "--LINE\r\nContent-Disposition: form-data; name=\"a%22\"\r\n\r\nb\r\n--LINE--\r\n"));
+
+    struct Chosen;
+    impl Entered for Chosen {
+        fn text(&self, _: usize) -> Option<String> {
+            None
+        }
+        fn file(&self, n: usize) -> Option<String> {
+            (n % 2 == 1).then(|| "my \"cat\"\r\n.png".into())
+        }
+    }
+    // Nodes 4 and 5: only the second has a file.
+    let doc = Document::parse("<form method=post enctype=multipart/form-data><input type=file name=a><input type=file name=b><input type=submit>");
+    let post = doc.submit(find(&doc, "submit"), &Chosen, "LINE").unwrap().post.unwrap();
+    let (before, after) = post.data.split_at(post.files[0].0);
+    assert_eq!((post.files.len(), post.files[0].1), (1, 5));
+    assert_eq!(before, "--LINE\r\nContent-Disposition: form-data; name=\"a\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n\
+        --LINE\r\nContent-Disposition: form-data; name=\"b\"; filename=\"my %22cat%22%0D%0A.png\"\r\nContent-Type: image/png\r\n\r\n");
+    assert_eq!(after, "\r\n--LINE--\r\n");
+    let doc = Document::parse("<p><form><input type=file name=b><input type=submit>");
+    assert_eq!(doc.submit(find(&doc, "submit"), &Chosen, "LINE").unwrap().address, "?b=my+%22cat%22%0D%0A.png");
+}
+
+#[test]
+fn the_text_of_a_page() {
+    let p = page("<p>One <b>two</b> three four five six seven<br><br>eight<ul><li>nine</ul><table cellspacing=0><td>ten<td>eleven</table><pre>a  b\n\nc</pre>");
+    let t = PageText::new(&p);
+    assert_eq!(t.text(), "One two three four five six seven\n\neight\nnine\tten\televen\na  b\n\nc".replace("nine\t", "nine\n"));
+    // Over the end of a line and the border between elements, in any case.
+    let found = t.find("TWO  three".replace("  ", " ").as_str());
+    assert_eq!(found.iter().map(|r| &t.text()[r.clone()]).collect::<Vec<_>>(), ["two three"]);
+    assert_eq!(t.find("e").len(), t.text().matches('e').count());
+    assert!(t.find(" ").is_empty() && t.find("nope").is_empty() && t.find("sevenn").is_empty());
+    let narrow = page_with("<style>body{margin:0}</style>aaaa bbbb cccc éÉ", 50, &[]).1;
+    let t = PageText::new(&narrow);
+    assert_eq!(t.text(), "aaaa bbbb cccc éÉ");
+    assert_eq!((t.find("BBBB cc").len(), t.find("éé").len(), t.find("é").len()), (1, 1, 2));
+    // Marked on two lines.
+    let pieces = t.pieces(t.find("aa bb")[0].clone());
+    assert_eq!(pieces.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), [2..4, 0..2]);
+    // Letters are 8 wide and lines 18 or so high.
+    let (x, y) = at(&narrow, "bbbb");
+    assert_eq!(t.at(&narrow, &Even, x + 17, y - 5), Some(7));
+    assert_eq!((t.at(&narrow, &Even, -50, y), t.at(&narrow, &Even, 900, y)), (Some(5), Some(9)));
+    assert_eq!((t.at(&narrow, &Even, 0, -99), t.at(&narrow, &Even, 900, 9999)), (Some(0), Some(t.text().len())));
+    assert!(t.is_on(&narrow, x, y - 5) && !t.is_on(&narrow, x + 200, y));
+    assert_eq!((t.word(7), t.word(4), t.paragraph(7)), (5..9, 0..4, 0..t.text().len()));
+    assert_eq!(PageText::new(&page("")).at(&page(""), &Even, 0, 0), None);
 }
 
 #[test]
@@ -387,7 +443,7 @@ fn where_things_are() {
     let doc = Document::parse("<style>body{margin:0}</style><div id=a style='padding:10px'>ab<i id=b>cd <b id=c>ef</b></i></div><p id=d hidden>x</p>");
     let mut sheet = Sheet::default();
     sheet.add("body{margin:0}", 400);
-    let p = layout_with(&doc, &Styles::new(&doc, &sheet, 400, 600), &BTreeMap::new(), &Even, 400, true);
+    let p = layout_with(&doc, &Styles::new(&doc, &sheet, 400, 600), &BTreeMap::new(), &Even, (400, 600), true);
     let id = |id: &str| (0..doc.nodes.len()).find(|n| doc.attr(*n, "id") == Some(id)).unwrap();
     let boxes = p.boxes(&doc);
     assert_eq!(boxes[&id("a")], Rect { x: 0, y: 0, w: 400, h: 39 });
@@ -412,4 +468,146 @@ fn comments() {
     let link = keys[doc.find("link").unwrap()] as usize;
     assert_eq!(plain.tag(link), "link");
     assert_eq!(keys.iter().collect::<alloc::collections::BTreeSet<_>>().len(), keys.len());
+}
+
+/// The first box with this colour.
+fn of_color(p: &Page, color: u32) -> (i32, i32, i32, i32) {
+    let found = fills(p).into_iter().find(|f| f.1 == 0xFF00_0000 | color);
+    found.map_or((-1, -1, -1, -1), |(r, _)| (r.x, r.y, r.w, r.h))
+}
+
+const RED: u32 = 0xFF0000;
+const BLUE: u32 = 0x0000FF;
+const LIME: u32 = 0x00FF00;
+
+#[test]
+fn placed_by_hand() {
+    let css = "<style>body{margin:0}div{position:absolute}.a{position:relative;margin:50px;width:200px;height:100px;border:10px solid lime}
+        .r{background:red}.b{background:blue}</style>";
+    let of = |inside: &str| page(&format!("{css}<div class=a>{inside}</div><p>after"));
+    // From each edge, inside of the border.
+    let p = of("<div class=r style='top:5px;left:6px;width:20px;height:30px'></div><div class=b style='right:0;bottom:0;width:20px;height:30px'></div>");
+    assert_eq!(of_color(&p, RED), (66, 65, 20, 30));
+    assert_eq!(of_color(&p, BLUE), (240, 130, 20, 30));
+    // Stretched between edges, sizes in percent, and in the middle.
+    assert_eq!(of_color(&of("<div class=r style='inset:0 10px'></div>"), RED), (70, 60, 180, 100));
+    assert_eq!(of_color(&of("<div class=r style='width:50%;height:100%;top:0'></div>"), RED), (60, 60, 100, 100));
+    assert_eq!(of_color(&of("<div class=r style='inset:0;margin:auto;width:40px;height:20px'></div>"), RED), (140, 100, 40, 20));
+    let p = of("<div class=r style='top:50%;left:50%;transform:translate(-50%,-50%);width:40px;height:20px'></div>");
+    assert_eq!(of_color(&p, RED), (140, 100, 40, 20));
+    // It takes no room, and without edges stays where it would be.
+    let p = of("<p style='margin:0;height:40px'></p><div class=r>abcd</div>");
+    assert_eq!(of_color(&p, RED), (60, 100, 32, 19));
+    assert_eq!(at(&p, "after"), (0, 235));
+    // What is far outside of an element that cuts is not there, and makes the page no wider.
+    let p = of("<div class=r style='left:900px;width:20px;height:30px'></div>");
+    assert!(p.width == 400 && of_color(&p, RED).0 == 960);
+    let p = page(&format!("{css}<div class=a style='overflow:hidden'><div class=r style='left:900px;width:20px;height:30px'></div></div>"));
+    assert_eq!(of_color(&p, RED).0, -1);
+    // Relative ones keep their room.
+    let p = page("<style>body,p{margin:0}</style><p style='position:relative;top:10px;left:5px;background:red'>x</p><p style='background:blue'>y</p>");
+    assert_eq!((of_color(&p, RED).1, of_color(&p, BLUE).1), (10, 19));
+}
+
+#[test]
+fn above_each_other() {
+    let order = |html: &str| {
+        let p = page(&format!("<style>*{{margin:0}}div{{width:50px;height:50px}}.r{{background:red}}.b{{background:blue}}.l{{background:lime}}.p{{position:absolute;top:0}}</style>{html}"));
+        fills(&p).iter().map(|f| match f.1 & 0xFFFFFF { RED => 'r', BLUE => 'b', LIME => 'l', _ => '?' }).collect::<String>()
+    };
+    assert_eq!(order("<div class='p r'></div><div class=b></div>"), "br");
+    assert_eq!(order("<div class='p r' style='z-index:-1'></div><div class=b></div>"), "rb");
+    assert_eq!(order("<div class='p r' style='z-index:2'></div><div class='p b' style='z-index:1'></div>"), "br");
+    // One without a height of its own leaves those in it on their own; one with a height does not.
+    assert_eq!(order("<div class='p r'><div class='p b' style='z-index:5'></div></div><div class='p l' style='z-index:1'></div>"), "rlb");
+    assert_eq!(order("<div class='p r' style='z-index:0'><div class='p b' style='z-index:5'></div></div><div class='p l' style='z-index:1'></div>"), "rbl");
+    // Behind the content, but in front of the background of its own.
+    assert_eq!(order("<div class='r' style='position:relative;z-index:0'><div class='p b' style='z-index:-1'></div><div class=l></div></div>"), "rbl");
+}
+
+#[test]
+fn stays_in_the_window() {
+    let mut p = page("<style>*{margin:0}</style><div style='position:fixed;bottom:0;width:100%;height:20px;background:red'></div>
+        <section style='padding-top:100px'><h1 style='position:sticky;top:10px;height:30px;background:blue'></h1><div style='height:500px'></div></section>
+        <div style='height:2000px'>");
+    assert_eq!(p.height, 2630);
+    let mut at = |to| {
+        p.scrolled(to);
+        (of_color(&p, RED).1 - to, of_color(&p, BLUE).1 - to)
+    };
+    assert_eq!(at(0), (580, 100));
+    assert_eq!(at(50), (580, 50));
+    assert_eq!(at(300), (580, 10));
+    // Only as long as what it is in can be seen.
+    assert_eq!(at(620), (580, -20));
+    assert_eq!(at(0), (580, 100));
+}
+
+#[test]
+fn grids_with_places() {
+    let css = "<style>*{margin:0}i{font-style:normal;display:block}.g{display:grid;width:300px;gap:10px;grid-template-columns:50px 1fr}
+        .r{background:red}.b{background:blue}.l{background:lime}</style>";
+    let p = page(&format!("{css}<div class=g style='grid-template-areas:\"h h\" \"s m\"'><i class=l style='grid-area:m;height:80px'></i><i class=r style='grid-area:h;height:20px'></i><i class=b style='grid-area:s'></i></div>"));
+    assert_eq!(of_color(&p, RED), (0, 0, 300, 20));
+    assert_eq!(of_color(&p, BLUE), (0, 30, 50, 80));
+    assert_eq!(of_color(&p, LIME), (60, 30, 240, 80));
+    let p = page(&format!("{css}<div class=g><i class=r style='grid-row:1/3;height:50px'></i><i class=b style='height:10px'></i><i class=l style='height:30px'></i></div>"));
+    assert_eq!((of_color(&p, BLUE), of_color(&p, LIME)), ((60, 0, 240, 10), (60, 20, 240, 30)));
+    // As wide as its content.
+    let p = page(&format!("{css}<div class=g style='grid-template-columns:auto 1fr'><i class=r>abc</i><i class=b>d</i></div>"));
+    assert_eq!((of_color(&p, RED).2, of_color(&p, BLUE).0), (24, 34));
+}
+
+#[test]
+fn uses_the_height() {
+    let p = page("<style>*{margin:0}</style><div style='display:flex;height:100px;align-items:center'><i style='background:red;height:20px;width:9px'></i></div>");
+    assert_eq!(of_color(&p, RED).1, 40);
+    let p = page("<style>*{margin:0}</style><div style='display:flex;flex-direction:column;justify-content:center;min-height:100vh'><p style='background:red;height:20px'></p></div>");
+    assert_eq!((of_color(&p, RED).1, p.height), (290, 600));
+    let p = page("<style>*{margin:0}</style><div style='height:100px'><p style='background:red;height:50%'></p></div>");
+    assert_eq!(of_color(&p, RED).3, 50);
+}
+
+#[test]
+fn pictures_behind_elements() {
+    use crate::style::{Fit, Length};
+    let of = |css: &str| {
+        let doc = Document::parse(&format!("<p style='{css}'>x"));
+        let styles = Styles::new(&doc, &Sheet::default(), 600, 600);
+        styles.of(&doc, doc.find("p").unwrap()).ground.as_deref().cloned()
+    };
+    let g = of("background:url(\"A b.PNG\") no-repeat center / cover, #fff").unwrap();
+    assert_eq!((&*g.address, g.fit, g.repeat), ("A b.PNG", Fit::Cover, [false; 2]));
+    assert_eq!(g.at[0], Length::Is { px: 0, percent: 50.0 });
+    let g = of("background-image:linear-gradient(red,blue),url(x.jpg);background-size:20px;background-position:right 5px").unwrap();
+    assert_eq!((&*g.address, g.fit, g.at[1]), ("x.jpg", Fit::Size(Length::px(20), Length::Auto), Length::px(5)));
+    assert!(of("background:url(x.png);background:red").is_none() && of("background-size:cover").is_none());
+    let p = page("<p style='background:red url(x.png)'>x");
+    assert!(matches!(p.items[..], [Item::Fill { .. }, Item::Ground { .. }, ..]));
+}
+
+#[test]
+fn counted_among_others() {
+    let red = |selector: &str| {
+        let p = page(&format!("<style>{selector}{{color:red}}</style><b>1</b><i>2</i><b>3</b><i>4</i><b>5</b>"));
+        p.items.iter().filter_map(|i| if let Item::Text { text, color: 0xFFFF0000, .. } = i { Some(text.as_str()) } else { None }).collect::<String>()
+    };
+    assert_eq!(red("b:nth-of-type(2)"), "3");
+    assert_eq!((red("i:first-of-type"), red("i:last-of-type"), red("b:last-of-type")), ("2".into(), "4".into(), "5".into()));
+    assert_eq!((red("b:nth-last-child(1)"), red("i:nth-last-of-type(2n)"), red("i:only-of-type")), ("5".into(), "2".into(), "".into()));
+}
+
+/// A button with an icon and a label in a grid is as wide as both, not as its columns
+/// times the widest.
+#[test]
+fn grids_as_wide_as_needed() {
+    let css = "<style>.r{display:flex}.g{display:grid;grid-template-columns:min-content minmax(0,auto) min-content;grid-template-areas:'i t e'}.g i{grid-area:i;width:10px;height:10px}.g b{grid-area:t}</style>";
+    let p = page(&format!("{css}<div class=r><div class=g><i></i><b>label</b></div><p>next</p></div>"));
+    assert_eq!((at(&p, "label").0, at(&p, "next").0), (10, 50));
+    // Too little room: the label keeps its width.
+    let p = page(&format!("{css}<div class=r style='width:20px'><div class=g><i></i><b>label</b></div><p>next</p></div>"));
+    assert_eq!(at(&p, "next").0, 50);
+    // Equal shares are all as wide as the widest needs.
+    let p = page("<div style='display:flex'><div style='display:grid;grid-template-columns:1fr 1fr;gap:4px'><b>ab</b><b>label</b></div><p>next</p></div>");
+    assert_eq!((at(&p, "label").0, at(&p, "next").0), (44, 84));
 }

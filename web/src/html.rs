@@ -3,6 +3,8 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::Value;
+
 pub const MAX_NODES: usize = 60_000;
 /// What is deeper is put at this depth. Layout calls itself for each level.
 pub const MAX_DEPTH: usize = 100;
@@ -23,8 +25,33 @@ pub struct Node {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Submission {
     pub address: String,
-    /// Content type and data; without, everything is in the address.
-    pub post: Option<(String, String)>,
+    /// Without, everything is in the address.
+    pub post: Option<Post>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Post {
+    /// Content type.
+    pub kind: String,
+    pub data: String,
+    /// Files that belong into the data: where, and the numbers of their fields.
+    pub files: Vec<(usize, usize)>,
+}
+
+/// What the user entered into the fields of a page.
+pub trait Entered {
+    fn text(&self, field: usize) -> Option<String>;
+
+    /// The name of the file that was chosen.
+    fn file(&self, _field: usize) -> Option<String> {
+        None
+    }
+}
+
+impl<F: Fn(usize) -> Option<String>> Entered for F {
+    fn text(&self, field: usize) -> Option<String> {
+        self(field)
+    }
 }
 
 /// More are not kept open: every new tag looks through them.
@@ -378,8 +405,8 @@ impl Document {
     }
 
     /// Where the form of a button or field leads: address with the fields. `values` has what
-    /// the user entered. `Err`: the reason why not.
-    pub fn submit(&self, from: usize, values: &dyn Fn(usize) -> Option<String>) -> Result<Submission, &'static str> {
+    /// the user entered; `line`: see [`crate::encode_parts`]. `Err`: the reason why not.
+    pub fn submit(&self, from: usize, values: &dyn Entered, line: &str) -> Result<Submission, &'static str> {
         // A script can send a form without a button.
         let alone = self.tag(from) == "form";
         let form = if alone { from } else { self.form_of(from).ok_or("this button needs scripts")? };
@@ -402,14 +429,20 @@ impl Document {
             if self.form_of(n) != Some(form) || self.attr(n, "disabled").is_some() {
                 continue;
             }
-            let own = || values(n).unwrap_or_else(|| self.attr(n, "value").unwrap_or("").into());
+            let own = || values.text(n).unwrap_or_else(|| self.attr(n, "value").unwrap_or("").into());
             let value = match (self.tag(n), self.field_kind(n)) {
                 ("input", "checkbox" | "radio") if self.attr(n, "checked").is_none() => continue,
                 ("input", "checkbox" | "radio") => self.attr(n, "value").unwrap_or("on").into(),
-                ("input", "file" | "reset" | "button") => continue,
+                ("input", "file") => {
+                    let file = values.file(n);
+                    let node = file.is_some().then_some(n);
+                    fields.push((name.to_string(), Value::File(file.unwrap_or_default(), node)));
+                    continue;
+                }
+                ("input", "reset" | "button") => continue,
                 ("input" | "button", "submit" | "image") if n != from => continue,
                 ("input" | "button", _) => own(),
-                ("textarea", _) => values(n).unwrap_or_else(|| self.text(n)),
+                ("textarea", _) => values.text(n).unwrap_or_else(|| self.text(n)),
                 ("select", _) => match self.chosen(n) {
                     Some(o) => self.attr(o, "value").map_or_else(|| self.text(o).trim().into(), String::from),
                     None => continue,
@@ -417,23 +450,25 @@ impl Document {
                 _ => continue,
             };
             let value: String = value;
-            fields.push((name.to_string(), value.replace("\r\n", "\n").replace('\n', "\r\n")));
+            fields.push((name.to_string(), Value::Text(value.replace("\r\n", "\n").replace('\n', "\r\n"))));
         }
+        // Files can only be sent in parts. Else a form just says how they are called.
+        let plain = || fields.iter().map(|(n, v)| (n.clone(), match v { Value::Text(t) | Value::File(t, _) => t.clone() })).collect::<Vec<_>>();
         let action = said("action").unwrap_or("").split('#').next().unwrap_or("");
         if !post {
             let action = action.split('?').next().unwrap_or("");
-            return Ok(Submission { address: alloc::format!("{action}?{}", crate::encode_form(&fields)), post: None });
+            return Ok(Submission { address: alloc::format!("{action}?{}", crate::encode_form(&plain())), post: None });
         }
         let parts = said("enctype").is_some_and(|e| e.eq_ignore_ascii_case("multipart/form-data"));
         let post = match parts {
-            true => crate::encode_parts(&fields),
-            false => ("application/x-www-form-urlencoded".into(), crate::encode_form(&fields)),
+            true => crate::encode_parts(&fields, line),
+            false => Post { kind: "application/x-www-form-urlencoded".into(), data: crate::encode_form(&plain()), files: Vec::new() },
         };
         Ok(Submission { address: action.into(), post: Some(post) })
     }
 
     /// The form that a field or button belongs to.
-    fn form_of(&self, n: usize) -> Option<usize> {
+    pub fn form_of(&self, n: usize) -> Option<usize> {
         let Some(id) = self.attr(n, "form") else { return self.is_inside(n, "form") };
         (0..self.nodes.len()).find(|f| self.tag(*f) == "form" && self.attr(*f, "id") == Some(id))
     }

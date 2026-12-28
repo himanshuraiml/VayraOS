@@ -12,6 +12,7 @@ use new_os_hal::access::PRIVATE;
 use new_os_hal::legacy;
 use vayra_user::env::Command;
 use vayra_user::services::request;
+use vayra_user::splash::Splash;
 use vayra_user::trees::{self, say, Outcome};
 use vayra_user::*;
 
@@ -27,6 +28,8 @@ const MAX_QUICK: u32 = 5;
 const FIRST_DELAY_MS: u64 = 100;
 /// How often to try again when a server is too busy for what was kept for it.
 const RETRY_MS: u64 = 20;
+/// How often the boot splash moves.
+const SPLASH_MS: u64 = 16;
 
 const NETD: usize = 0;
 const SOUNDD: usize = 1;
@@ -68,6 +71,8 @@ struct Init {
     start_at: [u64; PROGRAMS.len()],
     sound: Option<Cap>,
     admin: Cap,
+    /// Until the desktop is started.
+    splash: Option<Splash>,
 }
 
 fn main(_: u64) -> u32 {
@@ -81,6 +86,7 @@ fn main(_: u64) -> u32 {
 }
 
 fn run() -> Result<u32, SysError> {
+    let splash = Splash::show();
     let ends = endpoint()?;
     watch_children(ends)?;
     let mut init = Init {
@@ -90,13 +96,17 @@ fn run() -> Result<u32, SysError> {
         start_at: [0; PROGRAMS.len()],
         sound: None,
         admin: ends.label(ADMIN)?,
+        splash,
     };
+    init.progress(15);
     // Each server gets only what it is given here, not what other programs may use.
     env::set_files(start_files());
+    init.progress(50);
     let network = init.add("netd", env::network_device(), None, None);
     env::set_network(init.only(NETD, net::OUTGOING));
     init.sound = init.add("soundd", env::sound_device(), None, None);
     env::set_sound(init.only(SOUNDD, sound::PLAYER));
+    init.progress(65);
     // Not if it is locked: then it was in use before.
     let settings = files::stat("/System/settings");
     if settings.err() == Some(files::FileError::Fs(files::FsError::NotFound)) {
@@ -111,6 +121,12 @@ fn run() -> Result<u32, SysError> {
 }
 
 impl Init {
+    fn progress(&mut self, percent: i32) {
+        if let Some(splash) = &mut self.splash {
+            splash.progress(percent);
+        }
+    }
+
     /// Starts a server and returns where it takes all kinds of requests. For `netd` and `soundd` there is
     /// none without a device.
     fn add(
@@ -306,8 +322,16 @@ impl Init {
         loop {
             let now = time_ms();
             let mut next = u64::MAX;
+            self.progress(100);
+            // The picture stays until the desktop draws over it.
+            if self.splash.as_ref().is_some_and(Splash::is_over) {
+                self.splash = None;
+            } else if self.splash.is_some() {
+                next = now + SPLASH_MS;
+            }
             for i in 0..PROGRAMS.len() {
-                let wanted = self.pids[i].is_none() && (PROGRAMS[i] != "wm" || env::screen().is_some());
+                let can_show = env::screen().is_some() && self.splash.is_none();
+                let wanted = self.pids[i].is_none() && (PROGRAMS[i] != "wm" || can_show);
                 if wanted && self.start_at[i] <= now {
                     self.start_program(i);
                 }

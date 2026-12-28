@@ -8,13 +8,15 @@ extern crate alloc;
 pub mod css;
 pub mod html;
 pub mod layout;
+mod order;
 mod records;
+pub mod select;
 pub mod style;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use html::{Document, Submission};
+pub use html::{Document, Entered, Post, Submission};
 pub use layout::{layout, layout_with, Item, Page};
 
 /// How a piece of text looks.
@@ -69,22 +71,55 @@ pub fn encode_form(fields: &[(String, String)]) -> String {
     out
 }
 
-/// The other way in which forms send data; content type and data.
-pub fn encode_parts(fields: &[(String, String)]) -> (String, String) {
-    // The line between the parts must not occur in them.
-    let mut number = 1u64;
-    let mut line = String::from("----VayraOSForm");
-    while fields.iter().any(|(n, v)| n.contains(&line) || v.contains(&line)) {
-        line = alloc::format!("----VayraOSForm{number}");
-        number += 1;
-    }
+/// The value of a field in a form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Text(String),
+    /// The name of a file and the number of the field; an empty one if none was chosen.
+    File(String, Option<usize>),
+}
+
+/// The other way in which forms send data. `line` must be hard to guess: it separates the
+/// parts, and a file could else pretend to be several.
+pub fn encode_parts(fields: &[(String, Value)], line: &str) -> Post {
+    let clean = |t: &str| t.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
     let mut out = String::new();
+    let mut files = Vec::new();
     for (name, value) in fields {
-        let name = name.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
-        out += &alloc::format!("--{line}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n");
+        out += &alloc::format!("--{line}\r\nContent-Disposition: form-data; name=\"{}\"", clean(name));
+        match value {
+            Value::Text(text) => out += &alloc::format!("\r\n\r\n{text}\r\n"),
+            Value::File(file, node) => {
+                out += &alloc::format!("; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n", clean(file), kind_of(file));
+                files.extend(node.map(|n| (out.len(), n)));
+                out += "\r\n";
+            }
+        }
     }
     out += &alloc::format!("--{line}--\r\n");
-    (alloc::format!("multipart/form-data; boundary={line}"), out)
+    Post { kind: alloc::format!("multipart/form-data; boundary={line}"), data: out, files }
+}
+
+/// The content type that the name of a file suggests.
+fn kind_of(file: &str) -> &'static str {
+    let ending = file.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+    match ending.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "txt" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
 }
 
 fn encode_part(text: &str, out: &mut String) {

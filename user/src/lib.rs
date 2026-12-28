@@ -16,6 +16,7 @@ pub mod load;
 pub mod scripts;
 pub mod net;
 pub mod sound;
+pub mod splash;
 pub mod sync;
 pub mod thread;
 pub mod tls;

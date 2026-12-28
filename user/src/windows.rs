@@ -51,6 +51,10 @@ pub mod request {
     pub const CURSORS: u8 = 17;
     /// The wallpaper was changed. From Settings.
     pub const WALLPAPER: u8 = 18;
+    /// The user is to choose a file, in Files. The answer is `CHOSEN`, if they do.
+    pub const CHOOSE: u8 = 19;
+    /// From Files, if it was started for that: the path of the file.
+    pub const CHOSEN: u8 = 20;
 }
 
 /// From the server to an app.
@@ -72,6 +76,9 @@ pub mod event {
     pub const CONTINUE: u8 = 7;
     /// Nobody has seen the window for a while: end if you can go on later.
     pub const SLEEP: u8 = 8;
+    /// The path of a file that the user has chosen. Attached: a filesystem with only that,
+    /// to read.
+    pub const CHOSEN: u8 = 9;
 
     pub const MOUSE_DOWN: i32 = 0;
     pub const MOUSE_UP: i32 = 1;
@@ -106,6 +113,11 @@ impl AppInfo {
 const fn access(files: FileAccess, internet: bool) -> Access {
     Access { files, internet }
 }
+
+/// Where the Browser puts what it downloads. It may always use this folder.
+pub const DOWNLOADS: &str = "/Documents/Downloads";
+/// Files is started with this when the user is to choose a file.
+pub const CHOOSE: &str = "--choose";
 
 /// How many of [`APPS`] are in the dock. The others open files, from Files.
 pub const DOCK_APPS: usize = 8;
@@ -288,6 +300,11 @@ pub fn notify(text: &str) -> Result<(), SysError> {
         Ok(_) | Err(SysError::Closed) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Lets the user choose a file. The app gets it later (see `ui::App::chosen`).
+pub fn choose() -> Result<(), SysError> {
+    env::windows().ok_or(SysError::Closed)?.send(&[request::CHOOSE])
 }
 
 /// Puts text on the clipboard. `false` if it is too long or memory is short.

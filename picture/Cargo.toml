@@ -1,0 +1,9 @@
+[package]
+name = "vayra_picture"
+version = "0.1.0"
+edition = "2021"
+description = "Reads GIF, WebP and SVG pictures."
+
+[dependencies]
+libm = "0.2"
+vayra_web = { path = "../web" }

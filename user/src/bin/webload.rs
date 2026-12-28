@@ -9,8 +9,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vayra_user::http::{self, Extras, Url};
-use vayra_user::load::{answer, Loaded, MAX_BYTES, MAX_PIXELS};
+use new_os_hal::saved;
+use vayra_user::http::{self, Download, Extras, Save, Url};
+use vayra_user::load::{self, answer, Loaded, FILE_PART, MAX_BYTES, MAX_PIXELS};
 use vayra_user::pictures::Picture;
 use vayra_user::*;
 
@@ -31,7 +32,9 @@ fn main(_: u64) -> u32 {
 
 fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Result<Loaded, String> {
     let url = Url::parse(address).ok_or("this is not a valid address")?;
-    let mut download = http::ask(&url, None, true, extras)?;
+    // A file is saved as it comes, so it must not come compressed.
+    let compressed = extras.save != Save::Always;
+    let mut download = http::ask_with(&url, None, compressed, extras, &mut |file, from| load::want_part(to, file, from))?;
     for line in download.head.cookies.iter().take(MAX_COOKIES) {
         let _ = answer(to, &Loaded::Cookie(line.clone()));
     }
@@ -42,8 +45,18 @@ fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Resu
         return Ok(Loaded::Moved(to.into(), matches!(status, 307 | 308)));
     }
     let mut data = Vec::new();
+    // Errors are explained with a page.
+    let may_save = extras.save != Save::Never && (200..=299).contains(&status);
+    let (attached, name) = saved::disposition(&download.head.disposition);
+    if may_save && (extras.save == Save::Always || attached) {
+        return save(download, name, data, to);
+    }
     while let Some(part) = download.next()? {
         data.extend_from_slice(&part);
+        // Once there is enough to know what it is.
+        if may_save && !download.head.gzip && data.len() >= 512 && is_for_saving(&data, &download.head.content_type) {
+            return save(download, name, data, to);
+        }
         if data.len() > MAX_BYTES * 2 {
             return Err("it is too large to show".into());
         }
@@ -60,16 +73,63 @@ fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Resu
     if download.head.gzip {
         data = unpack(&data).ok_or("it is damaged or too large to show")?;
     }
-    if let Some(picture) = Some(&data).filter(|_| !extras.raw).and_then(|d| pictures::decode(d, MAX_UNPACKED)) {
-        let picture = picture.ok_or("this picture is damaged or too large")?;
-        let whole = (picture.w as i32, picture.h as i32);
+    if let Some(picture) = Some(&data).filter(|_| !extras.raw).and_then(|d| pictures::decode_for(d, wanted, MAX_UNPACKED)) {
+        let (picture, own) = picture.ok_or("this picture is damaged or too large")?;
+        let whole = (own.0 as i32, own.1 as i32);
         let (pixels, size) = fit(picture, wanted);
         return Ok(Loaded::Picture(pixels, size, whole));
+    }
+    if may_save && is_for_saving(&data, &download.head.content_type) {
+        return save_all(data, name, &download.head.content_type, to);
     }
     if data.len() > MAX_BYTES {
         return Err("it is too large to show".into());
     }
     Ok(Loaded::Content(data, download.head.content_type.clone(), status, download.head.allowed.clone()))
+}
+
+/// Whether this can neither be shown as text nor as a picture.
+fn is_for_saving(data: &[u8], kind: &str) -> bool {
+    let start = &data[..data.len().min(1000)];
+    !kind.starts_with("text/html") && (start.contains(&0) || start.starts_with(b"%PDF-")) && !pictures::is_known(data)
+}
+
+/// Hands over a file while it arrives. `data` is what was received of it so far.
+fn save(mut download: Download, name: Option<String>, mut data: Vec<u8>, to: Cap) -> Result<Loaded, String> {
+    if download.head.gzip {
+        while let Some(part) = download.next()? {
+            data.extend_from_slice(&part);
+            if data.len() > MAX_BYTES * 2 {
+                return Err("it is too large to unpack".into());
+            }
+        }
+        let data = unpack(&data).ok_or("it is damaged or too large to unpack")?;
+        return save_all(data, name, &download.head.content_type, to);
+    }
+    let gone = |_| String::from("the Browser does not answer");
+    answer(to, &Loaded::File(name.unwrap_or_default(), download.head.content_type.clone(), download.length)).map_err(gone)?;
+    loop {
+        while data.len() >= FILE_PART {
+            let rest = data.split_off(FILE_PART);
+            answer(to, &Loaded::Part(core::mem::replace(&mut data, rest))).map_err(gone)?;
+        }
+        match download.next()? {
+            Some(part) => data.extend_from_slice(&part),
+            None => break,
+        }
+    }
+    answer(to, &Loaded::Part(data)).map_err(gone)?;
+    Ok(Loaded::End)
+}
+
+/// Hands over a file that is there already.
+fn save_all(data: Vec<u8>, name: Option<String>, kind: &str, to: Cap) -> Result<Loaded, String> {
+    let gone = |_| String::from("the Browser does not answer");
+    answer(to, &Loaded::File(name.unwrap_or_default(), kind.into(), Some(data.len() as u64))).map_err(gone)?;
+    for part in data.chunks(FILE_PART) {
+        answer(to, &Loaded::Part(part.to_vec())).map_err(gone)?;
+    }
+    Ok(Loaded::End)
 }
 
 /// The content of a `gzip` file.

@@ -173,7 +173,7 @@ pub fn read_request(text: &str, page: &Url) -> Option<Result<Request, u32>> {
         return Some(Err(id));
     }
     let has_data = method != "GET" && (!rest.is_empty() || method != "DELETE");
-    let form = has_data.then(|| Form { kind: if kind.is_empty() { "text/plain".into() } else { kind }, data: rest.as_bytes().to_vec() });
+    let form = has_data.then(|| Form::new(if kind.is_empty() { "text/plain" } else { &kind }, rest.as_bytes().to_vec()));
     let extras = Extras { origin: page.origin(), form, method, headers, raw: true, ..Extras::default() };
     Some(Ok(Request { id, url, extras, no_cookies: credentials == "omit" }))
 }

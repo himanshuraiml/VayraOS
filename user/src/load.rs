@@ -18,6 +18,13 @@ const CONTENT: u8 = 201;
 const PICTURE: u8 = 202;
 const MOVED: u8 = 203;
 const COOKIE: u8 = 204;
+const FILE: u8 = 205;
+const PART: u8 = 206;
+const END: u8 = 207;
+const WANT: u8 = 208;
+
+/// Files are handed over in parts of this size.
+pub const FILE_PART: usize = 256 * 1024;
 
 pub enum Loaded {
     /// Bytes, content type, the status, which may be an error with an explanation, and
@@ -31,6 +38,14 @@ pub enum Loaded {
     /// Pixels (`0xAARRGGBB`), their width and height, and the size that the picture had.
     Picture(Vec<u32>, (i32, i32), (i32, i32)),
     Failed(String),
+    /// It is to be saved: the name that the server gives it, or none, its content type and
+    /// its length, if that is known. Its parts follow, then the end or `Failed`.
+    File(String, String, Option<u64>),
+    Part(Vec<u8>),
+    End,
+    /// Wants a part of a file that is to be sent: its number, and from where on.
+    /// See [`give_part`].
+    Want(usize, u64),
 }
 
 /// Starts loading. The answer comes on `reports`, from the pid that is returned. Pictures
@@ -54,12 +69,21 @@ pub fn start(address: &str, size: (i32, i32), extras: &Extras, reports: Cap) -> 
 pub fn answer(to: Cap, what: &Loaded) -> Result<(), SysError> {
     let send = |head: &[u8], data: &[u8]| {
         let memory = share(data)?;
-        to.send_with(head, memory)
+        let sent = to.send_with(head, memory);
+        memory.close()?;
+        sent
     };
     let cut = |text: &str, most: usize| -> Vec<u8> { text.bytes().take(most).collect() };
     match what {
         Loaded::Failed(why) => to.send(&[&[FAILED], &cut(why, 500)[..]].concat()),
         Loaded::Moved(address, again) => to.send(&[&[MOVED, *again as u8], &cut(address, 4000)[..]].concat()),
+        Loaded::File(name, kind, length) => {
+            let words = [cut(name, 1000), cut(kind, 200)].join(&0);
+            to.send(&[&[FILE], &length.unwrap_or(u64::MAX).to_le_bytes()[..], &words].concat())
+        }
+        Loaded::Part(data) => send(&[&[PART], &(data.len() as u32).to_le_bytes()[..]].concat(), data),
+        Loaded::End => to.send(&[END]),
+        Loaded::Want(..) => Ok(()), // See `want_part`.
         Loaded::Cookie(line) if line.len() < 5000 => to.send(&[&[COOKIE], line.as_bytes()].concat()),
         Loaded::Cookie(_) => Ok(()),
         Loaded::Content(data, kind, status, allowed) => {
@@ -85,6 +109,18 @@ pub fn read(message: &[u8], cap: Option<Cap>) -> Option<Loaded> {
         MOVED => Some(Loaded::Moved(text(message.get(2..)?), message[1] != 0)),
         COOKIE => Some(Loaded::Cookie(text(&message[1..]))),
         FAILED => Some(Loaded::Failed(text(&message[1..]))),
+        FILE => {
+            let length = u64::from_le_bytes(message.get(1..9)?.try_into().unwrap());
+            let words = text(&message[9..]);
+            let (name, kind) = words.split_once('\0').unwrap_or((&words, ""));
+            Some(Loaded::File(name.into(), kind.into(), (length != u64::MAX).then_some(length)))
+        }
+        PART => {
+            let len = number(0)? as usize;
+            (len <= FILE_PART).then(|| read_shared(cap?, len).map(Loaded::Part))?
+        }
+        END => Some(Loaded::End),
+        WANT => Some(Loaded::Want(number(0)? as usize, u64::from_le_bytes(message.get(5..13)?.try_into().unwrap()))),
         CONTENT => {
             let data = read_shared(cap?, number(0)? as usize)?;
             let status = u16::from_le_bytes(message.get(5..7)?.try_into().unwrap());
@@ -104,5 +140,24 @@ pub fn read(message: &[u8], cap: Option<Cap>) -> Option<Loaded> {
             Some(Loaded::Picture(pixels, (w as i32, h as i32), (nw as i32, nh as i32)))
         }
         _ => None,
+    }
+}
+
+/// Asks the Browser for a part of a file that is to be sent.
+pub fn want_part(browser: Cap, file: usize, from: u64) -> Option<Vec<u8>> {
+    let request = [&[WANT], &(file as u32).to_le_bytes()[..], &from.to_le_bytes()].concat();
+    let mut answer = [0; 4];
+    let r = crate::env::request_cap(browser, &request, &mut answer).ok()?;
+    let memory = r.cap?;
+    let data = read_shared(memory, u32::from_le_bytes(answer) as usize);
+    let _ = memory.close();
+    data
+}
+
+/// Answers that. The one who asked goes on without it if there is nothing in it.
+pub fn give_part(to: Cap, data: &[u8]) {
+    if let Ok(memory) = share(data) {
+        let _ = to.try_send_with(&(data.len() as u32).to_le_bytes(), memory);
+        let _ = memory.close();
     }
 }

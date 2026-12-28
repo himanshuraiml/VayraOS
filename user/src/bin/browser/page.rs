@@ -3,14 +3,18 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use vayra_user::files::Chosen;
 use vayra_user::http::Url;
 use vayra_user::ui::Field;
-use vayra_web::css::Sheet;
-use vayra_web::style::Styles;
-use vayra_web::{decode, encode_address, layout_with, style_sheets, Document, Item, Page};
+use vayra_web::css::{address_ends, Sheet};
+use vayra_web::select::PageText;
+use vayra_web::style::{Display, Fit, Ground, Styles};
+use vayra_web::{decode, encode_address, layout_with, style_sheets, Document, Entered, Item, Page};
 
 use crate::letters::Letters;
 
@@ -18,11 +22,33 @@ const MAX_PICTURES: usize = 100;
 const MAX_SHEETS: usize = 20;
 /// Of all pictures of a page together.
 const MAX_PIXELS: usize = 32_000_000;
+/// Of all drawings in the page itself.
+const MAX_DRAWN: usize = 6_000_000;
 
 pub struct Picture {
     pub pixels: Vec<u32>,
     pub w: i32,
     pub h: i32,
+}
+
+/// A drawing that is part of the page.
+struct Drawn {
+    /// Of what it was made.
+    mark: u64,
+    picture: Picture,
+}
+
+/// What is sent with a form.
+pub struct Entries<'a>(pub &'a View);
+
+impl Entered for Entries<'_> {
+    fn text(&self, field: usize) -> Option<String> {
+        self.0.fields.get(&field).map(|f| f.text.clone())
+    }
+
+    fn file(&self, field: usize) -> Option<String> {
+        self.0.files.get(self.0.keys.get(field)?).map(|f| f.name().into())
+    }
 }
 
 /// Something that the page needs.
@@ -51,14 +77,39 @@ pub struct View {
     shown: BTreeMap<String, usize>,
     pictures: Vec<Picture>,
     natural: Vec<(i32, i32)>,
+    /// Drawings in the page, for the elements with these numbers.
+    drawn: BTreeMap<u32, Drawn>,
     /// Addresses of pictures that were asked for.
     asked: BTreeSet<String>,
     /// What the user entered.
     pub fields: BTreeMap<usize, Field>,
+    /// Files that the user has chosen, for the elements with these numbers.
+    pub files: BTreeMap<u32, Rc<Chosen>>,
+    /// Another number each time that everything gets its place.
+    pub version: u64,
+    /// The text of the page, once it was needed.
+    words: Option<PageText>,
     /// The size for which everything has its place.
     size: (i32, i32),
     /// Everything has got its place again.
     pub moved: bool,
+}
+
+/// Makes the addresses in a style sheet complete: they start from where the sheet is.
+fn with_addresses(text: &str, base: &Url) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((from, to)) = address_ends(rest) {
+        let address = &rest[from..to];
+        out.push_str(&rest[..from]);
+        let kept = address.starts_with(['#', '\\']) || address.starts_with("data:") || address.len() > 2000;
+        match base.join(&encode_address(address)).filter(|_| !kept) {
+            Some(url) => out.push_str(&alloc::format!("{url}")),
+            None => out.push_str(address),
+        }
+        rest = &rest[to..];
+    }
+    out + rest
 }
 
 pub fn escape(text: &str) -> String {
@@ -90,7 +141,11 @@ impl View {
             shown: BTreeMap::new(),
             pictures: Vec::new(),
             natural: Vec::new(),
+            drawn: BTreeMap::new(),
             fields: BTreeMap::new(),
+            files: BTreeMap::new(),
+            version: 0,
+            words: None,
             size: (0, 0),
             moved: false,
         }
@@ -164,8 +219,13 @@ impl View {
     }
 
     pub fn add_sheet(&mut self, i: usize, data: &[u8], kind: &str) {
-        if let Some(sheet) = self.sheets.get_mut(i) {
-            sheet.2 = Some(decode(data, kind));
+        if let Some(sheet) = self.sheets.get(i) {
+            let mut text = decode(data, kind);
+            let base = sheet.1.clone();
+            if let Some(base) = self.resolve_part(&base) {
+                text = with_addresses(&text, &base);
+            }
+            self.sheets[i].2 = Some(text);
             self.styles = None;
         }
     }
@@ -179,22 +239,37 @@ impl View {
         address.or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first))
     }
 
+    /// The picture behind an element.
+    pub fn ground(&self, n: usize) -> Option<&Ground> {
+        self.styles.as_ref()?.of(&self.doc, n).ground.as_deref()
+    }
+
+    /// How a picture is fitted into its place.
+    pub fn fit(&self, n: usize) -> Fit {
+        self.styles.as_ref().map_or(Fit::None, |s| s.of(&self.doc, n).fit)
+    }
+
+    /// Of an image, or of the picture behind an element.
+    fn address_of(&self, n: usize) -> Option<String> {
+        if self.doc.tag(n) == "img" { self.picture_address(n) } else { self.ground(n).map(|g| g.address.clone()) }
+    }
+
     /// The pictures that have a place on the page and were not asked for yet; the first
     /// ones first.
     pub fn wanted_pictures(&mut self) -> Vec<(Url, Need)> {
         let mut out: Vec<(Url, Need)> = Vec::new();
-        for n in 0..self.doc.nodes.len() {
-            if self.doc.tag(n) != "img" || self.styles.as_ref().is_some_and(|s| s.of(&self.doc, n).display == vayra_web::style::Display::None) {
-                continue;
-            }
-            let Some(address) = self.picture_address(n).filter(|a| !self.asked.contains(a)) else { continue };
+        let shown = |n: &usize| self.doc.tag(*n) == "img" && self.styles.as_ref().is_none_or(|s| s.of(&self.doc, *n).display != Display::None);
+        let behind = self.page.items.iter().filter_map(|i| if let Item::Ground { node, .. } = i { Some(*node) } else { None });
+        for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| self.doc.tag(*n) != "img")).collect::<Vec<_>>() {
+            let Some(address) = self.address_of(n).filter(|a| !self.asked.contains(a)) else { continue };
             let Some(url) = self.resolve_part(&address) else { continue };
             let name = url.path.split('?').next().unwrap_or("").to_ascii_lowercase();
-            if [".svg", ".webp", ".gif", ".avif", ".ico"].iter().any(|end| name.ends_with(end)) {
+            if [".avif", ".ico"].iter().any(|end| name.ends_with(end)) {
                 continue; // These cannot be shown.
             }
             let size = self.page.items.iter().find_map(|i| match i {
                 Item::Image { node, rect } if *node == n => Some((rect.w, rect.h)),
+                Item::Ground { node, rect, .. } if *node == n && matches!(self.ground(n)?.fit, Fit::Cover | Fit::Contain) => Some((rect.w, rect.h)),
                 _ => None,
             });
             let size = size.unwrap_or((0, 0));
@@ -210,7 +285,7 @@ impl View {
         }
         for (_, need) in &out {
             if let Need::Picture(keys, _) = need {
-                let addresses: Vec<String> = keys.iter().filter_map(|k| self.picture_address(self.node(*k)?)).collect();
+                let addresses: Vec<String> = keys.iter().filter_map(|k| self.address_of(self.node(*k)?)).collect();
                 self.asked.extend(addresses);
             }
         }
@@ -222,7 +297,7 @@ impl View {
         if used + picture.pixels.len() > MAX_PIXELS {
             return;
         }
-        for address in keys.iter().filter_map(|k| self.picture_address(self.node(*k)?)).collect::<Vec<_>>() {
+        for address in keys.iter().filter_map(|k| self.address_of(self.node(*k)?)).collect::<Vec<_>>() {
             self.shown.insert(address, self.pictures.len());
         }
         self.pictures.push(picture);
@@ -231,7 +306,39 @@ impl View {
     }
 
     pub fn picture(&self, node: usize) -> Option<&Picture> {
-        self.pictures.get(*self.shown.get(&self.picture_address(node)?)?)
+        self.pictures.get(*self.shown.get(&self.address_of(node)?)?)
+    }
+
+    /// The size that this picture has by itself.
+    pub fn natural(&self, node: usize) -> Option<(i32, i32)> {
+        self.natural.get(*self.shown.get(&self.address_of(node)?)?).copied()
+    }
+
+    /// A drawing in the page itself, in this size.
+    pub fn drawing(&mut self, node: usize, (w, h): (i32, i32)) -> Option<&Picture> {
+        let size = (w as usize).checked_mul(h as usize).filter(|s| *s <= MAX_DRAWN / 2)?;
+        let color = self.styles.as_ref()?.of(&self.doc, node).color;
+        let key = *self.keys.get(node)?;
+        // Scripts change pages often, but few of the drawings.
+        let mut mark = 0xCBF2_9CE4_8422_2325u64 ^ self.sheet.as_ref()?.0;
+        let mut add = |text: &str| text.bytes().chain([0]).for_each(|b| mark = (mark ^ b as u64).wrapping_mul(0x100_0000_01B3));
+        add(&alloc::format!("{w} {h} {color} {}", self.doc.nodes.len()));
+        let mut open = Vec::from([node]);
+        while let Some(n) = open.pop() {
+            let node = &self.doc.nodes[n];
+            add(&node.tag);
+            node.attrs.iter().for_each(|a| [&a.0, &a.1].into_iter().for_each(|t| add(t)));
+            open.extend(&node.children);
+        }
+        if self.drawn.get(&key).is_none_or(|d| d.mark != mark) {
+            self.drawn.remove(&key);
+            if self.drawn.values().map(|d| d.picture.pixels.len()).sum::<usize>() + size > MAX_DRAWN {
+                self.drawn.clear();
+            }
+            let p = vayra_picture::svg::draw(&self.doc, node, &self.sheet.as_ref()?.1, color, w as usize, h as usize);
+            self.drawn.insert(key, Drawn { mark, picture: Picture { pixels: p.pixels, w, h } });
+        }
+        self.drawn.get(&key).map(|d| &d.picture)
     }
 
     /// The element with this number.
@@ -268,6 +375,12 @@ impl View {
         all.collect::<Vec<_>>().join(";")
     }
 
+    /// The text of the page, and the page.
+    pub fn words(&mut self) -> (&PageText, &Page) {
+        let words = self.words.get_or_insert_with(|| PageText::new(&self.page));
+        (words, &self.page)
+    }
+
     /// Something in the document changed.
     pub fn changed(&mut self) {
         self.styles = None;
@@ -301,10 +414,17 @@ impl View {
         }
         self.size = size;
         self.moved = true;
+        self.words = None;
+        static VERSIONS: AtomicU64 = AtomicU64::new(1);
+        self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
         if let Some(styles) = &self.styles {
-            let sizes = (0..self.doc.nodes.len()).filter(|n| self.doc.tag(*n) == "img");
-            let sizes = sizes.filter_map(|n| Some((n, *self.natural.get(*self.shown.get(&self.picture_address(n)?)?)?))).collect();
-            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size.0, self.live));
+            let size_of = |n: usize| match self.doc.tag(n) {
+                "img" => self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied(),
+                "svg" => Some(vayra_picture::svg::size(&self.doc, n)).map(|(w, h)| (w as i32, h as i32)),
+                _ => None,
+            };
+            let sizes = (0..self.doc.nodes.len()).filter_map(|n| Some((n, size_of(n)?))).collect();
+            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size, self.live));
         }
     }
 }
