@@ -5,7 +5,8 @@
 #   vayraos_data.img   your files; created on first use
 #   vayraos_phone.img  those of the phone
 #   vayraos_disk.img   note and theme of the first version; only read, if it exists
-# Override with DATA=path, STATE=path, DISPLAY_TYPE=none, SOUND=none, MEMORY=512M.
+# Override with DATA=path, STATE=path, DISPLAY_TYPE=none, SOUND=none, MEMORY=512M,
+# ACCEL=tcg (emulates the processor: slow, but works on every computer).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -46,8 +47,18 @@ fi
 offset=$(date +%z)
 zone=$((${offset:0:1}(10#${offset:1:2} * 60 + 10#${offset:3:2})))
 
+# Macs with an Apple processor can run VayraOS directly on it.
+if [ -z "${ACCEL:-}" ]; then
+    ACCEL=tcg
+    if [ "$(uname -m)" = arm64 ] && [ "$(sysctl -n kern.hv_support 2>/dev/null)" = 1 ]; then
+        ACCEL=hvf
+    fi
+fi
+cpu=cortex-a57
+if [ "$ACCEL" != tcg ]; then cpu=host; fi
+
 exec qemu-system-aarch64 -machine virt,gic-version=3 -global virtio-mmio.force-legacy=false \
-    -rtc base=utc -append "tz=$zone" -cpu cortex-a57 -smp 4 -m "${MEMORY:-4G}" -display "${DISPLAY_TYPE:-cocoa}" -serial stdio \
+    -rtc base=utc -append "tz=$zone" -accel "$ACCEL" -cpu "$cpu" -smp 4 -m "${MEMORY:-4G}" -display "${DISPLAY_TYPE:-cocoa}" -serial stdio \
     -device "virtio-gpu-device,$size" -device virtio-keyboard-device -device virtio-tablet-device \
     -drive "file=$DATA,if=none,format=raw,id=data" -device virtio-blk-device,drive=data \
     ${state_disk[@]+"${state_disk[@]}"} \

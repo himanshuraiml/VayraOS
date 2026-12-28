@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sutra OS — Cursors &amp; UI Chrome Kit</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+      background: #EEF2F6;
+      color: #0F172A;
+      padding: 40px 24px 72px;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; }
+    header { margin-bottom: 32px; }
+    h1 { font-size: 28px; letter-spacing: -0.025em; }
+    p.sub { color: #64748B; font-size: 14px; margin-top: 6px; }
+    .columns {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 24px;
+      margin-bottom: 36px;
+    }
+    .panel {
+      border-radius: 24px;
+      padding: 26px;
+      box-shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+    }
+    .panel.light { background: #F6F7FB; border: 1px solid #E2E8F0; color: #0F172A; }
+    .panel.dark { background: #0B1120; border: 1px solid #1E293B; color: #F1F5F9; }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 18px;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+    .panel-head span.dir {
+      text-transform: none;
+      letter-spacing: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      opacity: 0.72;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .tile {
+      border-radius: 16px;
+      padding: 16px 8px 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      text-align: center;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .panel.light .tile { background: #FFFFFF; border: 1px solid #E2E8F0; }
+    .panel.light .tile:hover { border-color: #1D4ED8; transform: translateY(-2px); }
+    .panel.dark .tile { background: #111827; border: 1px solid #1F2937; }
+    .panel.dark .tile:hover { border-color: #38BDF8; transform: translateY(-2px); }
+    .tile img { width: 32px; height: 32px; }
+    .tile span { font-size: 11px; font-weight: 600; }
+    .tile small { font-size: 10px; opacity: 0.6; font-family: ui-monospace, monospace; }
+    h2 {
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: #64748B;
+      margin-bottom: 14px;
+    }
+    .chrome-card {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 22px;
+      padding: 16px;
+      box-shadow: 0 18px 36px rgba(15, 23, 42, 0.06);
+    }
+    .chrome-card img { width: 100%; height: auto; display: block; border-radius: 14px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Sutra OS — Mouse Cursors &amp; UI Chrome</h1>
+      <p class="sub">Hover over any tile below to test the real cursor SVG live in Light or Dark mode.</p>
+    </header>
+
+    <div class="columns">
+      <div class="panel light">
+        <div class="panel-head">
+          <span>Light Cursors (12)</span>
+          <span class="dir">cursors/light/*.svg</span>
+        </div>
+        <div class="grid" id="light-grid"></div>
+      </div>
+
+      <div class="panel dark">
+        <div class="panel-head">
+          <span>Dark Cursors (12)</span>
+          <span class="dir">cursors/dark/*.svg</span>
+        </div>
+        <div class="grid" id="dark-grid"></div>
+      </div>
+    </div>
+
+    <h2>Essential OS UI Chrome Elements</h2>
+    <div class="chrome-card">
+      <img src="ui-chrome.svg" alt="Sutra OS UI Chrome Elements" />
+    </div>
+  </div>
+
+  <script>
+    const cursors = [
+      ["default", "Arrow", "4 4"],
+      ["pointer", "Hover Hand", "10 4"],
+      ["text", "I-Beam", "16 16"],
+      ["wait", "Orbital Wait", "16 16"],
+      ["crosshair", "Crosshair", "16 16"],
+      ["move", "Move", "16 16"],
+      ["ew-resize", "Resize ↔", "16 16"],
+      ["ns-resize", "Resize ↕", "16 16"],
+      ["nwse-resize", "Resize ╲", "16 16"],
+      ["nesw-resize", "Resize ╱", "16 16"],
+      ["grab", "Grab", "16 16"],
+      ["not-allowed", "Blocked", "16 16"],
+    ];
+
+    for (const [slug, label, hotspot] of cursors) {
+      const lTile = document.createElement("div");
+      lTile.className = "tile";
+      lTile.style.cursor = `url('light/${slug}.svg') ${hotspot}, auto`;
+      lTile.innerHTML = `<img src="light/${slug}.svg" alt="${label}" /><span>${label}</span><small>${slug}.svg</small>`;
+      document.getElementById("light-grid").appendChild(lTile);
+
+      const dTile = document.createElement("div");
+      dTile.className = "tile";
+      dTile.style.cursor = `url('dark/${slug}.svg') ${hotspot}, auto`;
+      dTile.innerHTML = `<img src="dark/${slug}.svg" alt="${label}" /><span>${label}</span><small>${slug}.svg</small>`;
+      document.getElementById("dark-grid").appendChild(dTile);
+    }
+  </script>
+</body>
+</html>

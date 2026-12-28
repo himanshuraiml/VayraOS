@@ -1,36 +1,77 @@
-//! The first program: starts the filesystem server, prepares a new disk, then keeps a
-//! shell on the serial port and the desktop running.
+//! The first program: starts the filesystem server, prepares a new disk, then keeps the
+//! other servers, a shell on the serial port and the desktop running.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use new_os_hal::access::PRIVATE;
 use new_os_hal::legacy;
 use vayra_user::env::Command;
+use vayra_user::services::request;
 use vayra_user::trees::{self, say, Outcome};
 use vayra_user::*;
 
 entry!(main);
 
+/// Labels of messages to `ends`: from the servers by their place in the list, counted from
+/// 1, and from the shell that may restart them.
+const ADMIN: u32 = 100;
+/// A server that ran for less than this had a quick end.
+const QUICK_MS: u64 = 20_000;
+/// Quick ends in a row until it is left alone.
+const MAX_QUICK: u32 = 5;
+const FIRST_DELAY_MS: u64 = 100;
+/// How often to try again when a server is too busy for what was kept for it.
+const RETRY_MS: u64 = 20;
+
+const NETD: usize = 0;
+const SOUNDD: usize = 1;
+const LINKD: usize = 2;
+
+/// Programs that have to run all the time.
+const PROGRAMS: [&str; 2] = ["sh", "wm"];
+
+/// A server that is started again when it ends. Its clients do not notice more than that
+/// what they were doing fails, because the endpoint stays the same.
+struct Service {
+    name: &'static str,
+    label: u32,
+    /// Both ends of where it takes requests. `None` once it was given up.
+    clients: Option<Cap>,
+    /// What it needs, which only it gets.
+    device: Option<Cap>,
+    files: Option<Cap>,
+    network: Option<Cap>,
+    pid: Option<u64>,
+    started_at: u64,
+    /// Whether it has ever said that it works.
+    worked: bool,
+    quick: u32,
+    restarts: u32,
+    /// When to start it again.
+    start_at: Option<u64>,
+    /// Messages to repeat to a new one, by their first byte.
+    kept: Vec<(Vec<u8>, Option<Cap>)>,
+    /// How many of them the current one still has to get.
+    missing: usize,
+}
+
+struct Init {
+    /// Servers and children report here.
+    ends: Cap,
+    services: Vec<Service>,
+    pids: [Option<u64>; PROGRAMS.len()],
+    start_at: [u64; PROGRAMS.len()],
+    sound: Option<Cap>,
+    admin: Cap,
+}
+
 fn main(_: u64) -> u32 {
-    // Each server gets only what it is given here, not what other programs may use.
-    env::set_files(start_files());
-    let network = start_network();
-    env::set_network(network.map(|(outgoing, _)| outgoing));
-    let sound = start_sound();
-    env::set_sound(sound.map(|(player, _)| player));
-    // Not if it is locked: then it was in use before.
-    let settings = files::stat("/System/settings");
-    if settings.err() == Some(files::FileError::Fs(files::FsError::NotFound)) {
-        if let Err(e) = prepare_disk() {
-            eprintln!("init: cannot prepare the disk: {e}");
-        }
-    }
-    env::set_link(start_link(network.map(|(_, all)| all)));
-    match keep_running(sound.map(|(_, all)| all)) {
+    match run() {
         Ok(never) => never,
         Err(e) => {
             eprintln!("init: {e:?}");
@@ -39,37 +80,278 @@ fn main(_: u64) -> u32 {
     }
 }
 
-/// `sound`: what the desktop gets, to set the volume.
-fn keep_running(sound: Option<Cap>) -> Result<u32, SysError> {
+fn run() -> Result<u32, SysError> {
     let ends = endpoint()?;
     watch_children(ends)?;
-    let programs = ["sh", "wm"];
-    let login = [String::from("login")];
-    let mut pids = [None; 2];
-    loop {
-        for (name, pid) in programs.iter().zip(&mut pids) {
-            let is_desktop = *name == "wm";
-            if pid.is_some() || is_desktop && env::screen().is_none() {
-                continue;
+    let mut init = Init {
+        ends,
+        services: Vec::new(),
+        pids: [None; PROGRAMS.len()],
+        start_at: [0; PROGRAMS.len()],
+        sound: None,
+        admin: ends.label(ADMIN)?,
+    };
+    // Each server gets only what it is given here, not what other programs may use.
+    env::set_files(start_files());
+    let network = init.add("netd", env::network_device(), None, None);
+    env::set_network(init.only(NETD, net::OUTGOING));
+    init.sound = init.add("soundd", env::sound_device(), None, None);
+    env::set_sound(init.only(SOUNDD, sound::PLAYER));
+    // Not if it is locked: then it was in use before.
+    let settings = files::stat("/System/settings");
+    if settings.err() == Some(files::FileError::Fs(files::FsError::NotFound)) {
+        if let Err(e) = prepare_disk() {
+            eprintln!("init: cannot prepare the disk: {e}");
+        }
+    }
+    let grant = |path: &str| files::Grant { path: path.into(), write: true };
+    let files = files::lasting_grant(&[grant(PRIVATE), grant("/Documents")]).ok();
+    env::set_link(init.add("linkd", None, files, network));
+    init.keep_running()
+}
+
+impl Init {
+    /// Starts a server and returns where it takes all kinds of requests. For `netd` and `soundd` there is
+    /// none without a device.
+    fn add(
+        &mut self,
+        name: &'static str,
+        device: Option<Cap>,
+        files: Option<Cap>,
+        network: Option<Cap>,
+    ) -> Option<Cap> {
+        let has_device = name == "linkd" || device.is_some();
+        let clients = has_device.then(|| endpoint().ok()).flatten();
+        self.services.push(Service {
+            name,
+            label: self.services.len() as u32 + 1,
+            clients,
+            device,
+            files,
+            network,
+            pid: None,
+            started_at: 0,
+            worked: false,
+            quick: 0,
+            restarts: 0,
+            start_at: None,
+            kept: Vec::new(),
+            missing: 0,
+        });
+        let all = clients?.restrict(Rights::WRITE).ok();
+        let _ = self.start_service(self.services.len() - 1);
+        all
+    }
+
+    /// For ordinary programs: may do only what the server allows for this label.
+    fn only(&self, i: usize, label: u32) -> Option<Cap> {
+        self.services[i].clients?.label(label).ok()
+    }
+
+    fn start_service(&mut self, i: usize) -> Result<(), SysError> {
+        let s = &mut self.services[i];
+        let Some(clients) = s.clients else { return Ok(()) };
+        let ready = self.ends.label(s.label)?;
+        let command = Command {
+            inbox: Some(clients),
+            ready: Some(ready),
+            network_device: s.device.filter(|_| i == NETD),
+            sound_device: s.device.filter(|_| i == SOUNDD),
+            files: s.files,
+            network: s.network,
+            sound: None,
+            link: None,
+            ..Command::new(s.name, &[])
+        };
+        let started = command.start();
+        let _ = ready.close();
+        s.started_at = time_ms();
+        s.start_at = None;
+        match started {
+            Ok(pid) => {
+                s.pid = Some(pid);
+                s.missing = s.kept.len();
             }
-            // The serial port is a way in like the desktop.
-            let args: &[_] = if is_desktop { &[] } else { &login };
-            let command = Command {
-                screen: env::screen().filter(|_| is_desktop),
-                sound: if is_desktop { sound } else { env::sound() },
-                ..Command::new(name, args)
-            };
-            match command.start() {
-                Ok(p) => *pid = Some(p),
-                Err(e) => eprintln!("init: cannot start {name}: {e:?}"),
+            Err(e) => {
+                eprintln!("init: cannot start {}: {e:?}", s.name);
+                self.plan_restart(i);
             }
         }
-        let mut buf = [0; MAX_MESSAGE];
-        let r = ends.receive(&mut buf)?;
-        if let Some((ended, _)) = ended_child(r.sender, &buf[..r.len]) {
-            if let Some(pid) = pids.iter_mut().find(|p| **p == Some(ended)) {
-                *pid = None;
-                sleep_ms(500); // Do not spin if it keeps failing.
+        started.map(drop)
+    }
+
+    /// After a server has ended, or could not start.
+    fn plan_restart(&mut self, i: usize) {
+        let s = &mut self.services[i];
+        let now = time_ms();
+        s.quick = if now - s.started_at < QUICK_MS { s.quick + 1 } else { 1 };
+        if s.quick > MAX_QUICK || !s.worked {
+            // From here on, whoever asks it gets an error and does not wait.
+            if let Some(clients) = s.clients.take() {
+                eprintln!("init: {} does not work and is left alone", s.name);
+                let _ = clients.close();
+            }
+            return;
+        }
+        s.start_at = Some(now + (FIRST_DELAY_MS << (s.quick - 1)));
+    }
+
+    fn service_ended(&mut self, i: usize, status: u64) {
+        let s = &mut self.services[i];
+        s.pid = None;
+        s.restarts += 1;
+        match fault_class(status) {
+            Some(class) => eprintln!("init: {} crashed (fault class {class:#x})", s.name),
+            None => eprintln!("init: {} has stopped", s.name),
+        }
+        self.plan_restart(i);
+        // It does not notice by itself that its connections are gone.
+        if let (NETD, Some(pid)) = (i, self.services.get(LINKD).and_then(|s| s.pid)) {
+            let _ = kill(pid);
+        }
+    }
+
+    /// Hands the messages that were kept to a server that was started again.
+    fn send_kept(&mut self) {
+        for s in &mut self.services {
+            let Some(clients) = s.clients else { continue };
+            while s.missing > 0 {
+                let (message, cap) = &s.kept[s.kept.len() - s.missing];
+                match clients.try_send_with(message, cap.unwrap_or(Cap(0))) {
+                    Err(SysError::WouldBlock) => break,
+                    _ => s.missing -= 1,
+                }
+            }
+        }
+    }
+
+    fn keep(&mut self, i: usize, message: &[u8], cap: Option<Cap>) {
+        let s = &mut self.services[i];
+        // Nothing is missing any more: the order may change.
+        if let Some(old) = s.kept.iter().position(|(m, _)| m.first() == message.first()) {
+            let at_end = s.kept.len() - old <= s.missing;
+            s.missing -= at_end as usize;
+            if let Some(cap) = s.kept.remove(old).1 {
+                let _ = cap.close();
+            }
+        }
+        // Before those that are still missing: this one it has already.
+        s.kept.insert(s.kept.len() - s.missing, (message.into(), cap));
+    }
+
+    fn list(&self) -> String {
+        let mut text = String::new();
+        for s in &self.services {
+            let state = match (s.pid, s.clients) {
+                (Some(_), _) => "running",
+                (_, Some(_)) => "starting",
+                (_, None) => "not available",
+            };
+            text += &alloc::format!("{:<8} {state}, started again {} times\n", s.name, s.restarts);
+        }
+        text
+    }
+
+    fn restart(&mut self, name: &[u8]) -> &'static str {
+        let Some(i) = self.services.iter().position(|s| s.name.as_bytes() == name) else {
+            return "no such service";
+        };
+        let s = &mut self.services[i];
+        match s.pid {
+            Some(pid) => kill(pid).map_or("cannot be ended", |_| ""),
+            None if s.clients.is_none() => "not available",
+            None => "",
+        }
+    }
+
+    fn message(&mut self, m: &[u8], r: Received) {
+        if let Some((ended, status)) = ended_child(r.sender, m) {
+            if let Some(i) = self.pids.iter().position(|p| *p == Some(ended)) {
+                self.pids[i] = None;
+                self.start_at[i] = time_ms() + 500; // Do not spin if it keeps failing.
+            } else if let Some(i) = self.services.iter().position(|s| s.pid == Some(ended)) {
+                self.service_ended(i, status);
+            }
+            return;
+        }
+        let service = (r.label as usize).checked_sub(1).filter(|i| *i < self.services.len());
+        match (service, m.split_first()) {
+            (Some(i), None) => self.services[i].worked = true,
+            (Some(i), Some((&request::KEEP, message))) if !message.is_empty() => {
+                return self.keep(i, message, r.cap);
+            }
+            (None, Some((&op, data))) if r.label == ADMIN => {
+                let list;
+                let answer = match op {
+                    request::LIST => {
+                        list = self.list();
+                        &list
+                    }
+                    request::RESTART => self.restart(data),
+                    _ => "what?",
+                };
+                if let Some(to) = r.cap {
+                    let _ = to.try_send(answer.as_bytes());
+                }
+            }
+            _ => {}
+        }
+        if let Some(cap) = r.cap {
+            let _ = cap.close();
+        }
+    }
+
+    fn keep_running(&mut self) -> Result<u32, SysError> {
+        let mut buf = alloc::vec![0; MAX_MESSAGE];
+        loop {
+            let now = time_ms();
+            let mut next = u64::MAX;
+            for i in 0..PROGRAMS.len() {
+                let wanted = self.pids[i].is_none() && (PROGRAMS[i] != "wm" || env::screen().is_some());
+                if wanted && self.start_at[i] <= now {
+                    self.start_program(i);
+                }
+                if wanted && self.pids[i].is_none() {
+                    next = next.min(self.start_at[i]);
+                }
+            }
+            for i in 0..self.services.len() {
+                if self.services[i].start_at.is_some_and(|at| at <= now) {
+                    let _ = self.start_service(i);
+                }
+                next = next.min(self.services[i].start_at.unwrap_or(u64::MAX));
+            }
+            self.send_kept();
+            if self.services.iter().any(|s| s.missing > 0 && s.clients.is_some()) {
+                next = next.min(now + RETRY_MS);
+            }
+            let wait = match next {
+                u64::MAX => Wait::Forever,
+                at => Wait::Ms(at.saturating_sub(time_ms())),
+            };
+            match receive_any(self.ends, self.ends, &mut buf, wait) {
+                Ok((r, _)) => self.message(&buf[..r.len], r),
+                Err(SysError::TimedOut) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn start_program(&mut self, i: usize) {
+        let is_desktop = PROGRAMS[i] == "wm";
+        // The serial port is a way in like the desktop.
+        let login = [String::from("login")];
+        let command = Command {
+            screen: env::screen().filter(|_| is_desktop),
+            sound: if is_desktop { self.sound } else { env::sound() },
+            services: (!is_desktop).then_some(self.admin),
+            ..Command::new(PROGRAMS[i], if is_desktop { &[] } else { &login })
+        };
+        match command.start() {
+            Ok(pid) => self.pids[i] = Some(pid),
+            Err(e) => {
+                eprintln!("init: cannot start {}: {e:?}", PROGRAMS[i]);
+                self.start_at[i] = time_ms() + 500;
             }
         }
     }
@@ -99,62 +381,18 @@ fn start_files() -> Option<Cap> {
         eprintln!("No disk for files: nothing you save will be kept.");
         return None;
     };
-    let [server] = start_server(Command {
+    let server = start_server(Command {
         disk: Some(disk),
         files: None,
         network: None,
         ..Command::new("fsd", &[])
     });
     let _ = disk.close();
-    server
+    server.ok().flatten()
 }
 
-/// Returns the endpoint for ordinary programs, and the one that also allows to be reached.
-fn start_network() -> Option<(Cap, Cap)> {
-    let device = env::network_device()?;
-    let [outgoing, all] = start_server(Command {
-        network_device: Some(device),
-        files: None,
-        network: None,
-        ..Command::new("netd", &[])
-    });
-    let _ = device.close();
-    outgoing.zip(all)
-}
-
-/// Returns the endpoint for ordinary programs, and the one that also sets the volume.
-fn start_sound() -> Option<(Cap, Cap)> {
-    let device = env::sound_device()?;
-    let [player, all] = start_server(Command {
-        sound_device: Some(device),
-        files: None,
-        network: None,
-        ..Command::new("soundd", &[])
-    });
-    let _ = device.close();
-    player.zip(all)
-}
-
-fn start_link(network: Option<Cap>) -> Option<Cap> {
-    let grant = |path: &str| files::Grant { path: path.into(), write: true };
-    let files = files::lasting_grant(&[grant(PRIVATE), grant("/Documents")]).ok();
-    let [server] = start_server(Command {
-        files,
-        network,
-        ..Command::new("linkd", &[])
-    });
-    for cap in [files, network].into_iter().flatten() {
-        let _ = cap.close();
-    }
-    server
-}
-
-/// Starts a server and waits until it says where it takes requests: `N` endpoints.
-fn start_server<const N: usize>(command: Command) -> [Option<Cap>; N] {
-    try_start(command).unwrap_or([None; N])
-}
-
-fn try_start<const N: usize>(command: Command) -> Result<[Option<Cap>; N], SysError> {
+/// Starts a server and waits until it says where it takes requests.
+fn start_server(command: Command) -> Result<Option<Cap>, SysError> {
     let ready = endpoint()?;
     let theirs = ready.restrict(Rights::WRITE)?;
     let started = Command {
@@ -170,7 +408,7 @@ fn try_start<const N: usize>(command: Command) -> Result<[Option<Cap>; N], SysEr
     if let Err(e) = started {
         eprintln!("init: cannot start a server: {e:?}");
     }
-    let servers = [(); N].map(|_| listen.receive(&mut [0; 8]).ok().and_then(|r| r.cap));
+    let server = listen.receive(&mut [0; 8]).ok().and_then(|r| r.cap);
     let _ = listen.close();
-    Ok(servers)
+    Ok(server)
 }

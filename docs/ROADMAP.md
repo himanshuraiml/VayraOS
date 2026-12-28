@@ -110,7 +110,7 @@ only passes unit tests does not count.
 
 ## Stage 5 checklist
 
-- [x] Pairing in Settings, Devices: one device shows a code of six digits, the other enters it
+- [x] Pairing in Settings, Sutra Link: one device shows a code of six digits, the other enters it
 - [x] The devices find each other in the network and connect by themselves, also after a restart
 - [x] Files: "Send" copies a file to `Documents/Received` on the other device
 - [x] Shared clipboard for text, with a switch to turn it off
@@ -150,13 +150,78 @@ only passes unit tests does not count.
       Vue, Svelte, Angular, Lit and jQuery work. Scripts can be switched off on the start page
 
 - [x] Pages that nobody sees take no memory: they sleep, and come back at the same place
+- [x] Tabs in the Browser
+
+- [x] Files with tabs, two folders side by side, lists, icons and columns, a preview, search and a trash
+- [x] QEMU's hardware acceleration on Macs with an Apple processor
+- [x] Servers that stop are started again (`netd`, `soundd`, `linkd`)
+- [x] Programs give memory back before they end, and can have several threads
+- [x] Shell with pipes, redirection, patterns, history, completion, variables, aliases and scripts
+- [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
+- [x] Pictures (PNG, JPEG, BMP) and Archive (zip, tar, tar.gz), opened from Files
+- [x] Notifications that can be read later, and the last texts of the clipboard
+- [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
+- [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
+- [x] Settings with its pages in groups, a search, and a list of its own on the phone
+
+### Look and Settings
+
+- `scripts/bake_kit` turns `design/sutra-brand-kit` into `user/kit/kit.bin`, which is shared by all
+  programs. Run it after changing the kit: `cd scripts/bake_kit && cargo run --release`. Icons that the kit
+  does not have, such as the one of Calculator, are in `scripts/bake_kit/icons` in the same style.
+- Each theme has its wallpaper. Another one can be chosen, and then stays when the theme changes. Own
+  pictures cannot be used as a wallpaper yet. With too little memory there is one color instead.
+- Apps say where the mouse should look different (text, links); `wm` does so at the edges of windows, while
+  moving them, and for apps that do not answer.
+- In Settings, Ctrl+F searches, Up and Down go through the pages, Esc goes back.
+- The boot splash of the kit is not used.
+
+### Files
+
+- What is deleted goes to the trash (`/.Trash`), and "Restore" puts it back into its folder. Shift+Delete
+  deletes at once. The trash is never emptied by itself, so it takes space until then.
+- F3 shows two folders, Ctrl+F searches, Ctrl+D pins a folder, Ctrl+T opens a tab, F2 renames, and a
+  letter goes to the next name that begins with it.
+- Pictures open in Pictures, zip and tar files in Archive, which unpacks into a new folder next to them.
+  "Zip" packs what is selected.
+- Files cannot be dragged with the mouse yet, and pictures have no preview.
+
+### Shell and Terminal
+
+- `help` lists the commands. `a | b`, `>`, `>>`, `<`, `*`, `?`, `$NAME`, `if`, `while` and `for` work as in
+  other shells. `/Documents/.profile` runs first, for aliases and variables.
+- `zip`, `unzip` and `tar` pack and unpack. Nothing is replaced unless asked, except by `tar`, as ever.
+- `notify TEXT` shows a notification, for example at the end of a long script.
+- In Terminal, Ctrl+C copies if something is selected, and otherwise stops the program. Ctrl+Shift+T opens a tab.
+
+### Notifications and clipboard
+
+- The bell in the bar or Super+N shows the last 50 notifications, Super+V the last 20 texts that were copied;
+  Enter pastes one. Both are only kept in memory. Apps still read the clipboard only while they have the
+  keyboard, and never the older texts.
+
+### Servers
+
+- `init` starts a server again when it ends, after 0.1 seconds and then after longer and longer times.
+  It gives up if the server keeps ending. `service` in the console on the serial port shows how they are, and
+  `service restart NAME` starts one again.
+
+### Tabs of the Browser
+
+- The row of tabs appears with the second tab. "+" or Ctrl+T opens one, "x" or Ctrl+W closes it,
+  Ctrl+Shift+T opens it again. Ctrl+Tab and Ctrl+1 to 9 go to another one.
+- Links that ask for a new window open a tab in front, Ctrl and a click opens one behind. Scripts may open
+  one tab for each click or key of the user, never without.
+- At most 20 tabs in a window, and about 6 of them awake.
 
 ### Memory of pages
 
 - A Browser window that is minimized or fully covered for 5 minutes sleeps: its programs end, and only
-  about 80 KiB are left. With little free memory it takes 10 seconds. When the window is seen again, its
+  about 150 KiB are left. With little free memory it takes 10 seconds. When the window is seen again, its
   page is loaded anew, at the same place and with the pages before it.
-- It stays awake while it loads something, if the user wrote something in the page or the address bar, or
+- A tab that is not shown sleeps after the same time. Its title in the row is then grey. If a window
+  sleeps, only the tab that is shown is loaded when it wakes.
+- A page stays awake while it loads something, if the user wrote something in the page or the address bar, or
   if the page is the answer to a form.
 - `sleep_after=60` in `/System/settings` changes the time, in seconds, from the next start on.
 - The scripts of one page may use up to 448 MiB, but at most half of what is free.
@@ -200,7 +265,8 @@ only passes unit tests does not count.
 ### Fonts
 
 - Windows and menus use Liberation Sans, too: `scripts/bake_font` draws its letters into
-  `user/src/gfx/aa_font.rs`. The Terminal and the Editor use DejaVu Sans Mono.
+  `user/src/gfx/aa_font.rs`. The Terminal and the Editor use DejaVu Sans Mono. Other letters are drawn
+  when they are needed (`user/src/gfx/fonts.rs`); Hindi comes from Noto Sans Devanagari.
 - Web pages use Liberation Sans and Mono (SIL Open Font License) and DejaVu Sans. The licences are
   in `user/fonts/`.
 
@@ -215,35 +281,32 @@ only passes unit tests does not count.
   numbers are written in English. Checks against robots (Cloudflare, for example) do not let us in.
 - Large sites need more memory with scripts: with 128 MB some are shown without them. `scripts/run.sh`
   gives the machine 4 GB. They are slow in QEMU.
-- What a page keeps only in its memory, such as a game, is lost when it sleeps. The Browser has no tabs yet:
-  each window shows one page.
+- What a page keeps only in its memory, such as a game, is lost when it sleeps. Tabs cannot be moved, and
+  are not kept when the window is closed.
 - No saved passwords, no passkeys and no sending of files.
-- Letters outside the Latin, Greek and Cyrillic scripts are mostly missing: no Hindi, Chinese or emoji.
+- Web pages show no Hindi yet, although the apps do. Chinese, Arabic and emoji are missing everywhere.
 
 - Music reads no titles or pictures inside the files, and there are no FLAC, AAC or OGG files, no
   recording, and no sound in the Browser. Lengths of some MP3 files are estimates.
-- `soundd` is not started again if it stops.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
 - Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
-- `linkd` is not started again if it stops.
-- `netd` is not started again if it stops, and there is no IPv6 yet.
+- There is no IPv6 yet. Connections end when `netd` is started again.
 - Changed app permissions count from the next start of the app.
 - Disks from Stage 3 keep working but are not encrypted and cannot have a password.
 - Encryption hides content but does not prove that nobody changed the disk while it was off.
 
 - Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
-- Text is shown in ASCII only. Other characters appear as `?` but are kept when a file is saved.
-- Keyboards have the US layout. There is no search in Editor and no text selection in Terminal.
-- Deleting in Files is final: there is no trash.
-- QEMU emulates every instruction, so drawing is slower than on real hardware. The kernel does not
-  start with QEMU's hardware acceleration (`-accel hvf`) yet.
+- Keyboards have the US layout, so Hindi and other scripts can be pasted but not typed.
+- Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
+- Pictures shows no GIF, WebP or SVG and does not change files. Archives with a password, 7z and rar cannot
+  be opened.
 - One user. There are no separate accounts.
 - If `fsd` itself stops, files are unavailable until a restart.
-- The shell has no pipes and no `*` patterns.
+- The shell runs nothing in the background (`&`), and `if`, `while` and `for` cannot be part of a pipe.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
-- Programs cannot return memory before they exit, use at most 512 MiB each, and have one thread.
+- Programs use at most 512 MiB each.
 - Only the first RAM bank in the device tree is used.
 
 ## Test

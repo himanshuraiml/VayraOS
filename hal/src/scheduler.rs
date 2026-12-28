@@ -54,7 +54,7 @@ pub struct TaskEntry {
     pub wakeups_this_sec: u32,
 }
 
-pub const MAX_TASKS: usize = 32;
+pub const MAX_TASKS: usize = 64;
 
 pub struct EnergyScheduler {
     profile: PowerProfile,

@@ -1,5 +1,5 @@
-//! Settings: look and time, what apps may use, the password, facts about this machine, and
-//! the link to the user's other device.
+//! Settings: a list of pages in groups, and the page that was chosen beside it. On a phone
+//! one covers the other.
 #![no_std]
 #![no_main]
 
@@ -7,11 +7,14 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use vayra_user::files::{DiskState, FileError, FsError};
+use vayra_user::form::{self, matches, Page};
 use vayra_user::gfx::theme::THEMES;
-use vayra_user::gfx::{Font, Rect};
-use vayra_user::settings::{Access, FileAccess};
+use vayra_user::gfx::{kit, Font, Rect, WHITE};
+use vayra_user::pictures::Picture;
+use vayra_user::settings::{Access, FileAccess, WALLPAPERS};
 use vayra_user::trees::Outcome;
 use vayra_user::ui::{self, key, App, Event, Field, Ui};
 use vayra_user::windows::{encode, request, APPS};
@@ -19,17 +22,70 @@ use vayra_user::*;
 
 entry!(main);
 
-const TABS: [&str; 5] = ["Look", "Apps", "Password", "About", "Devices"];
-const DEVICES: usize = 4;
 const CODE_DIGITS: usize = 6;
-/// How often to ask how things stand while the part about devices is shown.
+/// How often to ask how things stand while the page about the link is shown.
 const LOOK_MS: u64 = 500;
 const MIN_PASSWORD: usize = 4;
+/// With less room, the list and the page do not fit beside each other.
+const NARROW: i32 = 600;
+const LIST_W: i32 = 236;
+const BLUE: u32 = 0x25_63EB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Link,
+    Appearance,
+    Wallpaper,
+    Sound,
+    Password,
+    Apps,
+    Time,
+    Storage,
+    About,
+}
+
+/// What the list shows, from top to bottom.
+const GROUPS: [(&str, &[Place]); 4] = [
+    ("Connections", &[Place::Link]),
+    ("Personal", &[Place::Appearance, Place::Wallpaper, Place::Sound]),
+    ("Privacy", &[Place::Password, Place::Apps]),
+    ("System", &[Place::Time, Place::Storage, Place::About]),
+];
+
+impl Place {
+    /// The title, the icon with its colors, and what else it is found by.
+    const fn info(self) -> (&'static str, &'static str, (u32, u32), &'static str) {
+        match self {
+            Self::Link => ("Sutra Link", "phone-link", (0x22_D3EE, 0x08_91B2), "devices phone laptop pair code clipboard"),
+            Self::Appearance => ("Appearance", "appearance", (0x81_8CF8, 0x4F_46E5), "look theme dark light color"),
+            Self::Wallpaper => ("Wallpaper", "wallpaper", (0x38_BDF8, 0x1D_4ED8), "background picture desktop"),
+            Self::Sound => ("Sound", "audio", (0xF4_72B6, 0xDB_2777), "volume loud quiet"),
+            Self::Password => ("Password", "lock", (0x34_D399, 0x05_9669), "lock login encryption security"),
+            Self::Apps => ("App Permissions", "capabilities", (0x60_A5FA, 0x25_63EB), "apps access files internet privacy"),
+            Self::Time => ("Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour"),
+            Self::Storage => ("Storage", "storage", (0x94_A3B8, 0x47_5569), "disk space free"),
+            Self::About => ("About", "info", (0x94_A3B8, 0x47_5569), "version memory processor system"),
+        }
+    }
+}
 
 struct Settings {
-    tab: usize,
+    place: Place,
+    /// On a phone: the list covers the page.
+    in_list: bool,
+    /// The app whose permissions are shown, as its number in `APPS`.
+    app: Option<usize>,
+    scroll: i32,
+    list_scroll: i32,
+    search: Field,
+    searching: bool,
     zone: i32,
     volume: i32,
+    /// The volume is being changed with the mouse.
+    sliding: bool,
+    wallpaper: Option<usize>,
+    /// Small pictures of `WALLPAPERS`, once they were needed.
+    samples: Vec<Option<Picture>>,
     /// The state of each app, in the order of `APPS`.
     access: [Access; APPS.len()],
     disk: DiskState,
@@ -46,9 +102,18 @@ struct Settings {
 
 fn main(_: u64) -> u32 {
     let mut app = Settings {
-        tab: 0,
+        place: Place::Appearance,
+        in_list: true,
+        app: None,
+        scroll: 0,
+        list_scroll: 0,
+        search: Field::default(),
+        searching: false,
         zone: settings::load_zone(),
         volume: settings::load_volume(),
+        sliding: false,
+        wallpaper: settings::load_wallpaper(),
+        samples: Vec::new(),
         access: APPS.each_ref().map(settings::load_access),
         disk: files::disk_state().unwrap_or_default(),
         fields: empty_fields(),
@@ -58,7 +123,7 @@ fn main(_: u64) -> u32 {
         entering: None,
         forgetting: false,
     };
-    ui::run("settings", (560, 480), None, &mut app)
+    ui::run("settings", (860, 580), None, &mut app)
 }
 
 fn empty_fields() -> [Field; 3] {
@@ -77,38 +142,19 @@ impl App for Settings {
         if held == Some(Event::Tick) {
             self.look_at_link();
         }
-        let mut area = ui.area.inset(18);
-        let mut row = area.cut_top(36);
-        // All of them fit on a phone.
-        let (font, gap) = if area.w < 420 { (Font::Ui, 14) } else { (Font::Title, 22) };
-        for (i, name) in TABS.iter().enumerate() {
-            let w = font.width(name).max(20);
-            let tab = Rect::new(row.x, row.y, w, 28);
-            let color = if i == self.tab { ui.theme.text } else { ui.theme.muted };
-            ui.canvas.label(tab, name, font, color);
-            if i == self.tab {
-                ui.canvas.fill(Rect::new(tab.x, tab.bottom(), w, 2), ui.theme.accent);
-            }
-            if ui.pressed(tab).is_some() && i != self.tab {
-                self.tab = i;
-                self.message.clear();
-                self.fields = empty_fields();
-                self.active = 0;
-                self.entering = None;
-                self.look_at_link();
-                ui.event = Event::None; // Not for what is below.
-            }
-            row.x += w + gap;
+        let narrow = ui.area.w < NARROW;
+        let mut page = ui.area;
+        if !narrow {
+            let list = Rect { w: LIST_W, ..page };
+            page = Rect::new(page.x + LIST_W, page.y, page.w - LIST_W, page.h);
+            self.list(ui, list, false);
+            ui.canvas.fill(Rect::new(page.x - 1, page.y, 1, page.h), ui.theme.border);
+        } else if self.in_list {
+            self.list(ui, page, true);
         }
-        match self.tab {
-            0 => self.look(ui, &mut area),
-            1 => self.apps(ui, &mut area),
-            2 => self.password(ui, &mut area),
-            DEVICES => self.devices(ui, &mut area),
-            _ => about(ui, &mut area, self.zone),
+        if !narrow || !self.in_list {
+            self.page(ui, page, narrow);
         }
-        let line = area.cut_top(30);
-        ui.canvas.label(line, &self.message, Font::Ui, ui.theme.amber);
         if let Some(held) = held {
             ui.event = held;
             let question = format!("{} will not be connected any more.", self.link.partner);
@@ -122,311 +168,444 @@ impl App for Settings {
     }
 }
 
+/// The list.
+impl Settings {
+    fn found(&self) -> impl Iterator<Item = (&'static str, Vec<Place>)> + use<> {
+        let wanted = self.search.text.clone();
+        GROUPS.into_iter().filter_map(move |(caption, places)| {
+            let fits = |p: &Place| matches(&wanted, &[p.info().0, p.info().3]);
+            let places: Vec<_> = places.iter().copied().filter(fits).collect();
+            (!places.is_empty()).then_some((caption, places))
+        })
+    }
+
+    fn go(&mut self, place: Place) {
+        self.place = place;
+        self.in_list = false;
+        self.app = None;
+        self.scroll = 0;
+        self.sliding = false;
+        self.message.clear();
+        self.fields = empty_fields();
+        self.active = 0;
+        self.entering = None;
+        match place {
+            Place::Link => self.look_at_link(),
+            Place::Sound => self.volume = settings::load_volume(), // The keys change it, too.
+            _ => {}
+        }
+    }
+
+    /// Keys for the list. The page does not get those.
+    fn list_key(&mut self, ui: &mut Ui) {
+        let Some(k) = ui.key() else { return };
+        let all: Vec<Place> = self.found().flat_map(|g| g.1).collect();
+        let at = all.iter().position(|p| *p == self.place);
+        let to = match k.code {
+            _ if k.shortcut() == Some(b'f') => {
+                self.searching = true;
+                None
+            }
+            key::UP => at.map_or(all.first(), |i| all.get(i.saturating_sub(1))),
+            key::DOWN => at.map_or(all.first(), |i| all.get(i + 1)),
+            key::ENTER if self.searching => {
+                self.searching = false;
+                self.search = Field::default();
+                at.map_or(all.first(), |i| all.get(i))
+            }
+            key::ESC if self.searching => {
+                self.searching = false;
+                self.search = Field::default();
+                None
+            }
+            _ => return,
+        };
+        let is_other = to.is_some_and(|p| *p != self.place);
+        if let Some(place) = to.copied().filter(|_| is_other || k.code == key::ENTER) {
+            self.go(place);
+        }
+        ui.event = Event::None;
+    }
+
+    fn list(&mut self, ui: &mut Ui, area: Rect, narrow: bool) {
+        let t = ui.theme;
+        self.list_key(ui);
+        ui.canvas.fill(area, t.sidebar);
+        let mut rest = area.inset(12);
+        let field = rest.cut_top(34);
+        if let Event::Down { x, y, .. } = ui.event {
+            self.searching = field.contains(x, y);
+        }
+        match self.searching {
+            true => drop(ui.field(field, &mut self.search)),
+            false => ui.draw_field(field, &self.search, false),
+        }
+        if self.search.text.is_empty() {
+            ui.canvas.symbol(Rect::new(field.x + 10, field.y + 9, 16, 16), "search", t.muted, t.muted);
+            let hint = Rect::new(field.x + 34, field.y, field.w - 40, field.h);
+            ui.canvas.label(hint, "Search", Font::Ui, t.muted);
+        }
+        if self.searching && ui.key().is_some() {
+            ui.event = Event::None; // Typed into the field.
+        }
+        rest.cut_top(10);
+
+        let clip = ui.canvas.clip();
+        ui.canvas.set_clip(rest.intersect(clip));
+        if let Event::Wheel(steps) = ui.event {
+            self.list_scroll += steps * 48;
+        }
+        let row_h = if narrow { 44 } else { 34 };
+        let mut y = rest.y - self.list_scroll;
+        let mut chosen = None;
+        let is_seen = |y: i32| y >= rest.y;
+        if self.search.text.is_empty() {
+            let card = Rect::new(rest.x, y, rest.w, 56);
+            ui.canvas.round(card, 10, form::grounds(t).1);
+            ui.canvas.mark(Rect::new(card.x + 8, card.y + 8, 40, 40), t);
+            let words = Rect::new(card.x + 56, card.y + 8, card.w - 60, 20);
+            ui.canvas.label(words, "VayraOS", Font::Ui, t.text);
+            ui.canvas.label(words.moved(0, 20), concat!("Version ", env!("CARGO_PKG_VERSION")), Font::Ui, t.muted);
+            if ui.pressed(card).is_some() && is_seen(card.bottom()) {
+                chosen = Some(Place::About);
+            }
+            y += 62;
+        }
+        for (caption, places) in self.found() {
+            ui.canvas.label(Rect::new(rest.x + 8, y, rest.w - 8, 24), caption, Font::Ui, t.muted);
+            y += 24;
+            if narrow {
+                let card = Rect::new(rest.x, y, rest.w, row_h * places.len() as i32);
+                ui.canvas.round(card, 12, form::grounds(t).1);
+            }
+            for place in places {
+                let row = Rect::new(rest.x, y, rest.w, row_h);
+                let (name, icon, colors, _) = place.info();
+                if place == self.place && !narrow {
+                    ui.canvas.round(row.inset(1), 8, t.accent_soft);
+                }
+                ui.canvas.tile(Rect::new(row.x + 8, row.y + (row_h - 24) / 2, 24, 24), icon, colors);
+                ui.canvas.label(Rect::new(row.x + 42, row.y, row.w - 60, row_h), name, Font::Ui, t.text);
+                if narrow {
+                    let chevron = Rect::new(row.right() - 26, row.y + (row_h - 16) / 2, 16, 16);
+                    ui.canvas.symbol(chevron, "chevron-right", t.muted, t.muted);
+                }
+                if ui.pressed(row.intersect(rest)).is_some() {
+                    chosen = Some(place);
+                }
+                y += row_h;
+            }
+            y += 6;
+        }
+        let height = y + self.list_scroll - rest.y;
+        if height <= 6 {
+            ui.canvas.label(Rect::new(rest.x + 8, rest.y, rest.w - 8, 30), "Nothing found", Font::Ui, t.muted);
+        }
+        self.list_scroll = self.list_scroll.clamp(0, (height - rest.h).max(0));
+        ui.scrollbar(rest, self.list_scroll as usize, rest.h as usize, height.max(0) as usize);
+        ui.canvas.set_clip(clip);
+        if let Some(place) = chosen {
+            self.go(place);
+            ui.event = Event::None; // Not for the page below it.
+        }
+    }
+}
+
+/// The pages.
 impl Settings {
     fn keep(&mut self, result: Outcome) {
         self.message = result.err().map_or(String::new(), |e| format!("This is not kept: {e}"));
     }
 
-    fn look(&mut self, ui: &mut Ui, area: &mut Rect) {
+    fn page(&mut self, ui: &mut Ui, mut area: Rect, narrow: bool) {
         let t = ui.theme;
-        let columns = if area.w < 420 { 2 } else { 4 };
-        let w = area.w / columns;
-        let rows = area.cut_top(104 * (4 / columns) + 8);
+        if !self.message.is_empty() {
+            let line = area.cut_bottom(40);
+            ui.canvas.fill(line, form::grounds(t).0);
+            ui.canvas.label(Rect::new(line.x + 24, line.y, line.w - 48, 34), &self.message, Font::Ui, t.amber);
+        }
+        let title = match self.app {
+            Some(i) => APPS[i].title,
+            None => self.place.info().0,
+        };
+        // Else its keys would also go back.
+        let has_back = narrow || self.app.is_some();
+        let is_entering = self.entering.is_some();
+        let mut scroll = self.scroll;
+        let (mut p, back) = Page::new(ui, area, &mut scroll, title, has_back);
+        if back && !is_entering {
+            p.ui.event = Event::None;
+        }
+        match self.place {
+            Place::Link => self.devices(&mut p),
+            Place::Appearance => self.appearance(&mut p),
+            Place::Wallpaper => self.wallpapers(&mut p),
+            Place::Sound => self.sound(&mut p),
+            Place::Password => self.password(&mut p),
+            Place::Apps => self.apps(&mut p),
+            Place::Time => self.time(&mut p),
+            Place::Storage => storage(&mut p),
+            Place::About => about(&mut p, self.disk),
+        }
+        let (place, app) = (self.place, self.app);
+        p.end();
+        let is_same = (place, app, title) == (self.place, self.app, self.title());
+        self.scroll = if is_same { scroll } else { 0 };
+        if back && !is_entering {
+            match self.app {
+                Some(_) => (self.app, self.scroll) = (None, 0),
+                None => self.in_list = true,
+            }
+            self.message.clear();
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        self.app.map_or(self.place.info().0, |i| APPS[i].title)
+    }
+
+    /// Draws a small wallpaper.
+    fn sample(&mut self, ui: &mut Ui, r: Rect, number: usize) {
+        if self.samples.is_empty() {
+            let load = |w: &(&str, &str)| kit::picture(&format!("small/{}", w.0), 1 << 16);
+            self.samples = WALLPAPERS.iter().map(load).collect();
+        }
+        match &self.samples[number] {
+            Some(p) => ui.canvas.picture(r, &p.pixels, p.w as i32, p.h as i32),
+            None => ui.canvas.fill(r, ui.theme.sidebar),
+        }
+    }
+
+    fn appearance(&mut self, p: &mut Page) {
+        let t = p.theme();
+        p.caption("Theme");
+        let columns = if p.width() < 440 { 2 } else { 4 };
+        let lines = 4 / columns;
+        let inside = p.card(lines * 112 + 20);
+        let w = (inside.w + 12) / columns;
         for (i, theme) in THEMES.iter().enumerate() {
-            let (x, y) = (i as i32 % columns * w, i as i32 / columns * 104);
-            let r = Rect::new(rows.x + x, rows.y + y, w - 8, 96);
-            ui.canvas.round(r, 10, t.card);
+            let (x, y) = (i as i32 % columns * w, i as i32 / columns * 112);
+            let all = Rect::new(inside.x + x, inside.y + y, w - 12, 104);
+            let sample = Rect::new(all.x, all.y, all.w, 72);
+            self.sample(p.ui, sample, settings::wallpaper_of(i));
+            // A window on it.
+            let window = Rect::new(sample.x + sample.w / 5, sample.y + 16, sample.w * 3 / 5, 42);
+            let c = &mut p.ui.canvas;
+            c.round(window, 5, theme.window);
+            c.outline(window, 5, theme.border);
+            c.fill(Rect::new(window.x + 1, window.y + 8, window.w / 3, 28), theme.sidebar);
+            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 14, window.w / 3, 5), 2, theme.accent);
+            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 24, window.w / 2, 4), 2, theme.muted);
             let chosen = core::ptr::eq(theme, t);
-            ui.canvas.outline(r, 10, if chosen { t.accent } else { t.border });
-            let sample = Rect::new(r.x + 8, r.y + 8, r.w - 16, 48);
-            ui.canvas.round_gradient(sample, 6, theme.wall_top, theme.wall_bottom);
-            ui.canvas.round(sample.inset(12), 4, theme.window);
-            ui.canvas.circle(sample.x + 24, sample.y + 24, 5, theme.accent);
-            let label = Rect::new(r.x, r.y + 60, r.w, 30);
-            ui.canvas.centered(label, theme.name, Font::Ui, t.text);
-            if ui.pressed(r).is_some() && !chosen {
+            frame_sample(p.ui, sample, chosen);
+            let color = if chosen { t.accent } else { t.text };
+            p.ui.canvas.centered(Rect::new(all.x, sample.bottom() + 6, all.w, 26), theme.name, Font::Ui, color);
+            if p.ui.pressed(all).is_some() && !chosen {
                 self.keep(settings::save_theme(i));
                 tell_desktop(request::THEME, i as i32);
             }
         }
-        let row = area.cut_top(38);
-        ui.canvas.label(Rect::new(row.x, row.y, 100, 30), "Time zone", Font::Ui, t.muted);
+        p.group(1);
+        let name = self.wallpaper.map_or("Goes with the theme", |n| WALLPAPERS[n].1);
+        let (_, icon, colors, _) = Place::Wallpaper.info();
+        if p.link(|ui, r| ui.canvas.tile(r, icon, colors), "Wallpaper", name) {
+            self.go(Place::Wallpaper);
+        }
+    }
+
+    fn wallpapers(&mut self, p: &mut Page) {
+        let t = p.theme();
+        let own = settings::wallpaper_of(THEMES.iter().position(|x| core::ptr::eq(x, t)).unwrap_or(0));
+        let mut to = self.wallpaper;
+        p.group(1);
+        if p.toggle("Use the wallpaper of the theme", self.wallpaper.is_none()) {
+            to = if self.wallpaper.is_none() { Some(own) } else { None };
+        }
+        p.caption("Wallpapers");
+        let columns = if p.width() < 440 { 2 } else { 3 };
+        let w = (p.width() - 28 + 14) / columns;
+        let (sample_h, step) = ((w - 14) * 9 / 16, (w - 14) * 9 / 16 + 40);
+        let lines = (WALLPAPERS.len() as i32 + columns - 1) / columns;
+        let inside = p.card(lines * step + 20);
+        for (i, (_, name)) in WALLPAPERS.iter().enumerate() {
+            let (x, y) = (i as i32 % columns * w, i as i32 / columns * step);
+            let sample = Rect::new(inside.x + x, inside.y + y, w - 14, sample_h);
+            self.sample(p.ui, sample, i);
+            let shown = self.wallpaper.unwrap_or(own) == i;
+            frame_sample(p.ui, sample, shown);
+            let color = if shown { t.accent } else { t.text };
+            p.ui.canvas.centered(Rect::new(sample.x, sample.bottom() + 5, sample.w, 26), name, Font::Ui, color);
+            if p.ui.pressed(Rect { h: step - 6, ..sample }).is_some() {
+                to = Some(i);
+            }
+        }
+        if to != self.wallpaper {
+            self.wallpaper = to;
+            self.keep(settings::save_wallpaper(to));
+            tell_desktop(request::WALLPAPER, 0);
+        }
+    }
+
+    fn sound(&mut self, p: &mut Page) {
+        if env::sound().is_none() {
+            p.group(1);
+            p.value("Output", "No sound device");
+            return;
+        }
+        let before = self.volume;
+        if matches!(p.ui.event, Event::Focus) {
+            self.volume = settings::load_volume(); // The keys change it, too.
+        }
+        let step = match p.ui.key().map(|k| k.code) {
+            Some(key::LEFT) => -5,
+            Some(key::RIGHT) => 5,
+            _ => 0,
+        };
+        p.caption("Output");
+        p.group(1);
+        let mut volume = (self.volume + step).clamp(0, 100);
+        let done = p.slider("Volume", &mut volume, &mut self.sliding);
+        self.volume = volume;
+        if volume != before {
+            tell_desktop(request::VOLUME, volume);
+        }
+        if done || step != 0 {
+            self.keep(settings::save_volume(volume));
+        }
+        p.note("The volume keys of the keyboard change it, too.");
+    }
+
+    fn time(&mut self, p: &mut Page) {
+        if p.ui.event == Event::None {
+            p.ui.wake_in(1000);
+        }
+        let now = time::local(self.zone);
+        let t = p.theme();
+        let inside = p.card(92);
+        p.ui.canvas.centered(Rect::new(inside.x, inside.y, inside.w, 34), &time::clock(now), Font::Title, t.text);
+        p.ui.canvas.centered(Rect::new(inside.x, inside.y + 34, inside.w, 26), &time::date(now), Font::Ui, t.muted);
+        p.group(1);
         let at = time::ZONES.iter().position(|z| *z == self.zone).unwrap_or(0);
-        let mut to = at;
-        if ui.button(Rect::new(row.x + 110, row.y, 36, 30), "<", at > 0) {
-            to -= 1;
-        }
-        ui.canvas.centered(Rect::new(row.x + 150, row.y, 100, 30), &time::zone(self.zone), Font::Ui, t.text);
-        if ui.button(Rect::new(row.x + 254, row.y, 36, 30), ">", at + 1 < time::ZONES.len()) {
-            to += 1;
-        }
-        if to != at {
-            self.zone = time::ZONES[to];
+        let by = p.stepper("Time zone", &time::zone(self.zone), at > 0, at + 1 < time::ZONES.len());
+        if by != 0 {
+            self.zone = time::ZONES[at.saturating_add_signed(by as isize)];
             self.keep(settings::save_zone(self.zone));
             tell_desktop(request::ZONE, self.zone);
         }
-        let row = area.cut_top(38);
-        ui.canvas.label(Rect::new(row.x, row.y, 100, 30), "Volume", Font::Ui, t.muted);
-        if env::sound().is_none() {
-            return ui.canvas.label(Rect::new(row.x + 110, row.y, 240, 30), "No sound device", Font::Ui, t.text);
+        p.note("The difference to world time (UTC). Summer time is not added by itself.");
+    }
+
+    fn apps(&mut self, p: &mut Page) {
+        let Some(i) = self.app else { return self.app_list(p) };
+        let mut access = self.access[i];
+        p.caption("Files");
+        p.group(FileAccess::CHOICES.len());
+        let about = ["What you open with it", "Your folder Documents", "The whole disk"];
+        for ((files, name), about) in FileAccess::CHOICES.into_iter().zip(about) {
+            if p.choice(name, about, access.files == files) {
+                access.files = files;
+            }
         }
-        let mut to = self.volume;
-        if ui.button(Rect::new(row.x + 110, row.y, 36, 30), "<", to > 0) {
-            to -= 10;
+        p.caption("Network");
+        p.group(1);
+        if p.toggle("Internet", access.internet) {
+            access.internet ^= true;
         }
-        ui.canvas.centered(Rect::new(row.x + 150, row.y, 100, 30), &format!("{} %", self.volume), Font::Ui, t.text);
-        if ui.button(Rect::new(row.x + 254, row.y, 36, 30), ">", to < 100) {
-            to += 10;
-        }
-        if matches!(ui.event, Event::Focus) {
-            self.volume = settings::load_volume(); // The keys change it, too.
-        } else if to != self.volume {
-            self.volume = to.clamp(0, 100);
-            self.keep(settings::save_volume(self.volume));
-            tell_desktop(request::VOLUME, self.volume);
+        p.note("Changes count when the app is started again.");
+        if access != self.access[i] {
+            self.access[i] = access;
+            self.keep(settings::save_access(&APPS[i], access));
         }
     }
 
-    fn apps(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let t = ui.theme;
-        let narrow = area.w < 420;
-        let name_w = if narrow { 92 } else { 130 };
-        let head = area.cut_top(28);
-        let (files_x, net_x) = (head.x + name_w, head.right() - 76);
-        ui.canvas.label(Rect::new(files_x, head.y, 120, 28), "Files", Font::Ui, t.muted);
-        ui.canvas.label(Rect::new(net_x, head.y, 76, 28), "Internet", Font::Ui, t.muted);
-        for (i, app) in APPS.iter().enumerate() {
-            if app.access.files == FileAccess::Settings {
-                continue;
-            }
-            let row = area.cut_top(38);
-            let mut access = self.access[i];
-            ui.canvas.label(Rect::new(row.x, row.y, name_w - 6, 30), app.title, Font::Ui, t.text);
-            let w = if narrow { 140 } else { 200 };
-            let at = FileAccess::CHOICES.iter().position(|c| c.0 == access.files).unwrap_or(0);
-            if ui.button(Rect::new(files_x, row.y, w, 30), FileAccess::CHOICES[at].1, true) {
-                access.files = FileAccess::CHOICES[(at + 1) % FileAccess::CHOICES.len()].0;
-            }
-            let label = if access.internet { "Yes" } else { "No" };
-            if ui.button(Rect::new(net_x, row.y, 60, 30), label, true) {
-                access.internet ^= true;
-            }
-            if access != self.access[i] {
-                self.access[i] = access;
-                self.keep(settings::save_access(app, access));
+    fn app_list(&mut self, p: &mut Page) {
+        let offered = |a: &windows::AppInfo| a.access.files != FileAccess::Settings;
+        p.group(APPS.iter().filter(|a| offered(a)).count());
+        for (i, app) in APPS.iter().enumerate().filter(|a| offered(a.1)) {
+            let access = self.access[i];
+            let files = FileAccess::CHOICES.iter().find(|c| c.0 == access.files).map_or("", |c| c.1);
+            let value = match access.internet {
+                true => format!("{files}, Internet"),
+                false => files.into(),
+            };
+            if p.link(|ui, r| ui.canvas.icon(r, app.icon, ui.theme), app.title, &value) {
+                self.app = Some(i);
             }
         }
-        area.cut_top(4);
-        for text in ["Opened: only files that you open with the app.", "Changes count when an app is started again."] {
-            ui.canvas.label(area.cut_top(24), text, Font::Ui, t.muted);
-        }
+        p.note("Each app can use only the files and the network that it is allowed to.");
     }
 
-    fn password(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let t = ui.theme;
-        let state = match self.disk {
-            DiskState { encrypted: false, .. } => {
-                "This disk is not encrypted, so it cannot have a password."
-            }
-            DiskState { has_password: false, .. } => "No password: anyone can use this computer.",
-            _ => "Your files are encrypted with your password.",
+    fn password(&mut self, p: &mut Page) {
+        let t = p.theme();
+        let (state, icon_colors) = match self.disk {
+            DiskState { encrypted: false, .. } => ("This disk is not encrypted", (0x94_A3B8, 0x47_5569)),
+            DiskState { has_password: false, .. } => ("No password", (0xFB_BF24, 0xD9_7706)),
+            _ => ("Protected with your password", (0x34_D399, 0x05_9669)),
         };
-        ui.canvas.label(area.cut_top(32), state, Font::Ui, t.text);
+        let about = match self.disk {
+            DiskState { encrypted: false, .. } => "So it cannot have a password.",
+            DiskState { has_password: false, .. } => "Anyone can use this computer.",
+            _ => "Your files are encrypted.",
+        };
+        let r = p.card(68);
+        p.ui.canvas.tile(Rect::new(r.x, r.y, 40, 40), "lock", icon_colors);
+        p.ui.canvas.label(Rect::new(r.x + 54, r.y, r.w - 54, 20), state, Font::Ui, t.text);
+        p.ui.canvas.label(Rect::new(r.x + 54, r.y + 20, r.w - 54, 20), about, Font::Ui, t.muted);
         if !self.disk.encrypted {
-            let text = "Disks from the first versions stay as they are. New ones are encrypted.";
-            return ui.canvas.label(area.cut_top(26), text, Font::Ui, t.muted);
+            return p.note("Disks from the first versions stay as they are. New ones are encrypted.");
         }
         let first = !self.disk.has_password as usize;
         self.active = self.active.max(first);
         let labels = ["Old password", "New password", "Once more"];
         let mut enter = false;
         let mut to = self.active;
-        if let Some(k) = ui.key().filter(|k| k.code == key::TAB) {
-            let step = if k.shift() { labels.len() - 1 } else { 1 };
-            to = (self.active + step) % labels.len();
-            to = if to < first { if k.shift() { 2 } else { first } } else { to };
+        let last = labels.len() - 1;
+        let is_typed_here = !self.searching;
+        if let Some(k) = p.ui.key().filter(|k| k.code == key::TAB) {
+            to = match k.shift() {
+                true if to <= first => last,
+                true => to - 1,
+                false if to >= last => first,
+                false => to + 1,
+            };
         }
+        p.caption(if self.disk.has_password { "Change the password" } else { "Set a password" });
+        p.group(labels.len() - first);
         for (i, label) in labels.iter().enumerate().skip(first) {
-            let row = area.cut_top(42);
-            ui.canvas.label(Rect::new(row.x, row.y, 116, 34), label, Font::Ui, t.muted);
-            let r = Rect::new(row.x + 120, row.y, (row.w - 120).min(280), 34);
-            if ui.pressed(r).is_some() {
+            let (row, _) = p.row();
+            p.ui.canvas.label(Rect::new(row.x, row.y, 116, row.h), label, Font::Ui, t.text);
+            let w = (row.w - 120).min(300);
+            let r = Rect::new(row.right() - w, row.y + 6, w, 32);
+            if p.ui.pressed(r).is_some() {
                 to = i;
             }
-            match i == self.active && to == i {
-                true => enter = ui.field(r, &mut self.fields[i]),
-                false => ui.draw_field(r, &self.fields[i], i == to),
+            match i == self.active && to == i && is_typed_here {
+                true => enter = p.ui.field(r, &mut self.fields[i]),
+                false => p.ui.draw_field(r, &self.fields[i], i == to && is_typed_here),
             }
         }
-        if enter && self.active < 2 {
+        if enter && self.active < last {
             to = self.active + 1;
             enter = false;
         }
-        if to != self.active {
-            self.active = to;
-        }
-        area.cut_top(4);
-        let row = area.cut_top(42);
-        let save = Rect::new(row.x + 120, row.y, 90, 32);
+        self.active = to;
+        p.space(-4);
+        let row = p.button_row();
         let label = if self.disk.has_password { "Change" } else { "Set" };
-        if ui.main_button(save, label, 0x25_63EB) || enter {
+        if p.ui.main_button(Rect::new(row.right() - 100, row.y, 100, 32), label, BLUE) || enter {
             self.change_password();
         }
+        p.note("It is asked for at the start and after Windows key + L. Nobody can recover a forgotten password.");
         if self.disk.has_password {
-            if ui.button(Rect::new(save.right() + 8, row.y, 90, 32), "Remove", true) {
+            p.group(2);
+            if p.action("Lock now", false) {
+                tell_desktop(request::LOCK, 0);
+            }
+            if p.action("Remove the password", true) {
                 self.fields[1..].fill_with(Field::secret);
                 self.apply("");
             }
-            if ui.button(Rect::new(save.right() + 106, row.y, 70, 32), "Lock", true) {
-                tell_desktop(request::LOCK, 0);
-            }
-        }
-        for text in ["It is asked for at the start and after Windows key + L.", "Nobody can recover a forgotten password."] {
-            ui.canvas.label(area.cut_top(24), text, Font::Ui, t.muted);
-        }
-    }
-
-    fn look_at_link(&mut self) {
-        match link::state() {
-            Ok(state) => self.link = state,
-            Err(e) => self.link.trouble = e,
-        }
-    }
-
-    fn tell_link(&mut self, op: u8, data: &[u8]) {
-        self.message = link::tell(op, data).err().unwrap_or_default();
-        self.look_at_link();
-    }
-
-    fn devices(&mut self, ui: &mut Ui, area: &mut Rect) {
-        match ui.event {
-            Event::Tick => self.look_at_link(),
-            Event::None => ui.wake_in(LOOK_MS),
-            _ => {}
-        }
-        if !self.link.partner.is_empty() || !self.link.code.is_empty() {
-            self.entering = None;
-        }
-        if !self.link.trouble.is_empty() {
-            let text = format!("Sutra Link: {}", self.link.trouble);
-            ui.canvas.label(area.cut_top(32), &text, Font::Ui, ui.theme.text);
-        } else if !self.link.partner.is_empty() {
-            self.partner(ui, area);
-        } else if !self.link.code.is_empty() {
-            self.show_code(ui, area);
-        } else if self.entering.is_some() {
-            self.enter_code(ui, area);
-        } else {
-            self.find_device(ui, area);
-        }
-        let known = format!("Paired with {}", self.link.partner);
-        if !self.link.message.is_empty() && self.link.message != known {
-            ui.canvas.label(area.cut_top(28), &self.link.message, Font::Ui, ui.theme.amber);
-        }
-    }
-
-    fn partner(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let t = ui.theme;
-        let line = area.cut_top(36);
-        let color = if self.link.connected { 0x28_C840 } else { t.border };
-        ui.canvas.circle(line.x + 7, line.y + 15, 5, color);
-        let text = match self.link.connected {
-            true => format!("Connected to {} with Sutra Link", self.link.partner),
-            false => format!("Looking for {} ...", self.link.partner),
-        };
-        ui.canvas.label(Rect::new(line.x + 22, line.y, line.w - 22, 30), &text, Font::Ui, t.text);
-        let row = area.cut_top(40);
-        ui.canvas.label(Rect::new(row.x, row.y, 140, 30), "Shared clipboard", Font::Ui, t.muted);
-        let on = self.link.clipboard;
-        if ui.button(Rect::new(row.x + 150, row.y, 60, 30), if on { "Yes" } else { "No" }, true) {
-            self.tell_link(link::request::SHARE_CLIPBOARD, &[!on as u8]);
-        }
-        let row = area.cut_top(44);
-        if ui.button(Rect::new(row.x, row.y, 160, 30), "Forget this device", true) {
-            self.forgetting = true;
-        }
-        let hints = ["Files: \"Send\" copies a file to the other device,", "into Documents/Received.",
-            "Editor, Calculator: \"Continue\" at the top goes on", "there with what is open here."];
-        for text in hints {
-            ui.canvas.label(area.cut_top(24), text, Font::Ui, t.muted);
-        }
-    }
-
-    fn show_code(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let t = ui.theme;
-        ui.canvas.label(area.cut_top(32), "Enter this code on the other device:", Font::Ui, t.text);
-        draw_code(ui, area.cut_top(66), &self.link.code);
-        let row = area.cut_top(42);
-        if ui.button(Rect::new(row.x, row.y, 90, 32), "Cancel", true) {
-            self.tell_link(link::request::STOP, &[]);
-        }
-        let text = "There: Settings, Devices. Both must be in the same network.";
-        ui.canvas.label(area.cut_top(24), text, Font::Ui, t.muted);
-    }
-
-    fn find_device(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let t = ui.theme;
-        for text in ["Sutra Link connects your phone and your laptop:", "show a code on one of them, enter it on the other."] {
-            ui.canvas.label(area.cut_top(24), text, Font::Ui, t.text);
-        }
-        area.cut_top(8);
-        let row = area.cut_top(48);
-        if ui.main_button(Rect::new(row.x, row.y, 120, 34), "Show a code", 0x25_63EB) {
-            self.tell_link(link::request::SHOW, &[]);
-        }
-        let text = match self.link.found.is_empty() {
-            true => "Devices that show a code appear here.",
-            false => "Enter the code of:",
-        };
-        ui.canvas.label(area.cut_top(28), text, Font::Ui, t.muted);
-        for (address, name) in self.link.found.iter().take(4) {
-            let [.., last] = address;
-            let row = area.cut_top(40);
-            let same = self.link.found.iter().filter(|f| f.1 == *name).count();
-            let label = if same > 1 { format!("{name}  ({last})") } else { name.clone() };
-            let w = (Font::Ui.width(&label) + 32).min(row.w);
-            if ui.button(Rect::new(row.x, row.y, w, 34), &label, true) {
-                self.entering = Some((*address, name.clone(), String::new()));
-            }
-        }
-    }
-
-    fn enter_code(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let Some((address, name, digits)) = &mut self.entering else { return };
-        let text = format!("The code that {name} shows:");
-        ui.canvas.label(area.cut_top(30), &text, Font::Ui, ui.theme.text);
-        draw_code(ui, area.cut_top(62), digits);
-        let mut typed = ui.key().and_then(|k| match k.code {
-            key::BACKSPACE => Some('<'),
-            key::ESC => Some('x'),
-            _ => k.typed().filter(char::is_ascii_digit),
-        });
-        // For devices without a keyboard.
-        for row in ["123", "456", "789", "x0<"] {
-            let line = area.cut_top(42);
-            for (i, k) in row.chars().enumerate() {
-                let label = match k {
-                    'x' => "Cancel".into(),
-                    '<' => "Delete".into(),
-                    k => String::from(k),
-                };
-                if ui.button(Rect::new(line.x + i as i32 * 84, line.y, 78, 36), &label, true) {
-                    typed = Some(k);
-                }
-            }
-        }
-        match typed {
-            Some('x') => self.entering = None,
-            Some('<') => drop(digits.pop()),
-            Some(digit) if digits.len() < CODE_DIGITS => {
-                digits.push(digit);
-                if digits.len() == CODE_DIGITS {
-                    let data = [&address[..], digits.as_bytes()].concat();
-                    self.entering = None;
-                    self.tell_link(link::request::ENTER, &data);
-                }
-            }
-            _ => {}
+            p.note("To remove it, enter the old password above first.");
         }
     }
 
@@ -454,13 +633,178 @@ impl Settings {
     }
 }
 
-/// A box for each digit.
+/// Sutra Link.
+impl Settings {
+    fn look_at_link(&mut self) {
+        match link::state() {
+            Ok(state) => self.link = state,
+            Err(e) => self.link.trouble = e,
+        }
+    }
+
+    fn tell_link(&mut self, op: u8, data: &[u8]) {
+        self.message = link::tell(op, data).err().unwrap_or_default();
+        self.look_at_link();
+    }
+
+    fn devices(&mut self, p: &mut Page) {
+        match p.ui.event {
+            Event::Tick => self.look_at_link(),
+            Event::None => p.ui.wake_in(LOOK_MS),
+            _ => {}
+        }
+        if !self.link.partner.is_empty() || !self.link.code.is_empty() {
+            self.entering = None;
+        }
+        if !self.link.trouble.is_empty() {
+            hero(p, "phone-link", "Not available", &self.link.trouble);
+        } else if !self.link.partner.is_empty() {
+            self.partner(p);
+        } else if !self.link.code.is_empty() {
+            self.show_code(p);
+        } else if self.entering.is_some() {
+            self.enter_code(p);
+        } else {
+            self.find_device(p);
+        }
+        let known = format!("Paired with {}", self.link.partner);
+        if !self.link.message.is_empty() && self.link.message != known {
+            let (t, r) = (p.theme(), p.button_row());
+            p.ui.canvas.label(r, &self.link.message, Font::Ui, t.amber);
+        }
+    }
+
+    fn partner(&mut self, p: &mut Page) {
+        let state = if self.link.connected { "Connected" } else { "Looking for it ..." };
+        let r = hero(p, "phone-link", &self.link.partner, state);
+        let color = if self.link.connected { 0x10_B981 } else { p.theme().border };
+        p.ui.canvas.circle(r.right() - 8, r.y + 20, 5, color);
+        p.group(1);
+        let on = self.link.clipboard;
+        if p.toggle("Shared clipboard", on) {
+            self.tell_link(link::request::SHARE_CLIPBOARD, &[!on as u8]);
+        }
+        p.note("What you copy on one device can be pasted on the other.");
+        p.group(1);
+        if p.action("Forget this device", true) {
+            self.forgetting = true;
+        }
+        p.note("Files: \"Send\" copies a file to the other device, into Documents/Received.");
+        p.note("Editor, Calculator: \"Continue\" at the top goes on there with what is open here.");
+    }
+
+    fn show_code(&mut self, p: &mut Page) {
+        let t = p.theme();
+        let inside = p.card(148);
+        let words = Rect { h: 26, ..inside };
+        p.ui.canvas.centered(words, "Enter this code on the other device", Font::Ui, t.text);
+        draw_code(p.ui, Rect::new(inside.x, inside.y + 30, inside.w, 56), &self.link.code);
+        let button = Rect::new(inside.x + inside.w / 2 - 50, inside.bottom() - 30, 100, 32);
+        if p.ui.button(button, "Cancel", true) {
+            self.tell_link(link::request::STOP, &[]);
+        }
+        p.note("There: Settings, Sutra Link. Both must be in the same network.");
+    }
+
+    fn find_device(&mut self, p: &mut Page) {
+        hero(p, "phone-link", "Connect your devices", "One shows a code, the other enters it.");
+        p.group(1);
+        if p.action("Show a code", false) {
+            self.tell_link(link::request::SHOW, &[]);
+        }
+        p.caption("Nearby");
+        if self.link.found.is_empty() {
+            p.group(1);
+            let (r, _) = p.row();
+            let color = p.theme().muted;
+            return p.ui.canvas.label(r, "Devices that show a code appear here", Font::Ui, color);
+        }
+        let found = self.link.found.iter().take(4);
+        p.group(found.len());
+        for (address, name) in found {
+            let [.., last] = address;
+            let is_same = self.link.found.iter().filter(|f| f.1 == *name).count() > 1;
+            let label = if is_same { format!("{name}  ({last})") } else { name.clone() };
+            let colors = Place::Link.info().2;
+            if p.link(|ui, r| ui.canvas.tile(r, "laptop", colors), &label, "Enter its code") {
+                self.entering = Some((*address, name.clone(), String::new()));
+            }
+        }
+    }
+
+    fn enter_code(&mut self, p: &mut Page) {
+        let Some((address, name, digits)) = &mut self.entering else { return };
+        let t = p.theme();
+        let inside = p.card(278);
+        let words = Rect { h: 24, ..inside };
+        p.ui.canvas.centered(words, &format!("The code that {name} shows"), Font::Ui, t.text);
+        draw_code(p.ui, Rect::new(inside.x, inside.y + 26, inside.w, 56), digits);
+        let mut typed = p.ui.key().filter(|_| !self.searching).and_then(|k| match k.code {
+            key::BACKSPACE => Some('<'),
+            key::ESC => Some('x'),
+            _ => k.typed().filter(char::is_ascii_digit),
+        });
+        // For devices without a keyboard.
+        let left = inside.x + (inside.w - 246) / 2;
+        for (line, row) in ["123", "456", "789", "x0<"].iter().enumerate() {
+            for (i, k) in row.chars().enumerate() {
+                let label = match k {
+                    'x' => "Cancel".into(),
+                    '<' => "Delete".into(),
+                    k => String::from(k),
+                };
+                let r = Rect::new(left + i as i32 * 84, inside.y + 88 + line as i32 * 42, 78, 36);
+                if p.ui.button(r, &label, true) {
+                    typed = Some(k);
+                }
+            }
+        }
+        match typed {
+            Some('x') => self.entering = None,
+            Some('<') => drop(digits.pop()),
+            Some(digit) if digits.len() < CODE_DIGITS => {
+                digits.push(digit);
+                if digits.len() == CODE_DIGITS {
+                    let data = [&address[..], digits.as_bytes()].concat();
+                    self.entering = None;
+                    self.tell_link(link::request::ENTER, &data);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A card that says what the page is about. Returns the space in it.
+fn hero(p: &mut Page, icon: &str, title: &str, about: &str) -> Rect {
+    let (t, r) = (p.theme(), p.card(68));
+    p.ui.canvas.tile(Rect::new(r.x, r.y, 40, 40), icon, Place::Link.info().2);
+    p.ui.canvas.label(Rect::new(r.x + 54, r.y, r.w - 74, 20), title, Font::Ui, t.text);
+    p.ui.canvas.label(Rect::new(r.x + 54, r.y + 20, r.w - 74, 20), about, Font::Ui, t.muted);
+    r
+}
+
+fn frame_sample(ui: &mut Ui, r: Rect, chosen: bool) {
+    let t = ui.theme;
+    if !chosen {
+        return ui.canvas.outline(r, 0, t.border);
+    }
+    for i in 0..3 {
+        ui.canvas.outline(r.inset(-i), 0, t.accent);
+    }
+    let r = Rect::new(r.right() - 24, r.bottom() - 24, 18, 18);
+    ui.canvas.circle(r.x + 9, r.y + 9, 9, t.accent);
+    ui.canvas.symbol(r.inset(3), "check", WHITE, WHITE);
+}
+
+/// A box for each digit, in the middle.
 fn draw_code(ui: &mut Ui, area: Rect, code: &str) {
     let t = ui.theme;
     let mut digits = code.chars();
+    let left = area.x + (area.w - 282) / 2;
     for i in 0..CODE_DIGITS as i32 {
-        let r = Rect::new(area.x + i * 46 + i / 3 * 12, area.y + 4, 40, 48);
-        ui.canvas.round(r, 8, t.card);
+        let r = Rect::new(left + i * 46 + i / 3 * 12, area.y + 4, 40, 48);
+        ui.canvas.round(r, 8, t.sidebar);
         ui.canvas.outline(r, 8, t.border);
         if let Some(d) = digits.next() {
             ui.canvas.centered(r, d.encode_utf8(&mut [0; 4]), Font::Title, t.text);
@@ -468,24 +812,37 @@ fn draw_code(ui: &mut Ui, area: Rect, code: &str) {
     }
 }
 
-fn about(ui: &mut Ui, area: &mut Rect, zone: i32) {
-    let t = ui.theme;
+fn storage(p: &mut Page) {
+    let Ok(u) = files::usage() else {
+        p.group(1);
+        return p.value("Disk", "None");
+    };
+    let [free, total] = [u.free_blocks, u.total_blocks].map(|b| b * 4096);
+    let used = total.saturating_sub(free);
+    let percent = (used * 100 / total.max(1)) as i32;
+    let t = p.theme();
+    let r = p.card(82);
+    p.ui.canvas.label(Rect { h: 22, ..r }, "Disk", Font::Ui, t.text);
+    let text = format!("{} of {} used", ui::size(used), ui::size(total));
+    let w = Font::Ui.width(&text);
+    p.ui.canvas.label(Rect::new(r.right() - w, r.y, w, 22), &text, Font::Ui, t.muted);
+    p.meter(Rect::new(r.x, r.y + 34, r.w, 12), percent);
+    p.group(3);
+    p.value("Free", &ui::size(free));
+    p.value("Files", &format!("{}", u.files));
+    p.value("Folders", &format!("{}", u.dirs));
+}
+
+fn about(p: &mut Page, disk: DiskState) {
+    let t = p.theme();
+    let r = p.card(170);
+    p.ui.canvas.mark(Rect::new(r.x + r.w / 2 - 44, r.y, 88, 88), t);
+    p.ui.canvas.centered(Rect::new(r.x, r.y + 92, r.w, 28), "VayraOS", Font::Title, t.text);
+    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+    p.ui.canvas.centered(Rect::new(r.x, r.y + 120, r.w, 22), version, Font::Ui, t.muted);
     let (free, total) = memory();
-    let storage = files::usage().map_or("none".into(), |u| {
-        let [free, total] = [u.free_blocks, u.total_blocks].map(|b| ui::size(b * 4096));
-        format!("{free} free of {total}")
-    });
-    let facts = [
-        ("System", format!("VayraOS {}", env!("CARGO_PKG_VERSION"))),
-        ("Processor", format!("{} cores", cpu_count())),
-        ("Memory", format!("{} free of {}", ui::size(free), ui::size(total))),
-        ("Storage", storage),
-        ("Date", time::date(time::local(zone))),
-    ];
-    for (name, value) in facts {
-        let line = area.cut_top(26);
-        ui.canvas.label(Rect::new(line.x, line.y, 100, line.h), name, Font::Ui, t.muted);
-        let room = Rect::new(line.x + 110, line.y, line.w - 110, line.h);
-        ui.canvas.label(room, &value, Font::Ui, t.text);
-    }
+    p.group(3);
+    p.value("Processor", &format!("{} cores", cpu_count()));
+    p.value("Memory", &format!("{} free of {}", ui::size(free), ui::size(total)));
+    p.value("Disk encryption", if disk.encrypted { "On" } else { "Off" });
 }

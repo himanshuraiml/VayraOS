@@ -5,17 +5,45 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 25] = [
+const APPS: [&str; 27] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
-    "linkd", "link", "browser", "webload", "webscript", "soundd", "play", "music",
+    "linkd", "link", "browser", "webload", "webscript", "soundd", "play", "music", "view",
+    "archive",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 26] = [
     "ls", "cat", "cp", "mv", "rm", "mkdir", "touch", "echo", "ps", "free", "df", "sync", "check",
-    "uname", "net", "sum",
+    "uname", "net", "sum", "grep", "wc", "sort", "head", "tail", "sleep", "zip",
+    "unzip", "tar", "notify",
+];
+/// In the order of `new_os_abi::syscall::fonts`.
+const FONTS: [&str; 5] = [
+    "LiberationSans-Regular.ttf",
+    "LiberationSans-Bold.ttf",
+    "DejaVuSansMono.ttf",
+    "DejaVuSans.ttf",
+    "NotoSansDevanagari-Regular.ttf",
 ];
 const TARGET: &str = "aarch64-unknown-none";
+
+/// Place and length of each font and of the pictures, the files, and zeros up to a whole page.
+fn fonts(folder: &Path) -> Vec<u8> {
+    let mut files = FONTS.map(|f| fs::read(folder.join(f)).unwrap()).to_vec();
+    files.push(fs::read(folder.join("../kit/kit.bin")).unwrap());
+    let mut head = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    for file in &files {
+        head.push((files.len() * 8 + body.len()) as u32);
+        head.push(file.len() as u32);
+        body.extend(file);
+        body.resize(body.len().next_multiple_of(8), 0);
+    }
+    let mut all: Vec<u8> = head.iter().flat_map(|n| n.to_le_bytes()).collect();
+    all.extend(body);
+    all.resize(all.len().next_multiple_of(4096), 0);
+    all
+}
 
 /// `llvm-ar` of the Rust toolchain.
 fn archiver() -> Option<PathBuf> {
@@ -75,4 +103,5 @@ fn main() {
     table += "];\n";
     table += &format!("static TOOLS: &[u8] = include_bytes!({tools:?});\n");
     fs::write(Path::new(&out).join("apps.rs"), table).unwrap();
+    fs::write(Path::new(&out).join("fonts.bin"), fonts(&Path::new(&root).join("../user/fonts"))).unwrap();
 }

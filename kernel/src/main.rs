@@ -113,20 +113,22 @@ fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
     })
 }
 
+/// Exception vectors and MMU. Runs before anything else and may use no locks and no
+/// output, which need the MMU (see `boot.S`).
+#[no_mangle]
+unsafe extern "C" fn early_init() {
+    smp::init_boot_cpu();
+    interrupts::init_vectors();
+    mmu::init_and_enable();
+}
+
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
-    unsafe { smp::init_boot_cpu() };
     // 1. Initialize PL011 debug serial output (QEMU `virt` UART0 @ 0x0900_0000).
     let mut serial = unsafe { Pl011Serial::init() };
     serial.write_str("VayraOS v0.1.0 — Light. Connected. Local-First. (aarch64)\n");
     serial.write_str("[boot] PL011 UART ready\n");
-
-    // 2. Install ARM64 EL1 exception vector table (VBAR_EL1) with fault diagnostics.
-    unsafe { interrupts::init_vectors() };
     serial.write_str("[boot] EL1 exception vectors installed\n");
-
-    // 2.5 Enable ARM64 Stage-1 MMU (4 KiB granule, 39-bit VA) + D/I caches.
-    unsafe { mmu::init_and_enable() };
     serial.write_str("[boot] MMU & caches enabled (SCTLR_EL1.M=");
     serial.write_dec_u64(if mmu::is_enabled() { 1 } else { 0 });
     serial.write_str(", kernel memory hidden from EL0)\n");

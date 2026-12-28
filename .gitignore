@@ -5,3 +5,4 @@
 /user/target/
 __pycache__/
 /scripts/bake_font/target/
+/scripts/bake_kit/target/

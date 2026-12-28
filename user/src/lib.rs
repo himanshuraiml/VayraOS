@@ -4,8 +4,10 @@
 
 pub extern crate alloc;
 
+pub mod archives;
 pub mod env;
 pub mod files;
+pub mod form;
 pub mod gfx;
 mod heap;
 pub mod http;
@@ -14,13 +16,18 @@ pub mod load;
 pub mod scripts;
 pub mod net;
 pub mod sound;
+pub mod sync;
+pub mod thread;
 pub mod tls;
+pub mod pictures;
+pub mod services;
 pub mod settings;
 pub mod time;
 pub mod trees;
 pub mod ui;
 pub mod windows;
 
+pub use heap::{map_mem, unmap_mem};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use new_os_abi::syscall::{
@@ -103,25 +110,20 @@ pub fn spawn(name: &str, arg: u64) -> Result<u64, SysError> {
 
 /// Like [`spawn`], and gives the program its own copy of `cap` (see [`startup_cap`]).
 pub fn spawn_with(name: &str, arg: u64, cap: Cap) -> Result<u64, SysError> {
-    let args = [name.as_ptr() as u64, name.len() as u64, arg, cap.0];
-    syscall(SyscallNumber::Spawn as u64, args).map(|r| r[0])
+    spawn_with_both(name, arg, cap, None)
+}
+
+/// Like [`spawn_with`]. The program also gets `inbox` (see `env::inbox`), which may be the
+/// receiving side of an endpoint: only at its start can a program be given that.
+pub fn spawn_with_both(name: &str, arg: u64, cap: Cap, inbox: Option<Cap>) -> Result<u64, SysError> {
+    let inbox = inbox.map_or(0, |c| c.0);
+    let args = [name.as_ptr() as u64, name.len() as u64, arg, cap.0, inbox];
+    syscall5(SyscallNumber::Spawn as u64, args).map(|r| r[0])
 }
 
 /// Waits for a child to end and returns its status (see [`fault_class`]).
 pub fn wait(pid: u64) -> Result<u64, SysError> {
     call(SyscallNumber::Wait, pid, 0, 0)
-}
-
-/// Requests new zeroed memory, rounded up to whole pages. If memory runs out part-way,
-/// what was already obtained stays with the program until it exits.
-pub fn map_mem(bytes: usize) -> Result<&'static mut [u8], SysError> {
-    let first = call(SyscallNumber::MapMem, (bytes as u64).min(MAX_MAP), 0, 0)?;
-    let mut done = MAX_MAP;
-    while done < bytes as u64 {
-        call(SyscallNumber::MapMem, (bytes as u64 - done).min(MAX_MAP), 0, 0)?;
-        done += MAX_MAP;
-    }
-    Ok(unsafe { core::slice::from_raw_parts_mut(first as *mut u8, bytes) })
 }
 
 /// Handle to a kernel object plus the rights to use it. Meaningless in other programs.
@@ -456,9 +458,9 @@ macro_rules! eprintln {
 macro_rules! entry {
     ($main:path) => {
         #[no_mangle]
-        extern "C" fn _start(arg: u64, cap: u64) -> ! {
+        extern "C" fn _start(arg: u64, cap: u64, inbox: u64) -> ! {
             let main: fn(u64) -> u32 = $main;
-            $crate::exit(main($crate::env::start(arg, cap)))
+            $crate::exit(main($crate::env::start(arg, cap, inbox)))
         }
     };
 }

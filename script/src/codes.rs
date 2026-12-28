@@ -5,7 +5,7 @@ pub mod ask {
     pub const PARSE: i32 = 1;
     /// Such a text: the page as it is now.
     pub const SHOW: i32 = 2;
-    /// An address, and whether it takes the place of this one.
+    /// An address, and `1` if it takes the place of this one, `2` for a tab of its own.
     pub const OPEN: i32 = 3;
     pub const COOKIES: i32 = 4;
     pub const SET_COOKIE: i32 = 5;

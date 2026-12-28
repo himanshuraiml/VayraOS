@@ -82,15 +82,50 @@ impl Heap {
         null_mut()
     }
 
+    /// Returns the free block that `ptr` is part of now.
+    ///
     /// # Safety
     /// `ptr` must come from [`Self::alloc`] on this heap with the same `layout`.
-    pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
-        self.insert(ptr as *mut Free, rounded(layout));
+    pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) -> *mut u8 {
+        self.insert(ptr as *mut Free, rounded(layout)) as *mut u8
     }
 
-    unsafe fn insert(&mut self, block: *mut Free, size: usize) {
+    /// Takes the whole pages out of a free block if they have at least `least` bytes, so
+    /// that they can be given back to the system. Returns their start and size.
+    ///
+    /// # Safety
+    /// `block` must be what [`Self::dealloc`] has just returned.
+    pub unsafe fn take_pages(&mut self, block: *mut u8, page: usize, least: usize) -> Option<(*mut u8, usize)> {
+        let block = block as *mut Free;
+        let (start, end) = (block as usize, block as usize + (*block).size);
+        let (first, last) = (start.next_multiple_of(page), end / page * page);
+        if last.saturating_sub(first) < least {
+            return None;
+        }
+        let mut link: *mut *mut Free = &mut self.head;
+        while *link != block {
+            link = &mut (**link).next;
+        }
+        let mut rest = (*block).next;
+        if last < end {
+            let tail = last as *mut Free;
+            tail.write(Free { size: end - last, next: rest });
+            rest = tail;
+        }
+        if first > start {
+            (*block).size = first - start;
+            (*block).next = rest;
+        } else {
+            *link = rest;
+        }
+        self.free_bytes -= last - first;
+        Some((first as *mut u8, last - first))
+    }
+
+    /// Returns the free block that `block` is part of now.
+    unsafe fn insert(&mut self, block: *mut Free, size: usize) -> *mut Free {
         if size == 0 {
-            return;
+            return null_mut();
         }
         self.free_bytes += size;
         let mut prev: *mut Free = null_mut();
@@ -109,9 +144,11 @@ impl Heap {
         } else if prev as usize + (*prev).size == block as usize {
             (*prev).size += (*block).size;
             (*prev).next = (*block).next;
+            return prev;
         } else {
             (*prev).next = block;
         }
+        block
     }
 }
 
@@ -189,17 +226,25 @@ impl Pools {
         at as *mut u8
     }
 
+    /// If much is free now (`least` bytes in one piece, and `keep` besides), returns whole
+    /// pages that are not part of the heap any more, to be given back to the system.
+    ///
     /// # Safety
     /// See [`Heap::dealloc`].
-    pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
+    pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout, page: usize, least: usize, keep: usize) -> Option<(*mut u8, usize)> {
         match Self::class(layout) {
-            None => self.heap.dealloc(ptr, layout),
+            None => {
+                let block = self.heap.dealloc(ptr, layout);
+                let much = self.heap.free_bytes() >= least + keep;
+                return if much { self.heap.take_pages(block, page, least) } else { None };
+            }
             Some(i) => {
                 let block = ptr as *mut Free;
                 block.write(Free { size: SIZES[i], next: self.free[i] });
                 self.free[i] = block;
             }
         }
+        None
     }
 }
 
@@ -264,12 +309,13 @@ mod tests {
         unsafe { pools.add_region(base, SIZE) };
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
+        let mut returned = 0;
         for step in 0..200_000u32 {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
             if live.len() < 400 && rng % 5 < 3 {
-                let layout = Layout::from_size_align((rng >> 8) as usize % 1500, 1 << ((rng >> 20) % 7)).unwrap();
+                let layout = Layout::from_size_align((rng >> 8) as usize % if rng % 50 == 0 { 9000 } else { 1500 }, 1 << ((rng >> 20) % 7)).unwrap();
                 let p = pools.alloc(layout);
                 // If blocks were not used again, this would soon run out.
                 assert!(!p.is_null(), "step {step}");
@@ -281,9 +327,15 @@ mod tests {
                 let (p, layout, tag) = live.swap_remove((rng >> 8) as usize % live.len());
                 let bytes = unsafe { core::slice::from_raw_parts(p, layout.size()) };
                 assert!(bytes.iter().all(|b| *b == tag), "block was overwritten");
-                unsafe { pools.dealloc(p, layout) };
+                if let Some((start, size)) = unsafe { pools.dealloc(p, layout, 4096, 8192, 0) } {
+                    assert!(start as usize % 4096 == 0 && size % 4096 == 0 && size >= 8192);
+                    unsafe { start.write_bytes(0xEE, size) }; // Not part of the heap now.
+                    unsafe { pools.add_region(start, size) };
+                    returned += 1;
+                }
             }
         }
+        assert!(returned > 10);
     }
 
     #[test]

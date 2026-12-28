@@ -5,6 +5,46 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// How many cells a character takes where all are equally wide: none if it is drawn over
+/// the one before.
+pub fn char_width(c: char) -> usize {
+    let nothing = matches!(c,
+        '\u{300}'..='\u{36F}' | '\u{483}'..='\u{489}' | '\u{591}'..='\u{5BD}' | '\u{610}'..='\u{61A}'
+        | '\u{64B}'..='\u{65F}' | '\u{900}'..='\u{902}' | '\u{93A}' | '\u{93C}' | '\u{941}'..='\u{948}'
+        | '\u{94D}' | '\u{951}'..='\u{957}' | '\u{962}'..='\u{963}' | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{20D0}'..='\u{20FF}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FE20}'..='\u{FE2F}' | '\u{FEFF}');
+    !nothing as usize
+}
+
+pub fn text_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// Whether the cursor should not stop before it, because it belongs to the letter before.
+pub fn is_mark(c: char) -> bool {
+    char_width(c) == 0 || matches!(c, '\u{903}' | '\u{93B}' | '\u{93E}'..='\u{940}' | '\u{949}'..='\u{94F}')
+}
+
+/// How many bytes at the start of a text have to be drawn together: a letter with its
+/// signs, and in Devanagari with the letters it is joined to.
+pub fn syllable(text: &str) -> usize {
+    let mut chars = text.char_indices();
+    let mut last = chars.next().map_or(' ', |(_, c)| c);
+    for (i, c) in chars {
+        let joined = last == '\u{94D}' && matches!(c, '\u{915}'..='\u{939}' | '\u{958}'..='\u{95F}');
+        if !joined && !is_mark(c) {
+            return i;
+        }
+        // Joiners in between change nothing.
+        if !matches!(c, '\u{200C}' | '\u{200D}') {
+            last = c;
+        }
+    }
+    text.len()
+}
+
 /// Line, and byte position in it (always on a character boundary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Pos {
@@ -24,6 +64,8 @@ struct Change {
 pub enum Move {
     Left,
     Right,
+    WordLeft,
+    WordRight,
     Up(usize),
     Down(usize),
     LineStart,
@@ -39,12 +81,14 @@ pub struct Text {
     pub cursor: Pos,
     /// The other end of the selection.
     anchor: Option<Pos>,
-    /// Column that moving up and down tries to keep, in characters.
+    /// Column that moving up and down tries to keep, in cells.
     column: Option<usize>,
     undo: Vec<Change>,
     redo: Vec<Change>,
     /// Whether typing continues the last undo step.
     typing: bool,
+    /// The first line that is different since [`Text::take_changed`].
+    changed: usize,
 }
 
 /// Where text inserted at `start` ends.
@@ -71,7 +115,12 @@ impl Text {
             undo: Vec::new(),
             redo: Vec::new(),
             typing: false,
+            changed: 0,
         }
+    }
+
+    pub fn take_changed(&mut self) -> usize {
+        core::mem::replace(&mut self.changed, usize::MAX)
     }
 
     pub fn lines(&self) -> &[String] {
@@ -103,6 +152,7 @@ impl Text {
 
     /// Replaces a range without recording it; returns the old text and the new end.
     fn replace(&mut self, from: Pos, to: Pos, text: &str) -> (String, Pos) {
+        self.changed = self.changed.min(from.line);
         let removed = self.between((from, to));
         let mut joined = String::from(&self.lines[from.line][..from.at]);
         joined.push_str(text);
@@ -119,7 +169,7 @@ impl Text {
         self.anchor = None;
         self.column = None;
         self.redo.clear();
-        let one_letter = removed.is_empty() && text.len() == 1 && text != "\n" && text != " ";
+        let one_letter = removed.is_empty() && text.chars().count() == 1 && text != "\n" && text != " ";
         match self.undo.last_mut() {
             Some(last) if self.typing && one_letter && end_of(last.start, &last.added) == from => {
                 last.added.push_str(text)
@@ -147,8 +197,15 @@ impl Text {
         }
     }
 
+    /// Takes away only the last sign of a letter that has several.
     pub fn backspace(&mut self) {
-        self.erase(Move::Left);
+        let Pos { line, at } = self.cursor;
+        match self.lines[line][..at].chars().next_back() {
+            Some(c) if self.selection().is_none() => {
+                self.change(Pos { line, at: at - c.len_utf8() }, self.cursor, "");
+            }
+            _ => self.erase(Move::Left),
+        }
     }
 
     pub fn delete(&mut self) {
@@ -189,15 +246,20 @@ impl Text {
     }
 
     fn chars_before(&self, p: Pos) -> usize {
-        self.lines[p.line][..p.at].chars().count()
+        text_width(&self.lines[p.line][..p.at])
     }
 
-    /// The position `column` characters into `line`, or its end.
+    /// The position `column` cells into `line`, or its end.
     pub fn at_column(&self, line: usize, column: usize) -> Pos {
         let line = line.min(self.lines.len() - 1);
         let text = &self.lines[line];
-        let at = text.char_indices().nth(column).map_or(text.len(), |(i, _)| i);
-        Pos { line, at }
+        let mut before = 0;
+        let found = text.char_indices().find(|(_, c)| {
+            let here = before >= column && !is_mark(*c);
+            before += char_width(*c);
+            here
+        });
+        Pos { line, at: found.map_or(text.len(), |(i, _)| i) }
     }
 
     fn target(&self, m: Move) -> Pos {
@@ -210,22 +272,38 @@ impl Text {
         };
         let column = || self.column.unwrap_or_else(|| self.chars_before(self.cursor));
         match m {
-            Move::Left => match text[..at].chars().next_back() {
-                Some(c) => Pos {
-                    line,
-                    at: at - c.len_utf8(),
-                },
+            Move::Left => match text[..at].char_indices().next_back() {
+                Some(_) => {
+                    let start = text[..at].char_indices().rev().find(|(_, c)| !is_mark(*c));
+                    Pos { line, at: start.map_or(0, |(i, _)| i) }
+                }
                 None if line > 0 => end(line - 1),
                 None => self.cursor,
             },
             Move::Right => match text[at..].chars().next() {
-                Some(c) => Pos {
-                    line,
-                    at: at + c.len_utf8(),
-                },
+                Some(_) => {
+                    let next = text[at..].char_indices().skip(1).find(|(_, c)| !is_mark(*c));
+                    Pos { line, at: next.map_or(text.len(), |(i, _)| at + i) }
+                }
                 None if line < last => Pos { line: line + 1, at: 0 },
                 None => self.cursor,
             },
+            Move::WordLeft => {
+                let word = text[..at].trim_end_matches(|c| !is_word(c));
+                match word.char_indices().rev().find(|(_, c)| !is_word(*c)) {
+                    _ if word.is_empty() && line > 0 && at == 0 => end(line - 1),
+                    Some((i, c)) => Pos { line, at: i + c.len_utf8() },
+                    None => Pos { line, at: 0 },
+                }
+            }
+            Move::WordRight => {
+                let rest = text[at..].trim_start_matches(|c| !is_word(c));
+                let after = rest.trim_start_matches(is_word);
+                match line < last && at == text.len() {
+                    true => Pos { line: line + 1, at: 0 },
+                    false => Pos { line, at: text.len() - after.len() },
+                }
+            }
             Move::Up(_) if line == 0 => Pos::default(),
             Move::Up(n) => self.at_column(line.saturating_sub(n), column()),
             Move::Down(_) if line == last => end(last),
@@ -258,10 +336,136 @@ impl Text {
         self.typing = false;
     }
 
+    pub fn select(&mut self, (from, to): (Pos, Pos)) {
+        self.place(from, false);
+        self.place(to, true);
+    }
+
+    /// The word around `at`, or nothing.
+    pub fn word_at(&self, at: Pos) -> (Pos, Pos) {
+        let text = &self.lines[at.line];
+        let start = text[..at.at].trim_end_matches(is_word).len();
+        let end = text.len() - text[at.at..].trim_start_matches(is_word).len();
+        (Pos { line: at.line, at: start }, Pos { line: at.line, at: end })
+    }
+
+    /// The first place of `what` at or after `from`, and then from the start; or, if
+    /// `back`, the last one before it. Capital letters count only if there are some in
+    /// `what`.
+    pub fn find(&self, what: &str, from: Pos, back: bool) -> Option<(Pos, Pos)> {
+        if what.is_empty() {
+            return None;
+        }
+        let exact = what.chars().any(char::is_uppercase);
+        let count = self.lines.len();
+        // The line of the cursor comes twice: for what is after and what is before it.
+        for i in 0..=count {
+            let line = if back { from.line + 2 * count - i } else { from.line + i } % count;
+            let text = &self.lines[line];
+            let mut hits = text.char_indices().map(|(at, _)| at).filter(|at| match (i, back) {
+                (0, false) => *at >= from.at,
+                (0, true) => *at < from.at,
+                _ => true,
+            });
+            let fits = |at: &usize| found_at(&text[*at..], what, exact).is_some();
+            let hit = if back { hits.filter(fits).last() } else { hits.find(fits) };
+            if let Some(at) = hit {
+                let len = found_at(&text[at..], what, exact).unwrap_or(0);
+                return Some((Pos { line, at }, Pos { line, at: at + len }));
+            }
+        }
+        None
+    }
+
+    /// How often `what` is there, and which of them starts at `at`, counted from 1.
+    pub fn count(&self, what: &str, at: Pos) -> (usize, usize) {
+        let exact = what.chars().any(char::is_uppercase);
+        let (mut count, mut number) = (0, 0);
+        for (line, text) in self.lines.iter().enumerate() {
+            let mut from = 0;
+            while let Some((start, len)) = find_in(&text[from..], what, exact) {
+                count += 1;
+                if (Pos { line, at: from + start }) == at {
+                    number = count;
+                }
+                from += start + len;
+            }
+        }
+        (count, number)
+    }
+
+    /// In one step, which can be undone. Returns how many there were.
+    pub fn replace_all(&mut self, what: &str, with: &str) -> usize {
+        let exact = what.chars().any(char::is_uppercase);
+        let mut count = 0;
+        let mut new = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                new.push('\n');
+            }
+            let mut rest = &line[..];
+            while let Some((start, len)) = find_in(rest, what, exact) {
+                new.push_str(&rest[..start]);
+                new.push_str(with);
+                rest = &rest[start + len..];
+                count += 1;
+            }
+            new.push_str(rest);
+        }
+        if count > 0 {
+            let cursor = self.cursor;
+            let last = self.lines.len() - 1;
+            self.change(Pos::default(), Pos { line: last, at: self.lines[last].len() }, &new);
+            let column = self.lines.get(cursor.line).map_or(0, |l| l.floor_char_boundary(cursor.at));
+            let line = cursor.line.min(self.lines.len() - 1);
+            self.jump(Pos { line, at: column.min(self.lines[line].len()) });
+        }
+        count
+    }
+
     pub fn select_all(&mut self) {
         self.place(Pos::default(), false);
         self.go(Move::End, true);
     }
+}
+
+/// Where in a line `what` is, by the rules of [`Text::find`].
+pub fn hits(line: &str, what: &str) -> Vec<(usize, usize)> {
+    let exact = what.chars().any(char::is_uppercase);
+    let mut all = Vec::new();
+    let mut from = 0;
+    while let Some((start, len)) = find_in(&line[from..], what, exact) {
+        all.push((from + start, from + start + len));
+        from += start + len;
+    }
+    all
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || is_mark(c)
+}
+
+/// Length of what fits to `what` at the start of `text`.
+fn found_at(text: &str, what: &str, exact: bool) -> Option<usize> {
+    if exact {
+        return text.starts_with(what).then_some(what.len());
+    }
+    let mut rest = text.chars();
+    for w in what.chars().flat_map(char::to_lowercase) {
+        // Letters whose small form has several characters are not found; they are very rare.
+        if !rest.next()?.to_lowercase().eq([w]) {
+            return None;
+        }
+    }
+    Some(text.len() - rest.as_str().len())
+}
+
+/// Place and length of the first `what`.
+fn find_in(text: &str, what: &str, exact: bool) -> Option<(usize, usize)> {
+    if what.is_empty() {
+        return None;
+    }
+    text.char_indices().find_map(|(i, _)| Some((i, found_at(&text[i..], what, exact)?)))
 }
 
 impl Default for Text {
@@ -276,6 +480,70 @@ impl Default for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_with_signs() {
+        let mut t = Text::new("नमस्ते é");
+        t.go(Move::Right, false);
+        t.go(Move::Right, false);
+        assert_eq!(t.cursor.at, 6);
+        t.go(Move::Right, false);
+        assert_eq!(&t.content()[6..t.cursor.at], "स्");
+        t.delete();
+        assert_eq!(t.content(), "नमस् é");
+        t.backspace();
+        assert_eq!(t.content(), "नमस é");
+        assert_eq!((text_width("नमस्ते"), text_width("कि")), (4, 2));
+        let t = Text::new("किताब");
+        assert_eq!(t.at_column(0, 1).at, 6); // Not between a letter and its vowel.
+    }
+
+    #[test]
+    fn syllables() {
+        let mut text = "नमस्तेक्षिae\u{301}";
+        let mut parts = Vec::new();
+        while !text.is_empty() {
+            let (first, rest) = text.split_at(syllable(text));
+            parts.push(first);
+            text = rest;
+        }
+        assert_eq!(parts, ["न", "म", "स्ते", "क्षि", "a", "e\u{301}"]);
+        assert_eq!(syllable(""), 0);
+    }
+
+    #[test]
+    fn finds_and_replaces() {
+        let mut t = Text::new("Ab ab\nxabAB\nÄb äb");
+        let at = |line, at| Pos { line, at };
+        assert_eq!(t.find("ab", at(0, 0), false), Some((at(0, 0), at(0, 2))));
+        assert_eq!(t.find("ab", at(0, 1), false), Some((at(0, 3), at(0, 5))));
+        assert_eq!(t.find("AB", at(0, 0), false), Some((at(1, 3), at(1, 5))));
+        assert_eq!(t.find("ab", at(1, 4), false), Some((at(0, 0), at(0, 2)))); // From the start.
+        assert_eq!(t.find("ab", at(0, 3), true), Some((at(0, 0), at(0, 2))));
+        assert_eq!(t.find("ab", at(0, 0), true), Some((at(1, 3), at(1, 5))));
+        assert_eq!(t.find("ÄB", at(0, 0), false), None);
+        assert_eq!(t.find("äb", at(2, 1 + 1), false), Some((at(2, 4), at(2, 7))));
+        assert_eq!((t.find("", at(0, 0), false), t.find("zz", at(1, 1), true)), (None, None));
+        assert_eq!(t.count("ab", at(1, 1)), (4, 3));
+        assert_eq!(t.replace_all("ab", "c"), 4);
+        assert_eq!(t.content(), "c c\nxcc\nÄb äb");
+        assert!(t.undo());
+        assert_eq!(t.content(), "Ab ab\nxabAB\nÄb äb");
+    }
+
+    #[test]
+    fn moves_by_words() {
+        let mut t = Text::new("fn main_x() {\nनमस्ते दुनिया");
+        let mut stops = Vec::new();
+        for _ in 0..6 {
+            t.go(Move::WordRight, false);
+            stops.push((t.cursor.line, t.cursor.at));
+        }
+        assert_eq!(stops, [(0, 2), (0, 9), (0, 13), (1, 0), (1, 18), (1, 37)]);
+        t.go(Move::WordLeft, false);
+        assert_eq!(t.cursor.at, 19);
+        assert_eq!(t.word_at(Pos { line: 0, at: 5 }), (Pos { line: 0, at: 3 }, Pos { line: 0, at: 9 }));
+    }
 
     #[test]
     fn typing_is_one_undo_step_per_word() {

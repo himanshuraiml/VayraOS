@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod keys;
 mod paint;
+mod panel;
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -14,7 +15,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use keys::Keyboard;
-use paint::{Screen, CURSOR_SIZE};
+use paint::Screen;
+use panel::{Panel, Tab};
 use vayra_user::env::Command;
 use new_os_hal::access::allowed;
 use vayra_user::files::{FileError, FsError, Grant};
@@ -23,7 +25,9 @@ use vayra_user::gfx::{Font, Rect};
 use vayra_link::message::Kind;
 use vayra_user::link::role;
 use vayra_user::ui::key;
-use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS};
+use vayra_user::gfx::kit;
+use vayra_user::windows::{Cursor, MAX_CURSORS};
+use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS, DOCK_APPS};
 use vayra_user::*;
 
 entry!(main);
@@ -48,7 +52,7 @@ const RETRY_MS: u64 = 10;
 const LOOK_MS: u64 = 500;
 /// How long a window must be out of sight before it sleeps if memory is short.
 const SHORT_SLEEP_MS: u64 = 10_000;
-/// Each window needs a capability, and this program can hold 32.
+/// Each window needs a capability, and this program can hold 64.
 const MAX_WINDOWS: usize = 16;
 /// Events kept for an app that is busy.
 const MAX_BACKLOG: usize = 200;
@@ -62,7 +66,8 @@ pub struct Window {
     /// One of [`APPS`]' names, or something else.
     app: String,
     title: String,
-    events: Cap,
+    /// `None` while no program is there to get them.
+    events: Option<Cap>,
     backlog: VecDeque<Vec<u8>>,
     /// With title bar.
     frame: Rect,
@@ -81,6 +86,10 @@ pub struct Window {
     /// The app does not listen any more: it has ended.
     gone: bool,
     sleep: Sleep,
+    /// Whether it was ever asked to sleep: only then may it say that it does.
+    asked_to_sleep: bool,
+    /// Parts of the content where the mouse looks different.
+    cursors: Vec<(Rect, Cursor)>,
     /// Since when nobody can see it, or when it was last asked to sleep.
     hidden_at: Option<u64>,
 }
@@ -102,13 +111,19 @@ impl Window {
         !self.minimized && !self.pixels.is_null()
     }
 
-    fn can_sleep(&self) -> bool {
-        matches!(self.sleep, Sleep::Awake | Sleep::Asked) && self.app == "browser" && self.close_by.is_none()
+    /// The edges that can be moved from there.
+    fn edges_at(&self, x: i32, y: i32) -> Option<Edges> {
+        let f = self.frame;
+        let edges = Edges {
+            left: x < f.x + EDGE,
+            right: x >= f.right() - EDGE,
+            bottom: y >= f.bottom() - EDGE,
+        };
+        (!self.maximized && (edges.left || edges.right || edges.bottom)).then_some(edges)
     }
 
-    /// Even if it is seen again: its program ends, and is then started anew.
-    fn asked_to_sleep(&self) -> bool {
-        self.app == "browser" && matches!(self.sleep, Sleep::Awake | Sleep::Asked)
+    fn can_sleep(&self) -> bool {
+        matches!(self.sleep, Sleep::Awake | Sleep::Asked) && self.app == "browser" && self.close_by.is_none()
     }
 
     fn content_area(&self, phone: bool) -> Rect {
@@ -138,8 +153,8 @@ impl Window {
     }
 
     fn send_backlog(&mut self) {
-        while let Some(m) = self.backlog.front() {
-            match self.events.try_send(m) {
+        while let (Some(m), Some(events)) = (self.backlog.front(), self.events) {
+            match events.try_send(m) {
                 Err(SysError::WouldBlock) => return,
                 result => self.gone |= result == Err(SysError::Closed),
             }
@@ -179,7 +194,9 @@ pub struct Desktop {
     /// The selected app while the launcher is open.
     launcher: Option<usize>,
     notice: Option<(String, u64)>,
+    panel: Panel,
     mouse: (i32, i32),
+    cursor: Cursor,
     grab: Option<Grab>,
     last_click: (u64, i32, i32, i32),
     keyboard: Keyboard,
@@ -257,6 +274,7 @@ fn run() -> Result<u32, String> {
     let phone = screen.area.w < PHONE_WIDTH;
     let mut d = Desktop {
         mouse: (screen.area.w / 2, screen.area.h / 2),
+        cursor: Cursor::Default,
         screen,
         theme: theme(0),
         theme_number: 0,
@@ -266,6 +284,7 @@ fn run() -> Result<u32, String> {
         children: Vec::new(),
         launcher: phone.then_some(0),
         notice: None,
+        panel: Panel::default(),
         grab: None,
         last_click: (0, 0, 0, 0),
         keyboard: Keyboard::default(),
@@ -323,6 +342,7 @@ fn run() -> Result<u32, String> {
         }
         d.look_after_sleep(now);
         d.update_focus();
+        d.update_cursor();
         paint::paint(&mut d);
         if d.lock.as_ref().is_some_and(|l| l.checking) {
             d.check_password();
@@ -381,13 +401,14 @@ impl Desktop {
             (_, true) => "Sound off".into(),
             _ => format!("Volume {} %", self.volume),
         };
-        self.show_notice(text);
+        self.show_briefly(text);
     }
 
     // --- Lock ---
 
     fn lock(&mut self) {
         if self.lock.is_none() && files::needs_password() {
+            self.set_panel(None);
             self.set_launcher(self.phone.then_some(0));
             self.release();
             self.lock = Some(Lock::default());
@@ -417,7 +438,7 @@ impl Desktop {
     fn set_theme(&mut self, number: usize) {
         self.theme_number = number.min(THEMES.len() - 1);
         self.theme = theme(self.theme_number);
-        self.screen.set_theme(self.theme);
+        self.set_wallpaper();
         for w in &mut self.windows {
             w.send(encode(event::THEME, &[self.theme_number as i32], &[]));
         }
@@ -433,7 +454,7 @@ impl Desktop {
     }
 
     fn dock_area(&self) -> Rect {
-        let w = (APPS.len() as i32 + 1) * 54 + 14;
+        let w = (DOCK_APPS as i32 + 1) * 54 + 14;
         let s = self.screen.area;
         Rect::new((s.w - w) / 2, s.h - DOCK + 4, w, DOCK - 8)
     }
@@ -454,7 +475,7 @@ impl Desktop {
             return self.work_area();
         }
         let s = self.screen.area;
-        let h = APPS.len().div_ceil(3) as i32 * 112 + 28;
+        let h = DOCK_APPS.div_ceil(3) as i32 * 112 + 28;
         Rect::new((s.w - 400) / 2, s.h - DOCK - 10 - h, 400, h)
     }
 
@@ -487,7 +508,19 @@ impl Desktop {
         }
     }
 
+    /// Something that is worth seeing later, too.
     fn show_notice(&mut self, text: String) {
+        self.notify(String::new(), 0, text);
+    }
+
+    /// `from`: the app that says it, if it is not the desktop.
+    fn notify(&mut self, from: String, pid: u64, text: String) {
+        self.show_briefly(if from.is_empty() { text.clone() } else { format!("{from}: {text}") });
+        self.panel.remember(from, pid, text);
+        self.damage_panel();
+    }
+
+    fn show_briefly(&mut self, text: String) {
         self.damage_notice();
         self.notice = Some((text, time_ms() + NOTICE_MS));
         self.damage_notice();
@@ -506,16 +539,14 @@ impl Desktop {
     }
 
     fn update_focus(&mut self) {
-        let top = match self.launcher {
-            None => self.top().map(|w| w.pid),
-            Some(_) => None,
-        };
+        let is_covered = self.launcher.is_some() || self.panel.open.is_some();
+        let top = self.top().map(|w| w.pid).filter(|_| !is_covered);
         if top == self.focused {
             return;
         }
         for (pid, has) in [(self.focused, 0), (top, 1)] {
             if let Some(i) = pid.and_then(|pid| self.find(pid)) {
-                self.windows[i].send(encode(event::FOCUS, &[has], &[]));
+                self.windows[i].send(encode(event::FOCUS, &[has, (self.sleep_after / 1000) as i32], &[]));
                 self.damage_window(i);
             }
         }
@@ -526,6 +557,7 @@ impl Desktop {
     /// Shows a window in front of all others.
     fn raise(&mut self, i: usize) {
         self.set_launcher(None);
+        self.set_panel(None);
         self.windows[i].minimized = false;
         let w = self.windows.remove(i);
         self.windows.push(w);
@@ -597,7 +629,9 @@ impl Desktop {
     fn remove(&mut self, i: usize) {
         self.damage_window(i);
         let w = self.windows.remove(i);
-        let _ = w.events.close();
+        if let Some(events) = w.events {
+            let _ = events.close();
+        }
         if let Sleep::Asleep(state, _) = w.sleep {
             let _ = state.close();
         }
@@ -753,6 +787,7 @@ impl Desktop {
             let w = &mut self.windows[i];
             if w.can_sleep() && is_child && (hidden >= self.sleep_after || hidden >= SHORT_SLEEP_MS && is_short()) {
                 w.sleep = Sleep::Asked;
+                w.asked_to_sleep = true;
                 w.hidden_at = Some(now);
                 w.send(encode(event::SLEEP, &[], &[]));
             }
@@ -767,6 +802,10 @@ impl Desktop {
         let w = &mut self.windows[i];
         w.pid = u64::MAX - self.asleep;
         w.sleep = Sleep::Asleep(state, len);
+        w.asked_to_sleep = false;
+        if let Some(events) = w.events.take() {
+            let _ = events.close();
+        }
         w.backlog.clear();
         w.close_by = None;
         let pixels = core::mem::replace(&mut w.pixels, core::ptr::null_mut());
@@ -793,7 +832,7 @@ impl Desktop {
     /// The program of a window is there again.
     fn is_awake(&mut self, i: usize, events: Cap) {
         let w = &mut self.windows[i];
-        let _ = core::mem::replace(&mut w.events, events).close();
+        w.events = Some(events);
         w.sleep = Sleep::Awake;
         w.asked = (0, 0);
         w.resizing = false;
@@ -801,6 +840,9 @@ impl Desktop {
     }
 
     fn set_launcher(&mut self, selected: Option<usize>) {
+        if selected.is_some() {
+            self.set_panel(None);
+        }
         if self.launcher != selected {
             self.launcher = selected;
             self.screen.add_damage(self.launcher_area());
@@ -834,7 +876,8 @@ impl Desktop {
                 self.is_awake(i, events);
                 return None;
             }
-            (request::SLEEPING, Some(i), Some(state)) if self.windows[i].asked_to_sleep() => {
+            // Even if it is seen again by now: its program ends, and is then started anew.
+            (request::SLEEPING, Some(i), Some(state)) if self.windows[i].asked_to_sleep && self.is_app(sender, "Browser") => {
                 self.fall_asleep(i, state, a.max(0) as u32);
                 return None;
             }
@@ -862,6 +905,18 @@ impl Desktop {
                     None => self.show_notice("An app tried to open a file it may not use".into()),
                 }
             }
+            (request::CURSORS, Some(i), _) => {
+                let number = |n: &[u8]| n.try_into().map_or(0, i32::from_le_bytes);
+                let parts = m[1..].chunks_exact(20).take(MAX_CURSORS).filter_map(|part| {
+                    let [x, y, w, h, kind] = [0, 4, 8, 12, 16].map(|at| number(&part[at..at + 4]));
+                    let (cursor, _) = *Cursor::ALL.get(usize::try_from(kind).ok()?)?;
+                    let sizes = 0..=16_000;
+                    let fits = [x, y, w, h].iter().all(|n| sizes.contains(n));
+                    fits.then_some((Rect::new(x, y, w, h), cursor))
+                });
+                self.windows[i].cursors = parts.collect();
+            }
+            (request::WALLPAPER, ..) if self.is_app(sender, "Settings") => self.set_wallpaper(),
             (request::THEME, ..) => self.set_theme(a.max(0) as usize),
             (request::ZONE, ..) if time::ZONES.contains(&a) => {
                 self.zone = a;
@@ -874,9 +929,9 @@ impl Desktop {
             (request::LOCK, ..) if self.is_app(sender, "Settings") => self.lock(),
             // The clipboard belongs to the program the user is working with.
             (request::COPY, Some(_), Some(memory)) if self.focused == Some(sender) => {
-                self.set_clipboard(memory, a);
                 // Files puts paths there, which mean nothing on another device.
                 let is_text = window.is_some_and(|i| self.windows[i].app != "files");
+                self.set_clipboard(memory, a, !is_text);
                 if let Some(link) = &mut self.link {
                     link.unshared = is_text;
                 }
@@ -888,6 +943,14 @@ impl Desktop {
                     None => answer.try_send(&[0]),
                 };
                 return Some(answer);
+            }
+            (request::NOTIFY, ..) if self.focused != Some(sender) => {
+                // Also from what an app started, such as a command in Terminal.
+                let from = self.children.iter().find(|c| c.pid == sender || descends(sender, c.pid));
+                let text = title(&m[1..]);
+                if let Some((name, pid)) = from.map(|c| (c.title.into(), c.pid)).filter(|_| !text.trim().is_empty()) {
+                    self.notify(name, pid, text);
+                }
             }
             (request::STATE, Some(i), Some(memory)) => self.send_state(i, memory, a),
             (request::CLOSING, Some(i), _) => self.windows[i].close_by = None,
@@ -918,7 +981,7 @@ impl Desktop {
             pid,
             app: name,
             title: title(parts.next().unwrap_or(&[])),
-            events,
+            events: Some(events),
             backlog: VecDeque::new(),
             frame,
             normal: frame,
@@ -931,6 +994,8 @@ impl Desktop {
             close_by: None,
             gone: false,
             sleep: Sleep::Awake,
+            asked_to_sleep: false,
+            cursors: Vec::new(),
             hidden_at: None,
         });
         self.ask_size(self.windows.len() - 1);
@@ -1014,10 +1079,9 @@ impl Desktop {
         if to == self.mouse {
             return;
         }
-        for (x, y) in [self.mouse, to] {
-            self.screen.add_damage(Rect::new(x, y, CURSOR_SIZE.0, CURSOR_SIZE.1));
-        }
+        self.screen.add_damage(self.cursor_area());
         self.mouse = to;
+        self.screen.add_damage(self.cursor_area());
         let (x, y) = to;
         let work = self.work_area();
         match self.grab {
@@ -1053,11 +1117,66 @@ impl Desktop {
         }
     }
 
+    fn cursor_area(&self) -> Rect {
+        let ((x, y), tip) = (self.mouse, self.cursor.tip());
+        Rect::new(x - tip.0, y - tip.1, kit::CURSOR as i32, kit::CURSOR as i32)
+    }
+
+    /// What the mouse should look like at this place.
+    fn cursor_here(&self) -> Cursor {
+        let (x, y) = self.mouse;
+        let of_edges = |e: Edges| match (e.left, e.right, e.bottom) {
+            (true, _, true) => Cursor::NeswResize,
+            (_, true, true) => Cursor::NwseResize,
+            (_, _, true) => Cursor::NsResize,
+            _ => Cursor::EwResize,
+        };
+        match self.grab {
+            Some(Grab::Move(..)) => return Cursor::Move,
+            Some(Grab::Resize(_, edges, ..)) => return of_edges(edges),
+            // It stays what it was where the button was pressed.
+            Some(Grab::Content(_)) => return self.cursor,
+            None => {}
+        }
+        let is_covered = self.lock.is_some() || self.launcher.is_some() || self.panel_covers(x, y);
+        if is_covered || !self.work_area().contains(x, y) {
+            return Cursor::Default;
+        }
+        let Some(i) = self.window_at(x, y, EDGE) else { return Cursor::Default };
+        let w = &self.windows[i];
+        if w.close_by.is_some() || !w.backlog.is_empty() {
+            return Cursor::Wait;
+        }
+        let content = w.content_area(self.phone);
+        if !self.phone && !content.inset(EDGE / 2).contains(x, y) {
+            return match w.edges_at(x, y) {
+                Some(edges) => of_edges(edges),
+                None => Cursor::Default,
+            };
+        }
+        let (x, y) = (x - content.x, y - content.y);
+        w.cursors.iter().rev().find(|c| c.0.contains(x, y)).map_or(Cursor::Default, |c| c.1)
+    }
+
+    fn update_cursor(&mut self) {
+        let cursor = self.cursor_here();
+        if cursor != self.cursor {
+            self.screen.add_damage(self.cursor_area());
+            self.cursor = cursor;
+            self.screen.add_damage(self.cursor_area());
+        }
+    }
+
+    fn set_wallpaper(&mut self) {
+        let number = settings::load_wallpaper().unwrap_or(settings::wallpaper_of(self.theme_number));
+        self.screen.set_wallpaper(settings::WALLPAPERS[number].0);
+    }
+
     fn send_mouse(&mut self, pid: u64, kind: i32, extra: i32) {
         let Some(i) = self.find(pid) else { return };
         let area = self.windows[i].content_area(self.phone);
         let (x, y) = (self.mouse.0 - area.x, self.mouse.1 - area.y);
-        self.windows[i].send(encode(event::MOUSE, &[kind, x, y, extra], &[]));
+        self.windows[i].send(encode(event::MOUSE, &[kind, x, y, extra, self.keyboard.modifiers()], &[]));
     }
 
     fn window_at(&self, x: i32, y: i32, margin: i32) -> Option<usize> {
@@ -1070,6 +1189,9 @@ impl Desktop {
     fn wheel(&mut self, steps: i32) {
         if self.lock.is_some() {
             return;
+        }
+        if self.panel.open.is_some() {
+            return self.panel_wheel(steps);
         }
         let (x, y) = self.mouse;
         if self.launcher.is_none() && self.work_area().contains(x, y) {
@@ -1106,6 +1228,9 @@ impl Desktop {
         }
         let (x, y) = self.mouse;
         let clicks = self.count_click();
+        if self.panel_press(x, y) {
+            return;
+        }
         if self.phone && y >= self.screen.area.h - NAVIGATION {
             match (0..3).find(|i| self.navigation_button(*i).contains(x, y)) {
                 Some(0) => self.set_launcher(Some(0)),
@@ -1122,7 +1247,7 @@ impl Desktop {
             if self.dock_icon(0).contains(x, y) {
                 self.toggle_launcher();
             }
-            let app = (0..APPS.len()).find(|i| self.dock_icon(i + 1).contains(x, y));
+            let app = (0..DOCK_APPS).find(|i| self.dock_icon(i + 1).contains(x, y));
             if let Some(i) = app {
                 self.press_dock(APPS[i].name);
             }
@@ -1132,7 +1257,7 @@ impl Desktop {
             return self.continue_elsewhere();
         }
         if self.launcher.is_some() {
-            match (0..APPS.len()).find(|i| self.launcher_cell(*i).contains(x, y)) {
+            match (0..DOCK_APPS).find(|i| self.launcher_cell(*i).contains(x, y)) {
                 Some(i) => self.launch(APPS[i].name, &[], &[]),
                 None if self.phone || self.launcher_area().contains(x, y) => {}
                 None => self.set_launcher(None),
@@ -1154,12 +1279,7 @@ impl Desktop {
             self.send_mouse(pid, event::MOUSE_DOWN, clicks);
             return;
         }
-        let edges = Edges {
-            left: x < f.x + EDGE,
-            right: x >= f.right() - EDGE,
-            bottom: y >= f.bottom() - EDGE,
-        };
-        if !w.maximized && (edges.left || edges.right || edges.bottom) {
+        if let Some(edges) = w.edges_at(x, y) {
             let from_x = if edges.left { f.x } else { f.right() };
             self.grab = Some(Grab::Resize(pid, edges, x - from_x, y - f.bottom()));
             return;
@@ -1216,6 +1336,8 @@ impl Desktop {
                 self.set_launcher(None);
                 return self.continue_elsewhere();
             }
+            keys::V if self.super_held => return self.toggle_panel(Tab::Clips),
+            keys::N if self.super_held => return self.toggle_panel(Tab::Notices),
             keys::TAB if modifiers & ALT != 0 => return self.switch(),
             keys::F4 if modifiers & ALT != 0 => {
                 if self.top().is_some() {
@@ -1225,8 +1347,11 @@ impl Desktop {
             }
             _ => {}
         }
+        if self.panel.open.is_some() {
+            return self.panel_key(code);
+        }
         if let Some(selected) = self.launcher {
-            let last = APPS.len() - 1;
+            let last = DOCK_APPS - 1;
             let to = match code {
                 key::ENTER => return self.launch(APPS[selected].name, &[], &[]),
                 key::ESC if !self.phone => None,
@@ -1284,7 +1409,7 @@ impl Desktop {
                 let Some(([kind, len @ ..], label)) = data.split_first_chunk::<5>() else { return };
                 let len = u32::from_le_bytes(*len);
                 match Kind::from_code(*kind) {
-                    Some(Kind::Clipboard) => return self.set_clipboard(memory, len as i32),
+                    Some(Kind::Clipboard) => return self.set_clipboard(memory, len as i32, false),
                     Some(Kind::App) => {
                         let name = core::str::from_utf8(label).unwrap_or("");
                         if app(name).is_some_and(|a| a.continues) {
@@ -1299,7 +1424,13 @@ impl Desktop {
         }
     }
 
-    fn set_clipboard(&mut self, memory: Cap, len: i32) {
+    fn set_clipboard(&mut self, memory: Cap, len: i32, is_files: bool) {
+        if let Some(text) = read_shared(memory, len.max(0) as usize) {
+            self.panel.remember_clip(text, is_files);
+        }
+        if self.panel.open.is_some() {
+            self.damage_panel();
+        }
         if let Some((old, _)) = self.clipboard.replace((memory, len)) {
             let _ = old.close();
         }
@@ -1322,7 +1453,7 @@ impl Desktop {
             (true, true) => "Continue".into(),
             (true, false) => format!("Continue on {name}"),
         };
-        let right = self.screen.area.w - if self.phone { 66 } else { 250 };
+        let right = self.bell().x - 8;
         let w = Font::Ui.width(&text) + 34;
         Some((Rect::new(right - w, 4, w, BAR - 8), text))
     }

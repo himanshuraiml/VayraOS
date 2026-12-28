@@ -85,6 +85,27 @@ impl Output {
         Ok(Self { shared, kept, odd: None })
     }
 
+    /// If the server had to start anew, gives it what was not heard yet. Must be called now
+    /// and then.
+    pub fn look_after(&mut self) {
+        if self.kept.try_send(&[]) != Err(SysError::Closed) {
+            return;
+        }
+        let Ok(new) = Self::ask() else { return };
+        let skip = self.get(memory::SKIP);
+        let at = |i: u64| memory::SOUND + i as usize % memory::LEN;
+        let first = self.get(memory::TAKEN).max(skip);
+        let count = self.get(memory::WRITTEN).saturating_sub(first).min(memory::LEN as u64);
+        for i in 0..count {
+            new.shared[at(i)].store(self.shared[at(first + i)].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        new.set(memory::WRITTEN, count);
+        new.set(memory::PLAYING, self.get(memory::PLAYING));
+        self.close();
+        *self = Self { odd: self.odd.take(), ..new };
+        self.wake();
+    }
+
     fn get(&self, what: usize) -> u64 {
         self.shared[what].load(Ordering::Acquire)
     }
@@ -203,6 +224,7 @@ impl Player {
 
     /// Reads on in the file. `false` once everything was heard.
     pub fn fill(&mut self) -> Result<bool, String> {
+        self.output.look_after();
         let until = time_ms() + FILL_MS;
         while time_ms() < until {
             let count = self.output.room().saturating_sub(1).min(self.ready.len());

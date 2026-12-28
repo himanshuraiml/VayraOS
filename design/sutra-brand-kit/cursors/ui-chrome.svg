@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 460" width="920" height="460" role="img" aria-label="Sutra OS UI Chrome Elements">
+  <defs>
+    <linearGradient id="c-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="c-accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="55%" stop-color="#EC4899"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <style>
+      .t { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif; font-size: 12px; font-weight: 600; fill: #64748B; letter-spacing: 0.06em; text-transform: uppercase; }
+      .card { fill: #FFFFFF; stroke: #E2E8F0; stroke-width: 1.25; }
+    </style>
+  </defs>
+
+  <rect width="920" height="460" rx="22" fill="#F6F7FB"/>
+
+  <!-- 1. Window Controls -->
+  <g transform="translate(28, 28)">
+    <rect class="card" width="276" height="122" rx="18"/>
+    <text x="20" y="28" class="t">Window Controls</text>
+    <!-- Close, Min, Max, Restore -->
+    <g transform="translate(24, 58)">
+      <circle cx="14" cy="14" r="11" fill="#F43F5E"/>
+      <path d="m10 10 8 8m0-8-8 8" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+
+      <circle cx="54" cy="14" r="11" fill="#F59E0B"/>
+      <path d="M49 14h10" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+
+      <circle cx="94" cy="14" r="11" fill="#10B981"/>
+      <path d="M89.5 18.5 98.5 9.5M93 9.5h5.5V15" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Inactive state -->
+      <circle cx="154" cy="14" r="10" fill="#CBD5E1"/>
+      <circle cx="186" cy="14" r="10" fill="#CBD5E1"/>
+      <circle cx="218" cy="14" r="10" fill="#CBD5E1"/>
+    </g>
+    <text x="24" y="106" font-family="sans-serif" font-size="11" fill="#94A3B8">Active (Close · Min · Max) &amp; Unfocused</text>
+  </g>
+
+  <!-- 2. Orbital Loader & Progress -->
+  <g transform="translate(322, 28)">
+    <rect class="card" width="276" height="122" rx="18"/>
+    <text x="20" y="28" class="t">Loader &amp; Progress</text>
+    <g transform="translate(48, 72)">
+      <circle r="18" fill="none" stroke="#E2E8F0" stroke-width="4"/>
+      <path d="M0 -18 A 18 18 0 0 1 18 0" fill="none" stroke="url(#c-grad)" stroke-width="4" stroke-linecap="round"/>
+      <ellipse rx="22" ry="9" transform="rotate(-32)" fill="none" stroke="url(#c-accent)" stroke-width="2.5"/>
+    </g>
+    <rect x="96" y="60" width="156" height="8" rx="4" fill="#E2E8F0"/>
+    <rect x="96" y="60" width="102" height="8" rx="4" fill="url(#c-grad)"/>
+    <rect x="96" y="80" width="156" height="8" rx="4" fill="#E2E8F0"/>
+    <rect x="128" y="80" width="66" height="8" rx="4" fill="url(#c-accent)"/>
+    <text x="96" y="106" font-family="sans-serif" font-size="11" fill="#94A3B8">Determinate &amp; Indeterminate</text>
+  </g>
+
+  <!-- 3. Toggles -->
+  <g transform="translate(616, 28)">
+    <rect class="card" width="276" height="122" rx="18"/>
+    <text x="20" y="28" class="t">Switches &amp; Toggles</text>
+    <!-- On -->
+    <rect x="24" y="54" width="56" height="30" rx="15" fill="url(#c-grad)"/>
+    <circle cx="65" cy="69" r="11" fill="#FFFFFF"/>
+    <!-- Accent On -->
+    <rect x="96" y="54" width="56" height="30" rx="15" fill="url(#c-accent)"/>
+    <circle cx="137" cy="69" r="11" fill="#FFFFFF"/>
+    <!-- Off -->
+    <rect x="168" y="54" width="56" height="30" rx="15" fill="#CBD5E1"/>
+    <circle cx="183" cy="69" r="11" fill="#FFFFFF"/>
+    <text x="24" y="106" font-family="sans-serif" font-size="11" fill="#94A3B8">Primary On · Accent On · Off</text>
+  </g>
+
+  <!-- 4. Checkboxes & Radios -->
+  <g transform="translate(28, 170)">
+    <rect class="card" width="276" height="122" rx="18"/>
+    <text x="20" y="28" class="t">Selection Controls</text>
+    <!-- Checked -->
+    <rect x="24" y="54" width="26" height="26" rx="8" fill="url(#c-grad)"/>
+    <path d="m30.5 67 4.2 4.2 8.2-8.4" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Indeterminate -->
+    <rect x="64" y="54" width="26" height="26" rx="8" fill="url(#c-grad)"/>
+    <path d="M71 67h12" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/>
+    <!-- Unchecked -->
+    <rect x="104" y="54" width="26" height="26" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="2"/>
+    <!-- Radio On -->
+    <circle cx="170" cy="67" r="13" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="2.5"/>
+    <circle cx="170" cy="67" r="6" fill="#06B6D4"/>
+    <!-- Radio Off -->
+    <circle cx="212" cy="67" r="13" fill="#FFFFFF" stroke="#94A3B8" stroke-width="2"/>
+    <text x="24" y="106" font-family="sans-serif" font-size="11" fill="#94A3B8">Checkbox States &amp; Radio Buttons</text>
+  </g>
+
+  <!-- 5. Sliders (Volume / Brightness) -->
+  <g transform="translate(322, 170)">
+    <rect class="card" width="276" height="122" rx="18"/>
+    <text x="20" y="28" class="t">Sliders &amp; Scrollbar</text>
+    <rect x="24" y="58" width="184" height="8" rx="4" fill="#E2E8F0"/>
+    <rect x="24" y="58" width="122" height="8" rx="4" fill="url(#c-grad)"/>
+    <circle cx="146" cy="62" r="11" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="2.5"/>
+    <!-- Scrollbar track -->
+    <rect x="236" y="42" width="10" height="62" rx="5" fill="#F1F5F9"/>
+    <rect x="237" y="50" width="8" height="32" rx="4" fill="#94A3B8"/>
+    <text x="24" y="106" font-family="sans-serif" font-size="11" fill="#94A3B8">Volume/Brightness &amp; Scroll Thumb</text>
+  </g>
+
+  <!-- 6. Status Dots, Chevrons & Badges -->
+  <g transform="translate(616, 170)">
+    <rect class="card" width="276" height="122" rx="18"/>
+    <text x="20" y="28" class="t">Status &amp; Navigation</text>
+    <!-- Status dots -->
+    <circle cx="34" cy="62" r="6" fill="#10B981"/>
+    <circle cx="58" cy="62" r="6" fill="#06B6D4"/>
+    <circle cx="82" cy="62" r="6" fill="#F59E0B"/>
+    <circle cx="106" cy="62" r="6" fill="#F43F5E"/>
+    <!-- Notification count pill -->
+    <rect x="130" y="51" width="32" height="22" rx="11" fill="#F43F5E"/>
+    <text x="146" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">12</text>
+    <!-- Chevrons -->
+    <g transform="translate(182, 52)" fill="none" stroke="#0F172A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m2 4 6 6 6-6"/>
+      <path d="m26 2 6 6-6 6"/>
+      <path d="m52 14-6-6 6-6"/>
+    </g>
+    <text x="24" y="106" font-family="sans-serif" font-size="11" fill="#94A3B8">Live Dots · Unread Badge · Chevrons</text>
+  </g>
+
+  <!-- 7. Focus Ring & Text Input States -->
+  <g transform="translate(28, 312)">
+    <rect class="card" width="864" height="120" rx="18"/>
+    <text x="20" y="28" class="t">Input Fields, Focus Ring &amp; Context Menu</text>
+    <!-- Normal input -->
+    <rect x="24" y="48" width="236" height="44" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="40" y="75" font-family="sans-serif" font-size="13" fill="#94A3B8">Search files, apps, devices...</text>
+    <!-- Focused input with Sutra ring -->
+    <rect x="284" y="44" width="244" height="52" rx="15" fill="none" stroke="#3B82F6" stroke-width="3" opacity="0.24"/>
+    <rect x="288" y="48" width="236" height="44" rx="12" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.8"/>
+    <text x="304" y="75" font-family="sans-serif" font-size="13" fill="#0F172A">Soft Bus Devices</text>
+    <rect x="408" y="61" width="2" height="18" rx="1" fill="#1D4ED8"/>
+    <!-- Context menu pill bar -->
+    <rect x="556" y="46" width="284" height="48" rx="14" fill="#0F172A"/>
+    <text x="580" y="75" font-family="sans-serif" font-size="13" font-weight="600" fill="#F8FAFC">Cut</text>
+    <text x="632" y="75" font-family="sans-serif" font-size="13" font-weight="600" fill="#38BDF8">Copy</text>
+    <text x="694" y="75" font-family="sans-serif" font-size="13" font-weight="600" fill="#F8FAFC">Paste</text>
+    <text x="758" y="75" font-family="sans-serif" font-size="13" font-weight="600" fill="#F472B6">Handoff</text>
+  </g>
+</svg>

@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering;
 use new_os_abi::syscall::{console, startup};
 
 use crate::files::{self, FileError};
+use crate::sync::RawLock;
 use crate::*;
 
 struct Env {
@@ -29,7 +30,25 @@ struct Env {
     link: Option<Cap>,
     state: Option<Vec<u8>>,
     options: String,
-    output: Option<FileOutput>,
+    output: Option<Output>,
+    inbox: Option<Cap>,
+    input: Input,
+    fonts: Option<Cap>,
+    services: Option<Cap>,
+    variables: Vec<(String, String)>,
+}
+
+enum Output {
+    File(FileOutput),
+    /// To the program on the other side.
+    Pipe(Cap),
+}
+
+enum Input {
+    Console,
+    /// Path, how much was read, and what was read but not used yet.
+    File(String, u64, Vec<u8>),
+    Pipe(Cap, Vec<u8>),
 }
 
 /// Output going to a file, collected into larger writes.
@@ -41,7 +60,7 @@ struct FileOutput {
 }
 
 struct Global(UnsafeCell<Env>);
-// Programs have one thread.
+// Changed before a program starts threads, and later only by its first one. Output has a lock.
 unsafe impl Sync for Global {}
 static ENV: Global = Global(UnsafeCell::new(Env {
     args: Vec::new(),
@@ -62,7 +81,14 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     state: None,
     options: String::new(),
     output: None,
+    inbox: None,
+    input: Input::Console,
+    fonts: None,
+    services: None,
+    variables: Vec::new(),
 }));
+
+static OUTPUT: RawLock = RawLock::new();
 
 /// Must not be held across a call that uses it again.
 fn env() -> &'static mut Env {
@@ -71,7 +97,8 @@ fn env() -> &'static mut Env {
 
 /// Reads the startup messages, if there are any, and returns the argument for `main`.
 #[doc(hidden)]
-pub fn start(arg: u64, cap: u64) -> u64 {
+pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
+    env().inbox = (inbox != 0).then_some(Cap(inbox));
     if arg != startup::ARG {
         STARTUP_CAP.store(cap, Ordering::Relaxed);
         return arg;
@@ -114,12 +141,26 @@ pub fn start(arg: u64, cap: u64) -> u64 {
             startup::OUTPUT => {
                 let path = String::from_utf8_lossy(data).into_owned();
                 let offset = files::stat(&path).map_or(0, |s| s.size);
-                e.output = Some(FileOutput {
+                e.output = Some(Output::File(FileOutput {
                     path,
                     offset,
                     pending: Vec::new(),
                     error: None,
-                });
+                }));
+            }
+            startup::PIPE => e.output = r.cap.map(Output::Pipe),
+            // Without a path: from the inbox.
+            startup::INPUT => match (data, e.inbox) {
+                ([], Some(from)) => e.input = Input::Pipe(from, Vec::new()),
+                ([], None) => {}
+                (path, _) => e.input = Input::File(String::from_utf8_lossy(path).into_owned(), 0, Vec::new()),
+            },
+            startup::FONTS => e.fonts = r.cap,
+            startup::SERVICES => e.services = r.cap,
+            startup::VARIABLES => {
+                let text = String::from_utf8_lossy(data);
+                let all = text.split_terminator('\0').filter_map(|v| v.split_once('='));
+                e.variables.extend(all.map(|(name, value)| (name.into(), value.into())));
             }
             _ => {}
         }
@@ -231,6 +272,41 @@ pub fn old_state() -> &'static [u8] {
     &env().old_state
 }
 
+/// The receiving side of an endpoint, if the program was given one: servers get their
+/// requests there.
+pub fn inbox() -> Option<Cap> {
+    env().inbox
+}
+
+/// Memory with the fonts (see `gfx::fonts`).
+pub fn fonts() -> Option<Cap> {
+    env().fonts
+}
+
+/// Who looks after the servers (see `services`).
+pub fn services() -> Option<Cap> {
+    env().services
+}
+
+pub fn set_services(cap: Option<Cap>) {
+    env().services = cap;
+}
+
+pub fn variables() -> &'static [(String, String)] {
+    &env().variables
+}
+
+pub fn variable(name: &str) -> Option<&'static str> {
+    variables().iter().find(|v| v.0 == name).map(|v| v.1.as_str())
+}
+
+/// Programs started from here get it, too. `None` removes it.
+pub fn set_variable(name: &str, value: Option<&str>) {
+    let all = &mut env().variables;
+    all.retain(|v| v.0 != name);
+    all.extend(value.map(|value| (name.into(), value.into())));
+}
+
 fn to_console(text: &[u8]) -> bool {
     let Some(cap) = env().console else { return false };
     let mut buf = [0; 1024];
@@ -251,18 +327,29 @@ fn to_log(mut text: &[u8]) {
     }
 }
 
-/// Writes to the program's output: a file if redirected, else the console, else the log.
+/// Writes to the program's output: a file or another program if redirected, else the
+/// console, else the log.
 pub fn output(text: &[u8]) {
+    OUTPUT.acquire();
     match &mut env().output {
-        Some(file) => {
+        Some(Output::File(file)) => {
             file.pending.extend_from_slice(text);
             if file.pending.len() >= 16 * 1024 {
                 file.flush();
             }
         }
+        Some(Output::Pipe(to)) => {
+            for part in text.chunks(DISK_BLOCK) {
+                if to.send(part).is_err() {
+                    // Nobody reads this any more, as in `cat large | head`.
+                    let _ = call(SyscallNumber::Exit, 1, 0, 0);
+                }
+            }
+        }
         None if to_console(text) => {}
         None => to_log(text),
     }
+    OUTPUT.release();
 }
 
 impl FileOutput {
@@ -277,7 +364,7 @@ impl FileOutput {
 
 /// Writes out collected output. `false` if some of it was lost.
 pub fn finish_output() -> bool {
-    let Some(file) = &mut env().output else { return true };
+    let Some(Output::File(file)) = &mut env().output else { return true };
     file.flush();
     match file.error {
         None => true,
@@ -301,10 +388,96 @@ pub fn raw_error(line: &[u8]) {
     }
 }
 
-/// Reads a line from the console, including its newline. `None` at the end of input.
-/// Ends the program if the console is gone.
+/// Whether input comes from the user, and not from a file or another program.
+pub fn is_interactive() -> bool {
+    matches!(env().input, Input::Console)
+}
+
+/// Reads a line of input, including its newline. `None` at the end. Ends the program if it
+/// reads from a console that is gone.
 pub fn read_line() -> Option<String> {
-    read(console::READ)
+    if is_interactive() {
+        return read(console::READ);
+    }
+    let mut line = Vec::new();
+    while let Some(part) = read_input() {
+        let end = part.iter().position(|b| *b == b'\n').map_or(part.len(), |i| i + 1);
+        line.extend_from_slice(&part[..end]);
+        if let Input::File(_, _, rest) | Input::Pipe(_, rest) = &mut env().input {
+            *rest = part[end..].to_vec();
+        }
+        if line.ends_with(b"\n") {
+            break;
+        }
+    }
+    (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned())
+}
+
+/// The next part of the input as it is: at least one byte, or `None` at the end.
+pub fn read_input() -> Option<Vec<u8>> {
+    match &mut env().input {
+        Input::Console => read(console::READ).map(String::into_bytes),
+        Input::File(_, _, rest) | Input::Pipe(_, rest) if !rest.is_empty() => Some(core::mem::take(rest)),
+        Input::File(path, at, _) => match files::read(path, *at) {
+            Ok(part) => {
+                *at += part.len() as u64;
+                (!part.is_empty()).then_some(part)
+            }
+            Err(e) => {
+                error(&alloc::format!("{path}: {e}"));
+                exit(1)
+            }
+        },
+        Input::Pipe(from, _) => {
+            let mut buf = alloc::vec![0; MAX_MESSAGE];
+            loop {
+                let r = from.receive(&mut buf).ok()?;
+                if r.len > 0 {
+                    buf.truncate(r.len);
+                    return Some(buf);
+                }
+            }
+        }
+    }
+}
+
+/// How the shell reads a command: the user can move in the line and ask for completions.
+pub enum Edited {
+    Line(String),
+    /// The text before and after the cursor, where the user has pressed Tab. The line stays
+    /// open: go on with [`edit_line`].
+    Tab(String, String),
+    End,
+}
+
+/// What to do with the line that is being edited.
+pub enum Edit<'a> {
+    New,
+    /// Go on after [`Edited::Tab`] with this inserted at the cursor.
+    Insert(&'a str),
+    /// The same, on a new line of the screen.
+    Redraw,
+}
+
+pub fn edit_line(how: Edit) -> Edited {
+    let Some(cap) = env().console else { return Edited::End };
+    let (kind, text) = match how {
+        Edit::New => (console::EDIT_NEW, ""),
+        Edit::Insert(text) => (console::EDIT_INSERT, text),
+        Edit::Redraw => (console::EDIT_REDRAW, ""),
+    };
+    let mut buf = alloc::vec![0; MAX_MESSAGE];
+    let n = match request(cap, &[&[console::EDIT, kind], text.as_bytes()].concat(), &mut buf) {
+        Err(SysError::Closed) => exit(1),
+        Err(_) => return Edited::End,
+        Ok(n) => n,
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    match buf[..n].iter().position(|b| *b == b'\t') {
+        _ if n == 0 => Edited::End,
+        Some(tab) => Edited::Tab(text(&buf[..tab]), text(&buf[tab + 1..n])),
+        None => Edited::Line(text(&buf[..n])),
+    }
 }
 
 /// Like [`read_line`], for passwords: what is typed is not shown.
@@ -353,6 +526,15 @@ pub struct Command<'a> {
     pub name: &'a str,
     pub args: &'a [String],
     pub output: Option<&'a str>,
+    /// Instead of a file: the sending side of a pipe.
+    pub output_pipe: Option<Cap>,
+    /// Read input from this file.
+    pub input: Option<&'a str>,
+    /// The receiving side of a pipe to read input from.
+    pub input_pipe: Option<Cap>,
+    /// For servers: see [`inbox`].
+    pub inbox: Option<Cap>,
+    pub services: Option<Cap>,
     /// Instead of this program's own console.
     pub console: Option<Cap>,
     pub disk: Option<Cap>,
@@ -377,6 +559,11 @@ impl<'a> Command<'a> {
             name,
             args,
             output: None,
+            output_pipe: None,
+            input: None,
+            input_pipe: None,
+            inbox: None,
+            services: None,
             console: None,
             disk: None,
             ready: None,
@@ -403,8 +590,20 @@ impl<'a> Command<'a> {
         let mut output = Vec::from([startup::OUTPUT]);
         output.extend_from_slice(self.output.unwrap_or("").as_bytes());
 
-        let to = endpoint()?;
-        let start = || {
+        let both = endpoint()?;
+        let sides = both.restrict(Rights::READ).and_then(|theirs| {
+            let ours = both.restrict(Rights::WRITE);
+            let inbox = self.input_pipe.or(self.inbox);
+            let pid = ours.and_then(|_| spawn_with_both(self.name, startup::ARG, theirs, inbox));
+            let _ = theirs.close();
+            ours.and_then(|to| pid.map(|pid| (to, pid)).inspect_err(|_| {
+                let _ = to.close();
+            }))
+        });
+        // From here on only the program can receive, so its end is noticed.
+        let _ = both.close();
+        let (to, pid) = sides?;
+        let send = || {
             let caps = [
                 (startup::FILES, self.files),
                 (startup::DISK, self.disk),
@@ -417,6 +616,9 @@ impl<'a> Command<'a> {
                 (startup::SOUND, self.sound),
                 (startup::SCREEN, self.screen.map(|s| s.0)),
                 (startup::FRAMEBUFFER, self.screen.map(|s| s.1)),
+                (startup::FONTS, fonts()),
+                (startup::SERVICES, self.services),
+                (startup::PIPE, self.output_pipe),
             ];
             for (tag, cap) in caps {
                 if let Some(cap) = cap {
@@ -427,29 +629,65 @@ impl<'a> Command<'a> {
                 to.send_with(&[&[startup::STATE], &len.to_le_bytes()[..]].concat(), memory)?;
             }
             to.send_with(&text, self.console.or(console()).unwrap_or(Cap(0)))?;
-            // No more than 8 messages in all: nobody receives them yet.
             if !env().options.is_empty() {
                 to.send(&[&[startup::OPTIONS], env().options.as_bytes()].concat())?;
+            }
+            for (name, value) in variables() {
+                to.send(&[&[startup::VARIABLES], name.as_bytes(), b"=", value.as_bytes(), &[0]].concat())?;
             }
             if self.output.is_some() {
                 to.send(&output)?;
             }
-            let theirs = to.restrict(Rights::READ)?;
-            let pid = spawn_with(self.name, startup::ARG, theirs);
-            theirs.close()?;
-            pid
+            if self.input.is_some() || self.input_pipe.is_some() {
+                to.send(&[&[startup::INPUT], self.input.unwrap_or("").as_bytes()].concat())?;
+            }
+            Ok(())
         };
-        let pid = start();
-        to.close()?;
-        pid
+        let sent = send();
+        let _ = to.close();
+        match sent {
+            // It has ended already; that is told like any other end.
+            Ok(()) | Err(SysError::Closed) => Ok(pid),
+            Err(e) => {
+                let _ = kill(pid);
+                let _ = wait(pid);
+                Err(e)
+            }
+        }
     }
 }
 
-/// Tells the console which child Ctrl-C should end.
-pub fn set_foreground(pid: u64) {
+/// Tells the console which children Ctrl-C should end.
+pub fn set_foreground(pids: &[u64]) {
     if let Some(cap) = env().console {
-        let mut message = [console::FOREGROUND, 0, 0, 0, 0];
-        message[1..].copy_from_slice(&(pid as u32).to_le_bytes());
+        let mut message = Vec::from([console::FOREGROUND]);
+        pids.iter().for_each(|pid| message.extend_from_slice(&(*pid as u32).to_le_bytes()));
         let _ = cap.send(&message);
+    }
+}
+
+/// Is told when the user presses Ctrl-C while there is no child to end.
+pub struct Interrupt(Cap);
+
+impl Interrupt {
+    pub fn watch() -> Option<Self> {
+        let both = endpoint().ok()?;
+        let (receive, send) = (both.restrict(Rights::READ), both.restrict(Rights::WRITE));
+        let _ = both.close();
+        let (receive, send) = (receive.ok()?, send.ok()?);
+        let sent = console().is_some_and(|c| c.send_with(&[console::INTERRUPT], send).is_ok());
+        let _ = send.close();
+        let this = Self(receive);
+        sent.then_some(this)
+    }
+
+    pub fn happened(&self) -> bool {
+        receive_any(self.0, self.0, &mut [0; 8], Wait::Never).is_ok()
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        let _ = self.0.close();
     }
 }

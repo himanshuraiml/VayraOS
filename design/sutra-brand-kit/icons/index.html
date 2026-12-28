@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sutra OS — Light &amp; Dark Icon Pack</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+      background: #EEF2F6;
+      color: #0F172A;
+      padding: 40px 24px 64px;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 32px;
+    }
+    h1 { font-size: 28px; letter-spacing: -0.025em; }
+    p.sub { color: #64748B; font-size: 14px; margin-top: 4px; }
+    .meta {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      color: #475569;
+    }
+    .columns {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 24px;
+    }
+    .panel {
+      border-radius: 24px;
+      padding: 28px;
+      box-shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+    }
+    .panel.light { background: #F6F7FB; border: 1px solid #E2E8F0; color: #0F172A; }
+    .panel.dark { background: #0B1120; border: 1px solid #1E293B; color: #F1F5F9; }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+    .panel.light .panel-head span.dir { color: #64748B; text-transform: none; letter-spacing: 0; font-family: ui-monospace, monospace; }
+    .panel.dark .panel-head span.dir { color: #94A3B8; text-transform: none; letter-spacing: 0; font-family: ui-monospace, monospace; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+    .tile {
+      border-radius: 16px;
+      padding: 18px 10px 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      transition: transform 0.15s ease;
+    }
+    .tile:hover { transform: translateY(-2px); }
+    .panel.light .tile { background: #FFFFFF; border: 1px solid #E2E8F0; }
+    .panel.dark .tile { background: #111827; border: 1px solid #1F2937; }
+    .tile img { width: 28px; height: 28px; }
+    .tile span { font-size: 12px; font-weight: 500; }
+    .panel.light .tile span { color: #475569; }
+    .panel.dark .tile span { color: #CBD5E1; }
+    .note {
+      margin-top: 24px;
+      padding: 16px 20px;
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 16px;
+      font-size: 13px;
+      color: #475569;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background: #F1F5F9;
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #0F172A;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Sutra OS — System Icon Pack</h1>
+        <p class="sub">16 matched 24×24 vector icons (1.85px stroke) in both Light and Dark themes</p>
+      </div>
+      <div class="meta">SVG · Dual Theme · Sprite Ready</div>
+    </header>
+
+    <div class="columns">
+      <div class="panel light">
+        <div class="panel-head">
+          <span>Light Theme</span>
+          <span class="dir">icons/light/*.svg</span>
+        </div>
+        <div class="grid" id="light-grid"></div>
+      </div>
+
+      <div class="panel dark">
+        <div class="panel-head">
+          <span>Dark Theme</span>
+          <span class="dir">icons/dark/*.svg</span>
+        </div>
+        <div class="grid" id="dark-grid"></div>
+      </div>
+    </div>
+
+    <div class="note">
+      <strong>Runtime theming:</strong> Use <code>icons-sprite.svg</code> with <code>&lt;use href="#sutra-files"&gt;</code> and control colors via <code>color</code> (primary), <code>--icon-accent</code>, and <code>--icon-cyan</code>.
+    </div>
+  </div>
+
+  <script>
+    const icons = [
+      ["files", "Files"], ["terminal", "Terminal"], ["browser", "Browser"], ["settings", "Settings"],
+      ["softbus", "Soft Bus"], ["phone-link", "Phone Link"], ["ai-core", "AI Core"], ["capabilities", "Capabilities"],
+      ["wifi", "Wi-Fi"], ["battery", "Battery"], ["audio", "Audio"], ["camera", "Camera"],
+      ["alerts", "Alerts"], ["search", "Search"], ["app-grid", "App Grid"], ["power", "Power"]
+    ];
+    for (const [slug, label] of icons) {
+      document.getElementById("light-grid").innerHTML +=
+        `<div class="tile"><img src="light/${slug}.svg" alt="${label}" /><span>${label}</span></div>`;
+      document.getElementById("dark-grid").innerHTML +=
+        `<div class="tile"><img src="dark/${slug}.svg" alt="${label}" /><span>${label}</span></div>`;
+    }
+  </script>
+</body>
+</html>

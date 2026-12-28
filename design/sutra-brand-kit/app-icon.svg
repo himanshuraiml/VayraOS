@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sutra OS App Icon">
+  <defs>
+    <linearGradient id="ring-primary" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="52%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ring-accent" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="55%" stop-color="#EC4899"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <filter id="badge-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#0F172A" flood-opacity="0.12"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="44" y="44" width="424" height="424" rx="102" ry="102"
+        fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2" filter="url(#badge-shadow)"/>
+
+  <g transform="translate(256, 256) scale(1.52)">
+    <ellipse cx="0" cy="0" rx="78" ry="38" transform="rotate(-32)"
+             fill="none" stroke="url(#ring-accent)" stroke-width="16" stroke-linecap="round"/>
+    <circle cx="0" cy="0" r="64"
+            fill="none" stroke="url(#ring-primary)" stroke-width="18"/>
+    <path d="M -66.15,41.33 A 78 38 -32 0 1 66.15,-41.33"
+          fill="none" stroke="url(#ring-accent)" stroke-width="16" stroke-linecap="round"/>
+    <circle cx="0" cy="0" r="10" fill="#0F172A"/>
+    <circle cx="0" cy="0" r="4" fill="#38BDF8"/>
+  </g>
+</svg>

@@ -114,6 +114,9 @@ struct Server<'a> {
     dhcp: SocketHandle,
     dns: SocketHandle,
     lease: Option<Lease>,
+    /// Who wanted a connection before there was a lease, until this gives up.
+    early: Vec<(Vec<u8>, Cap, u64)>,
+    give_up_at: u64,
     connections: Vec<Connection>,
     next_id: u32,
     datagrams: Option<(SocketHandle, Cap)>,
@@ -122,6 +125,9 @@ struct Server<'a> {
 fn now() -> Instant {
     Instant::from_millis(time_ms() as i64)
 }
+
+/// How long the network may take to give an address before that is an error.
+const PATIENCE_MS: u64 = 5000;
 
 fn main(_: u64) -> u32 {
     match run() {
@@ -136,7 +142,7 @@ fn main(_: u64) -> u32 {
 fn run() -> Result<u32, SysError> {
     let device = env::network_device().ok_or(SysError::Denied)?;
     let ready = env::ready().ok_or(SysError::Denied)?;
-    let (frames, clients) = (endpoint()?, endpoint()?);
+    let (frames, clients) = (endpoint()?, env::inbox().ok_or(SysError::Denied)?);
     let mac = device.listen_to_network(frames)?;
     let mut card = Card {
         device,
@@ -157,21 +163,24 @@ fn run() -> Result<u32, SysError> {
         dhcp,
         dns,
         lease: None,
+        early: Vec::new(),
+        give_up_at: time_ms() + PATIENCE_MS,
         connections: Vec::new(),
         next_id: 1,
         datagrams: None,
     };
-    for cap in [clients.label(OUTGOING)?, clients.restrict(Rights::WRITE)?] {
-        ready.send_with(&[], cap)?;
-        cap.close()?;
-    }
-    ready.close()?;
+    ready.send(&[])?;
 
     let mut buf = [0; MAX_MESSAGE];
     let mut look_at = 0;
     loop {
         s.interface.poll(now(), &mut card, &mut s.sockets);
         s.follow_lease();
+        if s.lease.is_some() || time_ms() >= s.give_up_at {
+            for (m, events, owner) in core::mem::take(&mut s.early) {
+                s.connect(&m, events, owner);
+            }
+        }
         let busy = s.serve();
         // Serving may have made room or added data.
         s.interface.poll(now(), &mut card, &mut s.sockets);
@@ -188,6 +197,9 @@ fn run() -> Result<u32, SysError> {
         }
         if active {
             ms = ms.min(LOOK_MS);
+        }
+        if !s.early.is_empty() {
+            ms = ms.min(s.give_up_at.saturating_sub(time_ms()));
         }
         let mut wait = if ms == u64::MAX { Wait::Forever } else { Wait::Ms(ms) };
         for _ in 0..16 {
@@ -311,6 +323,10 @@ impl Server<'_> {
     }
 
     fn connect(&mut self, m: &[u8], events: Cap, owner: u64) {
+        let too_early = self.lease.is_none() && time_ms() < self.give_up_at;
+        if too_early && self.early.len() < MAX_CONNECTIONS {
+            return self.early.push((m.to_vec(), events, owner));
+        }
         let start = |s: &mut Self| {
             let (port, host) = m.split_first_chunk::<2>().ok_or(NetError::UnknownHost)?;
             let host = core::str::from_utf8(host).map_err(|_| NetError::UnknownHost)?;

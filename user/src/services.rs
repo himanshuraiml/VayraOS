@@ -1,0 +1,42 @@
+//! The servers that `init` keeps running, seen from outside and from inside.
+
+use alloc::string::String;
+
+use crate::*;
+
+/// To `init`. The first byte is the operation.
+pub mod request {
+    /// From a server: send the rest of this message, with the attached capability, to the
+    /// server when it was started again. Replaces what began with the same byte.
+    pub const KEEP: u8 = 1;
+    /// Attached: where to send the list of servers as text.
+    pub const LIST: u8 = 2;
+    /// Name of a server to end; it is then started again. Attached: where to answer, with
+    /// nothing or with what went wrong.
+    pub const RESTART: u8 = 3;
+}
+
+/// For a server: `message` will be sent to it again whenever it has to start anew.
+pub fn keep(message: &[u8], cap: Option<Cap>) {
+    if let Some(to) = env::ready() {
+        let _ = to.try_send_with(&[&[request::KEEP], message].concat(), cap.unwrap_or(Cap(0)));
+    }
+}
+
+fn ask(message: &[u8]) -> Result<String, String> {
+    const NONE: &str = "only the console on the serial port may do this";
+    let mut buf = [0; 1024];
+    let n = env::request(env::services().ok_or(NONE)?, message, &mut buf).map_err(|_| NONE)?;
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+pub fn list() -> Result<String, String> {
+    ask(&[request::LIST])
+}
+
+pub fn restart(name: &str) -> Result<(), String> {
+    match ask(&[&[request::RESTART], name.as_bytes()].concat())? {
+        e if e.is_empty() => Ok(()),
+        e => Err(e),
+    }
+}

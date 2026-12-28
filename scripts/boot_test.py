@@ -2,11 +2,13 @@
 """Builds the kernel, boots it in QEMU and checks what Stages 1 to 5 promise.
 
 Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarch64, openssl)
+ACCEL=tcg emulates the processor instead of using the one of this Mac.
 Independent virtual machines run at the same time.
 Uses temporary disks only; never touches vayraos_disk.img.
 """
+import base64, codecs, io
 import cmath, gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
-import shutil, tempfile, threading, time, zlib
+import shutil, tarfile, tempfile, threading, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 from switch import Switch, cables
@@ -16,9 +18,22 @@ TARGET = "aarch64-unknown-none"
 failures = 0
 
 
+def processor():
+    """Macs with an Apple processor run the machine directly; ACCEL=tcg emulates it."""
+    accel = os.environ.get("ACCEL")
+    if not accel:
+        able = os.uname().machine == "arm64" and subprocess.run(
+            ["sysctl", "-n", "kern.hv_support"], capture_output=True, text=True).stdout.strip() == "1"
+        accel = "hvf" if able else "tcg"
+    return ["-accel", accel, "-cpu", "cortex-a57" if accel == "tcg" else "host"]
+
+
+PROCESSOR = processor()
+
+
 def check(name, ok, log=""):
     global failures
-    print(("ok    " if ok else "FAIL  ") + name)
+    print(("ok    " if ok else "FAIL  ") + name, flush=True)
     if not ok:
         failures += 1
         print("----- serial log -----\n" + log + "\n----------------------")
@@ -35,7 +50,11 @@ class CpuBudget:
     """Limits busy virtual CPUs, so timing checks stay reliable and the Mac responsive."""
 
     def __init__(self):
-        self.free = max(4, (os.cpu_count() or 4) - 2)
+        cores = os.cpu_count() or 4
+        # Without emulation most machines sleep most of the time.
+        self.free = cores * 2 if "hvf" in PROCESSOR else max(4, cores - 2)
+        # For several runs of this script at once.
+        self.free = int(os.environ.get("CPUS", self.free))
         self.cond = threading.Condition()
 
     def take(self, n):
@@ -91,7 +110,7 @@ def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), s
     with tempfile.TemporaryDirectory() as tmp:
         log_path = os.path.join(tmp, "serial.log")
         cmd = ["qemu-system-aarch64", "-machine", machine, "-smp", str(cpus),
-               "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57",
+               "-global", "virtio-mmio.force-legacy=false", *PROCESSOR,
                "-m", memory, "-display", "none", "-monitor", "stdio",
                "-serial", "file:" + log_path, "-kernel", kernel]
         if disk:
@@ -155,7 +174,7 @@ class Shell:
         self.cpus = 0 if reserved else cpus
         budget.take(self.cpus)
         cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-smp", str(cpus),
-               "-global", "virtio-mmio.force-legacy=false", "-cpu", "cortex-a57", "-m", memory,
+               "-global", "virtio-mmio.force-legacy=false", *PROCESSOR, "-m", memory,
                "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
                *(RANDOM if random else []), *extra]
         if files:
@@ -163,6 +182,7 @@ class Shell:
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.text = ""
         self.at = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def __enter__(self):
         return self
@@ -195,18 +215,18 @@ class Shell:
                 data = os.read(self.p.stdout.fileno(), 65536)
                 if not data:
                     raise EOFError("machine stopped")
-                self.text += data.decode("ascii", "replace").replace("\r", "")
+                self.text += self.decoder.decode(data).replace("\r", "")
 
     def prompt(self, timeout=30):
         """Waits for the next prompt; returns the output before it."""
         out = self.until("$ ", timeout)
         return out[:out.rfind("\n") + 1]
 
-    def content(self, path):
+    def content(self, path, prompt="/$ "):
         """What is in a file, also if it does not end with a new line."""
         self.type(f"cat {path}\n")
         self.until(f"cat {path}\n")
-        return self.until("/$ ")
+        return self.until(prompt)
 
     def run(self, command, timeout=30):
         self.type(command + "\n")
@@ -254,7 +274,7 @@ def files_and_folders(tmp, start):
                          ("ls new/x", "no such file"), ("nope", "no such command"),
                          ("cp a b", "is a folder"), ("cp -r a a/b", "into itself"),
                          ("mv a a/b", "invalid name"), ("mkdir a", "already exists"),
-                         ("ls -z", "unknown option"), ("echo 'x", "closing quote"),
+                         ("ls -z", "unknown option"), ("echo x &", "background"),
                          ("echo x > a", "is a folder"), ("cat " + "y" * 200, "invalid name")]:
             yield c, error in s.run(c)
         yield "sync", s.run("sync") == ""
@@ -293,6 +313,112 @@ def console_keys(tmp, start):
         listing = s.run("ps")
         yield "nothing left running", all(n in listing for n in ("fsd", "sh", "ps")) \
             and not any(n in listing for n in ("cat", "fstest", "crash"))
+
+
+def shell_language(tmp, start):
+    with start(new_disk(tmp, 16)) as s:
+        s.prompt()
+
+        def gives(command, expected):
+            return f"{command!r} gives {expected!r}", s.run(command) == expected
+
+        s.run("cd /Documents")
+        yield gives("echo b > b.txt; echo a > a.txt; echo 'x y' > 'c d.txt'", "")
+        yield gives("cat *.txt | sort -r | head -n 2", "x y\nb\n")
+        yield gives("ls | grep -v Notes | wc -l", "3\n")
+        yield gives("cat < b.txt > copy; cat copy a.txt >> both; cat both", "b\na\n")
+        yield gives("echo *.txt no*", "a.txt b.txt c d.txt no*\n")
+        yield gives("for f in *.txt; do cat \"$f\"; done | cat", "if, while and for cannot be used with |\n")
+        yield gives("NAME='two words'; echo $NAME \"$NAME\" '$NAME'", "two words two words $NAME\n")
+        yield gives("env", "")
+        yield gives("export NAME; sh -c 'echo $NAME'; X=5 sh -c 'echo $X'; echo [$X]", "two words\n5\n[]\n")
+        yield gives("alias ll='ls -l'; ll b.txt", "           2  b.txt\n")
+        yield gives("nope; echo $?; cat nope || echo failed",
+                    "nope: no such command (try help)\n127\ncat: /Documents/nope: no such file or folder\nfailed\n")
+        yield gives("i=0; while [ $i -lt 3 ]; do i=$((i + 1)); echo $i; done", "1\n2\n3\n")
+        yield gives("x=$(cat *.txt | wc -l); echo $x lines; echo $(pwd)", "3 lines\n/Documents\n")
+        yield gives("cat nope | wc -c", "cat: /Documents/nope: no such file or folder\n0\n")
+        yield gives("nope | wc -c", "nope: no such command (try help)\n0\n")
+        yield gives("help | grep -c Shell: ", "1\n")
+        yield gives("read a b < 'c d.txt'; echo $b$a", "yx\n")
+        # More goes through than any pipe can hold, and nobody waits for what nobody reads.
+        s.run("for i in 1 2 3 4 5; do cat both both both both >> both2; cat both2 both2 >> both; done")
+        size = s.run("wc -c both").split()[0]
+        yield f"a lot through three pipes: {size}", int(size) > 50_000 \
+            and s.run("cat both | cat | cat | wc -c") == size + "\n"
+        yield gives("cat both | head -n 1", "b\n")
+        yield gives("x=$(cat both | sort | uname); echo $x | wc -l", "1\n")
+        s.type("cat > script\n# Greets.\nfor name\ndo\n  echo \"Hello $name\"\ndone\n"
+               "if test $# = 2; then\n  exit 4\nfi\n\x04")
+        s.prompt()
+        yield gives("sh script you 'my friend'; echo $?", "Hello you\nHello my friend\n4\n")
+        yield gives("./script me", "Hello me\n")
+        yield gives("sh nope", "sh: /Documents/nope: no such file or folder\n")
+        # Several lines.
+        s.type("if true\nthen echo 'one\ntwo'\nfi\n")
+        yield "goes on in the next line", s.prompt().endswith("one\ntwo\n")
+        s.type("echo 'abc\n\x03")
+        s.prompt()
+        # Editing: arrows, Home, Delete, history.
+        s.type("ehco 12\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x08\x1b[ChX\x1b[D\x1b[3~\x1b[F3\n")
+        first = s.prompt()
+        s.type("\x10\x08\x08\x0845\n")
+        yield "edits a line and one from the history", \
+            first.endswith("\n123\n") and s.prompt().endswith("\n45\n")
+        yield "history", "45" in s.run("history | tail -n 2")
+        s.type("cat sc\tyo\x15ec\t\x15cat c\\ \t| wc\t -l\n")
+        yield f"completes names: {s.text[-300:]!r}", s.prompt().endswith("\n1\n")
+        s.type("cat b\t\x15")
+        s.until("b.txt")
+        yield "shows what there is", "both2" in s.prompt()
+        # Ctrl-C ends all of it, also what the shell does itself.
+        for busy in ["cat | cat | wc", "while true; do true; done", "while true; do sleep 0.05; done",
+                     "sh -c 'while true; do sleep 0.05; done'", "read x"]:
+            s.type(busy + "\n")
+            s.until(busy + "\n")
+            time.sleep(0.5)
+            s.type("\x03")
+            s.prompt(10)
+        # The keys may come out as another prompt.
+        s.run("sync")
+        listing = s.run("ps")
+        yield f"nothing left running: {listing}", not any(n in listing for n in ("cat", "sleep", "wc"))
+        s.type("echo 'नमस्ते é' | grep म\n")  # Signs change letters that were shown before.
+        yield "other scripts", s.prompt().endswith("\nनमस्ते é\n")
+        s.run("echo \"alias hi='echo hello'\" > .profile; echo 'export PLACE=here' >> .profile; sync")
+    with start(os.path.join(tmp, "disk16.img")) as s:
+        s.prompt()
+        yield "what .profile sets", s.run("hi $PLACE") == "hello here\n"
+
+
+def restarts(tmp, start):
+    """Servers that end are started again, and what uses them goes on."""
+    with Site(tmp) as site, start(new_disk(tmp, 16), extra=NETWORK) as s:
+        site.pages = {"/text": ("text/plain", b"hello\n")}
+        s.prompt()
+        get = lambda: s.run(f"get {site.plain}/text -", 60)
+        yield "before", get().endswith("hello\n")
+        yield "list", all(f"{n:<8} {t}" in s.run("service")
+                          for n, t in [("netd", "running"), ("linkd", "running"), ("soundd", "not available")])
+        for i in range(1, 4):
+            out = s.run("service restart netd")
+            yield f"network works after restart {i}: {out!r}", get().endswith("hello\n")
+        listing = s.run("service")
+        yield f"both were started again: {listing}", all(
+            re.search(rf"{n} +running, started again {t} times", listing) for n, t in [("netd", 3), ("linkd", 3)])
+        yield "names", s.run("service restart sh") == "service: no such service\n"
+        yield "programs in between may not do that", \
+            "only the console" in s.run("sh -c 'service restart netd'")
+        # One that fails again and again is left alone, and nobody waits for it.
+        for _ in range(12):
+            s.run("service restart netd")
+            time.sleep(0.1)
+            if "netd     not available" in s.run("service"):
+                break
+            time.sleep(1.5)
+        yield "is left alone in the end", "left alone" in s.text
+        yield "and that is an error", "no network" in get()
+        yield "the rest works", s.run("echo ok") == "ok\n"
 
 
 def full_disk(tmp, start):
@@ -608,6 +734,11 @@ class Site:
                     inside = "who=me" in self.headers.get("Cookie", "")
                     color = b"#0000ff" if inside else b"#ff00ff"
                     return self.answer(200, b"<body bgcolor=%s>" % color, **{"Content-Type": "text/html"})
+                if self.path in ("/mark", "/mine"):
+                    known = self.path == "/mark" or "strict=1" in self.headers.get("Cookie", "")
+                    return self.answer(200, b"<body bgcolor=%s>" % (b"#0000ff" if known else b"#ff00ff"),
+                                       **{"Content-Type": "text/html"},
+                                       **({"Set-Cookie": "strict=1; SameSite=Strict"} if self.path == "/mark" else {}))
                 if self.path == "/slow":
                     time.sleep(6)
                 if self.path in site.pages:
@@ -620,6 +751,13 @@ class Site:
                     self.answer(200, site.TEXT)
                 elif self.path == "/large":
                     self.answer(200, random.Random(1).randbytes(site.LARGE))
+                elif self.path == "/endless":
+                    self.send_response(200)
+                    self.send_header("Content-Length", 1 << 30)
+                    self.end_headers()
+                    while True:  # Until the guest hangs up.
+                        self.wfile.write(bytes(4096))
+                        time.sleep(0.02)
                 elif self.path == "/ca":
                     self.answer(200, open(f"{site.tmp}/ca.der", "rb").read())
                 elif self.path == "/moved":
@@ -728,7 +866,7 @@ def downloads(tmp, start):
                 yield f"{name}: {reason}", reason in out
             yield "no remains of failed downloads", "bad" not in s.run("ls /")
             # A client that is ended in the middle must not harm others.
-            s.type(f"get -c /ca {site.url}/large /ended\n")
+            s.type(f"get -c /ca {site.url}/endless /ended\n")
             time.sleep(1)
             s.type("\x03")
             s.prompt()
@@ -902,25 +1040,26 @@ def link_desktops(tmp, start):
         s.prompt()
         s.move(5, 5)
     laptop.open("settings")
-    tab(laptop, "devices")
+    page(laptop, "sutra")
     phone.click(325, 212)
     phone.running("settings")
     phone.settle()
-    phone.click(277, 67)
+    phone.settle("link-phone-list")
+    phone.click(200, 180)  # Sutra Link
     phone.settle("link-phone")
     laptop.settle("link-laptop")
-    laptop.click(380, 220)  # Show a code
+    laptop.click(500, 240)  # Show a code
     eventually(lambda: "Code" in laptop.run("link"))
     laptop.settle("link-code")
     code = re.search(r"Code: (\d+)", laptop.run("link"))[1]
     eventually(lambda: "Nearby" in phone.run("link"))
     time.sleep(1)
     phone.settle("link-found")
-    phone.click(70, 230)
+    phone.click(200, 281)
     phone.settle("link-entering")
     for d in code:  # With the keys on the screen
         x, y = (1, 3) if d == "0" else ((int(d) - 1) % 3, (int(d) - 1) // 3)
-        phone.click(57 + 84 * x, 199 + 42 * y)
+        phone.click(116 + 84 * x, 211 + 42 * y)
     yield "paired on the screen", linked(laptop, phone)
     time.sleep(1)
     laptop.settle("link-laptop-paired")
@@ -983,7 +1122,7 @@ def link_desktops(tmp, start):
 
     laptop.open("files")
     laptop.press("down")
-    laptop.click(902, 191)  # Send
+    laptop.click(760, 174)  # Send
     yield "Files sends a file", eventually(
         lambda: "pasted.txt" in phone.run("ls /Documents/Received"))
     laptop.settle("link-files")
@@ -1032,7 +1171,7 @@ def link_locked(tmp, start):
     used = busy(a)
     yield f"the connection keeps the CPU busy ({used:.1%})", used < 0.012
     a.open("settings")
-    tab(a, "password")
+    page(a, "password")
     a.keyboard("first pass\tfirst pass\n")
     a.settle()
     a.run("sync")
@@ -1072,16 +1211,20 @@ def link_transfers(tmp, start):
         yield "arrives unchanged", b.run("sum /Documents/Received/large") == (
             f"{content:08x} {size} /Documents/Received/large\n")
 
-        a.type("link send /large\n")
-        time.sleep(0.4)
+        def start_sending(part):
+            """Returns while the file is on its way, however fast the machines are."""
+            before, end = switch.passed, time.time() + 20
+            a.type("link send /large\n")
+            while switch.passed < before + size * part and time.time() < end:
+                time.sleep(0.002)
+
+        start_sending(0.1)
         a.type("\x03")
         a.prompt()
         yield "ended by Ctrl-C: no remains", eventually(
             lambda: b.run("ls /Documents/Received") == "large\n")
 
-        before = switch.passed
-        a.type("link send /large\n")
-        eventually(lambda: switch.passed > before + size // 4)
+        start_sending(0.2)
         switch.cut = True
         yield "cable cut: the sender is told", "lost" in a.until("$ ", 60)
         yield "the receiver keeps no part", eventually(
@@ -1100,11 +1243,93 @@ def link_transfers(tmp, start):
     switch.close()
 
 
-def tab(s, name, before=0):
-    """Shows a part of the Settings app. Each window opened `before` it moved its place."""
-    at = {"look": 330, "apps": 406, "password": 510, "about": 616, "devices": 700}[name]
-    s.click(at + 30 * before, 111 + 30 * before)
+def page(s, name):
+    """Shows a page of the Settings app by searching for it."""
+    s.press("ctrl", "f")
+    s.keyboard(name + "\n")
     s.settle()
+
+
+def settings_pages(tmp, start):
+    """The pages of Settings, wallpapers, and what the mouse looks like."""
+    disk = new_disk(tmp, 32)
+    card = ["-audiodev", "none,id=s", "-device", "virtio-sound-device,audiodev=s"]
+    settings = lambda s: s.content("/System/settings").split()
+
+    def shape(s, x, y):
+        """Width and height of what is drawn for the mouse there."""
+        s.move(5, 5)
+        without = s.settle()
+        s.move(x, y)
+        s.see(lambda p: p != without)
+        shown = s.settle(f"mouse-{x}-{y}")
+        # Of the text cursor in fields and the like, nothing blinks.
+        spots = [(i, j) for j in range(y - 16, min(y + 28, 720)) for i in range(x - 16, x + 28)
+                 if pixel(shown, i, j) != pixel(without, i, j)]
+        return tuple(max(p[k] for p in spots) - min(p[k] for p in spots) + 1 for k in (0, 1))
+
+    with start(disk, tmp, network=NETWORK + card, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.move(5, 5)
+        midnight = s.settle("kit-desktop")
+        s.open("settings")
+        s.settle("settings-appearance")
+        for name in ["password", "apps", "time", "storage", "about", "sutra", "wallpaper"]:
+            page(s, name)
+            s.settle(f"settings-{name}")
+        s.click(494, 284)  # Orbit Dark
+        s.settle("wallpaper-orbit")
+        yield "wallpaper is kept", "wallpaper=sutra-dark" in settings(s)
+        orbit = s.screenshot()
+        yield "and shown", pixel(orbit, 60, 100) != pixel(midnight, 60, 100)
+        s.click(230, 300)  # Appearance, in the list
+        s.settle()
+        s.click(612, 213)  # Daylight
+        yield "theme", s.see(lambda p: sum(pixel(p, 700, 500)) > 600) and "theme=Daylight" in settings(s)
+        yield "it leaves a chosen wallpaper alone", pixel(s.settle("settings-light"), 60, 100) == pixel(orbit, 60, 100)
+        page(s, "background")
+        s.click(930, 158)  # Use the wallpaper of the theme
+        yield "wallpaper of the theme", s.see(lambda p: sum(pixel(p, 60, 100)) > 500)
+        s.settle("settings-light-wallpaper")
+        page(s, "volume")
+        s.click(809, 186)
+        s.settle("settings-sound")
+        loud = next((int(v[7:]) for v in settings(s) if v.startswith("volume=")), 0)
+        yield f"volume with the mouse: {loud}", 75 <= loud <= 85
+        s.press("left")
+        s.settle()
+        yield "and with keys", f"volume={loud - 5}" in settings(s)
+        s.press("down")  # Password
+        s.keyboard("one")
+        s.settle("settings-keys")
+        s.press("ctrl", "f")
+        s.keyboard("disk")
+        s.settle("settings-search")
+        s.press("esc")
+        s.click(426, 681)
+        s.settle("kit-launcher")
+        s.press("esc")
+
+        (w, h) = shape(s, 1100, 300)
+        yield f"arrow on the desktop: {w} x {h}", 8 < w < 24 and 12 < h < 28
+        (w, h) = shape(s, 250, 107)
+        yield f"text in a field: {w} x {h}", h > 1.5 * w
+        (w, h) = shape(s, 995, 400)
+        yield f"at the side of a window: {w} x {h}", w > 1.5 * h
+        (w, h) = shape(s, 600, 638)
+        yield f"at the bottom of it: {w} x {h}", h > 1.5 * w
+        s.run("mkdir /Documents/Folder")
+        s.run("echo x > /Documents/a.txt")
+        s.open("files")
+        s.settle("kit-files")
+    with start(disk, tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        yield "kept after a restart", sum(pixel(s.settle("kit-light"), 60, 100)) > 500
+        s.run("echo wallpaper=../../x > /System/settings")
+        s.run("sync")
+    with start(disk, tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        yield "an unknown wallpaper is not used", pixel(s.settle(), 60, 100) == pixel(midnight, 60, 100)
 
 
 def login(tmp, start):
@@ -1130,7 +1355,7 @@ def login(tmp, start):
         s.run(f"echo {secret.decode()} > /Documents/secret.txt")
         desktop = s.settle()
         s.open("settings")
-        tab(s, "password")
+        page(s, "password")
         s.keyboard("first pass\tfirst pasS\n")
         s.settle("password-different")
         s.run("sync")
@@ -1187,7 +1412,7 @@ def login(tmp, start):
         s.press("alt", "f4")
         s.running("edit", 0)
         s.open("settings")
-        tab(s, "password", 1)
+        page(s, "password")
         s.keyboard("wrong\tsecond\tsecond\n")
         time.sleep(0.5)
         s.settle("old-password-wrong")
@@ -1205,9 +1430,9 @@ def login(tmp, start):
         yield "changed", s.content("/Documents/secret.txt") == secret.decode() + "\n"
         enter(s, "second")
         s.open("settings")
-        tab(s, "password")
+        page(s, "password")
         s.keyboard("second")
-        s.click(567, 310)  # Remove
+        s.click(500, 546)  # Remove
         time.sleep(0.5)
         s.settle("password-removed")
         s.run("sync")
@@ -1230,7 +1455,7 @@ def old_disk(tmp, start):
         yield "still there", s.content("/Documents/old.txt") == "from before\n"
         s.run("echo new > /Documents/new.txt")
         s.open("settings")
-        tab(s, "password")
+        page(s, "password")
         s.settle("old-disk")
         s.keyboard("password\tpassword\n")
         s.settle()
@@ -1283,10 +1508,14 @@ def permissions(tmp, start):
         s.running("edit", 0)
 
         s.open("settings")
-        tab(s, "apps", 2)
+        page(s, "apps")
         s.settle("apps")
-        s.click(840, 311)  # Terminal, Internet: No
-        s.click(594, 273)  # Editor, Files: Documents -> All
+        s.click(700, 256)  # Terminal
+        s.click(995, 369)  # Internet: No
+        s.settle("app-changed")
+        s.click(464, 117)  # Back
+        s.click(700, 212)  # Editor
+        s.click(600, 283)  # Files: All
         s.settle("apps-changed")
         settings = s.content("/System/settings")
         yield "kept", "access.term=All\n" in settings and "access.edit=All\n" in settings
@@ -1337,10 +1566,10 @@ def app_files(tmp, start):
     with start(files, tmp, kind=Desktop) as s:
         s.until("Desktop ready.")
         s.open("files")
-        s.click(340, 101)  # New folder
+        s.click(170, 164)  # New folder
         s.keyboard("work\n")
         s.settle()
-        s.click(434, 101)  # New file
+        s.click(256, 164)  # New file
         s.keyboard("plan.txt\n")
         s.settle()
         yield "created", s.run("ls /Documents") == "plan.txt\nwork/\n"
@@ -1398,7 +1627,7 @@ def app_files(tmp, start):
         yield "deleted", s.run("ls /Documents") == "work/\n"
         s.open("settings")
         dark = pixel(s.settle(), 5, 500)
-        s.click(555, 240)  # Daylight
+        s.click(612, 213)  # Daylight
         yield "theme changes everywhere", s.see(lambda p: sum(pixel(p, 5, 500)) > 3 * sum(dark) + 100)
         s.settle("daylight")
         yield "theme is stored", s.content("/System/settings") == "theme=Daylight\n"
@@ -1637,7 +1866,7 @@ def sound(tmp, start):
 def small_links(page):
     """Where the links in the middle of the Browser's start page are, from top to bottom."""
     lines = []
-    for y in range(300, 700):
+    for y in range(300, 640):
         blue = [x for x in range(500, 780) if pixel(page, x, y)[2] > 180 and pixel(page, x, y)[0] < 60]
         if blue and (not lines or y - lines[-1][1] > 6):
             lines.append((blue[len(blue) // 2], y))
@@ -1834,7 +2063,8 @@ def web_sleep(tmp, start):
             s.running("webscript", 0)
             left = before - free_kib(s)
             print(f"[web-sleep] {left} KiB while asleep")
-            yield "nothing runs and next to no memory is used", left < 100
+            # Most of it is what the servers keep for the next time; it does not grow.
+            yield f"nothing runs and next to no memory is used: {left} KiB", left < 200
             asked = len(site.asked)
             s.open("browser")
             yield "the same place of the page", shows(s, GREEN)
@@ -1852,6 +2082,462 @@ def web_sleep(tmp, start):
             time.sleep(5)
             s.running("browser")
             yield "a page with something written in it stays", True
+
+
+def web_tabs(tmp, start):
+    """Several pages in one window. Those that nobody looks at sleep."""
+    WHITE, GREEN, BLUE, YELLOW, PINK = (255, 255, 255), (0, 128, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255)
+    disk = new_disk(tmp, 16)
+    with Site(tmp) as site:
+        block = "style='display:block;width:600px;height:100px;background:#808080'"
+        script = "<script>let n = 0; setInterval(() => n++, 100)</script>"
+        for name, body in {
+            "one": f"<title>One</title><body style='margin:0;background:#0000ff'><a href=/two target=_blank {block}></a><a href=/three {block}></a>"
+                   f"<div {block} onclick=\"window.open('/four'); window.open('/five')\"></div>{script}",
+            "two": f"<title>Two</title><body style='margin:0'><div style='height:3000px'></div><div style='height:3000px;background:#008000'></div>{script}",
+            "three": f"<title>Three</title><body style='background:#ffff00'>{script}",
+            "four": "<title>Four</title><body style='background:#ff00ff'>",
+            "stranger": f"<body style='margin:0'><a href={site.plain}/mine target=_blank {block}></a>",
+        }.items():
+            site.pages["/" + name] = "text/html", body.encode()
+        # The same server under an address that counts as another site.
+        port = site.plain.rsplit(":", 1)[1]
+        other = [NETWORK[0], f"{NETWORK[1]},guestfwd=tcp:10.0.2.9:80-cmd:nc 127.0.0.1 {port}", *NETWORK[2:]]
+        shows = lambda s, color: s.see(lambda p: pixel(p, 900, 500) == color, 20)
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(disk) as s:
+            s.until("/$ ")
+            s.run("echo sleep_after=4 > /System/settings")
+            s.run("sync")
+        with start(disk, tmp, kind=Desktop, network=other) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/one")
+            yield "a page", shows(s, BLUE)
+            s.settle()
+            s.click(300, 164)
+            yield "a link opens a tab", shows(s, WHITE)
+            s.settle("web-tabs")
+            s.press("end")
+            yield "at its end", shows(s, GREEN)
+            s.running("webscript", 2)
+            s.press("ctrl", "1")
+            yield "the first tab", shows(s, BLUE)
+            s.running("webscript", 1)
+            yield "the hidden one sleeps", True
+            asked = len(site.asked)
+            s.press("ctrl", "2")
+            yield "and is at the same place when it is looked at", shows(s, GREEN) and site.asked[asked:] == ["/two"]
+            s.press("ctrl", "tab")
+            yield "around to the first", shows(s, BLUE)
+            s.settle()
+            asked = len(site.asked)
+            s.events(("key", {"down": True, "key": {"type": "qcode", "data": "ctrl"}}))
+            s.click(300, 298)
+            s.events(("key", {"down": False, "key": {"type": "qcode", "data": "ctrl"}}))
+            end = time.time() + 10
+            while "/three" not in site.asked[asked:] and time.time() < end:
+                time.sleep(0.1)
+            s.settle()
+            yield "Ctrl and a click: a tab behind this one", "/three" in site.asked[asked:] and shows(s, BLUE)
+            s.press("ctrl", "3")
+            yield "it is there", shows(s, YELLOW)
+            s.click(100, 86)
+            yield "a click on a tab", shows(s, BLUE)
+            s.settle()
+            s.click(300, 398)
+            yield "a page opens a tab when the user clicks", shows(s, PINK)
+            s.settle("web-tabs-many")
+            yield "but only one", "/five" not in site.asked
+            s.press("ctrl", "w")
+            yield "closed", shows(s, YELLOW)
+            s.press("ctrl", "shift", "t")
+            yield "and open again", shows(s, PINK)
+            s.settle()
+            s.click(426 + 54 * APPS.index("browser"), 681)  # Minimizes it.
+            s.running("browser", 0, 20)
+            asked = len(site.asked)
+            s.open("browser")
+            yield "all tabs of a window sleep", shows(s, PINK) and site.asked[asked:] == ["/four"]
+            s.press("ctrl", "2")
+            yield "and are still there", shows(s, GREEN)
+            s.settle()
+            s.click(382, 86)
+            s.settle()
+            s.press("ctrl", "2")
+            yield "the button closes a tab", shows(s, YELLOW)
+            s.settle()
+            s.click(1257, 125)
+            s.settle("web-tabs-new")
+            s.keyboard(f"{site.plain}/four\n")
+            yield "a new tab is ready for an address", shows(s, PINK)
+            for _ in range(4):
+                s.settle()
+                s.press("ctrl", "w")
+            s.running("browser", 0)
+            yield "without tabs the window closes", True
+
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/mark")
+            shows(s, BLUE)
+            go(s, f"{site.plain}/mine")
+            yield "the user is known", shows(s, BLUE)
+            go(s, "http://10.0.2.9/stranger")
+            yield "a page of someone else", shows(s, WHITE)
+            s.settle()
+            s.click(300, 164)
+            yield "its link does not bring the cookie along", shows(s, PINK)
+            s.press("ctrl", "1")
+            yield "back", shows(s, WHITE)
+            time.sleep(6)
+            asked = len(site.asked)
+            s.press("ctrl", "2")
+            yield "nor does it after sleeping", shows(s, PINK) and site.asked[asked:] == ["/mine"]
+            s.settle()
+            asked = len(site.asked)
+            s.press("ctrl", "r")
+            end = time.time() + 10
+            while site.asked[asked:] != ["/mine"] and time.time() < end:
+                time.sleep(0.1)
+            s.settle()
+            yield "or when it is loaded again", site.asked[asked:] == ["/mine"] and shows(s, PINK)
+
+
+def file_manager(tmp, start):
+    """Opening, sorting, searching, the trash, two folders side by side, and the icons view."""
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.run("mkdir /Documents/work")
+        s.run("mkdir /Documents/work/deep")
+        for path, text in [("a.txt", "a long text here"), ("b.txt", "b"), ("plan.txt", "plan it"), ("work/deep/planet.md", "far")]:
+            s.run(f"echo {text} > /Documents/{path}")
+        ls = lambda folder="/Documents": s.run(f"ls {folder}").split()
+        row = lambda i: (500, 223 + 30 * i)
+        s.open("files")
+        s.click(*row(3), times=2)
+        s.running("edit")
+        s.settle()
+        s.keyboard("now ")
+        s.press("ctrl", "s")
+        s.settle()
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        s.settle()
+        yield "a double click opens the editor", s.content("/Documents/plan.txt") == "now plan it\n"
+
+        s.click(*row(1))  # a.txt, which becomes the last one:
+        s.click(990, 195)  # by size
+        s.settle("files-sorted")
+        s.press("delete")
+        s.settle()
+        s.press("ret")
+        s.settle()
+        yield f"sorting does not change what is selected: {ls()}", ls() == ["b.txt", "plan.txt", "work/"]
+        s.click(*row(1))
+        s.events(("key", {"down": True, "key": {"type": "qcode", "data": "ctrl"}}))
+        s.click(*row(1))
+        s.events(("key", {"down": False, "key": {"type": "qcode", "data": "ctrl"}}))
+        s.press("delete")
+        s.settle()
+        s.press("ret")
+        s.settle()
+        yield "nothing selected, nothing deleted", ls() == ["b.txt", "plan.txt", "work/"]
+        s.click(350, 195)  # by name again
+
+        s.press("ctrl", "f")
+        s.keyboard("planet")
+        s.settle()
+        s.click(900, 161)  # Subfolders
+        s.settle("files-search")
+        s.click(400, 161)
+        s.press("ret")
+        s.press("f2")
+        s.settle()
+        s.keyboard("moon.md\n")
+        s.settle()
+        yield "a file that was found is renamed where it is", ls("/Documents/work/deep") == ["moon.md"]
+        s.press("esc")
+        s.settle()
+
+        s.press("w")  # Jumps to `work`.
+        s.press("ret")
+        s.press("d")
+        s.press("ret")
+        s.settle()
+        s.press("down")
+        s.press("delete")
+        s.settle()
+        s.press("ret")
+        s.settle()
+        yield "into the trash", ls("/Documents/work/deep") == []
+        s.click(166, 339)  # Trash
+        s.settle("files-trash")
+        s.press("m")
+        s.click(150, 164)  # Restore
+        s.settle()
+        yield "and back to its own folder", ls("/Documents/work/deep") == ["moon.md"] and "a.txt" in ls("/.Trash")
+
+        s.click(166, 228)  # Home
+        s.press("b")
+        s.press("f3")
+        s.settle("files-split")
+        s.click(850, 400)
+        s.press("ctrl", "l")
+        s.keyboard("/Documents/work\n")
+        s.settle()
+        s.click(400, 500)
+        s.press("b")
+        s.settle()
+        s.click(690, 164)  # Copy across
+        s.settle("files-across")
+        yield f"copied to the other side: {ls('/Documents/work')}", ls("/Documents/work") == ["b.txt", "deep/"] and "b.txt" in ls()
+        s.press("f3")
+
+        for i in range(40):
+            s.run(f"echo {i} > /Documents/n{i}")
+        s.click(231, 127)  # Reload
+        s.click(759, 164)  # Icons
+        top = s.settle("files-grid")
+        s.move(600, 400)
+        s.events(("btn", {"button": "wheel-down", "down": True}))
+        s.events(("btn", {"button": "wheel-down", "down": False}))
+        yield "icons can be scrolled", s.settle() != top
+        s.press("end")
+        s.settle("files-grid-end")
+        s.press("ret")
+        s.running("edit")
+        s.settle()
+        s.press("end")
+        s.keyboard("x")
+        s.press("ctrl", "s")
+        s.settle()
+        yield "to the last one", s.content("/Documents/plan.txt") == "now plan itx\n"
+
+
+# 64 x 32 pixels, the left half red and the right half blue.
+JPEG = base64.b64decode(
+    "/9j/wAARCAAgAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9"
+    "AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNk"
+    "ZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo"
+    "6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
+    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0"
+    "dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3"
+    "+Pn6/9sAQwACAgICAgIDAgIDBQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/9sA"
+    "QwECAgIEBAQHBAQHEAsJCxAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ/90ABAAE/9oA"
+    "DAMBAAIRAxEAPwD4vooor+Uz/fwKKKKAPkOiiiv+qg/5rwooooA//9D4vooor+Uz/fwKKKKAPkOiiiv+qg/5rwooooA//9k=")
+
+
+def pictures(tmp, start):
+    """The window is 760 wide, starts at (185, 44) and has the picture in its middle."""
+    RED, GREEN, BLUE = (255, 0, 0), (0, 128, 0), (0, 0, 255)
+    near = lambda a, b: all(abs(x - y) < 12 for x, y in zip(a, b))
+    # As a camera writes it that was held upright: to be turned right by a quarter.
+    exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+    turned = JPEG[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + JPEG[2:]
+    row = bytes((0, 0, 255)) * 50 + bytes((255, 0, 0)) * 50
+    bmp = b"BM" + struct.pack("<IIIIiiHHIIiiII", 54 + 300 * 100, 0, 54, 40, 100, 100, 1, 24, 0, 0, 0, 0, 0, 0) + row * 100
+    files = {"a.png": png(3000, 1000, GREEN), "b.jpg": turned, "c.bmp": bmp, "d.png": png(300, 100, GREEN)[:60]}
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        site.pages = {f"/{name}": ("image/any", data) for name, data in files.items()}
+        s.until("Desktop ready.")
+        for name in files:
+            s.run(f"get {site.plain}/{name} /Documents/{name}")
+        s.open("files")
+        s.click(500, 223, times=2)
+        s.running("view")
+        x, y = 565 + 30, 340 + 30  # The second window
+        shows = lambda dx, dy, color: s.see(lambda p: near(pixel(p, x + dx, y + dy), color))
+        yield "a double click shows a large PNG", shows(0, 0, GREEN) and shows(-370, 0, GREEN) and shows(370, 0, GREEN)
+        yield "with its right height", shows(0, -115, GREEN) and not near(pixel(s.settle("picture"), x, y - 140), GREEN)
+        s.press("1")
+        yield "real size", shows(0, -200, GREEN)
+        s.press("0")
+        yield "all of it", s.see(lambda p: not near(pixel(p, x, y - 200), GREEN))
+        s.press("right")
+        yield "the next one is turned as it was taken", shows(0, -20, RED) and shows(0, 20, BLUE)
+        s.press("r")
+        yield "turning", shows(20, 0, RED) and shows(-20, 0, BLUE)
+        s.settle("picture-turned")
+        s.press("right")
+        yield "BMP", shows(-30, 0, RED) and shows(30, 0, BLUE) and not near(pixel(s.settle(), x - 60, y), RED)
+        s.press("equal")
+        s.press("equal")
+        yield "larger", shows(-60, 0, RED)
+        for _ in range(8):
+            s.press("equal")
+        s.settle()
+        s.move(x - 100, y)
+        s.button(True)
+        s.move(x + 100, y)
+        s.button(False)
+        yield "moved with the mouse", shows(60, 0, RED)
+        s.press("right")
+        s.settle("picture-damaged")
+        yield "a damaged one does no harm", "view" in s.run("ps") and shows(0, -100, pixel(s.screenshot(), x, y + 150))
+        s.press("left")
+        yield "back", shows(-30, 0, RED)
+
+
+def archives(tmp, start):
+    """Made here and unpacked there, and the other way around."""
+    text = b"".join(b"line %d of a text\n" % i for i in range(20000))
+    noise = random.Random(3).randbytes(300000)
+    ours = io.BytesIO()
+    with zipfile.ZipFile(ours, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("top.txt", "top\n")
+        z.writestr("in/deep/text", text)
+        z.writestr(zipfile.ZipInfo("in/noise"), noise)
+    evil = io.BytesIO()
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("../../System/evil", "x")
+    tgz = io.BytesIO()
+    with tarfile.open(fileobj=tgz, mode="w:gz") as t:
+        for name, data in [("t/one.txt", b"one\n"), ("t/" + "long" * 25, text)]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    crc = lambda data: f"{zlib.crc32(data):08x} {len(data)}"
+    with Site(tmp) as site, start(new_disk(tmp, 32), tmp, kind=Desktop) as s:
+        site.pages = {"/ours.zip": ("application/zip", ours.getvalue()), "/evil.zip": ("application/zip", evil.getvalue()),
+                      "/ours.tar.gz": ("application/x-tar", tgz.getvalue()),
+                      "/bad.zip": ("application/zip", ours.getvalue().replace(noise[1000:1010], b"0123456789"))}
+        s.until("Desktop ready.")
+        s.run("mkdir /new")
+        s.run("cd /new")
+        for page in list(site.pages):
+            s.run(f"get {site.plain}{page} /new{page}")
+        out = s.run("unzip -l ours.zip")
+        yield f"list: {out!r}", [l.split() for l in out.splitlines()] == [
+            ["4", "top.txt"], [str(len(text)), "in/deep/text"], [str(len(noise)), "in/noise"]]
+        yield "unzip", "3 files" in s.run("unzip ours.zip z")
+        yield "what is packed", crc(text) in s.run("sum z/in/deep/text")
+        yield "and what is not", crc(noise) in s.run("sum z/in/noise")
+        yield "nothing is replaced unasked", "already exists" in s.run("unzip ours.zip z")
+        yield "but if asked", "3 files" in s.run("unzip -o ours.zip z")
+        out = s.run("unzip bad.zip bad")
+        yield f"damage is noticed: {out!r}", "damaged" in out and "noise" not in s.run("ls bad/in")
+        out = s.run("unzip evil.zip /Documents/x")
+        yield f"nothing gets out of the folder: {out!r}", "evil" not in s.run("ls /System")
+        out = [s.run("tar xzf ours.tar.gz"), s.run("sum t/" + "long" * 25)]
+        yield f"tar.gz: {out!r}", "2 files" in out[0] and crc(text) in out[1]
+
+        for name, command in [("n.zip", "zip n.zip z"), ("n.tar", "tar -cf n.tar z"), ("n.tar.gz", "tar czf n.tar.gz z")]:
+            out = s.run(command)
+            yield f"{command}: {out!r}", out == f"Made /new/{name}\n"
+            back = s.run(f"tar -xf {name} -C from-{name}")
+            yield f"and back: {back!r}", "3 files" in back and crc(text) in s.run(f"sum from-{name}/z/in/deep/text")
+            s.run(f"cp {name} /Documents/{name}")
+        yield "one file of many", "1 file " in s.run("tar -xf n.tar -C single z/top.txt") and s.run("ls single/z") == "top.txt\n"
+        yield "mistakes", all("tar: usage" in s.run(c) for c in ["tar", "tar -q", "tar -cx -f a.tar", "tar -xf"])
+
+        s.run("cp /new/ours.zip /Documents/a.zip")
+        s.open("files")
+        s.click(500, 253, times=2)  # Below the folder `x`
+        s.running("archive")
+        s.settle("archive")
+        s.press("ret")
+        yield "Files opens it, Enter unpacks", eventually(lambda: "a/" in s.run("ls /Documents").split())
+        yield "all of it", eventually(lambda: crc(noise) in s.run("sum /Documents/a/in/noise"))
+        s.settle("archive-done")
+        s.press("ret")
+        yield "never into the same folder", eventually(lambda: "a 2/" in s.run("ls /Documents"))
+        s.settle()
+        s.press("alt", "f4")
+        s.running("archive", 0)
+        s.settle()
+        s.press("f5")
+        s.settle()
+        s.click(500, 223)  # The folder `a`
+        s.click(620, 164)  # Zip
+        yield "Files compresses", eventually(lambda: "a.zip.zip" in s.run("ls /Documents") or "a copy.zip" in s.run("ls /Documents"))
+        s.settle("files-compressed")
+        yield "with all that is inside", "a/in/noise" in s.run("unzip -l '/Documents/a copy.zip'")
+
+
+def notifications(tmp, start):
+    """The panel with what was shown before, and with what was on the clipboard."""
+    HINDI = "\u0928\u092e\u0938\u094d\u0924\u0947"
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        yield "without a desktop", "only works in Terminal" in s.run("notify x")
+        s.type(f"echo \"notify '{HINDI} done'\" > /Documents/say\n")
+        s.prompt()  # Signs change letters that were shown before.
+        s.move(5, 5)
+        quiet = s.settle()
+        bell = lambda p: [r[3 * 1040:3 * 1078] for r in p[4:30]]
+        s.open("term")
+        s.keyboard("sh /Documents/say\n")
+        yield "a program can say something", s.see(lambda p: bell(p) != bell(quiet))
+        s.settle("notice")
+        s.press("alt", "f4")
+        s.running("term", 0)
+        s.open("edit")
+        s.press("meta_l", "n")
+        time.sleep(5)  # Until nothing is shown for a while any more.
+        full = s.settle("notifications")
+        s.press("delete")
+        empty = s.settle()
+        yield "it is kept", full != empty
+        s.press("esc")
+        yield "the bell is quiet again", s.see(lambda p: bell(p) == bell(quiet))
+        s.click(1059, 17)
+        yield "the bell opens the panel", s.see(lambda p: p[50:400] == empty[50:400])
+        s.click(300, 500)
+        s.settle()
+
+        # Three texts, one after the other.
+        for word in ["first", "second", "third"]:
+            s.keyboard(word)
+            s.press("ctrl", "a")
+            s.press("ctrl", "x")
+        s.keyboard("now ")
+        s.press("meta_l", "v")
+        s.settle("clipboard")
+        s.press("down")
+        s.press("down")
+        s.press("ret")
+        s.settle()
+        s.press("ctrl", "v")
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard("/Documents/pasted\n")
+        s.settle("clipboard-pasted")
+        yield f"the oldest is pasted: {s.run('ls /Documents')}", s.content("/Documents/pasted").strip() == "now firstfirst"
+        s.press("meta_l", "v")
+        s.keyboard("typed")
+        s.press("esc")
+        s.press("ctrl", "s")
+        s.settle()
+        yield "keys for the panel are not for the app", "typed" not in s.content("/Documents/pasted")
+        s.press("meta_l", "v")
+        s.settle()
+        s.click(1230, 65)  # Clear
+        s.settle("clipboard-empty")
+        s.press("esc")
+        s.press("ctrl", "v")
+        s.press("ctrl", "s")
+        s.settle()
+        yield "clearing keeps what is on it now", s.content("/Documents/pasted").strip() == "now firstfirstfirst"
+        s.press("alt", "f4")
+        s.running("edit", 0)
+
+        s.run("rm /Documents/say /Documents/pasted")
+        s.type(f"echo {HINDI} > /Documents/{HINDI}.txt\n")
+        s.prompt()
+        s.open("files")
+        s.click(500, 223, times=2)
+        s.running("edit")
+        s.settle("hindi-names")
+        s.press("end")
+        s.keyboard(" x")
+        s.press("ctrl", "s")
+        s.settle()
+        s.type("cat /Documents/*.txt\n")
+        yield "files with names in Hindi", s.prompt().endswith(f"{HINDI} x\n")
 
 
 def bad_apps(tmp, start):
@@ -1982,6 +2668,125 @@ def terminal_window(tmp, start):
         s.running("sh")
 
 
+def terminal_tabs(tmp, start):
+    """Tabs, selecting, copying and other scripts in the Terminal. Its window is at (280, 130)
+    to (1000, 624); rows of text are 18 pixels high."""
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.type("echo 'Grüße, Ελλάδα, Привет: नमस्ते दुनिया, क्षत्रिय हिन्दी' > /Documents/words.txt\n")
+        s.prompt()
+        s.open("term")
+        window = s.settle()
+        left = next(x for x in range(200, 640) if pixel(window, x, 400) == (0x0B, 0x10, 0x20)) + 8
+        top = next(y for y in range(60, 400) if pixel(window, left, y) == (0x0B, 0x10, 0x20)) + 8
+        row = lambda n: top + 18 * n + 9
+        cell = lambda n: left + 9 * n + 4
+        s.keyboard("cat wo\t\n")
+        before = s.settle("scripts")
+        letters = {x // 9 for x in range(0, 450) for y in range(18) if
+                   sum(pixel(before, left + x, top + 36 + y)) > 300}
+        yield f"letters of all scripts are drawn: {len(letters)}", len(letters) > 38
+        # A double click selects a word; Ctrl-C copies it and does not end anything.
+        s.click(cell(2), row(2), times=2)
+        s.settle("selected-word")
+        s.press("ctrl", "c")
+        s.keyboard("echo ")
+        s.press("ctrl", "v")
+        s.keyboard(" > copied\n")
+        s.running("cat", 0)
+        yield "copied by double click", s.content("/Documents/copied") == "Grüße,\n"
+        # Dragging over two lines.
+        s.move(cell(7), row(2))
+        s.button(True)
+        s.move(cell(20), row(2))
+        s.move(cell(3), row(3))
+        s.button(False)
+        s.settle("selected-lines")
+        s.press("ctrl", "shift", "c")
+        s.keyboard("cat > two\n")
+        s.press("ctrl", "v")
+        s.keyboard("\n")
+        s.press("ctrl", "d")
+        two = s.content("/Documents/two")
+        yield f"copied by dragging: {two!r}", \
+            two.startswith("Ελλάδα, Привет: नमस्ते दुनिया, क्षत्रिय हिन्दी /Do\n")
+        s.press("ctrl", "shift", "t")
+        s.running("sh", 3)
+        s.keyboard("cat\n")
+        s.running("cat")
+        s.press("ctrl", "tab")
+        s.keyboard("echo first > tab1\n")
+        s.settle("tabs")
+        yield "each tab has its own shell", s.content("/Documents/tab1") == "first\n"
+        s.press("ctrl", "tab")
+        s.press("ctrl", "shift", "w")
+        s.running("sh", 2)
+        s.running("cat", 0)
+        s.keyboard("echo still > tab1\n")
+        s.settle()
+        yield "the other tab stays", s.content("/Documents/tab1") == "still\n"
+        s.keyboard("exit\n")
+        s.running("term", 0)
+
+
+def editor_tabs(tmp, start):
+    """Several files, finding, replacing, colors and other scripts in the Editor."""
+    program = "/* Start */\nfn main() {\n    let total = 12; // one\n    println!(\"total {total}\");\n}\n"
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.run("cd /Documents")
+        s.type("cat > main.rs\n" + program + "\x04")
+        s.prompt()
+        s.type("echo 'नमस्ते दुनिया, Привет' > words.txt\n")
+        s.prompt()
+        s.open("term")
+        s.keyboard("edit main.rs words.txt\n")
+        s.running("edit")
+        colors = lambda p: {(r[i], r[i + 1], r[i + 2]) for r in p[100:700:1] for i in range(0, len(r), 3)}
+        picture = s.settle("editor-colors")
+        seen = colors(picture)
+        yield "programs have colors", all(c in seen for c in [
+            (0xC4, 0x9B, 0xFF), (0x7D, 0xB4, 0xFF), (0x9B, 0xDB, 0x8A)])
+        s.press("ctrl", "h")
+        s.keyboard("total\tsum")
+        s.settle("editor-find")
+        s.press("ret")
+        s.press("ret")
+        s.press("esc")
+        s.press("ctrl", "s")
+        s.settle()
+        out = s.content("main.rs", "/Documents$ ")
+        yield f"one replaced after the other: {out!r}", out == program.replace("total", "sum", 2)
+        s.press("ctrl", "z")
+        s.press("ctrl", "tab")  # The other file.
+        s.press("end")
+        s.press("ctrl", "left")
+        s.press("ctrl", "left")
+        s.keyboard("x")
+        s.press("ctrl", "end")
+        s.settle("editor-words")
+        s.press("ctrl", "s")
+        s.settle()
+        out = s.content("words.txt", "/Documents$ ")
+        yield f"moves by words: {out!r}", out == "नमस्ते xदुनिया, Привет\n"
+        s.press("ctrl", "t")
+        s.keyboard("new")
+        s.settle("editor-tabs")
+        # Two have changes: it asks for each, one after the other.
+        s.press("alt", "f4")
+        s.settle()
+        s.press("ret")
+        s.settle()
+        s.keyboard("/Documents/third.txt\n")
+        s.settle("editor-second-question")
+        yield "is still open", " edit" in s.run("ps")
+        s.press("ret")
+        s.running("edit", 0)
+        yield "the new file was saved", s.content("third.txt", "/Documents$ ") == "new"
+        out = s.content("main.rs", "/Documents$ ")
+        yield f"and what was undone: {out!r}", out.count("sum") == 1
+
+
 def phone_layout(tmp, start):
     with start(new_disk(tmp, 16), tmp, size=(400, 800), kind=Desktop) as s:
         s.until("Desktop ready.")
@@ -2076,7 +2881,14 @@ if __name__ == "__main__":
         "old-state": (storage, "note and theme of the old desktop are taken over", old_state),
         "apps": (storage, "files handled with Files, Editor and Settings", app_files),
         "windows": (storage, "moving, resizing and switching windows", window_handling),
+        "settings": (storage, "Settings, wallpapers and cursors", settings_pages),
+        "file-manager": (storage, "tabs, search and trash of Files", file_manager),
+        "pictures": (storage, "the viewer for pictures", pictures),
+        "archives": (storage, "zip and tar", archives),
+        "notifications": (storage, "notifications and old clipboards", notifications),
         "bad-apps": (storage, "crashing, hanging and lying apps", bad_apps),
+        "terminal-tabs": (storage, "tabs, copying and scripts of the world in Terminal", terminal_tabs),
+        "editor": (storage, "tabs, finding and colors in Editor", editor_tabs),
         "terminal": (storage, "Terminal window", terminal_window),
         "mobile": (storage, "phone layout", phone_layout),
         "downloads": (storage, "downloads from good and bad servers", downloads),
@@ -2088,6 +2900,7 @@ if __name__ == "__main__":
         "sound": (storage, "playing sound", sound),
         "web-login": (storage, "logging in to a website", web_login),
         "web-sleep": (storage, "pages that nobody sees", web_sleep),
+        "web-tabs": (storage, "several pages in one window", web_tabs),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
@@ -2096,6 +2909,8 @@ if __name__ == "__main__":
         "permissions": (storage, "what apps may use", permissions),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
+        "shell": (storage, "pipes, scripts and editing in the shell", shell_language),
+        "restarts": (storage, "servers are started again", restarts),
         "full-disk": (storage, "full disk", full_disk),
         "other-disks": (storage, "unknown and damaged disks are left alone", other_disks),
         "memory-512M": (memory_size, "512M", "size=0x20000000"),

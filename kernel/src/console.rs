@@ -1,7 +1,9 @@
 //! The console on the serial port. (The Terminal app has its own.)
 
-use new_os_abi::syscall::console::{FOREGROUND, READ, READ_SECRET, WRITE};
-use new_os_hal::console::{Backend, Input, CLEAR_SCREEN};
+use new_os_abi::syscall::console::{
+    EDIT, EDIT_NEW, EDIT_REDRAW, FOREGROUND, INTERRUPT, READ, READ_SECRET, WRITE,
+};
+use new_os_hal::console::{Backend, Input, Reading, CLEAR_SCREEN};
 use new_os_hal::objects::{Cap, Message};
 use new_os_hal::SerialPort;
 
@@ -73,14 +75,26 @@ impl Console {
             Some((&WRITE, text)) => Serial.echo(text),
             Some((&(READ | READ_SECRET), _)) => {
                 if let Some(reader) = cap.take() {
-                    self.input.read(reader, message.data[0] == READ_SECRET, &mut Serial);
+                    let secret = message.data[0] == READ_SECRET;
+                    let what = if secret { Reading::Secret } else { Reading::Line };
+                    self.input.read(reader, what, &mut Serial);
                 }
             }
-            Some((&FOREGROUND, pid)) => {
-                if let Ok(pid) = pid.try_into() {
-                    self.input.set_foreground(message.sender, u32::from_le_bytes(pid));
+            Some((&EDIT, [how, insert @ ..])) => match cap.take() {
+                Some(reader) if *how == EDIT_NEW => {
+                    self.input.read(reader, Reading::Edit, &mut Serial)
+                }
+                Some(reader) => {
+                    self.input.read_on(reader, insert, *how == EDIT_REDRAW, &mut Serial)
+                }
+                None => {}
+            },
+            Some((&INTERRUPT, _)) => {
+                if let Some(watcher) = cap.take() {
+                    self.input.watch(watcher, &mut Serial);
                 }
             }
+            Some((&FOREGROUND, pids)) => self.input.set_foreground(message.sender, pids),
             _ => {}
         }
         cap.into_iter().for_each(proc::drop_cap);

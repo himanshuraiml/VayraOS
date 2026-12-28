@@ -13,7 +13,7 @@ use vayra_user::*;
 
 entry!(main);
 
-/// Each needs a capability, and this program can hold 32.
+/// Each needs a capability, and this program can hold 64.
 const MAX_STREAMS: usize = 16;
 /// Of one program.
 const MAX_OWN: usize = 4;
@@ -51,12 +51,8 @@ fn main(_: u64) -> u32 {
 }
 
 fn run(device: Cap, ready: Cap) -> Result<u32, SysError> {
-    let clients = endpoint()?;
-    for cap in [clients.label(PLAYER)?, clients.restrict(Rights::WRITE)?] {
-        ready.send_with(&[0], cap)?;
-        cap.close()?;
-    }
-    ready.close()?;
+    let clients = env::inbox().ok_or(SysError::Denied)?;
+    ready.send(&[])?;
     let mut server = Server { device, streams: Vec::new(), volume: 0.25 };
     // What the device had no room for yet.
     let mut part: Option<[u8; SOUND_PART]> = None;
@@ -105,6 +101,7 @@ impl Server {
                 // Loudness is felt like this, not in equal steps.
                 let part = (*percent).min(100) as f32 / 100.0;
                 self.volume = part * part;
+                services::keep(m, None);
             }
             ([request::PLAYER], Some(answer)) => {
                 if let Ok(cap) = clients.label(PLAYER) {
@@ -150,7 +147,14 @@ impl Server {
 
     fn remove_ended(&mut self) {
         self.streams.retain(|s| {
-            let gone = matches!(receive_any(s.alive, s.alive, &mut [0; 1], Wait::Never), Err(SysError::Closed));
+            // Programs send something to see whether this server still runs.
+            let look = || receive_any(s.alive, s.alive, &mut [0; 1], Wait::Never);
+            let gone = loop {
+                match look() {
+                    Ok(_) => {}
+                    Err(e) => break e == SysError::Closed,
+                }
+            };
             if gone {
                 let _ = s.alive.close();
                 let _ = unsafe { unmap(s.shared.as_ptr() as *mut u8) };

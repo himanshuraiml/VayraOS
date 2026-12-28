@@ -52,6 +52,21 @@ _start:
     ldr     x1, =__stack_top
     mov     sp, x1
 
+    /* The loader wrote the kernel through its caches, and until the MMU is on this CPU
+       reads and writes past them: bring both to the same state first. */
+    ldr     x1, =__kernel_start
+    ldr     x2, =__kernel_end
+    mrs     x3, ctr_el0
+    ubfx    x3, x3, #16, #4         /* log2 of the smallest data cache line in words */
+    mov     x4, #4
+    lsl     x3, x4, x3
+.Lcache_loop:
+    dc      civac, x1
+    add     x1, x1, x3
+    cmp     x1, x2
+    b.lo    .Lcache_loop
+    dsb     sy
+
     /* Zero-initialize .bss section (8 bytes at a time). */
     ldr     x1, =__bss_start
     ldr     x2, =__bss_end
@@ -62,6 +77,10 @@ _start:
     b       .Lbss_loop
 
 .Lbss_done:
+    /* Real processors allow neither locks nor unaligned access without the MMU, and
+       `kernel_main` uses both. */
+    bl      early_init
+
     /* Pass preserved DTB pointer as first argument (x0) to Rust kernel entry. */
     mov     x0, x19
     bl      kernel_main

@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800" role="img" aria-labelledby="title desc">
+  <title id="title">Sutra OS Alternative Logo</title>
+  <desc id="desc">Minimal light-mode orbital interlocking rings emblem for Sutra OS</desc>
+
+  <defs>
+    <!-- Primary ring gradient: deep sapphire to electric teal -->
+    <linearGradient id="ring-primary" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="52%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+
+    <!-- Secondary accent ring: warm coral-amber to rose-violet (human warmth) -->
+    <linearGradient id="ring-accent" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="55%" stop-color="#EC4899"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+
+    <!-- Soft ambient surface halo -->
+    <radialGradient id="surface-glow" cx="50%" cy="41%" r="34%">
+      <stop offset="0%" stop-color="#DBEAFE" stop-opacity="0.75"/>
+      <stop offset="60%" stop-color="#F6F7FB" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#F6F7FB" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Clean elevation shadow for the rounded app-icon badge -->
+    <filter id="badge-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#0F172A" flood-opacity="0.09"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+  </defs>
+
+  <!-- Crisp light editorial background -->
+  <rect width="800" height="800" fill="#F6F7FB"/>
+  <rect width="800" height="800" fill="url(#surface-glow)"/>
+
+  <!-- Rounded squircle app/OS icon badge -->
+  <g transform="translate(400, 326)">
+    <rect x="-132" y="-132" width="264" height="264" rx="64" ry="64"
+          fill="#FFFFFF" filter="url(#badge-shadow)" stroke="#E2E8F0" stroke-width="1.5"/>
+
+    <!-- Minimal interlocking horizon/thread rings -->
+    <!-- Back half of accent ellipse -->
+    <ellipse cx="0" cy="0" rx="78" ry="38" transform="rotate(-32)"
+             fill="none" stroke="url(#ring-accent)" stroke-width="16" stroke-linecap="round"/>
+
+    <!-- Primary tilted ring (full clean ring) -->
+    <circle cx="0" cy="0" r="64"
+            fill="none" stroke="url(#ring-primary)" stroke-width="18"/>
+
+    <!-- Front weaving arc of accent ellipse passing OVER the primary ring -->
+    <path d="M -66.15,41.33
+             A 78 38 -32 0 1 66.15,-41.33"
+          fill="none" stroke="url(#ring-accent)" stroke-width="16" stroke-linecap="round"/>
+
+    <!-- Clean inner core dot representing the unified OS kernel -->
+    <circle cx="0" cy="0" r="10" fill="#0F172A"/>
+    <circle cx="0" cy="0" r="4" fill="#38BDF8"/>
+  </g>
+
+  <!-- Wordmark -->
+  <g transform="translate(400, 548)" text-anchor="middle"
+     font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="0" y="0" font-size="66" letter-spacing="-2">
+      <tspan fill="#0F172A" font-weight="700">Sutra</tspan>
+      <tspan fill="#64748B" font-weight="300" dx="10">OS</tspan>
+    </text>
+    <text x="0" y="40" font-size="15" letter-spacing="4.6" fill="#64748B" font-weight="600">
+      ONE CORE &#xB7; EVERY DEVICE
+    </text>
+  </g>
+</svg>

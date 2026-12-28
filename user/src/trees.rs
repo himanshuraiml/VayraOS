@@ -81,6 +81,12 @@ pub fn save(path: &str, content: &[u8]) -> Outcome {
     say(path, written)
 }
 
+/// A name for a new folder in `folder`: `a`, then `a 2`, `a 3`.
+pub fn free_folder(folder: &str, name: &str) -> String {
+    let names = (1..).map(|n| join(folder, &if n == 1 { name.into() } else { format!("{name} {n}") }));
+    names.into_iter().find(|p| files::stat(p).is_err()).expect("endless")
+}
+
 /// The place for a copy of `from` in `folder`: `a.txt`, then `a copy.txt`, `a copy 2.txt`.
 pub fn free_name(from: &str, folder: &str) -> String {
     let name = file_name(from);

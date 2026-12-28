@@ -2,42 +2,23 @@
 
 use alloc::vec::Vec;
 
-use vayra_user::gfx::theme::Theme;
-use vayra_user::gfx::{mix, Canvas, Font, Icon, Rect, WHITE};
-use vayra_user::windows::APPS;
+use vayra_user::gfx::{kit, Canvas, Font, Icon, Rect, WHITE};
+use vayra_user::windows::{APPS, DOCK_APPS};
 use vayra_user::*;
 
-use crate::{Desktop, Lock, Window, BAR, RADIUS, SHADOW, TITLE};
+use crate::{panel, Desktop, Lock, Window, BAR, RADIUS, SHADOW, TITLE};
 
 /// Rows put together at a time.
 const TILE_ROWS: i32 = 64;
-const CURSOR: [&[u8]; 17] = [
-    b"X",
-    b"XX",
-    b"X.X",
-    b"X..X",
-    b"X...X",
-    b"X....X",
-    b"X.....X",
-    b"X......X",
-    b"X.......X",
-    b"X........X",
-    b"X.....XXXXX",
-    b"X..X..X",
-    b"X.X X..X",
-    b"XX  X..X",
-    b"X    X..X",
-    b"     X..X",
-    b"      XX",
-];
-pub const CURSOR_SIZE: (i32, i32) = (11, 17);
+/// Most pixels of a wallpaper.
+const MOST: usize = 1 << 21;
 
 pub struct Screen {
     device: Cap,
     pixels: *mut u32,
     pub area: Rect,
     tile: Vec<u32>,
-    /// The background at half size.
+    /// As large as the screen, or empty if there is no memory for that.
     wallpaper: Vec<u32>,
     damage: Vec<Rect>,
 }
@@ -58,25 +39,13 @@ impl Screen {
         })
     }
 
-    pub fn set_theme(&mut self, t: &Theme) {
-        let (w, h) = ((self.area.w + 1) / 2, (self.area.h + 1) / 2);
-        self.wallpaper.clear();
-        self.wallpaper.reserve_exact((w * h) as usize);
-        let glows = [(w / 4, h / 3, t.glow1), (w * 4 / 5, h * 3 / 4, t.glow2)];
-        let reach = (w.max(h) as i64 / 2).pow(2);
-        for y in 0..h {
-            let row = mix(t.wall_bottom, t.wall_top, (y * 255 / h) as u32);
-            for x in 0..w {
-                let mut color = row;
-                for (gx, gy, glow) in glows {
-                    let distance = ((x - gx) as i64).pow(2) + ((y - gy) as i64).pow(2);
-                    if distance < reach {
-                        let near = (reach - distance) * 255 / reach;
-                        color = mix(glow, color, (near * near / 255 * 90 / 255) as u32);
-                    }
-                }
-                self.wallpaper.push(color);
-            }
+    pub fn set_wallpaper(&mut self, name: &str) {
+        let (w, h) = (self.area.w as usize, self.area.h as usize);
+        self.wallpaper = Vec::new(); // First, to have its memory for the new one.
+        let needed = (w * h + MOST) as u64 * 8;
+        if free_memory() / 2 > needed {
+            let picture = kit::picture(&alloc::format!("wall/{name}"), MOST);
+            self.wallpaper = picture.map_or(Vec::new(), |p| p.covering(w, h));
         }
         self.add_damage(self.area);
     }
@@ -131,18 +100,10 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
     };
     let lowest = windows.iter().rposition(covering);
     if lowest.is_none() {
-        let half = (d.screen.area.w as usize + 1) / 2;
-        let wall = &d.screen.wallpaper;
-        for y in part.y..part.bottom() {
-            let row = &wall[(y as usize / 2) * half..][..half];
-            let mut line = [0; 256];
-            let mut x = part.x;
-            while x < part.right() {
-                let n = (part.right() - x).min(256);
-                (0..n).for_each(|i| line[i as usize] = row[(x + i) as usize / 2]);
-                c.copy(Rect::new(x, y, n, 1), |dx, _, len| &line[dx as usize..][..len]);
-                x += n;
-            }
+        let (wall, stride) = (&d.screen.wallpaper, d.screen.area.w as usize);
+        match wall.is_empty() {
+            true => c.fill(part, d.theme.ground),
+            false => c.copy(part, |x, y, len| &wall[(part.y + y) as usize * stride + (part.x + x) as usize..][..len]),
         }
     }
     for (i, w) in windows.iter().enumerate().skip(lowest.unwrap_or(0)) {
@@ -158,10 +119,12 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
         launcher(d, c);
     }
     bar(d, c);
+    panel::paint_bell(d, c);
     match d.phone {
         true => navigation(d, c),
         false => dock(d, c),
     }
+    panel::paint(d, c);
     if let Some((text, _)) = &d.notice {
         let r = d.notice_area(text);
         c.round(r, 10, d.theme.card);
@@ -174,6 +137,7 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
 fn lock_screen(d: &Desktop, c: &mut Canvas, lock: &Lock) {
     let t = d.theme;
     let card = d.lock_card();
+    c.mark(Rect::new(card.x + card.w / 2 - 44, card.y - 104, 88, 88), t);
     c.round(card, 16, t.window);
     c.outline(card, 16, t.border);
     let mut r = card.inset(24);
@@ -201,12 +165,8 @@ fn lock_screen(d: &Desktop, c: &mut Canvas, lock: &Lock) {
 }
 
 fn cursor(d: &Desktop, c: &mut Canvas) {
-    for (y, row) in CURSOR.iter().enumerate() {
-        for (x, dot) in row.iter().enumerate().filter(|(_, dot)| **dot != b' ') {
-            let at = Rect::new(d.mouse.0 + x as i32, d.mouse.1 + y as i32, 1, 1);
-            c.fill(at, if *dot == b'X' { 0x10_1010 } else { WHITE });
-        }
-    }
+    let name = alloc::format!("cursor/{}/{}", if d.theme.is_light() { "light" } else { "dark" }, d.cursor.name());
+    c.emblem(d.cursor_area(), &name, kit::CURSOR);
 }
 
 fn window(d: &Desktop, c: &mut Canvas, w: &Window, focused: bool) {
@@ -223,7 +183,8 @@ fn window(d: &Desktop, c: &mut Canvas, w: &Window, focused: bool) {
             ];
             for side in outside {
                 c.set_clip(side.intersect(clip));
-                for (grow, alpha) in [(SHADOW, 18), (SHADOW * 2 / 3, 24), (SHADOW / 3, 34)] {
+                for grow in 1..=SHADOW {
+                    let alpha = (SHADOW + 1 - grow) as u32 * if t.is_light() { 1 } else { 3 };
                     c.round_alpha(f.inset(-grow), RADIUS + grow, 0, alpha);
                 }
             }
@@ -239,7 +200,7 @@ fn window(d: &Desktop, c: &mut Canvas, w: &Window, focused: bool) {
         c.outline(tall, radius, edge);
         c.fill(Rect::new(f.x, f.bottom() - 1, f.w, 1), edge);
         c.set_clip(clip);
-        for (i, color) in [0xFF_5F57, 0xFE_BC2E, 0x28_C840].into_iter().enumerate() {
+        for (i, color) in [0xF4_3F5E, 0xF5_9E0B, 0x10_B981].into_iter().enumerate() {
             let color = if focused { color } else { t.border };
             c.circle(f.x + 20 + 22 * i as i32, f.y + TITLE / 2, 7, color);
         }
@@ -271,8 +232,8 @@ fn bar(d: &Desktop, c: &mut Canvas) {
         false => alloc::format!("{}   {}", time::date(now), time::clock(now)),
     };
     c.text(r.w - 14 - Font::Ui.width(&clock), y, &clock, Font::Ui, t.text);
-    c.circle(20, BAR / 2, 5, t.accent);
-    let x = c.text(34, y, "VayraOS", Font::Ui, t.text);
+    c.mark(Rect::new(9, (BAR - 22) / 2, 22, 22), t);
+    let x = c.text(38, y, "VayraOS", Font::Ui, t.text);
     let mut end = r.w / 2 + 18;
     if let Some((chip, text)) = d.link_chip() {
         c.round(chip, 9, t.card);
@@ -291,10 +252,10 @@ fn dock(d: &Desktop, c: &mut Canvas) {
     let area = d.dock_area();
     c.round_alpha(area, 18, d.theme.bar, 225);
     c.outline(area, 18, d.theme.border);
-    c.icon(d.dock_icon(0), Icon::Launcher);
-    for (i, app) in APPS.iter().enumerate() {
+    c.icon(d.dock_icon(0), Icon::Launcher, d.theme);
+    for (i, app) in APPS[..DOCK_APPS].iter().enumerate() {
         let r = d.dock_icon(i + 1);
-        c.icon(r, app.icon);
+        c.icon(r, app.icon, d.theme);
         if d.windows.iter().any(|w| w.app == app.name) {
             c.circle(r.x + r.w / 2, r.bottom() + 5, 2, d.theme.accent);
         }
@@ -318,12 +279,12 @@ fn launcher(d: &Desktop, c: &mut Canvas) {
         c.round(area, 18, t.bar);
         c.outline(area, 18, t.border);
     }
-    for (i, app) in APPS.iter().enumerate() {
+    for (i, app) in APPS[..DOCK_APPS].iter().enumerate() {
         let cell = d.launcher_cell(i);
         if d.launcher == Some(i) && !d.phone {
             c.round(cell.inset(4), 12, t.accent_soft);
         }
-        c.icon(Rect::new(cell.x + (cell.w - 56) / 2, cell.y + 14, 56, 56), app.icon);
+        c.icon(Rect::new(cell.x + (cell.w - 56) / 2, cell.y + 14, 56, 56), app.icon, t);
         let label = Rect::new(cell.x, cell.y + 76, cell.w, 24);
         let color = if d.phone { WHITE } else { t.text };
         c.centered(label, app.title, Font::Ui, color);

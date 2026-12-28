@@ -1,0 +1,11 @@
+[package]
+name = "bake_kit"
+version = "0.1.0"
+edition = "2021"
+description = "Draws the pictures of design/sutra-brand-kit into user/kit/kit.bin."
+
+[dependencies]
+resvg = { version = "0.45", default-features = false }
+jpeg-encoder = "0.6"
+
+[workspace]

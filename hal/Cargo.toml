@@ -9,3 +9,5 @@ test = true
 
 [dependencies]
 new_os_abi = { path = "../abi" }
+# Packs and unpacks archives.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
