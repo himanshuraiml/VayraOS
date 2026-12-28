@@ -1849,6 +1849,68 @@ def permissions(tmp, start):
         yield "but no other", not re.search(r" edit$", s.run("ps"), re.M)
 
 
+def permissions_at_once(tmp, start):
+    """What Settings takes away or gives counts for apps that run already."""
+    disk = new_disk(tmp, 32)
+    # Never answers, and tells whether somebody is connected.
+    waits = socket.create_server(("127.0.0.1", 0))
+    waits.settimeout(20)
+    with Site(tmp) as site, start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        address = f"{site.plain}/text"
+
+        def type_in_terminal(command):
+            s.press("alt", "tab")
+            s.settle()
+            for c in command.split("; "):
+                s.keyboard(c + "\n")
+                time.sleep(0.6)
+            s.settle("at-once")
+            s.press("alt", "tab")
+            s.settle()
+
+        s.open("term")
+        for c in (f"get {address} /one", "echo x > /two"):
+            s.keyboard(c + "\n")
+            time.sleep(0.6)
+        s.open("settings")
+        page(s, "apps")
+        s.click(700, 256)  # Terminal
+        s.settle()
+        listing = s.run("ls /")
+        yield "at first it may", "one" in listing and "two" in listing
+        type_in_terminal(f"get http://10.0.2.2:{waits.getsockname()[1]}/ /never")
+        connection, _ = waits.accept()
+        connection.settimeout(10)
+        yield "it is connected", b"GET" in connection.recv(1000)
+        s.click(995, 369)  # Internet: No
+        s.settle("at-once-no-internet")
+        try:
+            ended = connection.recv(1000) == b""
+        except ConnectionResetError:
+            ended = True
+        yield "its connection ends at once", ended
+        type_in_terminal(f"get {address} /three; echo x > /four")
+        listing = s.run("ls /")
+        yield "no internet, but files", "three" not in listing and "four" in listing
+        s.run("service restart netd")
+        time.sleep(1)
+        type_in_terminal(f"get {address} /five")
+        yield "still none after netd was started again", "five" not in s.run("ls /")
+        s.click(995, 369)  # Internet: Yes
+        s.click(600, 239)  # Files: Documents
+        s.settle("at-once-documents")
+        yield "kept", "access.term=Documents,Internet\n" in s.content("/System/settings")
+        type_in_terminal(f"echo x > /six; get {address} /Documents/seven")
+        yield "internet again, but only Documents", (
+            "six" not in s.run("ls /") and "seven" in s.run("ls /Documents"))
+        s.run("service restart fsd")
+        time.sleep(1)
+        type_in_terminal("echo x > /eight; echo x > /Documents/nine")
+        yield "the same after fsd was started again", (
+            "eight" not in s.run("ls /") and "nine" in s.run("ls /Documents"))
+
+
 def app_files(tmp, start):
     """Create, edit, copy, move, rename and delete files with the separate apps."""
     files = new_disk(tmp, 16)
@@ -3927,6 +3989,7 @@ if __name__ == "__main__":
         "old-disk": (storage, "a disk without encryption", old_disk),
         "changed-disk": (storage, "disks that others changed", changed_disk),
         "permissions": (storage, "what apps may use", permissions),
+        "at-once": (storage, "changed permissions count at once", permissions_at_once),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
         "shell": (storage, "pipes, scripts and editing in the shell", shell_language),

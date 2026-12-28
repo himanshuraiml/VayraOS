@@ -13,6 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use new_os_hal::access::{self, allowed, Grant};
 use new_os_hal::fs::{BlockDevice, Fs, FsError, Tag, Tagged};
+use new_os_hal::crc::crc32;
 use new_os_hal::journal::Kept;
 use vayra_user::env::Command;
 use vayra_user::files::{
@@ -29,6 +30,9 @@ const COMMIT_AFTER_MS: u64 = 500;
 const WORKING_MEMORY: usize = 5 << 20;
 /// Different sets of grants in use at a time. The one not used for longest is forgotten.
 const MAX_GRANTS: usize = 128;
+/// How many labels each server may give out. The next one begins after them, whether or not it
+/// knows them, so an old capability never gets what a new label allows.
+const LABELS_EACH: u64 = 1 << 18;
 
 #[derive(Clone, Copy)]
 struct Disk {
@@ -97,6 +101,20 @@ impl BlockDevice for Volume {
     }
 }
 
+/// A change that was done: sender, label, number and checksum of the request. The first two are
+/// from the kernel, so no program can pass for another.
+type Done = (u32, u32, u64, u32);
+
+/// What a capability allows. Labels are never used again.
+struct Label {
+    number: u32,
+    allows: Vec<Grant>,
+    /// When it was used last; `u64::MAX`: it never ends.
+    used: u64,
+    /// Only one app has it, so what it allows can change.
+    of_app: bool,
+}
+
 struct Server {
     disk: Disk,
     /// How the key is kept, if the disk is encrypted.
@@ -104,24 +122,26 @@ struct Server {
     /// `None` until the password was entered.
     fs: Option<Fs<Volume>>,
     wrong_passwords: u64,
-    /// Label, what it allows, and when it was used last. Labels are never used again.
-    grants: Vec<(u32, Vec<Grant>, u64)>,
+    grants: Vec<Label>,
     last_label: u32,
     /// Kept for the next one, if the disk is encrypted.
     key: Option<Key>,
     kept: Option<Kept<'static>>,
     /// Requests that the last one did, but perhaps could not answer. They may come again.
-    repeated: Vec<u64>,
+    repeated: Vec<Done>,
+    /// Labels up to this one may be given out.
+    max_label: u64,
 }
 
 /// Opens an encrypted disk. One from before there were tags gets them now, if it can. Then
-/// the header must be changed too: from then on a filesystem without tags is refused.
-fn mount(disk: Disk, header: &Header, key: &Key) -> Result<Fs<Volume>, FsError> {
+/// the header must be changed too: from then on a filesystem without tags is refused. Not
+/// if `!may_change`, because the caller cannot do that.
+fn mount(disk: Disk, header: &Header, key: &Key, may_change: bool) -> Result<Fs<Volume>, FsError> {
     let mut fs = Fs::mount(Volume::Encrypted(Encrypted::new(disk, key)))?;
     if header.has_tags() && !fs.is_protected() {
         return Err(FsError::Corrupt);
     }
-    if !fs.is_protected() {
+    if !fs.is_protected() && may_change {
         println!("[fsd] protecting an older disk against changes");
         match fs.protect() {
             // Settings shows it, and it is tried again at every start.
@@ -132,8 +152,10 @@ fn mount(disk: Disk, header: &Header, key: &Key) -> Result<Fs<Volume>, FsError> 
     Ok(fs)
 }
 
-fn open(cap: Cap, kept: Option<Kept<'static>>) -> Result<Server, FsError> {
+/// `before`: how many servers there were since the start.
+fn open(cap: Cap, kept: Option<Kept<'static>>, before: u64) -> Result<Server, FsError> {
     let (known, grants, last_label) = kept.as_ref().and_then(|k| decode_state(k.state()?)).unwrap_or_default();
+    let last_label = (last_label as u64).max(before * LABELS_EACH) as u32;
     let mut key = None;
     let mut disk = Disk {
         cap,
@@ -144,7 +166,7 @@ fn open(cap: Cap, kept: Option<Kept<'static>>) -> Result<Server, FsError> {
         Some(h) if h.has_password() => match known {
             // It was entered before the last one stopped.
             Some(k) => {
-                let fs = mount(disk, h, &k)?;
+                let fs = mount(disk, h, &k, false)?;
                 key = Some(k);
                 Some(fs)
             }
@@ -153,7 +175,7 @@ fn open(cap: Cap, kept: Option<Kept<'static>>) -> Result<Server, FsError> {
         // Opening one without password takes neither time nor memory.
         Some(h) => {
             let open = h.unlock(&[], &mut []).ok_or(FsError::Corrupt)?;
-            let fs = mount(disk, h, &open)?;
+            let fs = mount(disk, h, &open, true)?;
             key = Some(open);
             if fs.is_protected() && !h.has_tags() {
                 let new = h.with_tags();
@@ -173,14 +195,15 @@ fn open(cap: Cap, kept: Option<Kept<'static>>) -> Result<Server, FsError> {
             result => Some(result?),
         },
     };
-    let mut server = Server { disk, header, fs, wrong_passwords: 0, grants, last_label, key, kept, repeated: Vec::new() };
+    let mut server = Server { disk, header, fs, wrong_passwords: 0, grants, last_label, key, kept, repeated: Vec::new(), max_label: 0 };
+    server.max_label = ((before + 1) * LABELS_EACH).min(MAX_LABEL);
     server.save_state();
     server.repeat_changes()?;
     Ok(server)
 }
 
 /// The key, if there is one, and the grants with their labels; see [`Server::save_state`].
-type State = (Option<Key>, Vec<(u32, Vec<Grant>, u64)>, u32);
+type State = (Option<Key>, Vec<Label>, u32);
 
 fn decode_state(b: &[u8]) -> Option<State> {
     let (has_key, b) = b.split_first()?;
@@ -189,8 +212,12 @@ fn decode_state(b: &[u8]) -> Option<State> {
     let mut grants = Vec::new();
     while let Some((head, rest)) = b.split_first_chunk::<7>() {
         let (data, rest) = rest.split_at_checked(u16::from_le_bytes([head[5], head[6]]) as usize)?;
-        let label = u32::from_le_bytes(head[..4].try_into().ok()?);
-        grants.push((label, access::decode(data)?, if head[4] != 0 { u64::MAX } else { 0 }));
+        grants.push(Label {
+            number: u32::from_le_bytes(head[..4].try_into().ok()?),
+            allows: access::decode(data)?,
+            used: if head[4] & 1 != 0 { u64::MAX } else { 0 },
+            of_app: head[4] & 2 != 0,
+        });
         b = rest;
     }
     Some(((*has_key != 0).then(|| Key::new(*key)), grants, u32::from_le_bytes(*last)))
@@ -234,7 +261,8 @@ fn main(_: u64) -> u32 {
     let kept = env::kept().and_then(|cap| cap.map_raw(true).ok());
     // Only this program uses it now, and it is never unmapped.
     let kept = kept.and_then(|(at, len)| Kept::open(unsafe { core::slice::from_raw_parts_mut(at, len) }));
-    let mut server = match open(disk, kept) {
+    let before = env::args().get(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut server = match open(disk, kept, before) {
         Ok(s) => s,
         Err(FsError::Foreign) => {
             eprintln!("The disk holds data VayraOS does not know. It was not changed.");
@@ -278,12 +306,12 @@ fn main(_: u64) -> u32 {
         let mut carried = None;
         let result = match Request::decode(&buf[..received.len]) {
             Some(r) if r.op == Op::Grant && received.label == 0 => {
-                server.grant(r.data, r.a != 0).and_then(|label| {
+                server.grant(r.data, r.a == 1, r.a == 2).and_then(|label| {
                     carried = Some(requests.label(label).map_err(|_| FsError::NoMemory)?);
-                    Ok(Vec::from([0]))
+                    Ok([&[0], &label.to_le_bytes()[..]].concat())
                 })
             }
-            Some(request) => server.handle(request, &buf[..received.len], received.label),
+            Some(request) => server.handle(request, &buf[..received.len], received.label, received.sender as u32),
             None => Err(FsError::InvalidName),
         };
         let answer = result.unwrap_or_else(|e| Vec::from([e as u8]));
@@ -303,10 +331,10 @@ impl Server {
             let mut b = Vec::from([self.key.is_some() as u8]);
             b.extend_from_slice(self.key.as_ref().map_or(&[0; KEY][..], |k| &k[..]));
             b.extend_from_slice(&self.last_label.to_le_bytes());
-            for (label, grants, used) in &self.grants {
-                let data = access::encode(grants);
-                b.extend_from_slice(&label.to_le_bytes());
-                b.push((*used == u64::MAX) as u8);
+            for l in &self.grants {
+                let data = access::encode(&l.allows);
+                b.extend_from_slice(&l.number.to_le_bytes());
+                b.push((l.used == u64::MAX) as u8 | (l.of_app as u8) << 1);
                 b.extend_from_slice(&(data.len() as u16).to_le_bytes());
                 b.extend_from_slice(&data);
             }
@@ -320,7 +348,7 @@ impl Server {
     }
 
     fn forget_oldest(&mut self) {
-        if let Some(oldest) = (0..self.grants.len()).min_by_key(|i| self.grants[*i].2) {
+        if let Some(oldest) = (0..self.grants.len()).min_by_key(|i| self.grants[*i].used) {
             self.grants.swap_remove(oldest);
         }
     }
@@ -331,11 +359,13 @@ impl Server {
         match kept.start_repeating(fs.generation()) {
             Err(n) => eprintln!("[fsd] the last {n} changes are lost: they made the file storage stop"),
             Ok(changes) => {
-                for message in &changes {
-                    self.repeated.extend(Request::decode(message).map(|r| r.id));
-                    let done = Request::decode(message).ok_or(FsError::InvalidName).and_then(|r| change(fs, &r));
-                    if let Err(e) = done {
-                        eprintln!("[fsd] a change could not be repeated: {e:?}");
+                for entry in &changes {
+                    let Some((from, message)) = entry.split_first_chunk::<8>() else { continue };
+                    let Some(r) = Request::decode(message) else { continue };
+                    let number = |at: usize| u32::from_le_bytes(from[at..at + 4].try_into().expect("4 bytes"));
+                    match change(fs, &r) {
+                        Ok(()) => self.repeated.push((number(0), number(4), r.id, crc32(message))),
+                        Err(e) => eprintln!("[fsd] a change could not be repeated: {e:?}"),
                     }
                 }
                 fs.commit()?;
@@ -346,15 +376,20 @@ impl Server {
     }
 
     /// Does a change, and remembers it until it is on the disk.
-    fn change(&mut self, r: &Request, message: &[u8]) -> Result<(), FsError> {
+    fn change(&mut self, r: &Request, message: &[u8], sender: u32, label: u32) -> Result<(), FsError> {
         let fs = self.fs.as_mut().ok_or(FsError::Locked)?;
-        if self.repeated.contains(&r.id) {
-            return Ok(());
+        if !self.repeated.is_empty() {
+            let this = (sender, label, r.id, crc32(message));
+            if let Some(i) = self.repeated.iter().position(|d| *d == this) {
+                self.repeated.swap_remove(i);
+                return Ok(());
+            }
         }
         let done = change(fs, r);
         let Some(kept) = &mut self.kept else { return done };
         if done.is_ok() {
-            if !kept.add(fs.generation(), message) {
+            let entry = [&sender.to_le_bytes()[..], &label.to_le_bytes(), message].concat();
+            if !kept.add(fs.generation(), &entry) {
                 // If this fails, it is tried again soon.
                 let _ = fs.commit();
             }
@@ -365,29 +400,37 @@ impl Server {
         done
     }
 
-    /// Remembers what a label allows. The same grants get the same label.
+    /// Remembers what a label allows. The same grants get the same label, except for apps.
     /// If there are too many, those not used for long end, unless they are to be `kept`.
-    fn grant(&mut self, data: &[u8], kept: bool) -> Result<u32, FsError> {
+    fn grant(&mut self, data: &[u8], kept: bool, of_app: bool) -> Result<u32, FsError> {
         let grants = access::decode(data).ok_or(FsError::InvalidName)?;
         let now = if kept { u64::MAX } else { time_ms() };
-        if let Some(known) = self.grants.iter_mut().find(|g| g.1 == grants) {
-            let (label, newly_kept) = (known.0, kept && known.2 != u64::MAX);
-            known.2 = known.2.max(now);
+        if let Some(known) = self.grants.iter_mut().find(|l| !of_app && !l.of_app && l.allows == grants) {
+            let (label, newly_kept) = (known.number, kept && known.used != u64::MAX);
+            known.used = known.used.max(now);
             if newly_kept {
                 self.save_state();
             }
             return Ok(label);
         }
-        if self.last_label as u64 == MAX_LABEL {
+        if self.last_label as u64 >= self.max_label {
             return Err(FsError::NoMemory);
         }
         if self.grants.len() == MAX_GRANTS {
             self.forget_oldest();
         }
         self.last_label += 1;
-        self.grants.push((self.last_label, grants, now));
+        self.grants.push(Label { number: self.last_label, allows: grants, used: now, of_app });
         self.save_state();
         Ok(self.last_label)
+    }
+
+    fn change_grant(&mut self, label: u64, data: &[u8]) -> Result<(), FsError> {
+        let grants = access::decode(data).ok_or(FsError::InvalidName)?;
+        let known = self.grants.iter_mut().find(|l| l.of_app && l.number as u64 == label);
+        known.ok_or(FsError::NotFound)?.allows = grants;
+        self.save_state();
+        Ok(())
     }
 
     /// Checks what the sender may do with a path. Label 0 has full access.
@@ -395,9 +438,9 @@ impl Server {
         if label == 0 {
             return Ok(());
         }
-        let known = self.grants.iter_mut().find(|g| g.0 == label).ok_or(FsError::Denied)?;
-        known.2 = known.2.max(time_ms());
-        match allowed(&known.1, path) {
+        let known = self.grants.iter_mut().find(|l| l.number == label).ok_or(FsError::Denied)?;
+        known.used = known.used.max(time_ms());
+        match allowed(&known.allows, path) {
             Some(may_write) if may_write || !write => Ok(()),
             _ => Err(FsError::Denied),
         }
@@ -405,7 +448,7 @@ impl Server {
 
     /// Returns the answer, starting with a zero for success.
     /// `message` is what `r` was made from.
-    fn handle(&mut self, r: Request, message: &[u8], label: u32) -> Result<Vec<u8>, FsError> {
+    fn handle(&mut self, r: Request, message: &[u8], label: u32, sender: u32) -> Result<Vec<u8>, FsError> {
         let mut answer = Vec::from([0]);
         match r.op {
             Op::State => {
@@ -414,7 +457,7 @@ impl Server {
                     encrypted: self.header.is_some(),
                     has_password,
                     locked: self.fs.is_none(),
-                    open_to_changes: self.header.is_some() && self.fs.as_ref().is_some_and(|fs| !fs.is_protected()),
+                    open_to_changes: self.fs.is_some() && self.header.as_ref().is_some_and(|h| !h.has_tags()),
                 };
                 answer.push(state.encode());
                 return Ok(answer);
@@ -424,7 +467,8 @@ impl Server {
                 self.check(label, SYSTEM, true)?;
                 return self.set_password(r.data).map(|_| answer);
             }
-            Op::Grant | Op::Unlock => return Err(FsError::Denied),
+            Op::ChangeGrant if label == 0 => return self.change_grant(r.a, r.data).map(|_| answer),
+            Op::Grant | Op::ChangeGrant | Op::Unlock => return Err(FsError::Denied),
             Op::Stat | Op::Read | Op::List => self.check(label, r.path, false)?,
             Op::MakeFolder | Op::Create | Op::Write | Op::Remove | Op::Rename => {
                 self.check(label, r.path, true)?
@@ -436,7 +480,7 @@ impl Server {
             self.check(label, text(r.data)?, true)?;
         }
         if matches!(r.op, Op::MakeFolder | Op::Create | Op::Write | Op::Remove | Op::Rename) {
-            return self.change(&r, message).map(|_| answer);
+            return self.change(&r, message, sender, label).map(|_| answer);
         }
         let fs = self.fs.as_mut().ok_or(FsError::Locked)?;
         match r.op {
@@ -474,17 +518,16 @@ impl Server {
         self.count_password(result.is_ok());
         let (key, _) = result?;
         if self.fs.is_none() {
-            let fs = mount(self.disk, &header, &key)?;
-            if fs.is_protected() && !header.has_tags() {
-                // If this fails, it is done at the next start.
-                if let Ok((_, Some(new))) = ask_helper(&header, password, Some(password), true) {
-                    new.store(&mut self.disk)?;
-                    self.header = Some(new);
-                }
-            }
-            self.fs = Some(fs);
+            self.fs = Some(mount(self.disk, &header, &key, true)?);
             self.key = Some(key);
             self.save_state();
+        }
+        if !header.has_tags() && self.fs.as_ref().is_some_and(Fs::is_protected) {
+            // If this fails, it is done the next time.
+            if let Ok((_, Some(new))) = ask_helper(&header, password, Some(password), true) {
+                new.store(&mut self.disk)?;
+                self.header = Some(new);
+            }
         }
         Ok(())
     }

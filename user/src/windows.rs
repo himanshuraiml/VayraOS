@@ -61,6 +61,8 @@ pub mod request {
     pub const DEVICE: u8 = 22;
     /// Close everything and start the computer anew. From Setup.
     pub const RESTART: u8 = 23;
+    /// What this app (its number in [`super::APPS`]) may use has changed. From Settings.
+    pub const ACCESS: u8 = 24;
 }
 
 /// From the server to an app.

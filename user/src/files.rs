@@ -37,7 +37,8 @@ pub enum Op {
     Usage = 9,
     Sync = 10,
     Check = 11,
-    /// Data: grants (see `new_os_hal::access`). The answer carries a capability that
+    /// Data: grants (see `new_os_hal::access`). Number: 1 if it must never end, 2 if it is for
+    /// one app and may change; then the label (`u32`) is in the answer. The answer carries a capability that
     /// reaches only these. For programs with full access.
     Grant = 12,
     /// Answer: see [`DiskState`].
@@ -47,6 +48,9 @@ pub enum Op {
     /// Data: length of the old password (`u16`), old password, new password; nothing at
     /// all if there is or should be none. For programs that may change the settings.
     SetPassword = 15,
+    /// Number: the label from [`grant_for_app`]. Data: what it allows from now on. For programs
+    /// with full access.
+    ChangeGrant = 16,
 }
 
 /// Holds the settings. Only the system changes what is in it.
@@ -74,7 +78,7 @@ impl Op {
         use Op::*;
         [
             Stat, MakeFolder, Create, Read, Write, Remove, Rename, List, Usage, Sync, Check,
-            Grant, State, Unlock, SetPassword,
+            Grant, State, Unlock, SetPassword, ChangeGrant,
         ]
         .into_iter()
         .find(|op| *op as u8 == code)
@@ -420,6 +424,19 @@ pub fn grant(grants: &[Grant]) -> Result<Cap> {
 /// For a server: never ends, however long it is not used.
 pub fn lasting_grant(grants: &[Grant]) -> Result<Cap> {
     ask_grant(grants, true)
+}
+
+/// A capability of its own for one app, and the label for [`change_grant`].
+pub fn grant_for_app(grants: &[Grant]) -> Result<(Cap, u32)> {
+    let data = new_os_hal::access::encode(grants);
+    let (label, cap) = call_cap(Op::Grant, "/", 2, 0, &data)?;
+    let label = label.first_chunk().map(|l| u32::from_le_bytes(*l));
+    cap.zip(label).ok_or(FileError::NoFiles)
+}
+
+/// Changes at once what an app may use.
+pub fn change_grant(label: u32, grants: &[Grant]) -> Result<()> {
+    call(Op::ChangeGrant, "/", label as u64, 0, &new_os_hal::access::encode(grants)).map(drop)
 }
 
 fn ask_grant(grants: &[Grant], kept: bool) -> Result<Cap> {

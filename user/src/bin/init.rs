@@ -206,7 +206,9 @@ impl Init {
             link: None,
             ..Command::new(s.name, &[])
         };
-        let started = command.start();
+        // The filesystem server has to know how many there were before it.
+        let before = [alloc::format!("{}", s.restarts)];
+        let started = Command { args: if i == FSD { &before } else { &[] }, ..command }.start();
         let _ = ready.close();
         s.started_at = time_ms();
         s.start_at = None;

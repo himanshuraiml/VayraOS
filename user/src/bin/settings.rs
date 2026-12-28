@@ -498,13 +498,14 @@ impl Settings {
         if p.toggle("Internet", access.internet) {
             access.internet ^= true;
         }
-        p.note("Changes count when the app is started again.");
+        p.note("Changes count at once.");
         if APPS[i].name == "browser" {
             p.note("It can always save downloads in Documents/Downloads. Files that you send are chosen in Files; it sees no others.");
         }
         if access != self.access[i] {
             self.access[i] = access;
             self.keep(settings::save_access(&APPS[i], access));
+            tell_desktop(request::ACCESS, i as i32);
         }
     }
 

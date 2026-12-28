@@ -113,6 +113,9 @@ only passes unit tests does not count.
 
 - `wm` gives each app capabilities for only the files and the network that Settings allows.
   `fsd` checks every request; an app cannot name a file outside of what it was given.
+- Each app has its own label at `fsd` and `netd`. When Settings changes what an app may use, that counts at
+  once for those that run and what they started; connections that are not allowed any more end. A file
+  that was chosen for an app (an upload in the Browser) stays readable for it.
 - Files opened from Files are added for that one start. `/System` can be changed only by Settings.
 - A program started from Terminal may do what Terminal may. The serial port has full access.
 
@@ -371,7 +374,6 @@ only passes unit tests does not count.
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
 - Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
 - There is no IPv6 yet. Connections end when `netd` is started again.
-- Changed app permissions count from the next start of the app.
 - Disks from Stage 3 keep working but are not encrypted and cannot have a password.
 - Changes to the disk are noticed only if there is a password, and not if the *whole* disk is put back as it
   was at an earlier time: that needs a chip that remembers.

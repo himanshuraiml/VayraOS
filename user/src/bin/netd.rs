@@ -16,7 +16,7 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
-use vayra_user::net::{event, request, NetError, CHUNK, OUTGOING};
+use vayra_user::net::{event, request, NetError, CHUNK};
 use vayra_user::*;
 
 entry!(main);
@@ -35,6 +35,8 @@ const MAX_DATAGRAM: usize = 512;
 const LOOK_MS: u64 = 2000;
 /// How soon to offer data again to a program that is busy.
 const RETRY_MS: u64 = 2;
+/// Labels of apps begin after this one.
+const BEFORE_APPS: u32 = 15;
 
 struct Card {
     device: Cap,
@@ -93,6 +95,8 @@ enum Stage {
 struct Connection {
     id: u32,
     owner: u64,
+    /// Of the capability it was made with.
+    label: u32,
     port: u16,
     socket: SocketHandle,
     stage: Stage,
@@ -115,11 +119,15 @@ struct Server<'a> {
     dns: SocketHandle,
     lease: Option<Lease>,
     /// Who wanted a connection before there was a lease, until this gives up.
-    early: Vec<(Vec<u8>, Cap, u64)>,
+    early: Vec<(Vec<u8>, Cap, u64, u32)>,
     give_up_at: u64,
     connections: Vec<Connection>,
     next_id: u32,
     datagrams: Option<(SocketHandle, Cap)>,
+    clients: Cap,
+    last_label: u32,
+    /// Labels of the apps that may use the network.
+    allowed: Vec<u32>,
 }
 
 fn now() -> Instant {
@@ -168,6 +176,9 @@ fn run() -> Result<u32, SysError> {
         connections: Vec::new(),
         next_id: 1,
         datagrams: None,
+        clients,
+        last_label: BEFORE_APPS,
+        allowed: Vec::new(),
     };
     ready.send(&[])?;
 
@@ -177,8 +188,8 @@ fn run() -> Result<u32, SysError> {
         s.interface.poll(now(), &mut card, &mut s.sockets);
         s.follow_lease();
         if s.lease.is_some() || time_ms() >= s.give_up_at {
-            for (m, events, owner) in core::mem::take(&mut s.early) {
-                s.connect(&m, events, owner);
+            for (m, events, owner, label) in core::mem::take(&mut s.early) {
+                s.connect(&m, events, owner, label);
             }
         }
         let busy = s.serve();
@@ -283,8 +294,28 @@ impl Server<'_> {
         let Some((&op, rest)) = m.split_first() else { return };
         let number = rest.split_first_chunk::<4>().map(|(id, data)| (u32::from_le_bytes(*id), data));
         let mine = |s: &Self, id| s.connections.iter().position(|c| c.id == id && c.owner == sender);
+        let label = received.label;
+        let is_app = label > BEFORE_APPS;
         let unused = match (op, cap) {
-            (request::CONNECT, Some(events)) => return self.connect(rest, events, sender),
+            (request::CONNECT, Some(events)) if !self.may_connect(label) => return refuse(events, NetError::Unavailable),
+            (request::STATUS, cap) if !self.may_connect(label) => cap,
+            (request::CONNECT, Some(events)) => return self.connect(rest, events, sender, label),
+            (request::APP, Some(answer)) if !is_app => {
+                self.add_app(rest == [1], answer);
+                Some(answer)
+            }
+            (request::ALLOW, cap) if !is_app => {
+                if let Some((label, allowed)) = number {
+                    self.allow(label, allowed == [1]);
+                }
+                cap
+            }
+            (request::ALLOWED, cap) if label == 0 => {
+                let mut numbers = rest.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+                self.last_label = self.last_label.max(numbers.next().unwrap_or(0));
+                self.allowed.extend(numbers);
+                cap
+            }
             (request::SEND, Some(answer)) => {
                 if let Some((i, data)) = number.and_then(|(id, data)| Some((mine(self, id)?, data))) {
                     let c = &mut self.connections[i];
@@ -295,13 +326,13 @@ impl Server<'_> {
                 }
                 Some(answer) // Closing it says no.
             }
-            (request::LISTEN, Some(events)) if received.label != OUTGOING => {
+            (request::LISTEN, Some(events)) if label == 0 => {
                 return self.listen(rest, events, sender);
             }
-            (request::DATAGRAMS, Some(events)) if received.label != OUTGOING => {
+            (request::DATAGRAMS, Some(events)) if label == 0 => {
                 return self.take_datagrams(rest, events);
             }
-            (request::SEND_DATAGRAM, cap) if received.label != OUTGOING => {
+            (request::SEND_DATAGRAM, cap) if label == 0 => {
                 self.send_datagram(rest);
                 cap
             }
@@ -322,10 +353,44 @@ impl Server<'_> {
         }
     }
 
-    fn connect(&mut self, m: &[u8], events: Cap, owner: u64) {
+    fn may_connect(&self, label: u32) -> bool {
+        label <= BEFORE_APPS || self.allowed.contains(&label)
+    }
+
+    fn add_app(&mut self, allowed: bool, answer: Cap) {
+        self.last_label += 1;
+        let label = self.last_label;
+        if let Ok(cap) = self.clients.label(label) {
+            self.allow(label, allowed);
+            let _ = answer.try_send_with(&label.to_le_bytes(), cap);
+            let _ = cap.close();
+        }
+    }
+
+    fn allow(&mut self, label: u32, allowed: bool) {
+        self.allowed.retain(|l| *l != label);
+        if allowed {
+            self.allowed.push(label);
+        } else {
+            for (_, events, ..) in self.early.extract_if(.., |e| e.3 == label) {
+                refuse(events, NetError::Unavailable);
+            }
+            for i in (0..self.connections.len()).rev() {
+                if self.connections[i].label == label {
+                    self.break_off(i);
+                }
+            }
+        }
+        let mut m = Vec::from([request::ALLOWED]);
+        m.extend_from_slice(&self.last_label.to_le_bytes());
+        self.allowed.iter().for_each(|l| m.extend_from_slice(&l.to_le_bytes()));
+        services::keep(&m, None);
+    }
+
+    fn connect(&mut self, m: &[u8], events: Cap, owner: u64, label: u32) {
         let too_early = self.lease.is_none() && time_ms() < self.give_up_at;
         if too_early && self.early.len() < MAX_CONNECTIONS {
-            return self.early.push((m.to_vec(), events, owner));
+            return self.early.push((m.to_vec(), events, owner, label));
         }
         let start = |s: &mut Self| {
             let (port, host) = m.split_first_chunk::<2>().ok_or(NetError::UnknownHost)?;
@@ -355,15 +420,16 @@ impl Server<'_> {
             }
         };
         match start(self) {
-            Ok((socket, stage, port)) => self.add(socket, stage, port, events, owner),
+            Ok((socket, stage, port)) => self.add(socket, stage, port, events, owner, label),
             Err(e) => refuse(events, e),
         }
     }
 
-    fn add(&mut self, socket: SocketHandle, stage: Stage, port: u16, events: Cap, owner: u64) {
+    fn add(&mut self, socket: SocketHandle, stage: Stage, port: u16, events: Cap, owner: u64, label: u32) {
         self.connections.push(Connection {
             id: self.next_id,
             owner,
+            label,
             port,
             socket,
             stage,
@@ -390,7 +456,7 @@ impl Server<'_> {
             return refuse(events, NetError::Unavailable);
         }
         let socket = self.sockets.add(socket);
-        self.add(socket, Stage::Listening, port, events, owner);
+        self.add(socket, Stage::Listening, port, events, owner, 0);
     }
 
     fn take_datagrams(&mut self, m: &[u8], events: Cap) {
@@ -557,6 +623,21 @@ impl Server<'_> {
         }
         c.stage = Stage::Closing;
         self.sockets.get_mut::<tcp::Socket>(c.socket).close();
+    }
+
+    /// Ends a connection that is not allowed any more, and tells both sides.
+    fn break_off(&mut self, i: usize) {
+        let c = &mut self.connections[i];
+        let _ = c.events.try_send(&[event::FAILED, NetError::Unavailable as u8]);
+        if !matches!(c.stage, Stage::Open | Stage::Closing) {
+            return self.forget(i);
+        }
+        if let Some((_, answer)) = c.sending.take() {
+            let _ = answer.close();
+        }
+        c.stage = Stage::Closing;
+        // The other side hears of it with the next poll; then it is forgotten.
+        self.sockets.get_mut::<tcp::Socket>(c.socket).abort();
     }
 
     fn forget(&mut self, i: usize) {

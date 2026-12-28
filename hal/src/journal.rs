@@ -62,7 +62,13 @@ impl<'a> Kept<'a> {
         (number > 0 && crc32(data) == info as u32).then_some((number, data))
     }
 
+    /// `None` also if one is damaged: the older one may allow what was taken back since. A
+    /// change that was cut off does not count as damage; nobody was told that it was done.
     pub fn state(&self) -> Option<&[u8]> {
+        let is_damaged = |i: usize| self.number(STATE + i * PLACE) > 0 && self.place(i).is_none();
+        if (0..2).any(is_damaged) {
+            return None;
+        }
         let places = [self.place(0), self.place(1)];
         places.into_iter().flatten().max_by_key(|p| p.0).map(|p| p.1)
     }
@@ -148,11 +154,20 @@ mod tests {
         }
         assert!(!k.set_state(&vec![0; MAX_STATE + 1]) && k.set_state(&vec![7; MAX_STATE]));
         assert_eq!(Kept::open(&mut m).unwrap().state().unwrap().len(), MAX_STATE);
-        // A damaged one is not used, but the one before.
+        // One that was cut off is not used, but the one before.
         let k = Kept::open(&mut m).unwrap();
         let newest = (0..2).max_by_key(|i| k.place(*i).unwrap().0).unwrap();
-        m[STATE + newest * PLACE + 16 + 5] ^= 1;
-        assert_eq!(Kept::open(&mut m).unwrap().state().unwrap(), vec![4; 4000]);
+        let mut cut = m.clone();
+        cut[STATE + newest * PLACE..][..8].fill(0);
+        assert_eq!(Kept::open(&mut cut).unwrap().state().unwrap(), vec![4; 4000]);
+        // With a damaged one, none is used, until there is a new one.
+        for place in 0..2 {
+            let mut bad = m.clone();
+            bad[STATE + place * PLACE + 16 + 5] ^= 1;
+            let mut k = Kept::open(&mut bad).unwrap();
+            assert!(k.state().is_none() && k.set_state(b"new") && k.set_state(b"newer"));
+            assert_eq!(k.state().unwrap(), b"newer");
+        }
         assert!(Kept::open(&mut [0; 100]).is_none());
     }
 

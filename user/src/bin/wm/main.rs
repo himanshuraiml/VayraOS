@@ -196,6 +196,8 @@ pub struct Desktop {
     focused: Option<u64>,
     /// Programs started from here.
     children: Vec<Child>,
+    /// The newest last.
+    permits: VecDeque<Permit>,
     /// The selected app while the launcher is open.
     launcher: Option<usize>,
     notice: Option<(String, u64)>,
@@ -259,6 +261,44 @@ struct Child {
     grants: Vec<Grant>,
 }
 
+/// What a started app was allowed, to change it later. Kept after its end, because programs that
+/// it has started may go on.
+struct Permit {
+    pid: u64,
+    app: &'static AppInfo,
+    /// Files it was opened with.
+    opened: Vec<Grant>,
+    files: Option<u32>,
+    network: Option<u32>,
+}
+
+impl Permit {
+    fn end(&self) {
+        if let Some(label) = self.files {
+            let _ = files::change_grant(label, &[]);
+        }
+        if let Some(label) = self.network {
+            net::allow(label, false);
+        }
+    }
+}
+
+/// More than run at a time. What the oldest allowed ends.
+const MAX_PERMITS: usize = 64;
+
+/// What an app may use of the files: with what it may pass on, and in all.
+fn file_grants(info: &AppInfo, access: settings::Access, opened: &[Grant]) -> (Vec<Grant>, Vec<Grant>) {
+    let mut grants = access.files.grants(opened);
+    if info.name == "browser" {
+        grants.push(Grant { path: DOWNLOADS.into(), write: true });
+    }
+    let mut all = grants.clone();
+    if info.keeps_data {
+        all.push(Grant { path: info.own_folder(), write: true });
+    }
+    (grants, all)
+}
+
 /// The screen is locked: nothing but this is shown or can be used.
 #[derive(Default)]
 pub struct Lock {
@@ -302,6 +342,7 @@ fn run() -> Result<u32, String> {
         windows: Vec::new(),
         focused: None,
         children: Vec::new(),
+        permits: VecDeque::new(),
         launcher: phone.then_some(0),
         notice: None,
         panel: Panel::default(),
@@ -807,23 +848,19 @@ impl Desktop {
         let is_setup = info.name == SETUP.name;
         let access = settings::load_access(info);
         // Without files if there is no disk, or it is locked.
-        let mut grants = access.files.grants(opened);
-        if info.name == "browser" {
-            grants.push(Grant { path: DOWNLOADS.into(), write: true });
-        }
-        let mut all = grants.clone();
-        if info.keeps_data && trees::make_folders(&info.own_folder()).is_ok() {
-            // Not in `grants`: it cannot let others in.
-            all.push(Grant { path: info.own_folder(), write: true });
+        let (grants, mut all) = file_grants(info, access, opened);
+        if info.keeps_data {
+            let _ = trees::make_folders(&info.own_folder());
         }
         // It may say whether pages can have scripts, which the Browser keeps there.
         for browser in app("browser").filter(|b| is_setup && trees::make_folders(&b.own_folder()).is_ok()) {
             all.push(Grant { path: browser.own_folder(), write: true });
         }
-        let files = files::grant(&all).ok();
+        let files = files::grant_for_app(&all).ok();
+        let network = net::for_app(access.internet || is_setup);
         let started = Command {
-            files,
-            network: env::network().filter(|_| access.internet || is_setup),
+            files: files.map(|f| f.0),
+            network: network.map(|n| n.0),
             installs: is_setup,
             link: self.link.as_ref().and_then(|l| match info.name {
                 "files" => l.sender,
@@ -835,8 +872,20 @@ impl Desktop {
             ..Command::new(info.name, args)
         }
         .start();
-        if let Some(cap) = files {
+        for (cap, _) in files.into_iter().chain(network) {
             let _ = cap.close();
+        }
+        self.permits.push_back(Permit {
+            pid: started.unwrap_or(0),
+            app: info,
+            opened: opened.to_vec(),
+            files: files.map(|f| f.1),
+            network: network.map(|n| n.1),
+        });
+        if let Some(old) = (self.permits.len() > MAX_PERMITS || started.is_err()).then(|| {
+            if started.is_err() { self.permits.pop_back() } else { self.permits.pop_front() }
+        }) {
+            old.iter().for_each(Permit::end);
         }
         match started {
             Ok(pid) => self.children.push(Child {
@@ -847,6 +896,27 @@ impl Desktop {
             Err(_) => self.show_notice(format!("Not enough memory to start {}", info.title)),
         }
         started.ok()
+    }
+
+    /// Settings has changed what an app may use: that counts for those that run, too.
+    fn change_access(&mut self, info: &'static AppInfo) {
+        let access = settings::load_access(info);
+        for p in self.permits.iter().filter(|p| p.app.name == info.name) {
+            let (grants, all) = file_grants(info, access, &p.opened);
+            if let Some(label) = p.files {
+                // `NotFound`: it was not used for so long that it has ended.
+                if !matches!(files::change_grant(label, &all), Ok(()) | Err(files::FileError::Fs(files::FsError::NotFound))) {
+                    // Rather end it than let it go on with what it had.
+                    let _ = kill(p.pid);
+                }
+            }
+            if let Some(label) = p.network {
+                net::allow(label, access.internet);
+            }
+            if let Some(c) = self.children.iter_mut().find(|c| c.pid == p.pid) {
+                c.grants = grants;
+            }
+        }
     }
 
     // --- Sleep ---
@@ -1056,6 +1126,11 @@ impl Desktop {
             }
             (request::KEYBOARD, ..) if self.is_system_app(sender) && (0..LAYOUTS as i32).contains(&a) => {
                 self.keyboard.layout = a as usize;
+            }
+            (request::ACCESS, ..) if self.is_app(sender, "Settings") => {
+                if let Some(info) = usize::try_from(a).ok().and_then(|i| APPS.get(i)) {
+                    self.change_access(info);
+                }
             }
             (request::DEVICE, ..) if self.is_system_app(sender) => self.tell_device_name(),
             (request::RESTART, ..) if self.is_app(sender, SETUP.title) => self.close_all(true),

@@ -27,6 +27,15 @@ pub mod request {
     pub const DATAGRAMS: u8 = 6;
     /// Address (4 bytes), port (`u16`), then data.
     pub const SEND_DATAGRAM: u8 = 7;
+    /// Whether it may use the network (1 or 0). Attached: where to answer with a label (`u32`)
+    /// and a capability for one app. Apps themselves cannot ask for this.
+    pub const APP: u8 = 8;
+    /// Label (`u32`), and 1 or 0: whether that app may use the network from now on. If not,
+    /// its connections end. Apps themselves cannot ask for this.
+    pub const ALLOW: u8 = 9;
+    /// From the server before: the last label, and those that may use the network. Whoever is
+    /// not in it may not.
+    pub const ALLOWED: u8 = 10;
 }
 
 /// From the server to a program, about one connection.
@@ -158,6 +167,23 @@ impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.server.send(&[&[request::CLOSE], &self.id.to_le_bytes()[..]].concat());
         let _ = self.events.close();
+    }
+}
+
+/// How long the desktop waits for the server, which may be starting.
+const PATIENCE_MS: u64 = 1000;
+
+/// A way to the network for one app, and its label for [`allow`].
+pub fn for_app(allowed: bool) -> Option<(Cap, u32)> {
+    let mut label = [0; 4];
+    let r = env::request_within(env::network()?, &[request::APP, allowed as u8], &mut label, PATIENCE_MS).ok()?;
+    r.cap.map(|cap| (cap, u32::from_le_bytes(label)))
+}
+
+/// Changes at once whether an app may use the network.
+pub fn allow(label: u32, allowed: bool) {
+    if let Some(server) = env::network() {
+        let _ = server.send(&[&[request::ALLOW], &label.to_le_bytes()[..], &[allowed as u8]].concat());
     }
 }
 
