@@ -440,11 +440,15 @@ pub fn change_grant(label: u32, grants: &[Grant]) -> Result<()> {
 }
 
 /// The same, telling whether it is certain; if not, it has to be tried again. What was not used
-/// for long has ended, and without a server nobody can use anything.
+/// for long has ended, and without a server nobody can use anything. If these are too many to be
+/// told, which trying again would not change, it may use none.
 #[must_use]
 pub fn grant_changed(label: u32, grants: &[Grant]) -> bool {
     match change_grant(label, grants) {
         Ok(()) | Err(FileError::Fs(FsError::NotFound)) => true,
+        Err(FileError::PathTooLong | FileError::Fs(FsError::InvalidName)) if !grants.is_empty() => {
+            grant_changed(label, &[])
+        }
         Err(_) => env::files().is_none_or(env::is_gone),
     }
 }

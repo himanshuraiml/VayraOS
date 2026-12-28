@@ -88,6 +88,10 @@ fn grants() -> Result<bool, FileError> {
     ok &= [as_app("/mine/a"), as_app("/secret")] == [Ok(()), DENIED];
     files::change_grant(label, &[grant("/secret", false)])?;
     ok &= [as_app("/mine/a"), as_app("/secret")] == [DENIED, Ok(())];
+    // Too many to be told: rather none than what it had before.
+    let many: Vec<_> = (0..200).map(|i| grant(&format!("/mine/one of many files {i}"), false)).collect();
+    ok &= files::grant_changed(label, &many) && as_app("/secret") == DENIED;
+    files::change_grant(label, &[grant("/secret", false)])?;
     let chosen = files::grant(&[grant("/mine", false)])?;
     files::end_app_grants()?;
     ok &= as_app("/secret") == DENIED;
