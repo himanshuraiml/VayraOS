@@ -142,7 +142,7 @@ impl fmt::Display for FileError {
                 FsError::NoSpace => "disk is full",
                 FsError::TooBig => "file too big",
                 FsError::Io => "disk error",
-                FsError::Corrupt => "data on disk is damaged",
+                FsError::Corrupt => "data on disk is damaged or was changed",
                 FsError::Denied => "not allowed (see Settings, Apps)",
                 FsError::Locked => "the disk is locked",
                 FsError::NoMemory => "not enough memory",

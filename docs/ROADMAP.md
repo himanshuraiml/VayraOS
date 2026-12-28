@@ -100,6 +100,10 @@ only passes unit tests does not count.
 - So without a password the encryption protects nothing. Setting one takes effect at once.
 - A forgotten password cannot be recovered.
 - This protects a machine that is switched off. While it is only locked, the key is in memory.
+- Every pointer of the filesystem carries a tag of the block it leads to (keyed BLAKE2b, 80 bits), up
+  to the superblock. What somebody without the password changed on the disk is noticed and never used,
+  even if older blocks are put back. That tags are needed is sealed together with the key, so they
+  cannot be turned off. Disks from before get their tags at the first start, all at once.
 
 ### How apps are limited
 
@@ -365,7 +369,8 @@ only passes unit tests does not count.
 - There is no IPv6 yet. Connections end when `netd` is started again.
 - Changed app permissions count from the next start of the app.
 - Disks from Stage 3 keep working but are not encrypted and cannot have a password.
-- Encryption hides content but does not prove that nobody changed the disk while it was off.
+- Changes to the disk are noticed only if there is a password, and not if the *whole* disk is put back as it
+  was at an earlier time: that needs a chip that remembers.
 
 - Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
 - Keyboards: English for the US, the UK and India. So Hindi and other scripts can be pasted but not typed.

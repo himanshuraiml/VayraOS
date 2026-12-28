@@ -5,8 +5,11 @@
 //! while there is no password, else encrypted (ChaCha20-Poly1305) with a key that Argon2id
 //! makes from the password. So setting a password takes no time, however big the disk is.
 //!
-//! This protects the content of a disk that is stolen while the machine is off. It does
-//! not show whether somebody changed the disk, beyond the checksums of the filesystem.
+//! This protects the content of a disk that is stolen while the machine is off. Every block
+//! also has a tag (keyed BLAKE2b, 80 bits) that is kept where the filesystem points to it. So
+//! a disk that somebody changed without the key is noticed, and none of it is used. What can
+//! not be noticed: a whole disk put back as it was at an earlier time. And without a password
+//! the key can be read, so then nothing is protected.
 #![no_std]
 
 extern crate alloc;
@@ -17,11 +20,14 @@ use alloc::vec::Vec;
 use aes::cipher::KeyInit;
 use aes::Aes256;
 pub use argon2::Block;
+use blake2::digest::consts::{U10, U32};
+use blake2::digest::Mac;
+use blake2::Blake2bMac;
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::Aead;
+use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use new_os_hal::crc::crc32;
-use new_os_hal::fs::{BlockDevice, FsError, BLOCK};
+use new_os_hal::fs::{BlockDevice, FsError, Tag, Tagged, BLOCK};
 use xts_mode::{get_tweak_default, Xts128};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -33,7 +39,8 @@ pub const SALT: usize = 28;
 pub const MAX_PASSWORD: usize = 256;
 
 const MAGIC: [u8; 8] = *b"VAYRAVLT";
-const VERSION: u32 = 1;
+/// Without and with tags in the filesystem.
+const VERSIONS: [u32; 2] = [1, 2];
 const LEN: usize = 136;
 /// Length of an encoded header.
 pub const HEADER: usize = LEN + 12;
@@ -60,6 +67,9 @@ enum Slot {
 pub struct Header {
     /// The copy with the higher number counts.
     sequence: u64,
+    /// The filesystem must have tags. This is sealed together with the key: whoever changes
+    /// the disk cannot turn them off.
+    tags: bool,
     slot: Slot,
 }
 
@@ -89,6 +99,7 @@ impl Header {
     pub fn new(key: &Key) -> Self {
         Self {
             sequence: 1,
+            tags: true,
             slot: Slot::Open(**key),
         }
     }
@@ -99,6 +110,26 @@ impl Header {
             Slot::Password { cost, .. } => cost.0.max(COST.0) as usize,
             Slot::Open(_) => COST.0 as usize,
         }
+    }
+
+    /// Whether the filesystem must have tags.
+    pub fn has_tags(&self) -> bool {
+        self.tags
+    }
+
+    /// For a filesystem that has just got its tags. With a password, only what
+    /// [`change`](Self::change) makes of this can be unlocked.
+    pub fn with_tags(&self) -> Self {
+        Self {
+            sequence: self.sequence + 1,
+            tags: true,
+            slot: self.slot.clone(),
+        }
+    }
+
+    /// What is sealed with the key, so that it cannot be changed.
+    fn sealed_too(&self) -> &'static [u8] {
+        if self.tags { b"VAYRAVLT 2 tags" } else { b"" }
     }
 
     pub fn has_password(&self) -> bool {
@@ -112,7 +143,7 @@ impl Header {
             Slot::Password { salt, cost, sealed } => {
                 let (salt, nonce) = salt.split_at(16);
                 let cipher = password_cipher(password, salt, *cost, memory)?;
-                let key = Zeroizing::new(cipher.decrypt(nonce.into(), &sealed[..]).ok()?);
+                let key = Zeroizing::new(cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: self.sealed_too() }).ok()?);
                 Some(Zeroizing::new(key.as_slice().try_into().ok()?))
             }
         }
@@ -131,7 +162,8 @@ impl Header {
             Some(p) if p.is_empty() || p.len() > MAX_PASSWORD => return None,
             Some(p) => {
                 let (salt, nonce) = random.split_at(16);
-                let sealed = password_cipher(p, salt, COST, memory)?.encrypt(nonce.into(), &key[..]).ok()?;
+                let what = Payload { msg: &key[..], aad: self.sealed_too() };
+                let sealed = password_cipher(p, salt, COST, memory)?.encrypt(nonce.into(), what).ok()?;
                 Slot::Password {
                     salt: random,
                     cost: COST,
@@ -141,6 +173,7 @@ impl Header {
         };
         Some(Self {
             sequence: self.sequence + 1,
+            tags: self.tags,
             slot,
         })
     }
@@ -148,7 +181,7 @@ impl Header {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(BLOCK);
         b.extend_from_slice(&MAGIC);
-        b.extend_from_slice(&VERSION.to_le_bytes());
+        b.extend_from_slice(&VERSIONS[self.tags as usize].to_le_bytes());
         b.extend_from_slice(&(self.has_password() as u32).to_le_bytes());
         b.extend_from_slice(&self.sequence.to_le_bytes());
         match &self.slot {
@@ -174,7 +207,7 @@ impl Header {
             return None;
         }
         let number = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
-        if b[..8] != MAGIC || number(8) != VERSION || crc32(&b[..LEN + 8]) != number(LEN + 8) {
+        if b[..8] != MAGIC || !VERSIONS.contains(&number(8)) || crc32(&b[..LEN + 8]) != number(LEN + 8) {
             return None;
         }
         let slot = match number(12) {
@@ -189,6 +222,7 @@ impl Header {
         };
         Some(Self {
             sequence: u64::from_le_bytes(b[16..24].try_into().ok()?),
+            tags: number(8) == VERSIONS[1],
             slot,
         })
     }
@@ -226,13 +260,19 @@ impl Header {
 pub struct Encrypted<D> {
     device: D,
     cipher: Xts128<Aes256>,
+    /// Has the key for tags, which is made from the key of the disk.
+    tags: Blake2bMac<U10>,
     buffer: Vec<u8>,
 }
 
 impl<D: BlockDevice> Encrypted<D> {
     pub fn new(device: D, key: &Key) -> Self {
         let (a, b) = key.split_at(KEY / 2);
+        let mut for_tags = <Blake2bMac<U32> as Mac>::new_from_slice(&key[..]).expect("at most 64 bytes");
+        for_tags.update(b"VayraOS: tags of disk blocks");
+        let for_tags = Zeroizing::new(<[u8; 32]>::from(for_tags.finalize().into_bytes()));
         Self {
+            tags: Mac::new_from_slice(&for_tags[..]).expect("at most 64 bytes"),
             device,
             cipher: Xts128::new(Aes256::new(a.into()), Aes256::new(b.into())),
             buffer: Vec::new(),
@@ -260,6 +300,13 @@ impl<D: BlockDevice> BlockDevice for Encrypted<D> {
 
     fn flush(&mut self) -> Result<(), FsError> {
         self.device.flush()
+    }
+
+    fn tag(&self, what: Tagged, data: &[u8]) -> Option<Tag> {
+        let mut mac = self.tags.clone();
+        mac.update(data);
+        mac.update(&[what as u8]);
+        Some(mac.finalize().into_bytes().into())
     }
 }
 
@@ -386,6 +433,94 @@ mod tests {
         let mut other = key();
         other[0] ^= 1;
         assert!(Fs::mount(Encrypted::new(d, &other)).is_err());
+    }
+
+    #[test]
+    fn who_does_not_know_the_password_cannot_turn_tags_off() {
+        let sealed = change(&Header::new(&key()), Some(b"p"), 7).unwrap();
+        assert!(sealed.has_tags() && unlock(&sealed, b"p") == Some(key()));
+        let mut b = sealed.encode();
+        b[8] = 1;
+        let sum = crc32(&b[..LEN + 8]).to_le_bytes();
+        b[LEN + 8..].copy_from_slice(&sum);
+        let changed = Header::decode(&b).unwrap();
+        assert!(!changed.has_tags() && unlock(&changed, b"p").is_none());
+
+        // The other way round, with the password: a disk from before there were tags.
+        let mut old = Header::new(&key());
+        old.tags = false;
+        let old = change(&old, Some(b"p"), 8).unwrap();
+        assert!(!old.has_tags() && unlock(&old, b"p") == Some(key()));
+        let new = change(&old.with_tags(), Some(b"p"), 9).unwrap();
+        assert!(new.has_tags() && unlock(&new, b"p") == Some(key()));
+        assert!(new.sequence > old.sequence);
+    }
+
+    /// The device of an old disk: it has a key, but the filesystem does not use it.
+    struct NoTags(Encrypted<Disk>);
+
+    impl BlockDevice for NoTags {
+        fn blocks(&self) -> u64 {
+            self.0.blocks()
+        }
+        fn read(&mut self, block: u64, out: &mut [u8]) -> Result<(), FsError> {
+            self.0.read(block, out)
+        }
+        fn write(&mut self, block: u64, data: &[u8]) -> Result<(), FsError> {
+            self.0.write(block, data)
+        }
+        fn flush(&mut self) -> Result<(), FsError> {
+            Ok(())
+        }
+    }
+
+    /// Every block that is used, exchanged for an earlier version of the same place: what
+    /// somebody could do who copied the disk before.
+    #[test]
+    fn older_blocks_put_back_are_noticed() {
+        let mut fs = Fs::format(Encrypted::new(disk(), &key())).unwrap();
+        let mut versions = Vec::new();
+        fs.create("/a").unwrap();
+        for i in 0..12u8 {
+            fs.write("/a", 0, &vec![i; 5 * BLOCK]).unwrap();
+            fs.commit().unwrap();
+            versions.push(fs.into_device().device);
+            fs = Fs::mount(Encrypted::new(versions[i as usize].clone(), &key())).unwrap();
+        }
+        let last = versions.pop().unwrap();
+        let mut noticed = 0;
+        for old in versions {
+            // The first two hold the superblocks: an old one there is an old state.
+            for block in HEADER_BLOCKS as usize + 2..200 {
+                let mut d = last.clone();
+                let at = block * BLOCK..(block + 1) * BLOCK;
+                if d.data[at.clone()] == old.data[at.clone()] {
+                    continue;
+                }
+                d.data[at.clone()].copy_from_slice(&old.data[at]);
+                let mut out = vec![0; 5 * BLOCK];
+                let read = Fs::mount(Encrypted::new(d, &key())).and_then(|mut fs| fs.read("/a", 0, &mut out));
+                match read {
+                    Ok(_) => assert!(out.iter().all(|b| *b == 11)),
+                    Err(e) => noticed += (e == FsError::Corrupt) as u32,
+                }
+            }
+        }
+        assert!(noticed > 40, "{noticed}");
+    }
+
+    #[test]
+    fn an_old_encrypted_disk_gets_tags() {
+        let mut fs = Fs::format(NoTags(Encrypted::new(disk(), &key()))).unwrap();
+        fs.create("/a").unwrap();
+        fs.write("/a", 0, &[5; 9000]).unwrap();
+        fs.commit().unwrap();
+        let mut fs = Fs::mount(fs.into_device().0).unwrap();
+        assert!(!fs.is_protected());
+        fs.protect().unwrap();
+        let mut fs = Fs::mount(fs.into_device()).unwrap();
+        let mut out = [0; 9000];
+        assert!(fs.is_protected() && fs.read("/a", 0, &mut out) == Ok(9000) && out == [5; 9000]);
     }
 
     /// IEEE 1619-2007, vector 10 (AES-256, sector 0xff).

@@ -1638,6 +1638,63 @@ def old_disk(tmp, start):
         yield "no password was set", s.content("/Documents/new.txt") == "new\n"
 
 
+def changed_disk(tmp, start):
+    """Changes that others make to a disk are noticed. Older disks get that protection."""
+    path = os.path.join(ROOT, "scripts", "samples", "before_tags.img.gz")
+    with gzip.open(path) as f:
+        disk = new_disk(tmp, 8, "before_tags.img", f.read())
+    header = lambda: open(disk, "rb").read()[FILES_AT:FILES_AT + 12]
+    yield "the sample is an old one", header() == b"VAYRAVLT\1\0\0\0"
+    for again in (False, True):
+        with start(disk) as s:
+            s.until("Password: ")
+            s.type("before\n")
+            s.prompt()
+            yield "its files are there", s.content("/Documents/old.txt") == "kept from before\n"
+            yield "it is changed only once", ("protecting an older disk" in s.text) != again
+            s.run("echo more > /Documents/new.txt")
+            s.run("sync")
+        yield "it has tags now", header() == b"VAYRAVLT\2\0\0\0"
+    # The old filesystem under a header of the old kind must not come back.
+    image = open(disk, "rb").read()
+    with open(disk, "r+b") as f:
+        f.seek(FILES_AT)
+        for at in (0, 4096):
+            head = bytearray(image[FILES_AT + at:][:148])
+            head[8] = 1
+            head[144:148] = struct.pack("<I", zlib.crc32(head[:144]))
+            f.seek(FILES_AT + at)
+            f.write(head)
+    with start(disk) as s:
+        s.until("Password: ")
+        s.type("before\n")
+        s.until("Wrong password.")
+        yield "tags cannot be turned off", True
+
+    disk = new_disk(tmp, 8, "changed.img")
+    with start(disk) as s:
+        s.prompt()
+        s.run("echo first > /Documents/note.txt")
+        s.run("sync")
+        before = open(disk, "rb").read()
+        s.run("echo other > /Documents/other.txt")
+        s.run("sync")
+    after = bytearray(open(disk, "rb").read())
+    # One bit in everything that was written last, but not in the headers.
+    blocks = [at for at in range(FILES_AT + 4 * 4096, len(after), 4096) if after[at:at + 4096] != before[at:at + 4096]]
+    yield "something was written", len(blocks) > 1
+    noticed = 0
+    for at in blocks:
+        with open(disk, "wb") as f:
+            f.write(after[:at + 9] + bytes([after[at + 9] ^ 1]) + after[at + 10:])
+        with start(disk) as s:
+            s.prompt()
+            text = s.run("cat /Documents/other.txt")
+            noticed += "Cannot open the disk" in s.text or "was changed" in text
+            yield "nothing wrong is shown", text == "other\n" or "Cannot open the disk" in s.text or "was changed" in text
+    yield f"changes are noticed ({noticed} of {len(blocks)})", noticed >= 1
+
+
 def permissions(tmp, start):
     """Apps reach only the files and the network that Settings allows."""
     disk = new_disk(tmp, 32)
@@ -3809,6 +3866,7 @@ if __name__ == "__main__":
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
         "transfers": (storage, "large files between two devices", link_transfers, 2),
         "old-disk": (storage, "a disk without encryption", old_disk),
+        "changed-disk": (storage, "disks that others changed", changed_disk),
         "permissions": (storage, "what apps may use", permissions),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),

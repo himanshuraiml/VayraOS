@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use new_os_hal::access::{self, allowed, Grant};
-use new_os_hal::fs::{BlockDevice, Fs, FsError};
+use new_os_hal::fs::{BlockDevice, Fs, FsError, Tag, Tagged};
 use vayra_user::env::Command;
 use vayra_user::files::{
     encode_entry, encode_stat, encode_usage, DiskState, Op, Request, CHUNK, SYSTEM,
@@ -83,6 +83,13 @@ impl BlockDevice for Volume {
             Self::Encrypted(d) => d.flush(),
         }
     }
+
+    fn tag(&self, what: Tagged, data: &[u8]) -> Option<Tag> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Encrypted(d) => d.tag(what, data),
+        }
+    }
 }
 
 struct Server {
@@ -97,6 +104,25 @@ struct Server {
     last_label: u32,
 }
 
+/// Opens an encrypted disk. One from before there were tags gets them now, if it can. Then
+/// the header must be changed too: from then on a filesystem without tags is refused.
+fn mount(disk: Disk, header: &Header, key: &Key) -> Result<Fs<Volume>, FsError> {
+    let mut fs = Fs::mount(Volume::Encrypted(Encrypted::new(disk, key)))?;
+    if header.has_tags() && !fs.is_protected() {
+        return Err(FsError::Corrupt);
+    }
+    if !fs.is_protected() {
+        println!("[fsd] protecting an older disk against changes");
+        match fs.protect() {
+            Err(e @ (FsError::NoSpace | FsError::Corrupt)) => {
+                eprintln!("[fsd] that did not work ({e:?}); the disk is used as it is");
+            }
+            result => result?,
+        }
+    }
+    Ok(fs)
+}
+
 fn open(cap: Cap) -> Result<Server, FsError> {
     let mut disk = Disk {
         cap,
@@ -108,7 +134,13 @@ fn open(cap: Cap) -> Result<Server, FsError> {
         // Opening one without password takes neither time nor memory.
         Some(h) => {
             let key = h.unlock(&[], &mut []).ok_or(FsError::Corrupt)?;
-            Some(Fs::mount(Volume::Encrypted(Encrypted::new(disk, &key)))?)
+            let fs = mount(disk, h, &key)?;
+            if fs.is_protected() && !h.has_tags() {
+                let new = h.with_tags();
+                new.store(&mut disk)?;
+                header = Some(new);
+            }
+            Some(fs)
         }
         None => match Fs::mount(Volume::Plain(disk)) {
             Err(FsError::Blank) => {
@@ -318,15 +350,22 @@ impl Server {
     }
 
     fn unlock(&mut self, password: &[u8]) -> Result<(), FsError> {
-        let Some(header) = self.header.as_ref().filter(|h| h.has_password()) else {
+        let Some(header) = self.header.clone().filter(|h| h.has_password()) else {
             return Ok(());
         };
-        let result = ask_helper(header, password, None);
+        let result = ask_helper(&header, password, None, false);
         self.count_password(result.is_ok());
         let (key, _) = result?;
         if self.fs.is_none() {
-            let volume = Volume::Encrypted(Encrypted::new(self.disk, &key));
-            self.fs = Some(Fs::mount(volume)?);
+            let fs = mount(self.disk, &header, &key)?;
+            if fs.is_protected() && !header.has_tags() {
+                // If this fails, it is done at the next start.
+                if let Ok((_, Some(new))) = ask_helper(&header, password, Some(password), true) {
+                    new.store(&mut self.disk)?;
+                    self.header = Some(new);
+                }
+            }
+            self.fs = Some(fs);
         }
         Ok(())
     }
@@ -336,7 +375,7 @@ impl Server {
         let len = u16::from_le_bytes(*len) as usize;
         let (old, new) = rest.split_at_checked(len).ok_or(FsError::InvalidName)?;
         let header = self.header.as_ref().ok_or(FsError::Denied)?;
-        let result = ask_helper(header, old, Some(new));
+        let result = ask_helper(header, old, Some(new), false);
         self.count_password(result.is_ok());
         let new = result?.1.ok_or(FsError::Io)?;
         new.store(&mut self.disk)?;
@@ -352,11 +391,13 @@ impl Server {
 
 const PASSWORD_HELPER: &str = "password";
 
-/// Checks a password. With `new`, also makes the header for that password (empty: none).
+/// Checks a password. With `new`, also makes the header for that password (empty: none);
+/// with `tags`, one that demands them.
 fn ask_helper(
     header: &Header,
     password: &[u8],
     new: Option<&[u8]>,
+    tags: bool,
 ) -> Result<(Key, Option<Header>), FsError> {
     if password.len() > MAX_PASSWORD || new.is_some_and(|n| n.len() > MAX_PASSWORD) {
         return Err(FsError::Denied);
@@ -367,7 +408,7 @@ fn ask_helper(
         random(&mut salt).map_err(|_| FsError::Io)?;
     }
     job.extend_from_slice(&salt);
-    job.push(new.is_some() as u8);
+    job.push(new.is_some() as u8 | (tags as u8) << 1);
     job.extend_from_slice(&(password.len() as u16).to_le_bytes());
     job.extend_from_slice(password);
     job.extend_from_slice(new.unwrap_or(&[]));
@@ -435,6 +476,7 @@ fn password_helper() -> Option<()> {
             answer.extend_from_slice(&key[..]);
             if *change != 0 {
                 let new = (!new.is_empty()).then_some(new);
+                let header = if *change & 2 != 0 { header.with_tags() } else { header };
                 answer.extend(header.change(&key, new, *salt, memory)?.encode());
             }
         }
