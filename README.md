@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="design/vayraos-logo.svg" alt="VayraOS Logo" width="120" />
+<img src="design/vayraos-logo.svg" alt="VayraOS Logo" width="220" />
 
 # VayraOS
 
