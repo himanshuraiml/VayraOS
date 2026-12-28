@@ -127,6 +127,8 @@ pub struct Ui {
     /// See [`Ui::cursor`]; and what the server knows.
     cursors: Vec<i32>,
     told: Vec<i32>,
+    /// Whether this frame has a place where text is typed, and what the desktop was told.
+    typing: (bool, bool),
 }
 
 /// Longest time events are handled without drawing.
@@ -178,6 +180,7 @@ fn open_and_run(
         wake_at: None,
         cursors: Vec::new(),
         told: Vec::new(),
+        typing: (false, false),
     };
     // Drawn here first, so that nobody sees half a picture.
     let mut picture: Vec<u32> = Vec::new();
@@ -345,13 +348,25 @@ impl Ui {
     fn draw(&mut self, app: &mut impl App) {
         self.canvas.fill(self.area, self.theme.window);
         self.cursors.clear();
+        self.typing.0 = false;
         app.frame(self);
+        if self.typing.0 != self.typing.1 {
+            if let Some(server) = env::windows() {
+                let _ = server.send(&encode(request::TYPING, &[self.typing.0 as i32], &[]));
+            }
+            self.typing.1 = self.typing.0;
+        }
         if self.cursors != self.told {
             if let Some(server) = env::windows() {
                 let _ = server.send(&encode(request::CURSORS, &self.cursors, &[]));
             }
             self.told.clone_from(&self.cursors);
         }
+    }
+
+    /// What is typed goes into a text, until the next frame.
+    pub fn takes_text(&mut self) {
+        self.typing.0 = true;
     }
 
     /// The mouse looks like this over `r`, until the next frame.
@@ -520,6 +535,7 @@ impl Ui {
         let t = self.theme;
         let text = field.shown();
         self.cursor(r, Cursor::Text);
+        self.typing.0 |= active;
         self.canvas.round(r, 6, t.sidebar);
         self.canvas.outline(r, 6, if active { t.accent } else { t.border });
         let inner = r.inset(8);
@@ -542,6 +558,7 @@ impl Ui {
     /// Darkens the window and draws a box in the middle. Returns the space inside.
     pub fn dialog(&mut self, height: i32, title: &str) -> Rect {
         self.cursors.clear(); // Those are behind it now.
+        self.typing.0 = false;
         let w = (self.area.w - 24).min(440);
         let r = Rect::new((self.area.w - w) / 2, ((self.area.h - height) / 3).max(8), w, height);
         self.canvas.round_alpha(self.area, 0, 0, 120);

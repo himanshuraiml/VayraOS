@@ -17,11 +17,12 @@ use vayra_user::files::DiskState;
 use vayra_user::form::{Page, Samples};
 use vayra_user::gfx::theme::THEMES;
 use vayra_user::gfx::{Font, Rect};
-use vayra_user::settings::{Name, KEYBOARDS};
+use vayra_user::settings::Name;
 use vayra_user::trees::Outcome;
 use vayra_user::ui::{self, key, App, Event, Field, Ui};
 use vayra_user::windows::{app, encode, request};
 use vayra_user::*;
+use new_os_hal::keyboard::LAYOUTS;
 
 entry!(main);
 
@@ -448,7 +449,7 @@ impl Setup {
             _ => None,
         };
         // The keyboards, the field and the captions are above it.
-        self.show = to.map(|i| (form::ROW * (3 + i as i32)) + 200);
+        self.show = to.map(|i| (form::ROW * (LAYOUTS.len() as i32 + i as i32)) + 200);
         p.caption("Keyboard");
         if let Some(i) = p.keyboards(self.keyboard) {
             self.keyboard = i;
@@ -609,7 +610,7 @@ impl Setup {
         p.value("Device name", device.text.trim());
         let has_password = self.disk.has_password || !password.text.is_empty();
         p.value("Password", if has_password { "Yes" } else { "None" });
-        p.value("Keyboard", KEYBOARDS[self.keyboard].1);
+        p.value("Keyboard", LAYOUTS[self.keyboard].name);
         p.value("Place", self.place.map_or("", |i| time::PLACES[i].0));
         p.value("Look", p.theme().name);
         p.note("Choose Start to begin. All of this can be changed in Settings.");

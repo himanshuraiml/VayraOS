@@ -55,7 +55,7 @@ pub mod request {
     pub const CHOOSE: u8 = 19;
     /// From Files, if it was started for that: the path of the file.
     pub const CHOSEN: u8 = 20;
-    /// Number of the keyboard to use. From Settings and Setup.
+    /// Another keyboard, or second one, was chosen. From Settings and Setup.
     pub const KEYBOARD: u8 = 21;
     /// This device has another name. From Settings and Setup.
     pub const DEVICE: u8 = 22;
@@ -63,6 +63,9 @@ pub mod request {
     pub const RESTART: u8 = 23;
     /// What this app (its number in [`super::APPS`]) may use has changed. From Settings.
     pub const ACCESS: u8 = 24;
+    /// 1 if what is typed now goes into a text, 0 if not any more: whether a keyboard on the
+    /// screen is of use.
+    pub const TYPING: u8 = 25;
 }
 
 /// From the server to an app.

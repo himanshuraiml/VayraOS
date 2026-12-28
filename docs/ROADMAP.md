@@ -219,6 +219,17 @@ only passes unit tests does not count.
 - `notify TEXT` shows a notification, for example at the end of a long script.
 - In Terminal, Ctrl+C copies if something is selected, and otherwise stops the program. Ctrl+Shift+T opens a tab.
 
+### Keyboards
+
+- Settings, Date & Time has English for the US, the UK and India, Hindi (InScript), German, French and
+  Spanish, and a second keyboard. Super+Space or the sign in the bar changes between the two; with Hindi
+  the second one is English unless something else is chosen.
+- On the Hindi keyboard, right Alt types what an English one does. Shortcuts such as Ctrl+C work on all.
+- On the lock screen it does not matter which keyboard is chosen: the password is tried on each.
+- On a phone a keyboard appears when something can be typed, and goes when a real one is used. Shift, Ctrl
+  and Alt count for the next key; Shift twice stays. On a laptop Super+K shows it.
+- The tables are in `hal/src/keyboard.rs`.
+
 ### Notifications and clipboard
 
 - The bell in the bar or Super+N shows the last 50 notifications, Super+V the last 20 texts that were copied;
@@ -382,8 +393,8 @@ only passes unit tests does not count.
 - Changes to the disk are noticed only if there is a password, and not if the *whole* disk is put back as it
   was at an earlier time: that needs a chip that remembers.
 
-- Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
-- Keyboards: English for the US, the UK and India. So Hindi and other scripts can be pasted but not typed.
+- The keyboard on the screen takes one finger at a time and suggests no words. In QEMU the mouse is the finger.
+- Keyboards: English, Hindi, German, French and Spanish. Other languages can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.

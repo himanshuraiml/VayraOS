@@ -6,7 +6,7 @@ use vayra_user::gfx::{kit, Canvas, Font, Icon, Rect, WHITE};
 use vayra_user::windows::{APPS, DOCK_APPS};
 use vayra_user::*;
 
-use crate::{panel, Desktop, Lock, Window, BAR, EXITS, INSTALL, RADIUS, SHADOW, TITLE};
+use crate::{keys, panel, Desktop, Lock, Window, BAR, EXITS, INSTALL, RADIUS, SHADOW, TITLE};
 
 /// Rows put together at a time.
 const TILE_ROWS: i32 = 64;
@@ -113,6 +113,7 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
     }
     if let Some(lock) = &d.lock {
         lock_screen(d, c, lock);
+        keys::paint(d, c);
         return cursor(d, c);
     }
     if !d.is_full() {
@@ -121,12 +122,14 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
         }
         bar(d, c);
         panel::paint_bell(d, c);
+        keys::paint_sign(d, c);
         match d.phone {
             true => navigation(d, c),
             false => dock(d, c),
         }
         panel::paint(d, c);
     }
+    keys::paint(d, c);
     if let Some((text, _)) = &d.notice {
         let r = d.notice_area(text);
         c.round(r, 10, d.theme.card);

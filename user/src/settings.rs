@@ -9,6 +9,7 @@ use crate::gfx::theme::THEMES;
 use crate::trees::{self, Outcome};
 use crate::windows::AppInfo;
 use crate::{env, time};
+use new_os_hal::keyboard::{Layout, LAYOUTS};
 
 const PATH: &str = "/System/settings";
 const DOCUMENTS: &str = "/Documents";
@@ -84,21 +85,29 @@ pub fn wallpaper_of(theme: usize) -> usize {
     WALLPAPERS.iter().position(same).unwrap_or(0)
 }
 
-/// Keyboards: their name in the file, for the user, and what is different.
-pub const KEYBOARDS: [(&str, &str, &str); 3] = [
-    ("us", "English (US)", ""),
-    ("uk", "English (UK)", "\u{a3} above the 3"),
-    ("in", "English (India)", "\u{20b9} with right Alt + 4"),
-];
-
-/// The number of the chosen keyboard.
+/// The number of the chosen keyboard in [`LAYOUTS`].
 pub fn load_keyboard() -> usize {
-    let name = get("keyboard").unwrap_or_default();
-    KEYBOARDS.iter().position(|k| k.0 == name).unwrap_or(0)
+    Layout::number(&get("keyboard").unwrap_or_default()).unwrap_or(0)
 }
 
 pub fn save_keyboard(number: usize) -> Outcome {
-    KEYBOARDS.get(number).map_or(Ok(()), |k| set("keyboard", k.0))
+    LAYOUTS.get(number).map_or(Ok(()), |k| set("keyboard", k.id))
+}
+
+/// The one that Super+Space changes to, if there is one. With Hindi comes English, unless the
+/// user has chosen something else: commands and addresses need it.
+pub fn load_second_keyboard() -> Option<usize> {
+    let first = load_keyboard();
+    match get("keyboard2") {
+        Some(id) => Layout::number(&id),
+        None if LAYOUTS[first].id == "hi" => Layout::number("in"),
+        None => None,
+    }
+    .filter(|second| *second != first)
+}
+
+pub fn save_second_keyboard(number: Option<usize>) -> Outcome {
+    set("keyboard2", number.and_then(|n| LAYOUTS.get(n)).map_or("none", |k| k.id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

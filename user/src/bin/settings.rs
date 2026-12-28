@@ -18,6 +18,7 @@ use vayra_user::trees::Outcome;
 use vayra_user::ui::{self, key, App, Event, Field, Ui};
 use vayra_user::windows::{encode, request, APPS};
 use vayra_user::*;
+use new_os_hal::keyboard::LAYOUTS;
 
 entry!(main);
 
@@ -80,6 +81,7 @@ struct Settings {
     searching: bool,
     zone: i32,
     keyboard: usize,
+    second_keyboard: Option<usize>,
     volume: i32,
     /// The volume is being changed with the mouse.
     sliding: bool,
@@ -114,6 +116,7 @@ fn main(_: u64) -> u32 {
         searching: false,
         zone: settings::load_zone(),
         keyboard: settings::load_keyboard(),
+        second_keyboard: settings::load_second_keyboard(),
         names: Name::ALL.map(settings::load_name),
         naming: None,
         volume: settings::load_volume(),
@@ -478,8 +481,25 @@ impl Settings {
         if let Some(i) = p.keyboards(self.keyboard) {
             self.keyboard = i;
             self.keep(settings::save_keyboard(i));
-            tell_desktop(request::KEYBOARD, i as i32);
+            self.second_keyboard = settings::load_second_keyboard();
+            tell_desktop(request::KEYBOARD, 0);
         }
+        p.group(1);
+        // 0 is none.
+        let at = self.second_keyboard.map_or(0, |i| i + 1);
+        let name = self.second_keyboard.map_or("None", |i| LAYOUTS[i].short);
+        let by = p.stepper("Second keyboard", name, at > 0, at < LAYOUTS.len());
+        if by != 0 {
+            // The first one is left out.
+            let next = |at: usize| at.saturating_add_signed(by as isize);
+            let to = Some(next(at)).map(|to| if to == self.keyboard + 1 { next(to) } else { to });
+            if let Some(to) = to.filter(|to| *to <= LAYOUTS.len()) {
+                self.second_keyboard = to.checked_sub(1);
+                self.keep(settings::save_second_keyboard(self.second_keyboard));
+                tell_desktop(request::KEYBOARD, 0);
+            }
+        }
+        p.note("Windows key + Space, or the sign in the bar, changes between the two. Windows key + K shows a keyboard on the screen.");
     }
 
     fn apps(&mut self, p: &mut Page) {

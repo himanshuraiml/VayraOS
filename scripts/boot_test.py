@@ -3657,6 +3657,123 @@ def phone_layout(tmp, start):
         yield "home again after the last app", s.see(lambda p: p[300:700] == home[300:700])
 
 
+def keys_on_screen(tmp, start):
+    """Typing on a phone without any other keyboard."""
+    rows = [["`", *"1234567890-="], [*"qwertyuiop[]", "back"], [*"asdfghjkl;'\\", "enter"], ["shift", "<", *"zxcvbnm,./", "hide"]]
+    places = {key: (3 + (2 * x + 1) * 394 // 26, 536 + 46 * y) for y, row in enumerate(rows) for x, key in enumerate(row)}
+    places.update({"ctrl": (25, 720), "alt": (70, 720), " ": (130, 720), "left": (290, 720), "right": (380, 720)})
+
+    with start(new_disk(tmp, 32), tmp, size=(400, 800), kind=Desktop) as s:
+        def tap(*keys):
+            for k in keys:
+                if k.isupper():
+                    s.click(*places["shift"])
+                s.click(*places[k.lower()])
+
+        s.until("Desktop ready.")
+        s.move(5, 5)
+        home = s.settle()
+        s.click(200, 100)
+        s.running("edit")
+        s.move(5, 5)
+        shown = s.settle("keys-phone")
+        is_shown = lambda p: p[515:735] == shown[515:735]
+        tap(*"Hellp", "back", "o")
+        tap(*" you", "left", "left", "x", "right", "right", "enter")
+        tap("shift", *"1a")  # Only the first one is with Shift.
+        s.click(*places["shift"], times=2)
+        s.settle("keys-shift")
+        tap(*"bc", "shift", "d")
+        tap("ctrl", "s")
+        s.settle("keys-dialog")
+        tap(*"/Documents/typed", "enter")
+        s.settle()
+        text = s.content("/Documents/typed")
+        yield f"typed on the screen: {text!r}", text == "Hello yxou\n!aBCd"
+        # A key that is held.
+        s.move(*places["back"])
+        s.button(True)
+        time.sleep(3 if PC else 2)
+        s.button(False)
+        tap("ctrl", "s")
+        s.settle()
+        text = s.content("/Documents/typed")
+        yield f"a key does it again while it is held: {text!r}", len(text) < 8 and "Hello yxou".startswith(text)
+        tap("hide")
+        s.move(5, 5)
+        yield "hidden", s.see(lambda p: not is_shown(p))
+        s.click(200, 300)
+        s.move(5, 5)
+        yield "back after a touch", s.see(is_shown)
+        s.press("z")
+        yield "not needed with a real keyboard", s.see(lambda p: not is_shown(p))
+        s.click(66, 774)
+        s.move(5, 5)
+        yield "not on the home screen", s.see(lambda p: p[300:700] == home[300:700])
+
+
+def keyboards(tmp, start):
+    """Those for Hindi and other languages."""
+    disk = new_disk(tmp, 32)
+
+    def press(s, keys):
+        for k in keys.split():
+            s.press(*k.split("+"))
+
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.run("mkdir /System; echo keyboard=hi > /System/settings; sync")
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.open("edit")
+        s.settle("keyboard-hindi")
+        # The last one but one makes more than one letter.
+        press(s, "v c m d l s spc shift+7 meta_l+spc spc o k spc meta_l+spc u alt_r+a")
+        s.settle("keyboard-hindi-typed")
+        press(s, "ctrl+s")
+        s.settle()
+        press(s, "meta_l+spc")
+        s.keyboard("/Documents/hindi\n")
+        s.settle()
+        text = s.content("/Documents/hindi")
+        yield f"Hindi and English: {text!r}", text == "\u0928\u092e\u0938\u094d\u0924\u0947 \u0915\u094d\u0937 ok \u0939a"
+        press(s, "meta_l+spc meta_l+k")
+        s.settle("keyboard-hindi-screen")
+        s.run("echo keyboard=fr > /System/settings; echo keyboard2=de >> /System/settings; sync")
+    password = "q z bracket_left e shift+2"  # On this keyboard: aw, e with ^, 2
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.open("edit")
+        s.settle()
+        press(s, "bracket_left e shift+bracket_left shift+e q bracket_left spc alt_r+0 shift+1")
+        press(s, "meta_l+spc equal e y alt_r+q minus ctrl+s")
+        s.settle()
+        # A / is Shift and 7 here.
+        press(s, "shift+7 shift+d o c u m e n t s shift+7 a c c e n t s ret")
+        s.settle()
+        text = s.content("/Documents/accents")
+        yield f"French and German: {text!r}", text == "\u00ea\u00cba^@1\u00e9z@\u00df"
+        press(s, "meta_l+spc")
+        s.open("settings")
+        page(s, "pqsszord")  # "password" on this keyboard
+        press(s, f"{password} tab {password} ret")
+        s.settle("keyboard-password")
+        s.run("sync")
+    with start(disk, tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.at = 0
+        s.until("Password: ")
+        locked = s.settle()
+        begin = time.time()
+        press(s, "a b c ret")
+        s.see(lambda p: pixel(p, 475, 681) != pixel(locked, 475, 681), 3)
+        refused = s.settle("keyboard-refused")
+        yield "a wrong one is refused", pixel(refused, 475, 681) == pixel(locked, 475, 681)
+        press(s, password + " ret")
+        # Nothing says yet which keyboard it is, so all are tried.
+        yield "the password is known on any keyboard", s.see(lambda p: pixel(p, 475, 681) != pixel(locked, 475, 681), 30)
+
+
 def old_state(tmp, start):
     files, state = new_disk(tmp, 16), f"{tmp}/state.img"
     state_disk(state, 2, [(8, b"newest note"), (7, b"older note")])
@@ -4075,6 +4192,8 @@ if __name__ == "__main__":
         "editor": (storage, "tabs, finding and colors in Editor", editor_tabs),
         "terminal": (storage, "Terminal window", terminal_window),
         "mobile": (storage, "phone layout", phone_layout),
+        "keys-on-screen": (storage, "the keyboard on the screen of a phone", keys_on_screen),
+        "keyboards": (storage, "Hindi, French and German keyboards", keyboards),
         "downloads": (storage, "downloads from good and bad servers", downloads),
         "splash": (storage, "the picture while starting", boot_splash),
         "login": (storage, "password, lock screen and encrypted disk", login),
@@ -4118,7 +4237,7 @@ if __name__ == "__main__":
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
-        for name in ["selftest-el2", "old-state", "mobile", "sound", "splash", "link-desktops", "old-disk"]:
+        for name in ["selftest-el2", "old-state", "mobile", "keys-on-screen", "sound", "splash", "link-desktops", "old-disk"]:
             del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:

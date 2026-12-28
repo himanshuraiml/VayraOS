@@ -301,6 +301,7 @@ impl App for Terminal {
         }
         ui.canvas.fill(area, GROUND);
         ui.cursor(area, windows::Cursor::Text);
+        ui.takes_text();
         if let Some(status) = &self.status {
             let line = area.cut_bottom(26);
             ui.canvas.label(line.inset(4), status, Font::Ui, ui.theme.amber);
