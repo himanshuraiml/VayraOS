@@ -1925,6 +1925,25 @@ def permissions_at_once(tmp, start):
         yield "the same after fsd was started again", (
             "eight" not in s.run("ls /") and "nine" in s.run("ls /Documents"))
 
+        # The desktop stops, but not what its apps have started.
+        s.click(600, 283)  # Files: All
+        s.settle()
+        type_in_terminal("fstest write 1000000 > /Documents/log")
+        s.running("fstest")
+        s.run("service restart desktop")
+        s.until("Desktop ready.")
+        s.running("fstest", 0, 20)
+        yield "a new desktop ends what apps of the one before could use", True
+        s.pointer = None  # It is in the middle again.
+        s.settle()
+        s.open("term")
+        for c in (f"get {address} /ten", "echo x > /eleven"):
+            s.keyboard(c + "\n")
+            time.sleep(0.6)
+        s.settle("at-once-new-desktop")
+        listing = s.run("ls /")
+        yield "its own apps may do what Settings says", "ten" in listing and "eleven" in listing
+
 
 def app_files(tmp, start):
     """Create, edit, copy, move, rename and delete files with the separate apps."""

@@ -298,6 +298,10 @@ impl Init {
     }
 
     fn restart(&mut self, name: &[u8]) -> &'static str {
+        if name == b"desktop" {
+            let pid = PROGRAMS.iter().position(|p| *p == "wm").and_then(|i| self.pids[i]);
+            return pid.map_or("not running", |pid| kill(pid).map_or("cannot be ended", |_| ""));
+        }
         let Some(i) = self.services.iter().position(|s| s.name.as_bytes() == name) else {
             return "no such service";
         };

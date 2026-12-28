@@ -88,8 +88,12 @@ fn grants() -> Result<bool, FileError> {
     ok &= [as_app("/mine/a"), as_app("/secret")] == [Ok(()), DENIED];
     files::change_grant(label, &[grant("/secret", false)])?;
     ok &= [as_app("/mine/a"), as_app("/secret")] == [DENIED, Ok(())];
+    let chosen = files::grant(&[grant("/mine", false)])?;
     files::end_app_grants()?;
     ok &= as_app("/secret") == DENIED;
+    env::set_files(Some(chosen));
+    ok &= files::stat("/mine/a").map(drop) == DENIED;
+    env::set_files(full);
     if let Some((app, label)) = net::for_app(true) {
         let all = env::network();
         let as_app = || {

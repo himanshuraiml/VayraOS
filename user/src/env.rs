@@ -556,12 +556,26 @@ pub fn request_within(to: Cap, data: &[u8], answer: &mut [u8], timeout_ms: u64) 
     });
     let _ = both.close();
     let (receive, send) = sides?;
-    let sent = to.send_with(data, send);
+    let end = time_ms() + timeout_ms;
+    let sent = loop {
+        // Waiting for room in the queue counts, too.
+        match if timeout_ms == 0 { to.send_with(data, send) } else { to.try_send_with(data, send) } {
+            Err(SysError::WouldBlock) if time_ms() < end => sleep_ms(2),
+            Err(SysError::WouldBlock) => break Err(SysError::TimedOut),
+            result => break result,
+        }
+    };
     // From here on only the receiver can answer.
     let _ = send.close();
     let result = sent.and_then(|_| receive.receive_within(answer, timeout_ms));
     let _ = receive.close();
     result
+}
+
+/// Whether the server behind this was given up, so that nobody can use it any more. A server
+/// that is just being started again does not count.
+pub fn is_gone(server: Cap) -> bool {
+    server.try_send(&[]) == Err(SysError::Closed)
 }
 
 /// Starts a program with this program's folder, console, windows and options.

@@ -181,13 +181,18 @@ pub fn for_app(allowed: bool) -> Option<(Cap, u32)> {
     r.cap.map(|cap| (cap, u32::from_le_bytes(label)))
 }
 
-/// Changes at once whether an app may use the network. `false` if that is not certain.
+/// Changes at once whether an app may use the network. `false` if that is not certain: then it
+/// has to be tried again. If nobody can use the network any more, there is nothing to change.
+#[must_use]
 pub fn allow(label: u32, allowed: bool) -> bool {
     let m = [&[request::ALLOW], &label.to_le_bytes()[..], &[allowed as u8]].concat();
-    env::network().is_some_and(|to| env::request_within(to, &m, &mut [0; 1], PATIENCE_MS).is_ok())
+    env::network().is_none_or(|to| {
+        env::request_within(to, &m, &mut [0; 1], PATIENCE_MS).is_ok() || env::is_gone(to)
+    })
 }
 
 /// No app that runs may use the network any more, for a desktop that does not know them.
+#[must_use]
 pub fn end_apps() -> bool {
     allow(0, false)
 }

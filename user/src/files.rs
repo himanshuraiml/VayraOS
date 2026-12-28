@@ -49,7 +49,7 @@ pub enum Op {
     /// all if there is or should be none. For programs that may change the settings.
     SetPassword = 15,
     /// Number: the label from [`grant_for_app`]. Data: what it allows from now on. Label 0
-    /// ends those of all apps. For programs with full access.
+    /// ends all but the lasting ones. For programs with full access.
     ChangeGrant = 16,
 }
 
@@ -439,7 +439,18 @@ pub fn change_grant(label: u32, grants: &[Grant]) -> Result<()> {
     call(Op::ChangeGrant, "/", label as u64, 0, &new_os_hal::access::encode(grants)).map(drop)
 }
 
-/// Ends what every app may use, for a desktop that does not know them.
+/// The same, telling whether it is certain; if not, it has to be tried again. What was not used
+/// for long has ended, and without a server nobody can use anything.
+#[must_use]
+pub fn grant_changed(label: u32, grants: &[Grant]) -> bool {
+    match change_grant(label, grants) {
+        Ok(()) | Err(FileError::Fs(FsError::NotFound)) => true,
+        Err(_) => env::files().is_none_or(env::is_gone),
+    }
+}
+
+/// Ends what every app may use, and the files that were chosen for them, for a desktop that
+/// does not know them. What servers have stays.
 pub fn end_app_grants() -> Result<()> {
     change_grant(0, &[])
 }

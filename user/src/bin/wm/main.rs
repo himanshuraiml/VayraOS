@@ -198,6 +198,12 @@ pub struct Desktop {
     children: Vec<Child>,
     /// The newest last.
     permits: VecDeque<Permit>,
+    /// Not confirmed yet, and when to try again.
+    unconfirmed: Vec<Change>,
+    try_again_at: u64,
+    /// Whether what the apps of an earlier desktop could use has ended: files, network.
+    /// Until then new ones get nothing.
+    earlier_ended: (bool, bool),
     /// The selected app while the launcher is open.
     launcher: Option<usize>,
     notice: Option<(String, u64)>,
@@ -272,16 +278,31 @@ struct Permit {
     network: Option<u32>,
 }
 
-impl Permit {
-    fn end(&self) {
-        if let Some(label) = self.files {
-            let _ = files::change_grant(label, &[]);
+/// What an app may use from now on, by its label.
+enum Change {
+    Files(u32, Vec<Grant>),
+    Network(u32, bool),
+}
+
+impl Change {
+    /// `false`: not certain.
+    fn make(&self) -> bool {
+        match self {
+            Self::Files(label, grants) => files::grant_changed(*label, grants),
+            Self::Network(label, allowed) => net::allow(*label, *allowed),
         }
-        if let Some(label) = self.network {
-            net::allow(label, false);
+    }
+
+    fn replaces(&self, old: &Self) -> bool {
+        match (self, old) {
+            (Self::Files(a, _), Self::Files(b, _)) | (Self::Network(a, _), Self::Network(b, _)) => a == b,
+            _ => false,
         }
     }
 }
+
+/// How soon to try again what a server did not confirm.
+const TRY_AGAIN_MS: u64 = 500;
 
 /// More than run at a time. What the oldest allowed ends.
 const MAX_PERMITS: usize = 64;
@@ -330,11 +351,6 @@ fn run() -> Result<u32, String> {
     }
     env::set_windows(clients.restrict(Rights::WRITE).map_err(fail)?);
 
-    // If there was a desktop before, what its apps started may still run. Nobody could take
-    // back what they may use, so that ends. Later requests wait behind these.
-    let _ = files::end_app_grants();
-    net::end_apps();
-
     let phone = screen.area.w < PHONE_WIDTH;
     let mut d = Desktop {
         mouse: (screen.area.w / 2, screen.area.h / 2),
@@ -348,6 +364,9 @@ fn run() -> Result<u32, String> {
         focused: None,
         children: Vec::new(),
         permits: VecDeque::new(),
+        unconfirmed: Vec::new(),
+        try_again_at: 0,
+        earlier_ended: (false, false),
         launcher: phone.then_some(0),
         notice: None,
         panel: Panel::default(),
@@ -369,6 +388,7 @@ fn run() -> Result<u32, String> {
         user: String::new(),
         live: env::has_option("live"),
     };
+    d.end_earlier();
     d.lock();
     d.load_settings();
     if d.live {
@@ -381,7 +401,15 @@ fn run() -> Result<u32, String> {
     let mut minute = unix_time() / 60;
     let mut look_at = 0;
     loop {
+        d.try_again();
         let mut wait = d.next_wait(look_at);
+        if !d.unconfirmed.is_empty() {
+            let ms = d.try_again_at.saturating_sub(time_ms());
+            wait = Wait::Ms(match wait {
+                Wait::Ms(other) => other.min(ms),
+                _ => ms,
+            });
+        }
         // Everything that is waiting is handled before the screen is drawn once.
         for _ in 0..64 {
             match receive_any(system, clients, &mut buf, wait) {
@@ -861,8 +889,9 @@ impl Desktop {
         for browser in app("browser").filter(|b| is_setup && trees::make_folders(&b.own_folder()).is_ok()) {
             all.push(Grant { path: browser.own_folder(), write: true });
         }
-        let files = files::grant_for_app(&all).ok();
-        let network = net::for_app(access.internet || is_setup);
+        self.end_earlier();
+        let files = self.earlier_ended.0.then(|| files::grant_for_app(&all).ok()).flatten();
+        let network = self.earlier_ended.1.then(|| net::for_app(access.internet || is_setup)).flatten();
         let started = Command {
             files: files.map(|f| f.0),
             network: network.map(|n| n.0),
@@ -890,7 +919,10 @@ impl Desktop {
         if let Some(old) = (self.permits.len() > MAX_PERMITS || started.is_err()).then(|| {
             if started.is_err() { self.permits.pop_back() } else { self.permits.pop_front() }
         }) {
-            old.iter().for_each(Permit::end);
+            for p in old {
+                self.change(p.files.map(|label| Change::Files(label, Vec::new())));
+                self.change(p.network.map(|label| Change::Network(label, false)));
+            }
         }
         match started {
             Ok(pid) => self.children.push(Child {
@@ -906,22 +938,46 @@ impl Desktop {
     /// Settings has changed what an app may use: that counts for those that run, too.
     fn change_access(&mut self, info: &'static AppInfo) {
         let access = settings::load_access(info);
+        let mut changes = Vec::new();
         for p in self.permits.iter().filter(|p| p.app.name == info.name) {
             let (grants, all) = file_grants(info, access, &p.opened);
-            if let Some(label) = p.files {
-                // `NotFound`: it was not used for so long that it has ended.
-                if !matches!(files::change_grant(label, &all), Ok(()) | Err(files::FileError::Fs(files::FsError::NotFound))) {
-                    // Rather end it than let it go on with what it had.
-                    let _ = kill(p.pid);
-                }
-            }
-            if p.network.is_some_and(|label| !net::allow(label, access.internet)) && !access.internet {
-                let _ = kill(p.pid);
-            }
+            changes.push(p.files.map(|label| Change::Files(label, all)));
+            changes.push(p.network.map(|label| Change::Network(label, access.internet)));
             if let Some(c) = self.children.iter_mut().find(|c| c.pid == p.pid) {
                 c.grants = grants;
             }
         }
+        changes.into_iter().for_each(|c| self.change(c));
+    }
+
+    /// Makes a change, again and again until it is certain.
+    fn change(&mut self, change: Option<Change>) {
+        let Some(change) = change else { return };
+        self.unconfirmed.retain(|old| !change.replaces(old));
+        if !change.make() {
+            self.unconfirmed.push(change);
+            self.try_again_at = time_ms() + TRY_AGAIN_MS;
+        }
+    }
+
+    fn try_again(&mut self) {
+        if !self.unconfirmed.is_empty() && time_ms() >= self.try_again_at {
+            // If the first does not work, the others can wait, so that the desktop does not.
+            while self.unconfirmed.first().is_some_and(Change::make) {
+                self.unconfirmed.remove(0);
+            }
+            if self.unconfirmed.len() > 1 {
+                self.unconfirmed.rotate_left(1);
+            }
+            self.try_again_at = time_ms() + TRY_AGAIN_MS;
+        }
+    }
+
+    /// If there was a desktop before this one, what its apps started may still run. Nobody could
+    /// take back what they may use, so that ends before any app starts here.
+    fn end_earlier(&mut self) {
+        let (files, network) = self.earlier_ended;
+        self.earlier_ended = (files || files::grant_changed(0, &[]), network || net::end_apps());
     }
 
     // --- Sleep ---

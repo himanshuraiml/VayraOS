@@ -428,7 +428,7 @@ impl Server {
     fn change_grant(&mut self, label: u64, data: &[u8]) -> Result<(), FsError> {
         let grants = access::decode(data).ok_or(FsError::InvalidName)?;
         if label == 0 {
-            self.grants.retain(|l| !l.of_app);
+            self.grants.retain(|l| l.used == u64::MAX);
             self.save_state();
             return Ok(());
         }
