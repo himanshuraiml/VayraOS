@@ -535,6 +535,7 @@ impl Settings {
         let about = match self.disk {
             DiskState { encrypted: false, .. } => "So it cannot have a password.",
             DiskState { has_password: false, .. } => "Anyone can use this computer.",
+            DiskState { open_to_changes: true, .. } => "Too full to notice changes by others. Make room and restart.",
             _ => "Your files are encrypted.",
         };
         let r = p.card(68);

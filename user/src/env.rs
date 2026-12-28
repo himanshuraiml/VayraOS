@@ -38,6 +38,7 @@ struct Env {
     power: Option<Cap>,
     drives: Vec<(String, Cap)>,
     package: Option<Cap>,
+    kept: Option<Cap>,
     variables: Vec<(String, String)>,
 }
 
@@ -91,6 +92,7 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     power: None,
     drives: Vec::new(),
     package: None,
+    kept: None,
     variables: Vec::new(),
 }));
 
@@ -166,6 +168,7 @@ pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
             startup::POWER => e.power = r.cap,
             startup::DRIVE => e.drives.extend(r.cap.map(|c| (String::from_utf8_lossy(data).into_owned(), c))),
             startup::PACKAGE => e.package = r.cap,
+            startup::KEPT => e.kept = r.cap,
             startup::VARIABLES => {
                 let text = String::from_utf8_lossy(data);
                 let all = text.split_terminator('\0').filter_map(|v| v.split_once('='));
@@ -316,6 +319,11 @@ pub fn drives() -> &'static [(String, Cap)] {
 /// Memory with what an installation needs (see `new_os_hal::system::package`).
 pub fn package() -> Option<Cap> {
     env().package
+}
+
+/// For the filesystem server: memory from the one before it.
+pub fn kept() -> Option<Cap> {
+    env().kept
 }
 
 pub fn set_services(cap: Option<Cap>) {
@@ -535,6 +543,11 @@ pub fn request(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<usize, SysErro
 
 /// Like [`request`], for answers that carry a capability.
 pub fn request_cap(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<Received, SysError> {
+    request_within(to, data, answer, 0)
+}
+
+/// The same, but fails with `TimedOut` if there is no answer after so long (0: never).
+pub fn request_within(to: Cap, data: &[u8], answer: &mut [u8], timeout_ms: u64) -> Result<Received, SysError> {
     let both = endpoint()?;
     let sides = both.restrict(Rights::READ).and_then(|receive| {
         both.restrict(Rights::WRITE).map(|send| (receive, send)).inspect_err(|_| {
@@ -546,7 +559,7 @@ pub fn request_cap(to: Cap, data: &[u8], answer: &mut [u8]) -> Result<Received, 
     let sent = to.send_with(data, send);
     // From here on only the receiver can answer.
     let _ = send.close();
-    let result = sent.and_then(|_| receive.receive(answer));
+    let result = sent.and_then(|_| receive.receive_within(answer, timeout_ms));
     let _ = receive.close();
     result
 }
@@ -568,6 +581,8 @@ pub struct Command<'a> {
     /// Instead of this program's own console.
     pub console: Option<Cap>,
     pub disk: Option<Cap>,
+    /// For the filesystem server: see [`kept`].
+    pub kept: Option<Cap>,
     pub ready: Option<Cap>,
     /// The screen and its framebuffer.
     pub screen: Option<(Cap, Cap)>,
@@ -598,6 +613,7 @@ impl<'a> Command<'a> {
             services: None,
             console: None,
             disk: None,
+            kept: None,
             ready: None,
             screen: None,
             network_device: None,
@@ -641,6 +657,7 @@ impl<'a> Command<'a> {
                 (startup::FILES, self.files),
                 (startup::DISK, self.disk),
                 (startup::READY, self.ready),
+                (startup::KEPT, self.kept),
                 (startup::WINDOWS, self.windows),
                 (startup::NETWORK, self.network),
                 (startup::LINK, self.link),

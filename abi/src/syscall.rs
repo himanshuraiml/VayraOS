@@ -336,6 +336,8 @@ pub mod startup {
     pub const DRIVE: u8 = 24;
     /// Attached: memory with what an installation needs.
     pub const PACKAGE: u8 = 25;
+    /// Attached: memory that the filesystem server leaves to the next one.
+    pub const KEPT: u8 = 26;
 }
 
 /// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.

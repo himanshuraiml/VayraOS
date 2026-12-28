@@ -1,11 +1,12 @@
 //! Files: the client side of the filesystem server, and the message format both share.
 //!
-//! Request: operation, 7 zero bytes, two `u64` numbers, path length (`u16`), path, data.
+//! Request: operation, 7 bytes to know it again if it is sent twice, two `u64` numbers, path length (`u16`), path, data.
 //! Reply: 0 followed by the result, or an error code. Numbers are little endian.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use new_os_hal::fs::{Entry, FsError, Kind, Stat, Usage};
 
@@ -57,11 +58,14 @@ pub struct DiskState {
     pub has_password: bool,
     /// The password was not entered since the start.
     pub locked: bool,
+    /// It is encrypted, but changes that others make to it are not noticed yet: there was too
+    /// little space for that.
+    pub open_to_changes: bool,
 }
 
 impl DiskState {
     pub fn encode(self) -> u8 {
-        self.encrypted as u8 | (self.has_password as u8) << 1 | (self.locked as u8) << 2
+        self.encrypted as u8 | (self.has_password as u8) << 1 | (self.locked as u8) << 2 | (self.open_to_changes as u8) << 3
     }
 }
 
@@ -79,6 +83,8 @@ impl Op {
 
 pub struct Request<'a> {
     pub op: Op,
+    /// The same only if it is the same request; 56 bits.
+    pub id: u64,
     pub a: u64,
     pub b: u64,
     pub path: &'a str,
@@ -88,7 +94,7 @@ pub struct Request<'a> {
 impl<'a> Request<'a> {
     fn encode(&self) -> Vec<u8> {
         let mut m = Vec::with_capacity(HEADER + self.path.len() + self.data.len());
-        m.extend_from_slice(&[self.op as u8, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&(self.id << 8 | self.op as u64).to_le_bytes());
         m.extend_from_slice(&self.a.to_le_bytes());
         m.extend_from_slice(&self.b.to_le_bytes());
         m.extend_from_slice(&(self.path.len() as u16).to_le_bytes());
@@ -103,6 +109,7 @@ impl<'a> Request<'a> {
         let (path, data) = m[HEADER..].split_at_checked(path_len)?;
         Some(Self {
             op: Op::from_code(m[0])?,
+            id: number(0)? >> 8,
             a: number(8)?,
             b: number(16)?,
             path: core::str::from_utf8(path).ok()?,
@@ -157,6 +164,11 @@ impl fmt::Display for FileError {
 
 type Result<T> = core::result::Result<T, FileError>;
 
+fn new_id() -> u64 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    (crate::pid() & 0xFF_FFFF) << 32 | LAST.fetch_add(1, Ordering::Relaxed) as u64
+}
+
 fn call(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<Vec<u8>> {
     let (answer, cap) = call_cap(op, path, a, b, data)?;
     cap.map_or(Ok(()), Cap::close)?;
@@ -171,9 +183,16 @@ fn call_with(to: Cap, op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result
     if path.len() > MAX_PATH || data.len() > CHUNK {
         return Err(FileError::PathTooLong);
     }
-    let message = Request { op, a, b, path, data }.encode();
+    let message = Request { op, id: new_id(), a, b, path, data }.encode();
     let mut answer = [0; MAX_MESSAGE];
-    let r = env::request_cap(to, &message, &mut answer)?;
+    let r = match env::request_cap(to, &message, &mut answer) {
+        // The server stopped while it was at this. Another one takes its place, and knows
+        // whether this was done. If there is none, this fails again.
+        Err(SysError::Closed) if op != Op::SetPassword => {
+            env::request_cap(to, &message, &mut answer)?
+        }
+        r => r?,
+    };
     match answer[..r.len].split_first() {
         Some((0, result)) => Ok((result.to_vec(), r.cap)),
         Some((code, _)) => Err(FileError::Fs(FsError::from_code(*code))),
@@ -345,6 +364,17 @@ pub fn sync() -> Result<()> {
     call(Op::Sync, "/", 0, 0, &[]).map(drop)
 }
 
+/// The same for `init`, which must not wait for a server that it has to start itself.
+pub fn sync_within(timeout_ms: u64) -> Result<()> {
+    let message = Request { op: Op::Sync, id: 0, path: "/", a: 0, b: 0, data: &[] }.encode();
+    let mut answer = [0; 8];
+    env::request_within(env::files().ok_or(FileError::NoFiles)?, &message, &mut answer, timeout_ms)?;
+    match answer[0] {
+        0 => Ok(()),
+        code => Err(FileError::Fs(FsError::from_code(code))),
+    }
+}
+
 /// Re-reads the whole disk and verifies it.
 pub fn check() -> Result<Usage> {
     call(Op::Check, "/", 0, 0, &[]).map(|b| decode_usage(&b))
@@ -404,6 +434,7 @@ pub fn disk_state() -> Result<DiskState> {
         encrypted: bits & 1 != 0,
         has_password: bits & 2 != 0,
         locked: bits & 4 != 0,
+        open_to_changes: bits & 8 != 0,
     })
 }
 

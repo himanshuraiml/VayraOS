@@ -105,6 +105,10 @@ only passes unit tests does not count.
   even if older blocks are put back. That tags are needed is sealed together with the key, so they
   cannot be turned off. Disks from before get their tags at the first start, all at once.
 
+- If `fsd` stops, `init` starts another one that goes on: with the same clients and grants, without asking
+  for the password again, and with every change that was confirmed. These are kept in memory that
+  only the two have. Changes that make it stop again are given up, with a message.
+
 ### How apps are limited
 
 - `wm` gives each app capabilities for only the files and the network that Settings allows.
@@ -377,7 +381,6 @@ only passes unit tests does not count.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
-- If `fsd` itself stops, files are unavailable until a restart.
 - The shell runs nothing in the background (`&`), and `if`, `while` and `for` cannot be part of a pipe.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
 - Programs use at most 512 MiB each.

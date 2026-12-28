@@ -31,6 +31,7 @@ pub mod fs;
 pub mod fuzz;
 pub mod gpt;
 pub mod install;
+pub mod journal;
 pub mod heap;
 pub mod highlight;
 pub mod http;

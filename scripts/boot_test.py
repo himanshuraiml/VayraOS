@@ -523,6 +523,65 @@ def restarts(tmp, start):
         yield "the rest works", s.run("echo ok") == "ok\n"
 
 
+def files_go_on(tmp, start):
+    """The file storage stops and another one takes over: nothing that was saved is lost."""
+    def restart(s):
+        before = s.text.count("fsd has stopped")
+        s.run("service restart fsd")
+        if s.text.count("fsd has stopped") == before:
+            s.until("fsd has stopped\n")
+
+    disk = new_disk(tmp, 32)
+    with start(disk) as s:
+        s.prompt()
+        # Not on the disk yet: that takes half a second, and this no time.
+        s.run("mkdir a; echo one > a/x; echo two > a/y; mv a/x a/z; rm a/y; service restart fsd")
+        yield "changes are there", s.run("ls a; cat a/z").split() == ["z", "one"]
+        yield "it was another one", "fsd      running, started again 1 times" in s.run("service")
+        s.run("fstest write 30")
+        restart(s)
+        yield "many files", "fstest: OK" in s.run("fstest verify 30")
+        yield "no damage", "No errors" in s.run("check")
+        s.run("echo end > a/end; service restart fsd")
+        yield "writing works", s.run("cat a/end") == "end\n"
+        s.run("sync")
+    with start(disk) as s:
+        s.prompt()
+        yield "all of it is on the disk", s.run("cat a/z a/end") == "one\nend\n"
+
+    with gzip.open(os.path.join(ROOT, "scripts", "samples", "before_tags.img.gz")) as f:
+        locked = new_disk(tmp, 8, "locked.img", f.read())
+    with start(locked) as s:
+        s.until("Password: ")
+        s.type("before\n")
+        s.prompt()
+        restart(s)
+        yield "the password is not needed again", s.content("/Documents/old.txt") == "kept from before\n"
+
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.open("edit")
+        s.keyboard("typed ")
+        restart(s)
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard("/Documents/typed.txt\n")
+        s.settle()
+        yield "apps may still do what they could", s.content("/Documents/typed.txt") == "typed "
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        # While a program writes.
+        s.open("term")
+        s.keyboard("fstest write 900\n")
+        for wait in (0.2, 0.5, 0.8):  # It is started again later each time.
+            yield "it still writes", " fstest" in s.run("ps")
+            restart(s)
+            time.sleep(wait)
+        s.running("fstest", 0)
+        s.screenshot("files-go-on")
+        yield "a program that writes does not notice", "fstest: OK" in s.run("cd /Documents; fstest verify 900")
+
+
 def full_disk(tmp, start):
     with start(new_disk(tmp, 4)) as s:
         s.prompt()
@@ -3872,6 +3931,7 @@ if __name__ == "__main__":
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
         "shell": (storage, "pipes, scripts and editing in the shell", shell_language),
         "restarts": (storage, "servers are started again", restarts),
+        "files-go-on": (storage, "the file storage stops and goes on", files_go_on),
         "full-disk": (storage, "full disk", full_disk),
         "other-disks": (storage, "unknown and damaged disks are left alone", other_disks),
         "memory-512M": (memory_size, "512M", "size=0x20000000"),

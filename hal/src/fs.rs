@@ -430,7 +430,8 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Gives a filesystem from before there were tags its tags, all at once: a power cut
     /// leaves the old state or the new one. Reads the whole disk, so it takes a while.
-    /// If it fails, the filesystem can be used as before.
+    /// What is damaged in files stays unreadable, and does not keep the rest from getting
+    /// tags. If there is too little space, the filesystem can be used as before.
     pub fn protect(&mut self) -> Result<()> {
         if self.tags || self.device.tag(Tagged::Block, &[]).is_none() {
             return Ok(());
@@ -464,7 +465,16 @@ impl<D: BlockDevice> Fs<D> {
         if ptr.block == 0 {
             return Ok(ptr);
         }
-        let mut data: Data = self.block(ptr)?.into();
+        let mut data: Data = match self.block(ptr) {
+            Err(FsError::Corrupt) if height == 0 && !nodes => {
+                // A tag that is not the right one.
+                let mut data = vec![0; BLOCK];
+                self.device.read(ptr.block, &mut data)?;
+                let tag = self.device.tag(Tagged::Block, &data).ok_or(FsError::Corrupt)?;
+                return Ok(Ptr { tag: tag.map(|b| !b), ..ptr });
+            }
+            data => data?.into(),
+        };
         let mut block = ptr.block;
         if height > 0 || nodes {
             if height > 0 {
@@ -502,6 +512,11 @@ impl<D: BlockDevice> Fs<D> {
         self.device.flush()?;
         self.committed = self.working;
         Ok(())
+    }
+
+    /// Counts the commits.
+    pub fn generation(&self) -> u64 {
+        self.committed.generation
     }
 
     pub fn has_changes(&self) -> bool {
@@ -1617,7 +1632,31 @@ mod tests {
     }
 
     #[test]
-    fn a_full_or_damaged_old_filesystem_stays_usable() {
+    fn damage_in_a_file_does_not_keep_the_rest_without_tags() {
+        let mut fs = Fs::format(Disk::new(200)).unwrap();
+        for (path, with) in [("/good", 1), ("/bad", 2)] {
+            fs.create(path).unwrap();
+            fs.write(path, 0, &[with; 2 * BLOCK]).unwrap();
+        }
+        fs.commit().unwrap();
+        let mut disk = fs.into_device();
+        disk.key = Some(3);
+        let at = disk.data.windows(BLOCK).position(|w| w == [2; BLOCK]).unwrap();
+        disk.data[at + 9] = 77;
+        let mut fs = Fs::mount(disk).unwrap();
+        fs.protect().unwrap();
+        let mut fs = Fs::mount(fs.into_device()).unwrap();
+        let mut out = [0; 2 * BLOCK];
+        assert!(fs.is_protected() && fs.read("/good", 0, &mut out).is_ok() && out == [1; 2 * BLOCK]);
+        assert_eq!(fs.read("/bad", 0, &mut out), Err(FsError::Corrupt));
+        // It can still be deleted.
+        fs.remove("/bad").unwrap();
+        fs.commit().unwrap();
+        fs.check().unwrap();
+    }
+
+    #[test]
+    fn a_full_old_filesystem_stays_usable() {
         let mut fs = Fs::format(Disk::new(200)).unwrap();
         fs.create("/a").unwrap();
         for at in 0.. {
