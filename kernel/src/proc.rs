@@ -389,9 +389,9 @@ pub fn drop_cap(cap: Cap) {
     with_kernel(|k| k.release(cap));
 }
 
-/// Ends `pid`, provided `ancestor` started it, directly or not.
-pub fn kill(ancestor: u32, pid: u32) -> Result<(), SysError> {
-    with_kernel(|k| k.kill(ancestor, pid))
+/// Ends `pid` and all that it has started, provided `ancestor` started it, directly or not.
+pub fn kill_all(ancestor: u32, pid: u32) -> Result<(), SysError> {
+    with_kernel(|k| k.kill(ancestor, pid, true))
 }
 
 /// The part of the framebuffer changed since the last call, as `(x, y, width, height)`.
@@ -932,15 +932,22 @@ impl Kernel {
         false
     }
 
-    /// Ends `pid` if `ancestor` started it. If it is running on another CPU, it ends as
-    /// soon as that CPU has taken the signal.
-    pub fn kill(&mut self, ancestor: u32, pid: u32) -> Result<(), SysError> {
+    /// Ends `pid` if `ancestor` started it, with `all` that it has started itself. If it is
+    /// running on another CPU, it ends as soon as that CPU has taken the signal.
+    pub fn kill(&mut self, ancestor: u32, pid: u32, all: bool) -> Result<(), SysError> {
         if !self.descends(pid, ancestor) {
             return Err(SysError::NotFound);
         }
         let slot = self.slot_of(pid).ok_or(SysError::NotFound)?;
         if self.procs[slot].as_ref().expect("found").space.is_none() {
             return Ok(()); // Already ended.
+        }
+        // The others first: once their parent is gone, they belong to somebody else.
+        for other in 0..MAX_PROCS {
+            let runs = self.procs[other].as_ref().filter(|p| all && p.space.is_some()).map(|p| p.pid);
+            if runs.is_some_and(|p| self.descends(p, pid)) {
+                self.end_program(other, STATUS_KILLED);
+            }
         }
         self.end_program(slot, STATUS_KILLED);
         Ok(())

@@ -373,7 +373,7 @@ def files_and_folders(tmp, start):
                          ("ls new/x", "no such file"), ("nope", "no such command"),
                          ("cp a b", "is a folder"), ("cp -r a a/b", "into itself"),
                          ("mv a a/b", "invalid name"), ("mkdir a", "already exists"),
-                         ("ls -z", "unknown option"), ("echo x &", "background"),
+                         ("ls -z", "unknown option"), ("& echo x", "a command is missing"),
                          ("echo x > a", "is a folder"), ("cat " + "y" * 200, "invalid name")]:
             yield c, error in s.run(c)
         yield "sync", s.run("sync") == ""
@@ -427,7 +427,7 @@ def shell_language(tmp, start):
         yield gives("ls | grep -v Notes | wc -l", "3\n")
         yield gives("cat < b.txt > copy; cat copy a.txt >> both; cat both", "b\na\n")
         yield gives("echo *.txt no*", "a.txt b.txt c d.txt no*\n")
-        yield gives("for f in *.txt; do cat \"$f\"; done | cat", "if, while and for cannot be used with |\n")
+        yield gives("for f in *.txt; do cat \"$f\"; done | cat", "a\nb\nx y\n")
         yield gives("NAME='two words'; echo $NAME \"$NAME\" '$NAME'", "two words two words $NAME\n")
         yield gives("env", "")
         yield gives("export NAME; sh -c 'echo $NAME'; X=5 sh -c 'echo $X'; echo [$X]", "two words\n5\n[]\n")
@@ -488,6 +488,78 @@ def shell_language(tmp, start):
     with start(os.path.join(tmp, "disk16.img")) as s:
         s.prompt()
         yield "what .profile sets", s.run("hi $PLACE") == "hello here\n"
+
+
+def shell_jobs(tmp, start):
+    """Loops with pipes and files, and what runs in the background."""
+    with start(new_disk(tmp, 16)) as s:
+        s.prompt()
+
+        def gives(command, expected):
+            got = s.run(command)
+            return f"{command!r} gives {expected!r}: {got!r}", got == expected
+
+        s.run("cd /Documents")
+        s.run("for i in 1 2 3 4 5 6 7 8 9; do echo $i $((i * i)); done > n")
+        yield gives("cat n | head -n 3; wc -l n", "1 1\n2 4\n3 9\n9 n\n")
+        yield gives("cat n | while read a b; do if [ $b -gt 60 ]; then echo $a; fi; done | sort -r", "9\n8\n")
+        yield gives("n=0; while read a b; do n=$((n + b)); done < n; echo $n", "285\n")
+        yield gives("x=2; alias two='echo two'; cat n | if two; then x=3; grep \"$x 9\"; fi; echo $x", "two\n3 9\n2\n")
+        # Programs in it go on with the input where the shell is, and the other way round.
+        yield gives("cat n | while read a b; do echo $a; head -n 1; done", "1\n2 4\n3\n4 16\n5\n6 36\n7\n8 64\n9\n")
+        yield gives("while read a; do echo $a; sh -c 'read b; read c'; done < n", "1 1\n4 16\n7 49\n")
+        yield gives("if read a; then cat | wc -l; fi < n", "8\n")
+        yield gives("cat n | while read a b; do echo $a; done | while read a; do echo \"<$a>\"; done | tail -n 1", "<9>\n")
+        yield gives("cat n | while read a; do cat nope; exit 7; done; echo $?",
+                    "cat: /Documents/nope: no such file or folder\n7\n")
+        yield gives("if true; then echo a; ls nope; echo b | cat; fi > out; cat out", "ls: /Documents/nope: no such file or folder\na\nb\n")
+        yield gives("x=$(for i in 1 2; do cat n | head -n $i; done | wc -l); echo $x", "3\n")
+        yield gives("for i in 1; do echo no; done < nope; echo $?", "/Documents/nope: no such file or folder\n1\n")
+        s.run("for i in 1 2 3 4 5 6 7 8 9; do cat n n n n n n n n n; done > big; for i in 1 2 3 4 5 6 7 8 9; do cat big; done > large")
+        yield gives("wc -l large; while read a; do cat | wc -l; done < large; while read a; do head -n 1; break; done < large",
+                    "6561 large\n6560\n2 4\n")
+        yield gives("while true; do cat large; done | head -n 1", "1 1\n")
+        # So much that it does not fit into the pipes.
+        s.run("for i in 1 2 3 4; do cat large; done > huge")
+        yield gives("while read a; do sh -c true; while read b; do sh -c true; break; done < huge; echo $a; break; done < huge", "1 1\n")
+        yield gives("while read a b; do head -n 1; while read c; do sh -c true; done < n; done < n | tail -n 1", "8 64\n")
+        yield gives("sh -c 'while read a b; do echo $b; cat; done' < n | head -n 2; echo 'echo $((6 * 7))' | sh", "1\n2 4\n42\n")
+
+        yield gives("sleep 1000 &", "[1] sleep 1000\n")
+        yield gives("(", "(: no such command (try help)\n")
+        yield gives("while true; do sleep 0.1; done | cat &", "[2] while true ; do sleep 0.1 ; done | cat\n")
+        yield gives("jobs", "[1] running: sleep 1000\n[2] running: while true ; do sleep 0.1 ; done | cat\n")
+        yield gives("kill %2; sleep 0.3", "[2] stopped: while true ; do sleep 0.1 ; done | cat\n")
+        yield gives("echo nothing for the job | cat", "nothing for the job\n")
+        yield gives("kill 1; wait %1; echo $?", "130\n")
+        listing = s.run("ps")
+        yield f"nothing left running: {listing}", not any(n in listing for n in ("cat", "sleep"))
+        yield gives("sh -c 'exit 3' & wait $!; echo $?", "[1] sh -c 'exit 3'\n3\n")
+        yield gives("cat & wait; echo $?", "[1] cat\n0\n")
+        yield gives("x=5; for i in 3 1; do sleep 0.$i && echo $x$i & done; wait", "[1] sleep 0.${i} && echo ${x}${i}\n[2] sleep 0.${i} && echo ${x}${i}\n51\n53\n")
+        # Many write to one file at the same time.
+        s.run("for i in 1 2 3 4 5 6; do while read a; do echo $i; done < big & done > all; wait", 60)
+        yield gives("wc -l all; grep -c 3 all", "4374 all\n729\n")
+        yield gives("x=$(sleep 0.2 && echo late & echo soon); echo $x", "late soon\n")
+        s.type("sleep 0.1 &\n")
+        s.prompt()
+        time.sleep(0.5)
+        yield "tells when a job is done", "[1] done: sleep 0.1" in s.run("echo")
+        # Ctrl-C ends what is in front, with all of it.
+        s.run("sleep 1000 &")
+        for busy in ["while true; do sleep 0.5; done | cat", "sleep 500 | while true; do true; done", "wait", "fg 1",
+                     "while read a; do sleep 100; done < n", "sh -c 'while true; do sleep 0.5; done | sleep 400'"]:
+            if busy != "wait" and "[1]" not in s.run("jobs"):
+                s.run("sleep 1000 &")
+            s.type(busy + "\n")
+            s.until(busy + "\n")
+            time.sleep(0.5)
+            s.type("\x03")
+            s.prompt(10)
+            s.run("sync")  # The keys may come out as another prompt.
+            listing = s.run("ps")
+            left = listing.count("sleep") - s.run("jobs").count("running")
+            yield f"nothing left of {busy!r}: {listing}", left == 0 and "cat" not in listing
 
 
 def restarts(tmp, start):
@@ -4031,6 +4103,7 @@ if __name__ == "__main__":
         "at-once": (storage, "changed permissions count at once", permissions_at_once),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
+        "shell-jobs": (storage, "loops in pipes, and the background", shell_jobs),
         "shell": (storage, "pipes, scripts and editing in the shell", shell_language),
         "restarts": (storage, "servers are started again", restarts),
         "files-go-on": (storage, "the file storage stops and goes on", files_go_on),

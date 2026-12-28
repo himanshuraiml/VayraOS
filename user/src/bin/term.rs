@@ -71,7 +71,7 @@ impl Backend for Shown {
 
     fn interrupt(&mut self, sender: u32, pid: u32) -> bool {
         // A program may only name one that it started itself.
-        descends(pid as u64, sender as u64) && kill(pid as u64).is_ok()
+        descends(pid as u64, sender as u64) && kill_all(pid as u64).is_ok()
     }
 
     fn echo(&mut self, text: &[u8]) {

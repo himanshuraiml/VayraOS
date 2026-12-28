@@ -210,7 +210,11 @@ only passes unit tests does not count.
 ### Shell and Terminal
 
 - `help` lists the commands. `a | b`, `>`, `>>`, `<`, `*`, `?`, `$NAME`, `if`, `while` and `for` work as in
-  other shells. `/Documents/.profile` runs first, for aliases and variables.
+  other shells, also in pipes and with files, as in `while read LINE; do ...; done < FILE`.
+  `/Documents/.profile` runs first, for aliases and variables.
+- `a &` runs `a` in the background, without input. `jobs` lists what runs there, `wait` waits for it, `fg`
+  brings it back to the front and `kill 1` ends job 1 with all that it has started. Jobs go on when the
+  shell ends; Activity shows them. There are no functions and no `( )` or `{ }`, and Ctrl+Z does nothing.
 - `zip`, `unzip` and `tar` pack and unpack. Nothing is replaced unless asked, except by `tar`, as ever.
 - `notify TEXT` shows a notification, for example at the end of a long script.
 - In Terminal, Ctrl+C copies if something is selected, and otherwise stops the program. Ctrl+Shift+T opens a tab.
@@ -383,7 +387,6 @@ only passes unit tests does not count.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
-- The shell runs nothing in the background (`&`), and `if`, `while` and `for` cannot be part of a pipe.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
 - Programs use at most 512 MiB each.
 - Only the first RAM bank in the device tree is used.

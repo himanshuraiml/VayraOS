@@ -50,7 +50,8 @@ pub enum SyscallNumber {
     /// Like [`Self::SendIpc`], but fails with [`SysError::WouldBlock`] when the queue is
     /// full, so a server cannot be held up by its clients.
     TrySend = 19,
-    /// `(pid)`: ends a child, or a child's child and so on. It reports [`STATUS_KILLED`].
+    /// `(pid, all)`: ends a child, or a child's child and so on. It reports [`STATUS_KILLED`].
+    /// If `all` is not 0, what it has started ends, too.
     Kill = 20,
     /// `(ptr, len)` -> number of [`ProcInfo`] records written.
     ProcList = 21,
@@ -338,6 +339,9 @@ pub mod startup {
     pub const PACKAGE: u8 = 25;
     /// Attached: memory that the filesystem server leaves to the next one.
     pub const KEPT: u8 = 26;
+    /// Followed by the beginning of the input, which another program has read but not used.
+    /// Attached: where to send what is left of the input that was read, at the end.
+    pub const INPUT_REST: u8 = 27;
 }
 
 /// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.

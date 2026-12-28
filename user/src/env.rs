@@ -10,6 +10,7 @@ use new_os_abi::syscall::{console, startup};
 
 use crate::files::{self, FileError};
 use crate::sync::RawLock;
+use crate::thread::JoinHandle;
 use crate::*;
 
 struct Env {
@@ -33,6 +34,12 @@ struct Env {
     output: Option<Output>,
     inbox: Option<Cap>,
     input: Input,
+    /// Where to send what is left of the input, for the program that goes on with it.
+    return_to: Option<Cap>,
+    /// Where a program with the same input sends what it has left.
+    returned: Option<Cap>,
+    /// Reads a file for a pipe.
+    feeder: Option<JoinHandle<()>>,
     fonts: Option<Cap>,
     services: Option<Cap>,
     power: Option<Cap>,
@@ -55,10 +62,12 @@ enum Input {
     Pipe(Cap, Vec<u8>),
 }
 
+/// The input that was used before [`redirect_input`].
+pub struct OtherInput(Input, Option<Cap>, Option<JoinHandle<()>>);
+
 /// Output going to a file, collected into larger writes.
 struct FileOutput {
     path: String,
-    offset: u64,
     pending: Vec<u8>,
     error: Option<FileError>,
 }
@@ -87,6 +96,9 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     output: None,
     inbox: None,
     input: Input::Console,
+    return_to: None,
+    returned: None,
+    feeder: None,
     fonts: None,
     services: None,
     power: None,
@@ -148,13 +160,7 @@ pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
             startup::OPTIONS => e.options = String::from_utf8_lossy(data).into_owned(),
             startup::OUTPUT => {
                 let path = String::from_utf8_lossy(data).into_owned();
-                let offset = files::stat(&path).map_or(0, |s| s.size);
-                e.output = Some(Output::File(FileOutput {
-                    path,
-                    offset,
-                    pending: Vec::new(),
-                    error: None,
-                }));
+                e.output = Some(Output::File(FileOutput { path, pending: Vec::new(), error: None }));
             }
             startup::PIPE => e.output = r.cap.map(Output::Pipe),
             // Without a path: from the inbox.
@@ -163,6 +169,12 @@ pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
                 ([], None) => {}
                 (path, _) => e.input = Input::File(String::from_utf8_lossy(path).into_owned(), 0, Vec::new()),
             },
+            startup::INPUT_REST => {
+                if let Input::Pipe(_, rest) = &mut e.input {
+                    rest.extend_from_slice(data);
+                }
+                e.return_to = r.cap.or(e.return_to);
+            }
             startup::FONTS => e.fonts = r.cap,
             startup::SERVICES => e.services = r.cap,
             startup::POWER => e.power = r.cap,
@@ -373,13 +385,15 @@ pub fn output(text: &[u8]) {
         Some(Output::File(file)) => {
             file.pending.extend_from_slice(text);
             if file.pending.len() >= 16 * 1024 {
-                file.flush();
+                // Whole blocks, which the filesystem handles best.
+                file.flush(file.pending.len() / DISK_BLOCK * DISK_BLOCK);
             }
         }
         Some(Output::Pipe(to)) => {
             for part in text.chunks(DISK_BLOCK) {
                 if to.send(part).is_err() {
                     // Nobody reads this any more, as in `cat large | head`.
+                    return_input();
                     let _ = call(SyscallNumber::Exit, 1, 0, 0);
                 }
             }
@@ -391,19 +405,18 @@ pub fn output(text: &[u8]) {
 }
 
 impl FileOutput {
-    fn flush(&mut self) {
+    fn flush(&mut self, len: usize) {
         if self.error.is_none() {
-            self.error = files::write(&self.path, self.offset, &self.pending).err();
-            self.offset += self.pending.len() as u64;
+            self.error = files::append(&self.path, &self.pending[..len]).err();
         }
-        self.pending.clear();
+        self.pending.drain(..len);
     }
 }
 
 /// Writes out collected output. `false` if some of it was lost.
 pub fn finish_output() -> bool {
     let Some(Output::File(file)) = &mut env().output else { return true };
-    file.flush();
+    file.flush(file.pending.len());
     match file.error {
         None => true,
         Some(e) => {
@@ -411,6 +424,11 @@ pub fn finish_output() -> bool {
             false
         }
     }
+}
+
+/// Whether nobody reads the output any more. Not certain otherwise.
+pub fn output_is_gone() -> bool {
+    matches!(env().output, Some(Output::Pipe(to)) if is_gone(to))
 }
 
 /// Prints one line where the user will see it.
@@ -477,6 +495,100 @@ pub fn read_input() -> Option<Vec<u8>> {
             }
         }
     }
+}
+
+/// Gives back the end of what was read, to be read again.
+pub fn unread_input(mut part: Vec<u8>) {
+    if let Input::File(_, _, rest) | Input::Pipe(_, rest) = &mut env().input {
+        part.append(rest);
+        *rest = part;
+    }
+}
+
+/// Reads from this file until [`restore_input`].
+pub fn redirect_input(path: String) -> OtherInput {
+    let e = env();
+    let input = core::mem::replace(&mut e.input, Input::File(path, 0, Vec::new()));
+    OtherInput(input, e.return_to.take(), e.feeder.take())
+}
+
+pub fn restore_input(other: OtherInput) {
+    let e = env();
+    e.return_to = other.1;
+    let ended = core::mem::replace(&mut e.input, other.0);
+    let feeder = core::mem::replace(&mut e.feeder, other.2);
+    if let (Input::Pipe(from, _), Some(feeder)) = (ended, feeder) {
+        let _ = from.close();
+        // Unless a program is left that reads this, it notices.
+        for _ in 0..100 {
+            if feeder.is_finished() {
+                return;
+            }
+            sleep_ms(1);
+        }
+        core::mem::forget(feeder);
+    }
+}
+
+/// The input for a program that is to go on where this one is, as a pipe. `None`: the console,
+/// or it does not work.
+fn shared_input() -> Option<Cap> {
+    if let Input::File(path, at, rest) = &mut env().input {
+        let (path, mut at) = (path.clone(), *at);
+        let (to, from) = pipe().ok()?;
+        let feeder = crate::thread::spawn(move || {
+            while let Ok(part) = files::read(&path, at).inspect_err(|e| error(&alloc::format!("{path}: {e}"))) {
+                if part.is_empty() || to.send(&part).is_err() {
+                    break;
+                }
+                at += part.len() as u64;
+            }
+            let _ = to.close();
+        });
+        if let Err(e) = feeder {
+            error(&alloc::format!("cannot start a thread: {e:?}"));
+            let _ = (to.close(), from.close());
+            return None;
+        }
+        let rest = core::mem::take(rest);
+        env().feeder = feeder.ok();
+        env().input = Input::Pipe(from, rest);
+    }
+    match env().input {
+        Input::Pipe(from, _) => Some(from),
+        _ => None,
+    }
+}
+
+/// Once a program with this program's input has ended: takes back what it has read but not used.
+pub fn take_back_input() {
+    let Some(from) = env().returned.take() else { return };
+    let mut buf = alloc::vec![0; MAX_MESSAGE];
+    let mut left = Vec::new();
+    while let Ok((r, _)) = receive_any(from, from, &mut buf, Wait::Never) {
+        left.extend_from_slice(&buf[..r.len]);
+    }
+    let _ = from.close();
+    if let Input::Pipe(_, rest) = &mut env().input {
+        *rest = left;
+    }
+}
+
+/// For whoever goes on with the input: what was read but not used.
+pub(crate) fn return_input() {
+    let e = env();
+    if let (Some(to), Input::Pipe(_, rest)) = (e.return_to.take(), &e.input) {
+        let _ = rest.chunks(DISK_BLOCK).try_for_each(|part| to.try_send(part));
+        let _ = to.close();
+    }
+}
+
+/// Both ends of a new pipe: to write and to read.
+pub fn pipe() -> Result<(Cap, Cap), SysError> {
+    let both = endpoint()?;
+    let ends = both.restrict(Rights::WRITE).and_then(|to| Ok((to, both.restrict(Rights::READ)?)));
+    let _ = both.close();
+    ends
 }
 
 /// How the shell reads a command: the user can move in the line and ask for completions.
@@ -589,6 +701,11 @@ pub struct Command<'a> {
     pub input: Option<&'a str>,
     /// The receiving side of a pipe to read input from.
     pub input_pipe: Option<Cap>,
+    /// Without one of the above: this program's own input, where it is now. Once the program has
+    /// ended, call [`take_back_input`].
+    pub same_input: bool,
+    /// Without a file or a pipe: this program's own output.
+    pub same_output: bool,
     /// For servers: see [`inbox`].
     pub inbox: Option<Cap>,
     pub services: Option<Cap>,
@@ -623,6 +740,8 @@ impl<'a> Command<'a> {
             output_pipe: None,
             input: None,
             input_pipe: None,
+            same_input: false,
+            same_output: false,
             inbox: None,
             services: None,
             console: None,
@@ -644,19 +763,28 @@ impl<'a> Command<'a> {
 
     /// Returns the pid.
     pub fn start(&self) -> Result<u64, SysError> {
+        let shared = (self.same_input && self.input.is_none() && self.input_pipe.is_none()).then(shared_input).flatten();
+        let input_pipe = self.input_pipe.or(shared);
+        let (mut output, mut output_pipe) = (self.output, self.output_pipe);
+        if self.same_output && output.is_none() && output_pipe.is_none() {
+            finish_output(); // This comes before what the program writes.
+            match &env().output {
+                Some(Output::File(file)) => output = Some(&file.path),
+                Some(Output::Pipe(to)) => output_pipe = Some(*to),
+                None => {}
+            }
+        }
         let mut text = Vec::from([startup::ARGS]);
         let parts = [folder(), self.name];
         for part in parts.into_iter().chain(self.args.iter().map(String::as_str)) {
             text.extend_from_slice(part.as_bytes());
             text.push(0);
         }
-        let mut output = Vec::from([startup::OUTPUT]);
-        output.extend_from_slice(self.output.unwrap_or("").as_bytes());
 
         let both = endpoint()?;
         let sides = both.restrict(Rights::READ).and_then(|theirs| {
             let ours = both.restrict(Rights::WRITE);
-            let inbox = self.input_pipe.or(self.inbox);
+            let inbox = input_pipe.or(self.inbox);
             let pid = ours.and_then(|_| spawn_with_both(self.name, startup::ARG, theirs, inbox));
             let _ = theirs.close();
             ours.and_then(|to| pid.map(|pid| (to, pid)).inspect_err(|_| {
@@ -682,7 +810,7 @@ impl<'a> Command<'a> {
                 (startup::FRAMEBUFFER, self.screen.map(|s| s.1)),
                 (startup::FONTS, fonts()),
                 (startup::SERVICES, self.services),
-                (startup::PIPE, self.output_pipe),
+                (startup::PIPE, output_pipe),
             ];
             for (tag, cap) in caps {
                 if let Some(cap) = cap {
@@ -705,11 +833,22 @@ impl<'a> Command<'a> {
             for (name, value) in variables() {
                 to.send(&[&[startup::VARIABLES], name.as_bytes(), b"=", value.as_bytes(), &[0]].concat())?;
             }
-            if self.output.is_some() {
-                to.send(&output)?;
+            if let Some(path) = output {
+                to.send(&[&[startup::OUTPUT], path.as_bytes()].concat())?;
             }
-            if self.input.is_some() || self.input_pipe.is_some() {
+            if self.input.is_some() || input_pipe.is_some() {
                 to.send(&[&[startup::INPUT], self.input.unwrap_or("").as_bytes()].concat())?;
+            }
+            if let (Some(_), Input::Pipe(_, rest)) = (shared, &env().input) {
+                let (theirs, ours) = pipe()?;
+                let sent = to.send_with(&[startup::INPUT_REST], theirs);
+                let _ = theirs.close();
+                let old = env().returned.replace(ours);
+                old.map(Cap::close);
+                sent?;
+                for part in rest.chunks(DISK_BLOCK) {
+                    to.send(&[&[startup::INPUT_REST], part].concat())?;
+                }
             }
             Ok(())
         };

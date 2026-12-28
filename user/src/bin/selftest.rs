@@ -682,6 +682,20 @@ fn watching() -> Result<bool, SysError> {
     let grandchild = u64::from_le_bytes(grandchild);
     kill(grandchild)?;
     ok &= next()? == Some((grandchild, STATUS_KILLED));
+
+    // Both at once. The grandchild may still be running on another processor when the child ends.
+    let child = give("selftest", PARENT, from.restrict(Rights::WRITE)?)?;
+    let mut grandchild = [0; 8];
+    from.receive_within(&mut grandchild, 2000)?;
+    kill_all(child)?;
+    let grandchild = u64::from_le_bytes(grandchild);
+    let first = next()?;
+    ok &= first == Some((child, STATUS_KILLED)) || first == Some((grandchild, STATUS_KILLED)) && next()? == Some((child, STATUS_KILLED));
+    let end = time_ms() + 2000;
+    while kill(grandchild).is_ok() && time_ms() < end {
+        sleep_ms(1);
+    }
+    ok &= kill(grandchild).err() == Some(SysError::NotFound);
     // Nobody has to wait for them, so nothing is left of them.
     let me = pid() as u32;
     Ok(ok && !processes()?.iter().any(|p| p.parent == me))

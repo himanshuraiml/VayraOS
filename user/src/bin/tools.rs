@@ -279,7 +279,8 @@ fn text_tool(name: &str, args: &[String]) -> Option<Result<u32, String>> {
 /// until it returns `false`. The status is 1 if a file could not be read.
 fn lines(names: &[&str], mut f: impl FnMut(&str, Option<&[u8]>) -> bool) -> Result<u32, String> {
     let mut status = 0;
-    let mut read = |name: &str, next: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>| -> Result<bool, String> {
+    // Returns what comes after the line where `f` wanted to stop.
+    let mut read = |name: &str, next: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>| -> Result<Option<Vec<u8>>, String> {
         let mut rest = Vec::new();
         loop {
             let part = next()?;
@@ -291,19 +292,20 @@ fn lines(names: &[&str], mut f: impl FnMut(&str, Option<&[u8]>) -> bool) -> Resu
                 while let Some(end) = rest[from..].iter().position(|b| *b == b'\n') {
                     let end = from + end + 1;
                     if !f(name, Some(&rest[at..end])) {
-                        return Ok(false);
+                        return Ok(Some(rest.split_off(end)));
                     }
                     (at, from) = (end, end);
                 }
             }
             rest.drain(..at);
             if part.is_none() {
-                return Ok(rest.is_empty() || f(name, Some(&rest)));
+                return Ok((!rest.is_empty() && !f(name, Some(&rest))).then(Vec::new));
             }
         }
     };
     if names.is_empty() {
-        read("", &mut || Ok(env::read_input()))?;
+        // Who shares this input goes on there.
+        read("", &mut || Ok(env::read_input()))?.into_iter().for_each(env::unread_input);
     }
     for name in names {
         let path = full_path(name);
@@ -314,8 +316,8 @@ fn lines(names: &[&str], mut f: impl FnMut(&str, Option<&[u8]>) -> bool) -> Resu
             Ok(Some(part).filter(|p| !p.is_empty()))
         });
         match done {
-            Ok(true) => {}
-            Ok(false) => break,
+            Ok(None) => {}
+            Ok(Some(_)) => break,
             Err(e) => {
                 eprintln!("{e}");
                 status = 1;

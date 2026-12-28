@@ -28,7 +28,7 @@ impl Backend for Port {
     }
 
     fn interrupt(&mut self, sender: u32, pid: u32) -> bool {
-        proc::kill(sender, pid).is_ok()
+        proc::kill_all(sender, pid).is_ok()
     }
 
     fn echo(&mut self, text: &[u8]) {

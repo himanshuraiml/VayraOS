@@ -17,7 +17,7 @@ use new_os_hal::crc::crc32;
 use new_os_hal::journal::{Kept, Left};
 use vayra_user::env::Command;
 use vayra_user::files::{
-    encode_entry, encode_stat, encode_usage, DiskState, Op, Request, CHUNK, SYSTEM,
+    encode_entry, encode_stat, encode_usage, DiskState, Op, Request, AT_END, CHUNK, SYSTEM,
 };
 use vayra_user::*;
 use vayra_vault::{Encrypted, Header, Key, HEADER, KEY, MAX_PASSWORD, SALT};
@@ -228,6 +228,10 @@ fn change(fs: &mut Fs<Volume>, r: &Request) -> Result<(), FsError> {
     match r.op {
         Op::MakeFolder => fs.mkdir(r.path),
         Op::Create => fs.create(r.path),
+        Op::Write if r.a == AT_END => {
+            let end = fs.stat(r.path)?.size;
+            fs.write(r.path, end, r.data)
+        }
         Op::Write => fs.write(r.path, r.a, r.data),
         Op::Remove => fs.remove(r.path),
         Op::Rename => fs.rename(r.path, text(r.data)?),

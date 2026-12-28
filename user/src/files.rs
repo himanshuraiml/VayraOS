@@ -27,7 +27,7 @@ pub enum Op {
     Create = 3,
     /// Numbers: offset, length.
     Read = 4,
-    /// Numbers: offset.
+    /// Numbers: offset, or [`AT_END`].
     Write = 5,
     Remove = 6,
     /// Data: the new path.
@@ -52,6 +52,9 @@ pub enum Op {
     /// ends all but the lasting ones. For programs with full access.
     ChangeGrant = 16,
 }
+
+/// As an offset: wherever the file ends by then.
+pub const AT_END: u64 = u64::MAX;
 
 /// Holds the settings. Only the system changes what is in it.
 pub const SYSTEM: &str = "/System";
@@ -322,6 +325,11 @@ pub fn write(path: &str, offset: u64, data: &[u8]) -> Result<()> {
         done += n;
     }
     Ok(())
+}
+
+/// Adds to an existing file. If others do the same at that time, nobody's part is lost.
+pub fn append(path: &str, data: &[u8]) -> Result<()> {
+    data.chunks(CHUNK).try_for_each(|part| call(Op::Write, path, AT_END, 0, part).map(drop))
 }
 
 pub fn remove(path: &str) -> Result<()> {

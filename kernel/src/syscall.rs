@@ -116,7 +116,7 @@ impl Kernel {
                 Some(SyscallNumber::Kill) => {
                     let me = self.current_proc().pid;
                     let pid = u32::try_from(a0).map_err(|_| SysError::NotFound);
-                    pid.and_then(|pid| self.kill(me, pid)).map(|_| one(0))
+                    pid.and_then(|pid| self.kill(me, pid, a1 != 0)).map(|_| one(0))
                 }
                 Some(SyscallNumber::ProcList) => self.list(a0, a1).map(one),
                 Some(SyscallNumber::DiskSize) => self.disk_size(a0).map(|s| [s / SECTORS_PER_BLOCK, s, 0]),

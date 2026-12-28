@@ -91,6 +91,7 @@ pub fn write(bytes: &[u8]) -> Result<usize, SysError> {
 
 pub fn exit(code: u32) -> ! {
     let code = if env::finish_output() { code } else { code.max(1) };
+    env::return_input();
     let _ = call(SyscallNumber::Exit, code as u64, 0, 0);
     unreachable!()
 }
@@ -404,6 +405,11 @@ impl Cap {
 /// Ends a child, or a program started by one. Its status is [`STATUS_KILLED`].
 pub fn kill(pid: u64) -> Result<(), SysError> {
     call(SyscallNumber::Kill, pid, 0, 0).map(drop)
+}
+
+/// The same, with everything that it has started.
+pub fn kill_all(pid: u64) -> Result<(), SysError> {
+    call(SyscallNumber::Kill, pid, 1, 0).map(drop)
 }
 
 /// Every running program.
