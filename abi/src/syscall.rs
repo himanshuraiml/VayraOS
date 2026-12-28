@@ -39,7 +39,7 @@ pub enum SyscallNumber {
     MemFree = 13,
     /// -> endpoint capability that can send (`WRITE`) and receive (`READ`).
     EndpointCreate = 14,
-    /// `(bytes)` -> capability for zeroed shared memory, at most [`MAX_MAP`].
+    /// `(bytes)` -> capability for zeroed shared memory, at most [`MAX_SHARED`].
     ShmCreate = 15,
     /// `(cap, rights_mask)` -> new capability with at most those rights.
     CapDerive = 16,
@@ -54,7 +54,8 @@ pub enum SyscallNumber {
     Kill = 20,
     /// `(ptr, len)` -> number of [`ProcInfo`] records written.
     ProcList = 21,
-    /// `(disk)` -> size in [`DISK_BLOCK`]-byte blocks.
+    /// `(disk)` -> size in whole [`DISK_BLOCK`]-byte blocks, and in sectors of 512 bytes. If
+    /// there are more sectors than in the blocks, they are a last, shorter block.
     DiskSize = 22,
     /// `(disk, block, ptr, count)`, at most [`MAX_DISK_RUN`] blocks.
     DiskRead = 23,
@@ -108,6 +109,9 @@ pub enum SyscallNumber {
     FutexWait = 40,
     /// `(address, count)`: lets at most `count` waiting threads of this program look again.
     FutexWake = 41,
+    /// `(power, 0 = off or 1 = restart)`: at once, so everything must have been saved. Only
+    /// returns if the computer cannot do it.
+    Power = 42,
 }
 
 impl SyscallNumber {
@@ -154,6 +158,7 @@ impl SyscallNumber {
             39 => Some(Self::ThreadExit),
             40 => Some(Self::FutexWait),
             41 => Some(Self::FutexWake),
+            42 => Some(Self::Power),
             _ => None,
         }
     }
@@ -173,6 +178,8 @@ pub const MAX_THREADS: usize = 16;
 pub const MAX_DISK_RUN: usize = 16;
 /// Largest single memory request, so one call never holds up other CPUs for long.
 pub const MAX_MAP: u64 = 4 << 20;
+/// Largest shared memory. A window as large as the screen has to fit: 2560 x 1600.
+pub const MAX_SHARED: u64 = 16 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
@@ -323,6 +330,12 @@ pub mod startup {
     pub const PIPE: u8 = 21;
     /// Attached: who looks after the servers.
     pub const SERVICES: u8 = 22;
+    /// Attached: the right to turn the computer off.
+    pub const POWER: u8 = 23;
+    /// Followed by the name of a drive. Attached: the whole drive, for an installation.
+    pub const DRIVE: u8 = 24;
+    /// Attached: memory with what an installation needs.
+    pub const PACKAGE: u8 = 25;
 }
 
 /// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.

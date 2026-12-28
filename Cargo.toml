@@ -4,6 +4,7 @@ members = [
     "abi",
     "hal",
     "kernel",
+    "loader",
     "vault",
     "link",
     "web",

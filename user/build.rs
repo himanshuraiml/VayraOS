@@ -15,7 +15,10 @@ fn main() {
     println!("cargo:rerun-if-changed=user.ld");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
-    add_ring_assembly();
+    // For a PC, ring's own build script adds them.
+    if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
+        add_ring_assembly();
+    }
 }
 
 /// `ring` comes with assembly for this processor, but its build script only includes it

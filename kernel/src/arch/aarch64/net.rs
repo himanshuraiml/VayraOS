@@ -6,8 +6,8 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile};
 use new_os_abi::syscall::MAX_FRAME;
 
 use crate::lock::IrqLock;
-use crate::virtio::{self, VIRTQ_DESC_F_WRITE};
-use crate::virtqueue::SplitVirtqueue;
+use super::virtio::{self, VIRTQ_DESC_F_WRITE};
+use super::virtqueue::SplitVirtqueue;
 
 const QUEUE: usize = 32;
 /// Comes before every frame; all zero means nothing special.
@@ -33,7 +33,9 @@ static SENDING: IrqLock<Option<Sending>> = IrqLock::new(None);
 
 /// The receiving half.
 pub struct Receiver {
-    pub base: usize,
+    base: usize,
+    /// For `proc::wait_devices`.
+    pub event: u64,
     pub mac: [u8; 6],
     last_used: u16,
     /// A buffer the device has filled, not yet given back.
@@ -64,6 +66,7 @@ impl Receiver {
         let mac = core::array::from_fn(|i| read_volatile((base + virtio::REG_CONFIG + i) as *const u8));
         Some(Self {
             base,
+            event: virtio::irq_bit(base),
             mac,
             last_used: 0,
             current: None,

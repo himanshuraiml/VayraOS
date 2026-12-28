@@ -33,6 +33,9 @@ zune-png = { version = "0.5", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 getrandom = { version = "0.2", features = ["custom"] }
 
+[patch.crates-io]
+getrandom = { path = "getrandom" }
+
 [build-dependencies]
 cc = "1"
 

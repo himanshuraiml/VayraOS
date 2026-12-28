@@ -6,7 +6,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::virtqueue::SplitVirtqueue;
+use super::virtqueue::SplitVirtqueue;
 
 const VIRTIO_MMIO_BASE: usize = 0x0A00_0000;
 const VIRTIO_MMIO_STRIDE: usize = 0x200;
@@ -228,7 +228,7 @@ pub fn irq_bit(base: usize) -> u64 {
 /// # Safety
 /// `base` must be a device found by [`scan`].
 pub unsafe fn enable_irq(base: usize) {
-    crate::gic::enable_device_irq(FIRST_IRQ + slot_of(base) as u32, true);
+    super::gic::enable_device_irq(FIRST_IRQ + slot_of(base) as u32, true);
 }
 
 /// Quiets the device behind `irq` and returns its bit, or `None` for other interrupts.
@@ -250,13 +250,13 @@ pub fn acknowledge_irq(irq: u32) -> Option<u64> {
 /// # Safety
 /// `used_idx` must point into the live virtqueue of the device at `base`.
 pub unsafe fn wait_used(base: usize, used_idx: *const u16, last: u16) -> bool {
-    let deadline = crate::timer::now_ns() + 2_000_000_000;
+    let deadline = super::timer::now_ns() + 2_000_000_000;
     loop {
         if read_volatile(used_idx) != last {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             return true;
         }
-        let now = crate::timer::now_ns();
+        let now = super::timer::now_ns();
         if now >= deadline {
             return false;
         }

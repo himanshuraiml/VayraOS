@@ -12,6 +12,10 @@ use vayra_user::*;
 
 /// Is left free, so that other programs can go on.
 const LEFT_FREE: u64 = 1 << 20;
+/// Between two looks at the free space.
+const STEP: u64 = 64 << 10;
+
+const FULL: &str = "there is not enough space on the disk";
 
 pub enum State {
     Running,
@@ -28,24 +32,30 @@ pub struct Download {
     place: String,
     written: u64,
     length: Option<u64>,
+    /// May be written before the free space is looked at again.
+    room: u64,
+}
+
+/// What may still be written.
+fn space() -> u64 {
+    files::usage().map_or(0, |u| u.free_blocks * 4096).saturating_sub(LEFT_FREE)
 }
 
 impl Download {
-    /// `Err`: why it cannot be saved.
-    pub fn new(pid: u64, name: &str, length: Option<u64>) -> Result<Self, String> {
+    /// `others`: what the running ones still have to write. `Err`: why it cannot be saved.
+    pub fn new(pid: u64, name: &str, length: Option<u64>, others: u64) -> Result<Self, String> {
         match files::make_folder(DOWNLOADS) {
             Ok(()) | Err(FileError::Fs(FsError::Exists)) => {}
             Err(e) => return trees::say(DOWNLOADS, Err(e)),
         }
         let name = saved::file_name(name);
-        let free = files::usage().map_or(0, |u| u.free_blocks * 4096);
-        if length.is_some_and(|l| l.saturating_add(LEFT_FREE) > free) {
-            return Err(format!("{name}: there is not enough space on the disk"));
+        if length.is_some_and(|l| l.saturating_add(others) > space()) {
+            return Err(format!("{name}: {FULL}"));
         }
         // Two of the same name may arrive at once.
         let place = trees::free_name(&trees::saving_name(&name), DOWNLOADS);
         trees::say(&name, files::create(&place))?;
-        Ok(Self { pid, name, state: State::Running, place, written: 0, length })
+        Ok(Self { pid, name, state: State::Running, place, written: 0, length, room: 0 })
     }
 
     pub fn runs(&self) -> bool {
@@ -58,9 +68,7 @@ impl Download {
             return;
         }
         let result = match what {
-            Some(Loaded::Part(data)) => trees::say(&self.name, files::write(&self.place, self.written, &data)).map(|_| {
-                self.written += data.len() as u64;
-            }),
+            Some(Loaded::Part(data)) => self.add(&data),
             Some(Loaded::End) => self.finish(),
             Some(Loaded::Failed(why)) => Err(why),
             _ => Err("loading it failed".into()),
@@ -69,6 +77,25 @@ impl Download {
             self.stop();
             self.state = State::Failed(why);
         }
+    }
+
+    /// What is still to be written, as far as it is known.
+    pub fn left(&self) -> u64 {
+        if self.runs() { self.length.unwrap_or(0).saturating_sub(self.written) } else { 0 }
+    }
+
+    fn add(&mut self, data: &[u8]) -> Outcome {
+        let len = data.len() as u64;
+        if self.room < len {
+            self.room = space().min(STEP.max(len));
+            if self.room < len {
+                return Err(FULL.into());
+            }
+        }
+        trees::say(&self.name, files::write(&self.place, self.written, data))?;
+        self.room -= len;
+        self.written += len;
+        Ok(())
     }
 
     fn finish(&mut self) -> Outcome {

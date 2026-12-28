@@ -43,20 +43,22 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 }
 
-/// Hands `[start, end)` to the frame allocator, keeping `reserved` out of it.
-/// The allocator's own bitmap goes at `start`.
+/// Hands `[start, end)` to the frame allocator, keeping `reserved` out of it, which is in
+/// order. The allocator's own bitmap goes to the first place that is large enough.
 ///
 /// # Safety
 /// The range must be mapped, unused RAM. Call once during early boot.
-pub unsafe fn init(start: usize, end: usize, reserved: (usize, usize)) {
+pub unsafe fn init(start: usize, end: usize, reserved: &[(usize, usize)]) {
     let words = FrameAllocator::words_for(start, end);
     let mut at = start;
-    // Only relevant if firmware put the device tree right after the kernel.
-    if reserved.0 < at + words * 8 && reserved.1 > at {
-        at = reserved.1.next_multiple_of(PAGE_SIZE);
+    for r in reserved {
+        if r.0 < at + words * 8 && r.1 > at {
+            at = r.1.next_multiple_of(PAGE_SIZE);
+        }
     }
     let bitmap = core::slice::from_raw_parts_mut(at as *mut u64, words);
     let mut frames = FRAMES.lock();
+    // On a PC there may be usable memory before the bitmap; it is small, and left alone.
     frames.init(at + words * 8, end, bitmap);
-    frames.reserve(reserved.0, reserved.1);
+    reserved.iter().for_each(|r| frames.reserve(r.0, r.1));
 }

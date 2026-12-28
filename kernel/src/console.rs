@@ -8,15 +8,15 @@ use new_os_hal::objects::{Cap, Message};
 use new_os_hal::SerialPort;
 
 use crate::proc;
-use crate::serial::{self, Pl011Serial};
+use crate::serial::{self, Serial};
 
 pub struct Console {
     input: Input<Cap>,
 }
 
-struct Serial;
+struct Port;
 
-impl Backend for Serial {
+impl Backend for Port {
     type Reader = Cap;
 
     fn answer(&mut self, reader: Cap, line: &[u8]) -> bool {
@@ -33,7 +33,7 @@ impl Backend for Serial {
 
     fn echo(&mut self, text: &[u8]) {
         let _lock = serial::exclusive();
-        let mut serial = Pl011Serial::attach();
+        let mut serial = Serial;
         for &b in text {
             match b {
                 b'\n' => serial.write_byte(b'\r'),
@@ -58,7 +58,7 @@ impl Console {
     /// Handles waiting messages and typed characters. Returns `true` if there may be more.
     pub fn poll(&mut self) -> bool {
         while let Some(byte) = serial::read_byte() {
-            self.input.key(if byte == b'\r' { b'\n' } else { byte }, &mut Serial);
+            self.input.key(if byte == b'\r' { b'\n' } else { byte }, &mut Port);
         }
         for _ in 0..32 {
             match proc::console_receive() {
@@ -72,26 +72,26 @@ impl Console {
     fn handle(&mut self, message: Message) {
         let mut cap = message.cap;
         match message.data.split_first() {
-            Some((&WRITE, text)) => Serial.echo(text),
+            Some((&WRITE, text)) => Port.echo(text),
             Some((&(READ | READ_SECRET), _)) => {
                 if let Some(reader) = cap.take() {
                     let secret = message.data[0] == READ_SECRET;
                     let what = if secret { Reading::Secret } else { Reading::Line };
-                    self.input.read(reader, what, &mut Serial);
+                    self.input.read(reader, what, &mut Port);
                 }
             }
             Some((&EDIT, [how, insert @ ..])) => match cap.take() {
                 Some(reader) if *how == EDIT_NEW => {
-                    self.input.read(reader, Reading::Edit, &mut Serial)
+                    self.input.read(reader, Reading::Edit, &mut Port)
                 }
                 Some(reader) => {
-                    self.input.read_on(reader, insert, *how == EDIT_REDRAW, &mut Serial)
+                    self.input.read_on(reader, insert, *how == EDIT_REDRAW, &mut Port)
                 }
                 None => {}
             },
             Some((&INTERRUPT, _)) => {
                 if let Some(watcher) = cap.take() {
-                    self.input.watch(watcher, &mut Serial);
+                    self.input.watch(watcher, &mut Port);
                 }
             }
             Some((&FOREGROUND, pids)) => self.input.set_foreground(message.sender, pids),

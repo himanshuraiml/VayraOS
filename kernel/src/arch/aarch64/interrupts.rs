@@ -10,7 +10,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{gic, proc, serial, timer, virtio};
+use super::{gic, timer, uart, virtio};
+use crate::{proc, serial};
 
 #[repr(C, align(16))]
 pub struct TrapFrame {
@@ -23,6 +24,51 @@ pub struct TrapFrame {
     pub tpidr_el0: u64,
     _pad: u64,
     pub q: [u128; 32],
+}
+
+impl TrapFrame {
+    /// A program (or a thread of one) about to start: all other registers are zero, and
+    /// interrupts are enabled.
+    pub fn program(entry: u64, stack: u64, args: [u64; 3], tls: u64) -> Self {
+        let mut frame: Self = unsafe { core::mem::zeroed() };
+        frame.x[..3].copy_from_slice(&args);
+        (frame.elr, frame.sp_el0, frame.tpidr_el0) = (entry, stack, tls);
+        frame
+    }
+
+    /// A task of the kernel about to start, with interrupts enabled. Its stack begins above
+    /// the frame.
+    pub fn kernel(entry: extern "C" fn() -> !, _stack: usize) -> Self {
+        let mut frame: Self = unsafe { core::mem::zeroed() };
+        frame.elr = entry as usize as u64;
+        frame.spsr = 0x345; // EL1h
+        frame
+    }
+
+    pub fn number(&self) -> u64 {
+        self.x[8]
+    }
+
+    pub fn args(&self) -> [u64; 5] {
+        [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4]]
+    }
+
+    pub fn set_status(&mut self, value: u64) {
+        self.x[0] = value;
+    }
+
+    pub fn set_results(&mut self, values: [u64; 3]) {
+        self.x[..3].copy_from_slice(&values);
+    }
+
+    pub fn pc(&self) -> u64 {
+        self.elr
+    }
+
+    /// Makes the same system call again, with its arguments untouched.
+    pub fn repeat_call(&mut self) {
+        self.elr -= 4;
+    }
 }
 
 // The assembly below hard-codes this size.
@@ -74,7 +120,8 @@ unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> *mut TrapFra
                 gic::SGI_HALT => loop {
                     core::arch::asm!("wfe", options(nomem, nostack));
                 },
-                serial::IRQ => {
+                uart::IRQ => {
+                    uart::acknowledge();
                     serial::receive();
                     device = Some(proc::EVENT_SERIAL);
                 }

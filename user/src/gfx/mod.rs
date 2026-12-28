@@ -206,7 +206,11 @@ pub fn mix(over: u32, under: u32, alpha: u32) -> u32 {
 fn sqrt(x: f32) -> f32 {
     let result: f32;
     unsafe {
+        #[cfg(target_arch = "aarch64")]
         core::arch::asm!("fsqrt {0:s}, {1:s}", out(vreg) result, in(vreg) x,
+            options(pure, nomem, nostack));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("sqrtss {0}, {1}", out(xmm_reg) result, in(xmm_reg) x,
             options(pure, nomem, nostack));
     }
     result

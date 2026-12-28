@@ -1,36 +1,19 @@
-//! NEW_OS bare-metal `aarch64` (ARM64) microkernel entry point.
+//! The VayraOS kernel: isolated programs that share the CPUs, and talk through messages.
 //!
-//! HarmonyOS-style native distributed microkernel skeleton for mobile & laptop:
-//! - ARM64 boot stub (`boot.S`) with secondary-core parking & `.bss` zeroing
-//! - PL011 UART serial logging (QEMU `virt` @ `0x0900_0000`)
-//! - EL1 exception vector table (`VBAR_EL1`)
-//! - Isolated, preemptively scheduled EL0 processes (`proc.rs`)
-//! - Tickless, energy-aware scheduler policy
+//! Everything that depends on the kind of computer is in `arch`.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-mod blk;
+mod arch;
 mod console;
-mod gic;
-mod gpu;
-mod input;
-mod interrupts;
 mod kalloc;
 mod lock;
-mod mmu;
-mod net;
-mod sound;
 mod proc;
-mod random;
 mod serial;
-mod smp;
 mod syscall;
-mod timer;
-mod virtio;
-mod virtqueue;
 
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
@@ -48,9 +31,6 @@ use new_os_hal::audio::{AudioPath, AudioSession};
 use new_os_hal::buddy::BuddyArena;
 use new_os_hal::camera::permit_virtual_camera;
 use new_os_hal::compositor::{DamageRect, DamageTracker};
-use new_os_hal::dtb::{
-    dtb_total_size, parse_cpus, parse_memory_region, parse_options, psci_uses_smc, DtbError,
-};
 use new_os_hal::image_hdr::{Arm64ImageHeader, IMAGE_HEADER_LEN};
 use new_os_hal::net::{DnsCache, EthHeader, ETHERTYPE_SOFTBUS};
 use new_os_hal::legacy;
@@ -66,113 +46,29 @@ use new_os_hal::telephony::TelephonyEvent;
 use new_os_hal::ui::{handoff_app, AdaptiveLayout, AppHandoffState, AppViewSpec, LayoutMode, Viewport};
 use new_os_hal::web::WebTabManager;
 use new_os_hal::zram::{classify_pressure, compress_rle, next_eviction_target, EvictionTarget};
-use new_os_hal::{SerialPort, TicklessTimer};
-
-use new_os_hal::frames::PAGE_SIZE;
+use new_os_hal::SerialPort;
 
 use crate::console::Console;
-use crate::serial::{kprintln, Pl011Serial};
-use crate::timer::ArmGenericTimer;
+use crate::arch::{blk, gpu, input};
+use crate::serial::{kprintln, Serial};
 
-core::arch::global_asm!(include_str!("boot.S"));
-
-/// What the device tree tells us about the machine.
-struct Machine {
-    ram_end: usize,
-    dtb: (usize, usize),
-    cpus: [u64; smp::MAX_CPUS],
-    cpu_count: usize,
-    psci_smc: Option<bool>,
-    /// Stays in place: that memory is never given to anyone.
-    options: &'static str,
-}
-
-fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
-    const MAX_DTB: usize = 2 * 1024 * 1024;
-    // QEMU leaves `x0` empty for ELF kernels but still places the DTB at the start of RAM.
-    let addr = if boot_ptr == 0 { mmu::RAM_BASE } else { boot_ptr };
-    if addr % 8 != 0 || !mmu::map_firmware_table(addr) {
-        return Err(DtbError::NullPointer);
-    }
-    let header = unsafe { core::slice::from_raw_parts(addr as *const u8, 40) };
-    let size = dtb_total_size(header)?;
-    if size > MAX_DTB {
-        return Err(DtbError::Truncated);
-    }
-    let dtb: &'static [u8] = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
-    let ram = parse_memory_region(dtb)?;
-    kprintln!("[boot] DTB memory: base={:#x} size={:#x}", ram.base, ram.size);
-    let mut cpus = [0; smp::MAX_CPUS];
-    Ok(Machine {
-        ram_end: ram.base.saturating_add(ram.size) as usize,
-        dtb: (addr, addr + size),
-        cpu_count: parse_cpus(dtb, &mut cpus)?,
-        cpus,
-        psci_smc: psci_uses_smc(dtb)?,
-        options: parse_options(dtb)?,
-    })
-}
-
-/// Exception vectors and MMU. Runs before anything else and may use no locks and no
-/// output, which need the MMU (see `boot.S`).
-#[no_mangle]
-unsafe extern "C" fn early_init() {
-    smp::init_boot_cpu();
-    interrupts::init_vectors();
-    mmu::init_and_enable();
-}
-
-#[no_mangle]
-pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
-    // 1. Initialize PL011 debug serial output (QEMU `virt` UART0 @ 0x0900_0000).
-    let mut serial = unsafe { Pl011Serial::init() };
-    serial.write_str("VayraOS v0.1.0 — Light. Connected. Local-First. (aarch64)\n");
-    serial.write_str("[boot] PL011 UART ready\n");
-    serial.write_str("[boot] EL1 exception vectors installed\n");
-    serial.write_str("[boot] MMU & caches enabled (SCTLR_EL1.M=");
-    serial.write_dec_u64(if mmu::is_enabled() { 1 } else { 0 });
-    serial.write_str(", kernel memory hidden from EL0)\n");
-
-    // 3. Discover physical RAM dynamically from DTB and guard `__kernel_end`.
-    serial.write_str("[boot] incoming dtb_ptr=");
-    serial.write_hex_u64(dtb_ptr as u64);
-    serial.write_str("\n");
-    let alloc_base = (mmu::kernel_end() + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let machine = discover_machine(dtb_ptr).unwrap_or_else(|e| {
-        kprintln!("[boot] DTB unusable ({:?}); assuming one CPU and 16 MiB of free RAM", e);
-        Machine {
-            ram_end: alloc_base + 16 * 1024 * 1024,
-            dtb: (0, 0),
-            cpus: [0; smp::MAX_CPUS],
-            cpu_count: 0,
-            psci_smc: None,
-            options: "",
-        }
-    });
-    let ram_end = machine.ram_end.min(mmu::RAM_LIMIT) & !(mmu::BLOCK - 1);
-    mmu::map_ram(alloc_base, ram_end);
-    unsafe { proc::init_memory(alloc_base, ram_end, machine.dtb) };
+/// `boot`: what the loader passed on. The CPU must be ready for locks and output.
+pub fn kernel_main(boot: usize) -> ! {
+    let mut serial = Serial;
+    kprintln!("VayraOS v0.1.0 — Light. Connected. Local-First. ({})", arch::NAME);
+    let machine = arch::start_machine(boot);
     let (free, total) = proc::memory();
-    kprintln!("[boot] kernel_end={:#x} free={} KiB of {} KiB", alloc_base, free / 1024, total / 1024);
+    kprintln!("[boot] free={} KiB of {} KiB", free / 1024, total / 1024);
 
-    // 4. Initialize ARM64 Generic Timer (tickless one-shot mode).
-    let mut timer = ArmGenericTimer::init();
-    serial.write_str("[boot] ARM Generic Timer freq=");
-    serial.write_dec_u64(timer.freq_hz());
-    serial.write_str("Hz now_ns=");
-    serial.write_dec_u64(timer.now_ns());
-    serial.write_str("\n");
-
-    // 5. Initialize tickless, energy-aware scheduler in Balanced mode.
+    // 1. Initialize tickless, energy-aware scheduler in Balanced mode.
     let mut sched = EnergyScheduler::new(PowerProfile::Balanced);
     let _ = sched.spawn(1, TaskClass::KernelService);
     let _ = sched.spawn(2, TaskClass::AiDaemon); // sleeps until invoked via IPC / Soft Bus
     let _ = sched.spawn(3, TaskClass::Foreground); // UI task
     let _ = sched.spawn(4, TaskClass::Background); // background sync task
-    timer.set_next_deadline_ns(sched.next_timer_deadline_ns());
-    serial.write_str("[boot] energy-aware scheduler ready (tickless, timer disarmed)\n");
+    serial.write_str("[boot] energy-aware scheduler ready (tickless)\n");
 
-    // 6. M3 power profile, wakeup budget & safe-point freezing verification.
+    // 2. M3 power profile, wakeup budget & safe-point freezing verification.
     if let Some(next_id) = sched.pick_next_task() {
         serial.write_str("[sched] UI priority picked task=");
         serial.write_dec_u64(next_id as u64);
@@ -212,7 +108,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         "FAIL\n"
     });
 
-    // 7. M2 capability-gated zero-copy IPC self-test: KernelService -> AiDaemon.
+    // 3. M2 capability-gated zero-copy IPC self-test: KernelService -> AiDaemon.
     let mut caps: CapabilityTable<8> = CapabilityTable::new();
     let ai_root = caps.insert(2, Rights::INVOKE_AI.union(Rights::MAP_SHMEM));
     let mut ring: IpcRing<4> = IpcRing::new();
@@ -236,7 +132,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         serial.write_str("\n");
     }
 
-    // 8. M4 Distributed Soft Bus & AI Daemon live self-test.
+    // 4. M4 Distributed Soft Bus & AI Daemon live self-test.
     let mut bus = SoftBusRouter::new();
     let laptop_id: u64 = 0x0A97_0001;
     let _ = bus.register_peer(laptop_id, DeviceClass::Laptop, true);
@@ -287,7 +183,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_str(" ai_sleep_on_idle=");
     serial.write_str(if slept_ok { "OK\n" } else { "FAIL\n" });
 
-    // 9. M5 Native declarative adaptive UI & cross-device app handoff self-test.
+    // 5. M5 Native declarative adaptive UI & cross-device app handoff self-test.
     let app_spec = AppViewSpec {
         app_id: 100,
         supports_inspector: true,
@@ -330,85 +226,21 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     serial.write_str("[ui] adaptive_handoff(Phone:1pane->Laptop:3pane)=");
     serial.write_str(if handoff_ok { "OK\n" } else { "FAIL\n" });
 
-    // 10. Step 2: Initialize GICv3, arm one-shot tickless timer (+50 ms), and wake from WFI.
-    unsafe { gic::init() };
-    let wake_at = timer.now_ns().saturating_add(50_000_000);
-    timer.set_next_deadline_ns(Some(wake_at));
-    serial.write_str("[gic] GICv3 online; armed 50ms one-shot timer PPI 27, sleeping in WFI...\n");
-    unsafe {
-        core::arch::asm!("msr daifclr, #2; wfi", options(nomem, nostack, preserves_flags));
-    }
-    serial.write_str("[gic] timer_irq_count=");
-    serial.write_dec_u64(interrupts::timer_irq_count());
-    serial.write_str(" (one-shot disarmed, re-entering deep WFI)\n");
-
-    // 10.5 Step 4 & 5: Scan VirtIO MMIO bus, init VirtIO-Net v2 & VirtIO-GPU v2,
-    //       and run live two-VM Soft Bus handoff (Phone mac=...:01 -> Laptop mac=...:02).
-    let mut network: Option<net::Receiver> = None;
-    let mut display: Option<gpu::Display> = None;
-    let mut state_disk: Option<blk::Disk> = None;
-    let mut file_disk: Option<blk::Disk> = None;
-    let mut input_irqs = 0;
-    let mut has_sound = false;
-
-    let virtio_count = unsafe {
-        virtio::scan(|dev| {
-            serial.write_str("[virtio] found ");
-            serial.write_str(dev.kind.name());
-            serial.write_str(" v");
-            serial.write_dec_u64(dev.version as u64);
-            serial.write_str(" @ ");
-            serial.write_hex_u64(dev.base as u64);
-            serial.write_str("\n");
-            virtio::enable_irq(dev.base);
-            if dev.kind == virtio::VirtioDeviceKind::Blk && dev.version == 2 {
-                if let Some(mut disk) = blk::Disk::init(dev.base) {
-                    let for_files = holds_files(&mut disk);
-                    let role = if for_files { "files" } else { "old desktop state (only read)" };
-                    kprintln!("[virtio-blk] {} KiB disk for {}", disk.sectors / 2, role);
-                    let slot = if for_files { &mut file_disk } else { &mut state_disk };
-                    if slot.is_none() {
-                        *slot = Some(disk);
-                    } else {
-                        kprintln!("[virtio-blk] ignored: only one disk for {}", role);
-                    }
-                }
-            }
-            if dev.kind == virtio::VirtioDeviceKind::Net && dev.version == 2 && network.is_none() {
-                network = net::Receiver::start(dev.base);
-                if let Some(n) = &network {
-                    kprintln!("[virtio-net] ready, address {:02x?}", n.mac);
-                }
-            }
-            if dev.kind == virtio::VirtioDeviceKind::Sound && dev.version == 2 && !has_sound {
-                has_sound = sound::start(dev.base);
-                kprintln!("[virtio-sound] ready={}", has_sound);
-            }
-            if dev.kind == virtio::VirtioDeviceKind::Rng && dev.version == 2 {
-                kprintln!("[virtio-rng] ready={}", random::start(dev.base));
-            }
-            if dev.kind == virtio::VirtioDeviceKind::Gpu && dev.version == 2 {
-                display = gpu::init(dev.base);
-                if let Some(d) = &display {
-                    kprintln!("[virtio-gpu] display {}x{}", d.width, d.height);
-                }
-            }
-            if dev.kind == virtio::VirtioDeviceKind::Input && dev.version == 2 {
-                if let Some(slot) = input::init_input_v2(dev.base) {
-                    input_irqs |= virtio::irq_bit(dev.base);
-                    serial.write_str("[virtio-input] device ready slot=");
-                    serial.write_dec_u64(slot as u64);
-                    serial.write_str("\n");
-                }
-            }
-        })
-    };
-    serial.write_str("[virtio] total attached devices=");
-    serial.write_dec_u64(virtio_count as u64);
-    serial.write_str("\n");
+    // 6. Interrupts, and the devices that need them.
+    arch::start_interrupts();
+    let arch::Devices {
+        files,
+        mut old_state,
+        display,
+        mut network,
+        input_events: input_irqs,
+        has_sound,
+        drives,
+        package,
+    } = arch::start_devices(&machine);
 
     // Phase 1 Sprints 1–5 live kernel verification summary.
-    let mut buddy = BuddyArena::new(alloc_base, 16);
+    let mut buddy = BuddyArena::new(0x10_0000, 16);
     let b1 = buddy.alloc_order(1).unwrap_or(0);
     let b2 = buddy.alloc_order(1).unwrap_or(0);
     let buddy_ok = buddy.free_frame(b1) && buddy.free_frame(b2) && buddy.alloc_order(2) == Some(b1);
@@ -548,22 +380,22 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
 
     // From here on this boot context is the "kernel" task, sharing the CPU with programs.
     proc::start();
-    if let Some(use_smc) = machine.psci_smc {
-        smp::start_secondaries(&machine.cpus[..machine.cpu_count], use_smc);
-    }
+    arch::start_cpus(&machine);
     kprintln!("[smp] {} CPU(s) running", proc::cpu_count());
-    unsafe { serial::enable_input() };
+    unsafe { arch::uart::enable_input() };
     let started = if cfg!(feature = "selftest") {
-        proc::spawn_selftest(file_disk)
+        proc::spawn_selftest(files)
     } else {
-        let old_state = state_disk.as_mut().and_then(read_old_state);
+        let state = old_state.as_mut().and_then(read_old_state);
         proc::spawn_init(
-            file_disk,
+            files,
             display.as_ref(),
-            old_state.as_ref().map(|s| &s[..]),
+            state.as_ref().map(|s| &s[..]),
             network.as_ref().map(|n| n.mac),
             has_sound,
             machine.options,
+            drives,
+            package,
         )
     };
     if let Err(e) = started {
@@ -572,7 +404,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     let mut console = Console::new();
 
     // What remains is the service task for devices that have no other owner.
-    let wake_on = input_irqs | network.as_ref().map_or(0, |n| virtio::irq_bit(n.base)) | SERVICE_EVENTS;
+    let wake_on = input_irqs | network.as_ref().map_or(0, |n| n.event) | SERVICE_EVENTS;
     let mut frames: Vec<u8> = Vec::new();
     let mut input_events: Vec<u8> = Vec::new();
     loop {
@@ -608,7 +440,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         }
         if let Some(d) = &display {
             if proc::take_changed().is_some_and(|area| !gpu::flush(d, area)) {
-                kprintln!("[virtio-gpu] update failed");
+                kprintln!("[display] update failed");
             }
         }
         if !more {
@@ -618,7 +450,7 @@ pub extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
                 (_, false) => 5_000_000,
                 _ => u64::MAX,
             };
-            proc::wait_devices(wake_on, timeout);
+            proc::wait_devices(wake_on, timeout.min(input::quiet_ns()));
         }
     }
 }
@@ -633,21 +465,12 @@ fn read_old_state(disk: &mut blk::Disk) -> Option<[u8; legacy::SECTOR]> {
     legacy::newest(&a, &b).filter(|_| read).copied()
 }
 
-/// Decides what a disk is for. One that holds saved desktop state always stays that.
-fn holds_files(disk: &mut blk::Disk) -> bool {
-    let mut first = [0; blk::SECTOR_SIZE];
-    let readable = disk.read_sector(0, &mut first);
-    let has_state = legacy::is_state(&first);
-    readable && !has_state && disk.sectors >= blk::MIN_FS_SECTORS
-}
-
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
+    arch::mask_all();
     serial::enter_panic();
     proc::halt_other_cpus();
     kprintln!("\n[PANIC] {}", info);
-    loop {
-        unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
-    }
+    arch::gpu::report(format_args!("{info}"));
+    arch::halt()
 }

@@ -34,8 +34,8 @@ pub mod key {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     pub code: i32,
-    /// The character it types, or 0.
-    pub char: u8,
+    /// The character it types, or `'\0'`.
+    pub char: char,
     pub modifiers: i32,
 }
 
@@ -50,12 +50,13 @@ impl Key {
 
     /// For shortcuts such as Ctrl-S: the lower case letter.
     pub fn shortcut(self) -> Option<u8> {
-        (self.ctrl() && self.char != 0).then(|| self.char.to_ascii_lowercase())
+        let letter = u8::try_from(self.char).ok().filter(|c| self.ctrl() && *c != 0);
+        letter.map(|c| c.to_ascii_lowercase())
     }
 
     /// The character to insert into a text.
     pub fn typed(self) -> Option<char> {
-        (self.char >= b' ' && self.modifiers & !SHIFT == 0).then_some(self.char as char)
+        (self.char >= ' ' && self.modifiers & !SHIFT == 0).then_some(self.char)
     }
 }
 
@@ -271,7 +272,7 @@ impl Ui {
             event::KEY => {
                 let key = Key {
                     code: a,
-                    char: b as u8,
+                    char: char::from_u32(b as u32).unwrap_or('\0'),
                     modifiers: c,
                 };
                 self.react(app, Event::Key(key));
@@ -323,6 +324,9 @@ impl Ui {
             event::CLOSE => {
                 server.send(&[request::CLOSING])?;
                 self.quit |= app.close(self);
+                if !self.quit {
+                    server.send(&encode(request::CLOSING, &[1], &[]))?;
+                }
             }
             _ => {}
         }

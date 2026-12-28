@@ -1,0 +1,12 @@
+[package]
+name = "getrandom"
+version = "0.2.17"
+edition = "2021"
+description = "Stands in for the crate of that name: random numbers come from the VayraOS kernel."
+
+[lib]
+test = false
+
+[features]
+custom = []
+rdrand = []

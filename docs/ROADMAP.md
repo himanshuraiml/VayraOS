@@ -13,7 +13,7 @@ only passes unit tests does not count.
 | **4. Network and security** | Internet, TLS, real encryption, login, app permissions | An HTTPS page downloads safely | **Done** in QEMU |
 | **5. Sutra Link (phone and laptop)** | Secure pairing, file sharing, shared clipboard, continue an app on the other device | Works between two QEMU machines | **Done** in QEMU |
 | **6. Browser and media** | Simple page reader, then a ported browser engine, sound, images | Common websites open and work | In progress: pages, pictures and search work |
-| **7. Product** | App installer, updates, crash reports, one real laptop, then one real phone | A new user can install it and use it daily | Not started |
+| **7. Product** | App installer, updates, crash reports, one real laptop, then one real phone | A new user can install it and use it daily | In progress: runs on emulated PCs, installs from a USB stick |
 
 ## Stage 1 checklist
 
@@ -304,7 +304,42 @@ only passes unit tests does not count.
 - Web pages use Liberation Sans and Mono (SIL Open Font License) and DejaVu Sans. The licences are
   in `user/fonts/`.
 
+## Stage 7 checklist
+
+- [x] The kernel runs on Intel and AMD processors, started by UEFI (own loader in `loader/`). The ARM
+  version for phones stays; both are tested
+- [x] SATA drives (AHCI), the screen of the firmware, PS/2 and USB keyboards and mice, Intel network cards
+- [x] Shutting down and restarting; what went wrong with the kernel is shown on the screen
+- [x] USB stick (`scripts/stick.sh`): try VayraOS, or install it on a drive
+- [x] Questions of the first start: place and keyboard, names and password, look, internet and privacy
+- [x] Two copies of the system; a new one that does not start three times is given up for the old one
+- [ ] The first real laptop
+- [ ] Updates over the internet, and crash reports
+- [ ] App installer
+
+### How VayraOS is installed
+
+- With the word `live` in its options (on the stick) the kernel keeps files in memory only. It hands whole
+  drives to `init`, which gives them to the window server, and that only to `setup`.
+- Nobody but the user chooses the drive, and nothing is written before the word ERASE was typed.
+- The drive gets four partitions: 64 MiB for the loader and its options, two of 256 MiB for copies of the
+  system, and the rest for the encrypted files. The old list of partitions is erased first and the new
+  one is written last, after everything was read back: a drive that was cut off starts nothing.
+- Each copy begins with a page about it: number, checksum, attempts left, and whether it ever worked. The
+  loader takes the newest that works or has attempts left, and passes over damaged ones.
+- The partition for files has the number of the drive, which is also in the options. So a second drive
+  with VayraOS in the same computer is not mixed up with it.
+- The chosen keyboard is in the encrypted settings. The lock screen tries what was typed on each
+  keyboard, so a password with `#` or `"` works before that is known.
+
 ## Known limits
+
+- PC: UEFI only, "Secure Boot" must be off. No NVMe drives, no Wi-Fi, no sound, no Realtek network cards. USB
+  hubs, USB drives and USB 2 controllers without xHCI are not used. A drive in RAID mode is not seen.
+  Old Intel processors are not protected against Meltdown.
+- An installation takes the whole drive; there is no way to keep another system on it.
+- Summer time is not added by itself, and the clock of the computer is taken as world time (UTC). Windows
+  keeps local time there, so the clock may be wrong by the time zone.
 
 - Browser: no video and no AVIF pictures. Of colours that flow into each other, only the first is shown behind
   elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
@@ -333,7 +368,7 @@ only passes unit tests does not count.
 - Encryption hides content but does not prove that nobody changed the disk while it was off.
 
 - Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
-- Keyboards have the US layout, so Hindi and other scripts can be pasted but not typed.
+- Keyboards: English for the US, the UK and India. So Hindi and other scripts can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
@@ -352,6 +387,10 @@ python3 scripts/boot_test.py                                  # boots the real k
 python3 scripts/boot_test.py power-cut files                  # only some of the tests
 scripts/run.sh                                                # starts VayraOS in a window (MEMORY=512M for less)
 LAYOUT=phone scripts/run.sh                                   # the phone, also next to the laptop
+MACHINE=pc python3 scripts/boot_test.py                       # the version for Intel and AMD (emulated)
+scripts/run_pc.sh stick                                       # an emulated PC that starts from the USB stick
+scripts/run_pc.sh                                             # the same PC, from its drive after installing
+scripts/stick.sh                                              # the image for a real USB stick
 ```
 
 ---

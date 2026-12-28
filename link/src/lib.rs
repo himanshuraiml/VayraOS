@@ -184,6 +184,15 @@ impl Partner {
     }
 }
 
+/// As much of a name as others accept.
+pub fn fitting(name: &str) -> &str {
+    let mut end = name.len().min(MAX_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// A name from somebody else, fit to be shown.
 fn name_from(b: &[u8]) -> Option<String> {
     let name = core::str::from_utf8(b).ok()?;
@@ -284,7 +293,7 @@ impl Pairing {
         let pairing = Self {
             step: Step::Code(state),
             me: me.clone(),
-            name: name.chars().take(MAX_NAME / 4).collect(),
+            name: fitting(name).into(),
             typed,
             secret,
         };

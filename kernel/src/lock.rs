@@ -6,7 +6,9 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// CPUs are served in arrival order. `interrupts.rs` releases one of these from
+use crate::arch::{self, irq_restore, irq_save};
+
+/// CPUs are served in arrival order. The end of every trap releases one of these from
 /// assembly, so the layout is fixed.
 #[repr(C)]
 pub struct TicketLock {
@@ -26,7 +28,7 @@ impl TicketLock {
     pub fn acquire(&self) {
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         while self.owner.load(Ordering::Acquire) != ticket {
-            core::hint::spin_loop();
+            arch::while_waiting();
         }
     }
 
@@ -36,21 +38,6 @@ impl TicketLock {
         let owner = self.owner.load(Ordering::Relaxed);
         self.owner.store(owner.wrapping_add(1), Ordering::Release);
     }
-}
-
-/// Masks interrupts and returns the previous mask for [`irq_restore`].
-pub fn irq_save() -> u64 {
-    let daif: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nostack));
-    }
-    daif
-}
-
-/// # Safety
-/// `daif` must come from the matching [`irq_save`] on this CPU.
-pub unsafe fn irq_restore(daif: u64) {
-    core::arch::asm!("msr daif, {}", in(reg) daif, options(nostack));
 }
 
 pub struct IrqLock<T> {
@@ -69,15 +56,15 @@ impl<T> IrqLock<T> {
     }
 
     pub fn lock(&self) -> IrqGuard<'_, T> {
-        let daif = irq_save();
+        let before = irq_save();
         self.lock.acquire();
-        IrqGuard { lock: self, daif }
+        IrqGuard { lock: self, before }
     }
 }
 
 pub struct IrqGuard<'a, T> {
     lock: &'a IrqLock<T>,
-    daif: u64,
+    before: u64,
 }
 
 impl<T> Deref for IrqGuard<'_, T> {
@@ -97,7 +84,7 @@ impl<T> Drop for IrqGuard<'_, T> {
     fn drop(&mut self) {
         unsafe {
             self.lock.lock.release();
-            irq_restore(self.daif);
+            irq_restore(self.before);
         }
     }
 }

@@ -8,7 +8,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use new_os_abi::syscall::{DISK_BLOCK, MAX_DISK_RUN};
 
-use crate::virtqueue::SplitVirtqueue;
+use super::virtqueue::SplitVirtqueue;
 
 pub const SECTOR_SIZE: usize = 512;
 pub const SECTORS_PER_BLOCK: u64 = (DISK_BLOCK / SECTOR_SIZE) as u64;
@@ -82,6 +82,9 @@ impl Disk {
     unsafe fn set(&self, reg: usize, value: u32) {
         write_volatile((self.base + reg) as *mut u32, value);
     }
+
+    /// Nothing to do: this disk has no parts that move.
+    pub fn prepare_power_off(&mut self) {}
 
     unsafe fn get(&self, reg: usize) -> u32 {
         read_volatile((self.base + reg) as *const u32)
@@ -204,6 +207,11 @@ impl Disk {
         Some(unsafe { read_volatile(&self.shared.status) } == 0)
     }
 
+    /// Whether every request is done at once.
+    pub fn is_memory(&self) -> bool {
+        false
+    }
+
     /// Runs one request and sleeps until it is done. Only for kernel tasks.
     fn run(&mut self, op: Op, sector: u64, len: usize) -> bool {
         if self.failed {
@@ -211,7 +219,7 @@ impl Disk {
         }
         self.start(op, sector, len);
         let used = &self.shared.queue.used.idx as *const u16;
-        if !unsafe { crate::virtio::wait_used(self.base, used, self.last_used) } {
+        if !unsafe { super::virtio::wait_used(self.base, used, self.last_used) } {
             self.failed = true;
         }
         self.finished() == Some(true)

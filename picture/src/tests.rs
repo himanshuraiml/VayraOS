@@ -157,3 +157,26 @@ fn drawings_of_strangers() {
     drawn("<svg viewBox='0 0 1e-30 1e-30' width='9' height='9'><circle r='1e-30' stroke-width='1e30' stroke='red'/><path d='M0 0A0 1e-9 0 01 5 5 1 1 0 00NaN'/></svg>");
     drawn("<svg><linearGradient id='g' href='#h'/><linearGradient id='h' href='#g'/><rect width='5' height='5' fill='url(#g)'/></svg>");
 }
+
+/// Drawings that are only made to take long end soon.
+#[test]
+fn drawings_that_waste_time() {
+    let zigzag: std::string::String = (0..60_000).map(|i| std::format!("L{} {}", i % 90, 200 + i % 7)).collect();
+    let uses = "<use href='#a'/>".repeat(20_000);
+    let clipped = "<use href='#a' clip-path='url(#c)'/>".repeat(20_000);
+    let parts = "M0 0h1".repeat(60_000);
+    let start = std::time::Instant::now();
+    for (what, inside) in [
+        // Nothing of it is seen, but it is read each time.
+        ("outside", std::format!("<path id='a' d='M0 200{zigzag}'/>{uses}")),
+        ("strokes", std::format!("<path id='a' d='M0 0{zigzag}' stroke='red' stroke-width='3' stroke-linejoin='round'/>{uses}")),
+        ("dashes", std::format!("<path id='a' d='{parts}' stroke='red' stroke-dasharray='0.0001 0.0001 9999' stroke-dashoffset='9000'/>{uses}")),
+        ("clips", std::format!("<clipPath id='c'><path d='M0 0{zigzag}'/></clipPath><rect id='a' width='9' height='9'/>{clipped}")),
+    ] {
+        let begun = std::time::Instant::now();
+        let text = std::format!("<svg width='90' height='90'>{inside}</svg>");
+        assert!(svg::decode(text.as_bytes(), (0, 0), MOST).is_some());
+        std::println!("{what}: {:?}", begun.elapsed());
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}

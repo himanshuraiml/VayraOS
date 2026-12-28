@@ -802,7 +802,7 @@ impl Browser {
     }
 
     fn arrived(&mut self, fetch: Fetch, what: Option<Loaded>, ui: &mut Ui) {
-        let Fetch { url, job, moved, form, from, mut extras, mut crossed, files, name } = fetch;
+        let Fetch { url, job, moved, form, from, mut extras, mut crossed, files, mut name } = fetch;
         let what = match what {
             Some(Loaded::Moved(to, again)) => {
                 let next = http::follow(&url, &to).and_then(|n| if moved < http::MAX_REDIRECTS { Ok(n) } else { Err(http::TOO_MANY) });
@@ -812,6 +812,11 @@ impl Browser {
                             // What the script said was meant for its own site.
                             crossed = true;
                             extras.headers.clear();
+                            // Nor may a link save something of another site under its own name.
+                            if extras.save == Save::Always {
+                                extras.save = Save::Perhaps;
+                                name.clear();
+                            }
                         }
                         if !again && extras.method != "GET" {
                             extras.method.clear();
@@ -1056,7 +1061,7 @@ impl Browser {
             key::PAGE_DOWN => self.scroll_by(0, page),
             key::HOME => self.tab.scroll.1 = 0,
             key::END => self.tab.scroll.1 = i32::MAX / 2,
-            _ if k.char == b' ' => self.scroll_by(0, if k.modifiers & SHIFT != 0 { -page } else { page }),
+            _ if k.char == ' ' => self.scroll_by(0, if k.modifiers & SHIFT != 0 { -page } else { page }),
             _ => {}
         }
     }
@@ -1664,7 +1669,7 @@ impl Browser {
             key::RIGHT => "ArrowRight".into(),
             key::UP => "ArrowUp".into(),
             key::DOWN => "ArrowDown".into(),
-            _ if k.char == b'\n' => "Enter".into(),
+            _ if k.char == '\n' => "Enter".into(),
             _ => match k.typed() {
                 Some(c) => String::from(c),
                 None => return,

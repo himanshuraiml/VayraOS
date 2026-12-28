@@ -831,7 +831,7 @@ impl Files {
 
         // If typing inside address or search bar, let the field handle regular keys
         if self.editing_address || self.search_open && self.search_focus {
-            if k.ctrl() && k.char.to_ascii_lowercase() == b'l' {
+            if k.ctrl() && k.char.to_ascii_lowercase() == 'l' {
                 self.editing_address = false;
                 return;
             }
@@ -862,46 +862,46 @@ impl Files {
                 (key::TAB, _) => return self.cycle_tab(!k.shift()),
                 (key::PAGE_DOWN, _) => return self.cycle_tab(true),
                 (key::PAGE_UP, _) => return self.cycle_tab(false),
-                (_, b't') => return self.new_tab(None),
-                (_, b'w') if self.tabs.len() == 1 => {
+                (_, 't') => return self.new_tab(None),
+                (_, 'w') if self.tabs.len() == 1 => {
                     ui.quit = true;
                     return;
                 }
-                (_, b'w') => return self.close_tab(self.active_tab),
-                (_, b'l') => {
+                (_, 'w') => return self.close_tab(self.active_tab),
+                (_, 'l') => {
                     self.editing_address = true;
                     self.address_field = Field::new(&self.tab().folder);
                     return;
                 }
-                (_, b'f') => {
+                (_, 'f') => {
                     self.open_search();
                     return;
                 }
-                (_, b'b') => {
+                (_, 'b') => {
                     self.show_sidebar = !self.show_sidebar;
                     return;
                 }
-                (_, b'i') => {
+                (_, 'i') => {
                     self.show_inspector = !self.show_inspector;
                     return;
                 }
-                (_, b'h') => return self.act(Act::Hidden),
-                (_, b'd') if k.shift() => return self.duplicate_selected(),
-                (_, b'd') => return self.toggle_bookmark(),
-                (_, b'n') if k.shift() => {
+                (_, 'h') => return self.act(Act::Hidden),
+                (_, 'd') if k.shift() => return self.duplicate_selected(),
+                (_, 'd') => return self.toggle_bookmark(),
+                (_, 'n') if k.shift() => {
                     self.dialog = Some(Dialog::NewFolder(Field::new("New folder")));
                     return;
                 }
-                (_, b'a') => {
+                (_, 'a') => {
                     self.tab_mut().select_all();
                     self.update_status_summary();
                     return;
                 }
-                (_, b'c') => return self.put_on_clipboard(COPY),
-                (_, b'x') => return self.put_on_clipboard(CUT),
-                (_, b'v') => return self.paste(),
-                (_, d @ b'1'..=b'9') => {
-                    let idx = (d - b'1') as usize;
+                (_, 'c') => return self.put_on_clipboard(COPY),
+                (_, 'x') => return self.put_on_clipboard(CUT),
+                (_, 'v') => return self.paste(),
+                (_, d @ '1'..='9') => {
+                    let idx = (d as u8 - b'1') as usize;
                     if idx < self.tabs.len() {
                         self.switch_tab(idx);
                     }
