@@ -29,6 +29,7 @@ pub mod fuzz;
 pub mod heap;
 pub mod highlight;
 pub mod http;
+pub mod saved;
 pub mod image_hdr;
 pub mod legacy;
 pub mod net;

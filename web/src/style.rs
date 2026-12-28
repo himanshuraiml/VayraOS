@@ -2,7 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::css::{self, Around, Declaration, Sheet};
@@ -96,10 +96,55 @@ pub enum LineHeight {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Track {
+    /// As wide as what is in it.
+    Auto,
     Px(Length),
     Share(f32),
     /// As many as fit, each at least this wide.
     Fill(i32),
+}
+
+/// How an element leaves its usual place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    /// Stays in the window.
+    Fixed,
+    /// Moves with the page until it would leave the window.
+    Sticky,
+}
+
+/// How large a picture is made for its place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    /// Behind an element its own size; an image fills its place.
+    None,
+    /// All of the place is covered.
+    Cover,
+    /// All of the picture can be seen.
+    Contain,
+    Size(Length, Length),
+}
+
+/// A picture behind an element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ground {
+    pub address: String,
+    pub fit: Fit,
+    /// From left to right, and from top to bottom.
+    pub repeat: [bool; 2],
+    pub at: [Length; 2],
+}
+
+/// Rows or columns of a grid that an element takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    /// The first line, counted from 1.
+    pub from: Option<i32>,
+    /// 0 is all.
+    pub span: usize,
 }
 
 /// Colours are `0xAARRGGBB`. Sides are in the order top, right, bottom, left.
@@ -155,12 +200,25 @@ pub struct Style {
     pub basis: Length,
     pub gap: [i32; 2],
     pub tracks: Vec<Track>,
-    /// Columns that it takes in a grid; 0 is all.
-    pub span: usize,
-    placed: bool,
+    pub rows: Vec<Track>,
+    /// Names of the places in each row of a grid.
+    pub areas: Vec<Vec<String>>,
+    /// The name of its place in a grid, or else the rows and columns.
+    pub area: String,
+    pub place: [Place; 2],
+    pub position: Position,
+    /// Distances from the edges of what it is placed in.
+    pub inset: [Length; 4],
+    /// What is above others; `None` is the order of the page.
+    pub z: Option<i32>,
+    /// By how much it is moved in the end; percents are of its own size.
+    pub moved: [Length; 2],
+    pub ground: Option<Box<Ground>>,
+    pub fit: Fit,
     transparent: bool,
     masked: bool,
     away: bool,
+    shifted_out: bool,
 }
 
 impl Style {
@@ -211,11 +269,20 @@ impl Style {
             basis: Length::Auto,
             gap: [0; 2],
             tracks: Vec::new(),
-            span: 1,
-            placed: false,
+            rows: Vec::new(),
+            areas: Vec::new(),
+            area: String::new(),
+            place: [Place { from: None, span: 1 }; 2],
+            position: Position::Static,
+            inset: [Length::Auto; 4],
+            z: None,
+            moved: [ZERO; 2],
+            ground: None,
+            fit: Fit::None,
             transparent: false,
             masked: false,
             away: false,
+            shifted_out: false,
         }
     }
 
@@ -237,6 +304,79 @@ impl Style {
             collapse: self.collapse,
             spacing: self.spacing,
             ..Self::first()
+        }
+    }
+
+    /// Whether it leaves no gap where it would be.
+    pub fn is_placed(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+
+    fn ground(&mut self) -> &mut Ground {
+        let new = || Ground { address: String::new(), fit: Fit::None, repeat: [true; 2], at: [ZERO; 2] };
+        self.ground.get_or_insert_with(|| Box::new(new()))
+    }
+
+    /// Reads what the `background` properties say about a picture.
+    fn set_ground(&mut self, name: &str, value: &str, units: &Units) {
+        // Of several pictures the last one: it is the lowest, and the others are often only shades.
+        let last = split_commas(value).filter(|v| v.contains("url(")).last();
+        let value = last.or(split_commas(value).last()).unwrap_or("");
+        if let "background" | "background-image" = name {
+            let address = css::address_ends(value).map(|(from, to)| value[from..to].into());
+            if name == "background" || address.is_none() {
+                self.ground = None;
+            }
+            let Some(address) = address else { return };
+            self.ground().address = address;
+        }
+        let lower = value.to_ascii_lowercase();
+        let (place, size) = match name {
+            "background" => lower.split_once(" / ").or(lower.split_once("/ ")).unwrap_or((&lower, "")),
+            "background-size" => ("", &*lower),
+            _ => (&*lower, ""),
+        };
+        let g = self.ground();
+        for part in parts(place) {
+            match part {
+                "no-repeat" => g.repeat = [false; 2],
+                "repeat-x" => g.repeat = [true, false],
+                "repeat-y" => g.repeat = [false, true],
+                "repeat" => g.repeat = [true; 2],
+                _ => {}
+            }
+        }
+        if name != "background-size" {
+            let share = |percent| Some(Length::Is { px: 0, percent });
+            let mut at = [None; 2];
+            for part in parts(place).filter(|p| !p.contains('(')) {
+                match part {
+                    "left" => at[0] = share(0.0),
+                    "right" => at[0] = share(100.0),
+                    "top" => at[1] = share(0.0),
+                    "bottom" => at[1] = share(100.0),
+                    _ => {
+                        let l = if part == "center" { share(50.0) } else { units.length(part).filter(|l| *l != Length::Auto) };
+                        if let (Some(l), Some(i)) = (l, at.iter().position(Option::is_none)) {
+                            at[i] = Some(l);
+                        }
+                    }
+                }
+            }
+            if at != [None; 2] {
+                g.at = at.map(|a| a.or(share(50.0)).unwrap_or(ZERO));
+            }
+        }
+        let mut sizes = parts(size).map_while(|p| match p {
+            "cover" | "contain" => None,
+            p => units.length(p),
+        });
+        if size.contains("cover") {
+            g.fit = Fit::Cover;
+        } else if size.contains("contain") {
+            g.fit = Fit::Contain;
+        } else if let Some(w) = sizes.next() {
+            g.fit = Fit::Size(w, sizes.next().unwrap_or(Length::Auto));
         }
     }
 
@@ -277,6 +417,15 @@ img,svg,select,input,textarea,button,meter,progress{display:inline-block} textar
 button,input[type=submit],input[type=button],input[type=reset]{background:#ececf0;border:1px solid #b4b4be;border-radius:5px;padding:3px 12px;text-align:center;color:#1a1a1a;font-size:14px;line-height:normal;box-sizing:border-box}
 input[type=hidden]{display:none}
 ";
+
+/// Splits at commas outside of brackets.
+fn split_commas(value: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0;
+    value.split(move |c: char| {
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        depth <= 0 && c == ','
+    })
+}
 
 /// Splits at spaces outside of brackets.
 fn parts(value: &str) -> impl Iterator<Item = &str> + Clone {
@@ -607,8 +756,18 @@ impl Style {
                     _ => self.display,
                 }
             }
+            "background-image" | "background-repeat" | "background-position" | "background-size" => {
+                self.set_ground(name, value, units);
+                // Of a gradient, its first colour.
+                if name == "background-image" && v.contains("gradient(") && self.background == 0 {
+                    self.apply("background-color", v, parent, units);
+                }
+            }
             "background" | "background-color" => {
-                // Of a gradient, its first colour. Pictures are not drawn.
+                if name == "background" {
+                    self.set_ground(name, value, units);
+                }
+                // Of a gradient, its first colour.
                 let first = parts(v).find_map(color);
                 let gradient = || v.split_once("gradient(")?.1.split_inclusive([',', ')']).find_map(|p| {
                     let p = p.trim().trim_end_matches(',');
@@ -668,8 +827,53 @@ impl Style {
             }
             "clear" => self.clear = [matches!(v, "left" | "both"), matches!(v, "right" | "both")],
             "overflow" | "overflow-x" | "overflow-y" => self.clips = !v.starts_with("visible"),
-            "position" => self.placed = matches!(v, "absolute" | "fixed"),
-            "left" | "top" | "right" => self.away |= units.px(v).is_some_and(|px| px <= -900),
+            "position" => {
+                self.position = match v {
+                    "relative" => Position::Relative,
+                    "absolute" => Position::Absolute,
+                    "fixed" => Position::Fixed,
+                    "sticky" | "-webkit-sticky" => Position::Sticky,
+                    _ => Position::Static,
+                }
+            }
+            "left" | "top" | "right" | "bottom" => {
+                let i = SIDES.iter().position(|s| *s == name).unwrap_or(0);
+                self.away |= name != "bottom" && units.px(v).is_some_and(|px| px <= -900);
+                set(&mut self.inset[i], units.length(v));
+            }
+            "inset" => self.inset = sides(v, |v| units.length(v)).unwrap_or(self.inset),
+            "z-index" => self.z = v.parse::<i64>().ok().map(|z| z.clamp(-1_000_000_000, 1_000_000_000) as i32),
+            "transform" | "translate" => {
+                self.moved = [ZERO; 2];
+                let mut hidden = false;
+                let mut move_by = |axis: usize, v: &str| {
+                    let Some(l) = units.length(v).filter(|l| *l != Length::Auto) else { return };
+                    // Menus wait outside of the window until a script moves them in.
+                    hidden |= matches!(l, Length::Is { percent, .. } if percent.abs() >= 100.0);
+                    self.moved[axis] = l;
+                };
+                if name == "translate" {
+                    parts(v).take(2).enumerate().for_each(|(i, v)| move_by(i, v));
+                }
+                for (what, values) in v.split_inclusive(')').filter_map(|p| p.trim().trim_end_matches(')').split_once('(')) {
+                    let mut values = values.split(',').enumerate();
+                    match what {
+                        "translate" | "translate3d" => values.by_ref().take(2).for_each(|(i, v)| move_by(i, v)),
+                        "translatex" => values.for_each(|(_, v)| move_by(0, v)),
+                        "translatey" => values.for_each(|(_, v)| move_by(1, v)),
+                        "scale" | "scalex" | "scaley" => self.away |= values.any(|v| number(v.1) == Some(0.0)),
+                        _ => {}
+                    }
+                }
+                self.shifted_out = hidden;
+            }
+            "object-fit" => {
+                self.fit = match v {
+                    "cover" => Fit::Cover,
+                    "contain" | "scale-down" => Fit::Contain,
+                    _ => Fit::None,
+                }
+            }
             "text-indent" => self.away |= size.and_then(|l| l.of(1000)).is_some_and(|px| px <= -900),
             "clip" => self.away |= v.starts_with("rect(") && v.contains(['0', '1']) && !v.contains(['2', '3', '4', '5']),
             "clip-path" => self.away |= v == "inset(50%)" || v == "inset(100%)",
@@ -772,16 +976,35 @@ impl Style {
             "row-gap" | "grid-row-gap" => self.gap[0] = units.px(v).unwrap_or(0).clamp(0, 1000),
             "column-gap" | "grid-column-gap" => self.gap[1] = units.px(v).unwrap_or(0).clamp(0, 1000),
             "grid-template-columns" => self.tracks = tracks(v, units),
-            // Places by name are not known: then one below the other is best.
-            "grid-template-areas" if v != "none" => self.tracks.clear(),
-            "grid-column" => {
+            "grid-template-rows" => self.rows = tracks(v, units),
+            "grid-template-areas" => self.areas = areas(v),
+            "grid-template" => {
+                let (rows, columns) = v.split_once('/').unwrap_or((v, ""));
+                self.tracks = tracks(columns, units);
+                self.areas = areas(rows);
+                // Heights stand after the names of each row.
+                let bare: String = rows.split(['"', '\'']).step_by(2).collect::<Vec<_>>().join(" ");
+                self.rows = if self.areas.is_empty() { tracks(rows, units) } else { tracks(&bare, units) };
+            }
+            "grid-column" | "grid-row" => {
                 let (from, to) = v.split_once('/').unwrap_or((v, ""));
-                let span = |v: &str| v.trim().strip_prefix("span")?.trim().parse::<usize>().ok();
-                self.span = match (span(from).or(span(to)), from.trim().parse::<i32>(), to.trim().parse::<i32>()) {
-                    (Some(n), _, _) => n.clamp(1, 24),
-                    (_, Ok(_), Ok(to)) if to < 0 => 0,
-                    (_, Ok(from), Ok(to)) => (to - from).clamp(1, 24) as usize,
-                    _ => 1,
+                self.place[(name == "grid-column") as usize] = place(from, to);
+            }
+            "grid-column-start" | "grid-row-start" => self.place[name.starts_with("grid-column") as usize].from = v.parse().ok(),
+            "grid-column-end" | "grid-row-end" => {
+                let p = &mut self.place[name.starts_with("grid-column") as usize];
+                let from = p.from.map(|f| f.to_string()).unwrap_or_default();
+                *p = place(&from, v);
+            }
+            "grid-area" => {
+                let mut lines = v.split('/');
+                let mut next = || lines.next().unwrap_or("").trim();
+                let [top, left, bottom, right] = [next(), next(), next(), next()];
+                self.area.clear();
+                if left.is_empty() && !top.starts_with(|c: char| c.is_ascii_digit()) {
+                    self.area = value.trim().into();
+                } else {
+                    self.place = [place(top, bottom), place(left, right)];
                 }
             }
             _ => {}
@@ -862,6 +1085,27 @@ impl Style {
     }
 }
 
+/// Two lines of a grid, or one and how many tracks.
+fn place(from: &str, to: &str) -> Place {
+    let (from, to) = (from.trim(), to.trim());
+    let span = |v: &str| v.strip_prefix("span")?.trim().parse::<usize>().ok();
+    let line = |v: &str| v.parse::<i32>().ok().filter(|n| (-1000..1000).contains(n));
+    let first = line(from).filter(|n| *n > 0);
+    let span = match (span(from).or(span(to)), line(from), line(to)) {
+        (Some(n), _, _) => n.clamp(1, 24),
+        (_, Some(_), Some(to)) if to < 0 => 0,
+        (_, Some(from), Some(to)) => (to - from).clamp(1, 24) as usize,
+        _ => 1,
+    };
+    Place { from: first, span }
+}
+
+/// `"a a" "b c"`: a text for each row.
+fn areas(v: &str) -> Vec<Vec<String>> {
+    let rows = v.split(['"', '\'']).skip(1).step_by(2).take(50);
+    rows.map(|r| r.split_ascii_whitespace().take(24).map(String::from).collect()).collect()
+}
+
 fn tracks(v: &str, units: &Units) -> Vec<Track> {
     let one = |v: &str| {
         let v = v.trim();
@@ -871,13 +1115,19 @@ fn tracks(v: &str, units: &Units) -> Vec<Track> {
             let max = max.trim();
             return match max.strip_suffix("fr") {
                 Some(n) => Track::Share(number(n).unwrap_or(1.0)),
-                None => units.length(max).or(units.length(min)).map_or(Track::Share(1.0), Track::Px),
+                None => match (units.length(max), units.length(min)) {
+                    (Some(l @ Length::Is { .. }), _) => Track::Px(l),
+                    // As wide as what is in it.
+                    _ if matches!(max, "auto" | "max-content" | "min-content") => Track::Auto,
+                    (_, Some(l @ Length::Is { .. })) => Track::Px(l),
+                    _ => Track::Share(1.0),
+                },
             };
         }
         match (v.strip_suffix("fr").and_then(number), units.length(v)) {
             (Some(n), _) => Track::Share(n.clamp(0.1, 1000.0)),
             (_, Some(l @ Length::Is { .. })) => Track::Px(l),
-            _ => Track::Share(1.0),
+            _ => Track::Auto,
         }
     };
     let mut out = Vec::new();
@@ -909,7 +1159,7 @@ fn tracks(v: &str, units: &Units) -> Vec<Track> {
 }
 
 /// Puts in the values of `var(--name)`.
-fn with_variables(value: &str, sheet: &Sheet) -> Option<String> {
+pub fn with_variables(value: &str, sheet: &Sheet) -> Option<String> {
     let mut text = String::from(value);
     for _ in 0..40 {
         let Some(at) = text.rfind("var(") else { return Some(text) };
@@ -1023,13 +1273,18 @@ fn style(doc: &Document, n: usize, parent: &Style, around: &Around, sheets: [&Sh
     }
     if s.masked {
         s.background = 0;
+        s.ground = None;
     }
     s.padding = s.padding.map(|p| if p == Length::Auto { ZERO } else { p });
     let shut = |l: Length| l.of(0).is_some_and(|px| px <= 1) && !l.has_percent();
     let closed = s.clips && (shut(s.height) || shut(s.max_height)) && !doc.tag(n).starts_with("html");
-    let lost = s.away || s.transparent && s.placed || closed;
+    if s.ground.as_ref().is_some_and(|g| g.address.is_empty() || g.address.starts_with("data:")) {
+        s.ground = None;
+    }
+    let placed = s.is_placed();
+    let lost = s.away || (s.transparent || s.shifted_out) && placed || closed;
     let shown = tag != "body" && tag != "html";
-    if shown && (lost || doc.attr(n, "hidden").is_some() || doc.attr(n, "aria-hidden") == Some("true") && s.placed) {
+    if shown && (lost || doc.attr(n, "hidden").is_some() || doc.attr(n, "aria-hidden") == Some("true") && placed) {
         s.display = Display::None;
     }
     // A closed "more" shows only its title.
@@ -1037,7 +1292,7 @@ fn style(doc: &Document, n: usize, parent: &Style, around: &Around, sheets: [&Sh
     if doc.tag(above) == "details" && doc.attr(above, "open").is_none() && tag != "summary" {
         s.display = Display::None;
     }
-    if s.display == Display::Inline && (s.float.is_some() || s.placed) {
+    if s.display == Display::Inline && (s.float.is_some() || placed) {
         s.display = Display::Block;
     }
     let field = matches!(tag, "textarea" | "select") || tag == "input" && is_field(doc, n);

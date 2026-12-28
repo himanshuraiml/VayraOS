@@ -1,13 +1,14 @@
-//! Where everything on a page goes. Elements that a page places by hand (`position`) stay in
-//! the normal flow. No size from a page is trusted: sums stay far below what overflows.
+//! Where everything on a page goes. For what a page places by hand (`position`), see `order`.
+//! No size from a page is trusted: sums stay far below what overflows.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
 
 use crate::html::Document;
-use crate::style::{is_field, Align, Display, Length, Marker, Style, Styles, Track, Vertical};
+use crate::order::{ordered, Layer, Mark, Stay, Stuck};
+use crate::style::{is_field, Align, Display, Fit, Length, Marker, Position, Style, Styles, Track, Vertical};
 use crate::{Font, Measure};
 
 const MAX_ITEMS: usize = 200_000;
@@ -39,9 +40,12 @@ impl Rect {
 pub enum Item {
     Fill { rect: Rect, color: u32, radius: i32 },
     Outline { rect: Rect, color: u32, width: i32, radius: i32 },
-    /// `y` is where the letters stand.
-    Text { x: i32, y: i32, w: i32, text: String, font: Font, color: u32, underline: bool, strike: bool },
+    /// `y` is where the letters stand. `line`: what is in the same line has the same number,
+    /// signs of lists have 0. `breaks`: line ends before that line, 0 if a longer one goes on.
+    Text { x: i32, y: i32, w: i32, text: String, font: Font, color: u32, underline: bool, strike: bool, line: u32, breaks: u8 },
     Image { node: usize, rect: Rect },
+    /// The picture behind an element; see [`crate::style::Ground`].
+    Ground { node: usize, rect: Rect, radius: i32 },
     /// An input, a list to choose from or a text area.
     Field { node: usize, rect: Rect, font: Font },
     /// Not drawn: pressing here follows or presses `node`.
@@ -50,6 +54,8 @@ pub enum Item {
     Anchor { node: usize, y: i32 },
     /// Not drawn: where an element is, or a part of its text. Only for pages with scripts.
     Box { node: usize, rect: Rect },
+    /// Only while a page is laid out.
+    Mark(Mark),
 }
 
 #[derive(Debug, Default)]
@@ -58,9 +64,15 @@ pub struct Page {
     pub height: i32,
     pub background: u32,
     pub items: Vec<Item>,
+    stuck: Vec<Stuck>,
 }
 
 impl Page {
+    /// Moves what stays in the window, for a page that is scrolled this far.
+    pub fn scrolled(&mut self, to: i32) {
+        self.stuck.iter_mut().for_each(|s| s.scrolled(&mut self.items, to));
+    }
+
     pub fn link_at(&self, x: i32, y: i32) -> Option<usize> {
         self.items.iter().rev().find_map(|i| match i {
             Item::Link { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) => Some(*node),
@@ -235,6 +247,8 @@ struct Placed {
     node: usize,
     /// After these comes the area of the link that it is in.
     pressed: bool,
+    /// Only a background, such as that of a row.
+    bare: bool,
 }
 
 struct Layout<'a> {
@@ -251,6 +265,21 @@ struct Layout<'a> {
     /// Least and best outer width of elements, once known.
     extents: BTreeMap<usize, (i32, i32)>,
     boxes: bool,
+    /// Of the last line with text, and the line ends since then.
+    lines: u32,
+    breaks: u8,
+    /// The height of the window.
+    window: i32,
+    /// The height of what the next element is in, less its edges, if that is known.
+    tall: Option<i32>,
+    /// The next block has at least this height, edges included.
+    least: i32,
+    /// These have something in them that stays in the window for a while.
+    holders: BTreeSet<usize>,
+    /// Where elements are that others can be placed in.
+    frames: BTreeMap<usize, Rect>,
+    /// Those placed by hand do not make a page wider, and those in the window not longer.
+    reach: (i32, i32),
 }
 
 /// Widths of content while adding it up.
@@ -284,31 +313,42 @@ impl Run {
 
 /// `images` has the sizes of those that have arrived.
 pub fn layout(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i32, i32)>, measure: &dyn Measure, width: i32) -> Page {
-    layout_with(doc, styles, images, measure, width, false)
+    layout_with(doc, styles, images, measure, (width, 600), false)
 }
 
 /// `boxes`: also says where each element is.
-pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i32, i32)>, measure: &dyn Measure, width: i32, boxes: bool) -> Page {
+pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i32, i32)>, measure: &dyn Measure, (width, window): (i32, i32), boxes: bool) -> Page {
     let flow = Flow::new(0, 0, width, 0);
-    let (items, extents) = (Vec::new(), BTreeMap::new());
-    let mut l = Layout { doc, styles, images, measure, items, flow, link: None, forced: None, page_width: width, extents, boxes };
+    let sticks = |n: &usize| !doc.is_text(*n) && styles.of(doc, *n).position == Position::Sticky;
+    let mut l = Layout {
+        doc,
+        styles,
+        images,
+        measure,
+        items: Vec::new(),
+        flow,
+        link: None,
+        forced: None,
+        page_width: width,
+        extents: BTreeMap::new(),
+        boxes,
+        lines: 0,
+        breaks: 1,
+        window,
+        tall: Some(window),
+        least: 0,
+        holders: (1..doc.nodes.len()).filter(sticks).map(|n| doc.nodes[n].parent).collect(),
+        frames: BTreeMap::new(),
+        reach: (width, 0),
+    };
     l.children(0);
     l.finish();
-    let mut page = Page { width, height: l.flow.y, background: 0, items: l.items };
-    let grounds = ["html", "body"].map(|t| doc.find(t).map_or(0, |n| styles.of(doc, n).background));
-    page.background = if grounds[0] >> 24 != 0 { grounds[0] } else { grounds[1] };
-    for item in &page.items {
-        let (right, bottom) = match item {
-            Item::Fill { rect, .. } | Item::Outline { rect, .. } | Item::Image { rect, .. } | Item::Field { rect, .. } => {
-                (rect.x + rect.w, rect.y + rect.h)
-            }
-            Item::Text { x, y, w, .. } => (x + w, *y),
-            _ => continue,
-        };
-        page.width = page.width.max(right).min(20_000);
-        page.height = page.height.max(bottom);
-    }
-    page
+    l.reach.1 = l.flow.y;
+    let items = mem::take(&mut l.items);
+    let items = l.settle(items, 0);
+    let (items, stuck) = ordered(items);
+    let background = l.ground_of_page().map_or(0, |n| styles.of(doc, n).background);
+    Page { width: l.reach.0.min(20_000), height: l.reach.1, background, items, stuck }
 }
 
 fn is_replaced(doc: &Document, n: usize) -> bool {
@@ -319,30 +359,37 @@ fn is_replaced(doc: &Document, n: usize) -> bool {
     }
 }
 
-fn shift(items: &mut [Item], dx: i32, dy: i32) {
+pub(crate) fn shift(items: &mut [Item], dx: i32, dy: i32) {
     for item in items {
         match item {
             Item::Fill { rect, .. }
             | Item::Outline { rect, .. }
             | Item::Image { rect, .. }
+            | Item::Ground { rect, .. }
+            | Item::Mark(Mark::Open { rect, .. })
             | Item::Field { rect, .. }
             | Item::Link { rect, .. }
             | Item::Box { rect, .. } => (rect.x, rect.y) = (rect.x + dx, rect.y + dy),
-            Item::Text { x, y, .. } => (*x, *y) = (*x + dx, *y + dy),
+            Item::Mark(Mark::Close) => {}
+            Item::Text { x, y, .. } | Item::Mark(Mark::Hole { x, y, .. }) => (*x, *y) = (*x + dx, *y + dy),
             Item::Anchor { y, .. } => *y += dy,
         }
     }
 }
 
-/// Background and borders. How many items it gives depends only on the style.
-fn decoration(s: &Style, r: Rect) -> Vec<Item> {
+/// Background and borders. How many items it gives depends only on the element. `plain`: the
+/// page has its background.
+fn decoration(n: usize, s: &Style, r: Rect, plain: bool) -> Vec<Item> {
     let mut out = Vec::new();
     if s.hidden {
         return out;
     }
     let radius = s.radius.min(r.w / 2).min(r.h / 2).max(0);
-    if s.background >> 24 != 0 {
+    if s.background >> 24 != 0 && !plain {
         out.push(Item::Fill { rect: r, color: s.background, radius });
+    }
+    if s.ground.is_some() {
+        out.push(Item::Ground { node: n, rect: r, radius });
     }
     let [t, right, b, l] = s.border;
     let same = s.border == [t; 4] && s.border_color == [s.border_color[0]; 4];
@@ -424,15 +471,237 @@ impl<'a> Layout<'a> {
 
     fn shown(&self, n: usize) -> impl Iterator<Item = usize> + 'a {
         let (doc, styles) = (self.doc, self.styles);
-        doc.nodes[n].children.iter().copied().filter(move |c| doc.is_text(*c) || styles.of(doc, *c).display != Display::None)
+        let has_place = move |c: usize| {
+            let s = styles.of(doc, c);
+            s.display != Display::None && !s.is_placed()
+        };
+        doc.nodes[n].children.iter().copied().filter(move |c| doc.is_text(*c) || has_place(*c))
+    }
+
+    /// The element whose background is that of the page.
+    fn ground_of_page(&self) -> Option<usize> {
+        let mut both = ["html", "body"].into_iter().filter_map(|t| self.doc.find(t));
+        both.find(|n| self.style(*n).background >> 24 != 0)
+    }
+
+    fn decoration(&self, n: usize, r: Rect) -> Vec<Item> {
+        decoration(n, self.style(n), r, self.ground_of_page() == Some(n))
+    }
+
+    /// Leaves marks for children that are placed by hand.
+    fn holes(&mut self, n: usize) {
+        for c in &self.doc.nodes[n].children {
+            self.hole(*c, self.flow.x, self.flow.y);
+        }
+    }
+
+    fn hole(&mut self, n: usize, x: i32, y: i32) {
+        if !self.doc.is_text(n) && self.style(n).is_placed() && self.style(n).display != Display::None {
+            let room = self.flow.width;
+            self.items.push(Item::Mark(Mark::Hole { node: n, x, y, room }));
+        }
+    }
+
+    /// How an element is drawn, if it is more than a part of what is around it.
+    fn layer(&self, n: usize, s: &Style) -> Option<Layer> {
+        let z = s.z.unwrap_or(0);
+        Some(match s.position {
+            Position::Fixed => Layer::Own(z, Some(Stay::Window)),
+            Position::Sticky => {
+                let top = s.inset[0].of(self.window).map(|t| Stay::Until(t, i32::MAX));
+                Layer::Own(z, top)
+            }
+            _ if s.moved != [Length::px(0); 2] => Layer::Own(z, None),
+            Position::Static if self.holders.contains(&n) || s.clips => Layer::None,
+            Position::Static => return None,
+            _ => s.z.map_or(Layer::Auto, |z| Layer::Own(z, None)),
+        })
+    }
+
+    /// Moves what is moved from its place, and gives a place to what is in none. Returns the
+    /// items with those.
+    fn settle(&mut self, mut items: Vec<Item>, depth: usize) -> Vec<Item> {
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        let mut moves: Vec<(core::ops::Range<usize>, i32, i32)> = Vec::new();
+        for i in 0..items.len() {
+            match items[i] {
+                Item::Mark(Mark::Open { node, .. }) => open.push((i, node)),
+                Item::Mark(Mark::Close) => {
+                    let Some((from, node)) = open.pop() else { continue };
+                    let Item::Mark(Mark::Open { rect, .. }) = items[from] else { continue };
+                    let s = self.style(node);
+                    let [mut dx, mut dy] = [s.moved[0].of(rect.w).unwrap_or(0), s.moved[1].of(rect.h).unwrap_or(0)];
+                    if s.position == Position::Relative {
+                        let of = |i: usize| s.inset[i].of(if i % 2 == 0 { 0 } else { self.flow.width });
+                        dx += of(3).or(of(1).map(|r| -r)).unwrap_or(0);
+                        dy += of(0).or(of(2).map(|b| -b)).unwrap_or(0);
+                    }
+                    if (dx, dy) != (0, 0) {
+                        moves.push((from..i + 1, dx.clamp(-20_000, 20_000), dy.clamp(-20_000, 20_000)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (range, dx, dy) in moves {
+            shift(&mut items[range], dx, dy);
+        }
+        for item in &items {
+            if let Item::Mark(Mark::Open { node, rect, .. }) = item {
+                self.frames.entry(*node).or_insert(*rect);
+            }
+        }
+        for item in &mut items {
+            // Only now it is known how far they go.
+            if let Item::Mark(Mark::Open { node, layer: Layer::Own(_, Some(Stay::Until(_, end))), .. }) = item {
+                let around = self.frames.get(&self.doc.nodes[*node].parent);
+                *end = around.map_or(self.flow.y, |r| r.y + r.h);
+            }
+        }
+        self.measure_reach(&items, depth);
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Item::Mark(Mark::Hole { node, x, y, room }) => {
+                    if depth < 30 && self.lines < MAX_ITEMS as u32 {
+                        let inside = self.fill_hole(node, x, y, room);
+                        out.extend(self.settle(inside, depth + 1));
+                    }
+                }
+                item => out.push(item),
+            }
+        }
+        out
+    }
+
+    fn measure_reach(&mut self, items: &[Item], depth: usize) {
+        let mut fixed = 0;
+        for item in items {
+            let (right, bottom) = match item {
+                Item::Mark(Mark::Open { layer, .. }) => {
+                    fixed += (fixed > 0 || matches!(layer, Layer::Own(_, Some(Stay::Window)))) as usize;
+                    continue;
+                }
+                Item::Mark(Mark::Close) => {
+                    fixed = fixed.saturating_sub(1);
+                    continue;
+                }
+                Item::Fill { rect, .. } | Item::Outline { rect, .. } | Item::Image { rect, .. } | Item::Field { rect, .. } => {
+                    (rect.x + rect.w, rect.y + rect.h)
+                }
+                Item::Text { x, y, w, .. } => (x + w, *y),
+                _ => continue,
+            };
+            if fixed == 0 {
+                self.reach.0 = self.reach.0.max(if depth == 0 { right } else { 0 });
+                self.reach.1 = self.reach.1.max(bottom);
+            }
+        }
+    }
+
+    /// Lays out an element that is placed by hand, which would be at `x`, `y`.
+    fn fill_hole(&mut self, n: usize, x: i32, y: i32, room: i32) -> Vec<Item> {
+        let (doc, s) = (self.doc, self.style(n));
+        let fixed = s.position == Position::Fixed;
+        let above = |n: usize| core::iter::successors(Some(doc.nodes[n].parent), |n| Some(doc.nodes[*n].parent)).take_while(|n| *n != 0);
+        let holds = |n: &usize| {
+            let s = self.style(*n);
+            s.position != Position::Static || s.moved != [Length::px(0); 2]
+        };
+        let window = Rect { x: 0, y: 0, w: self.page_width, h: self.window };
+        let holder = if fixed { None } else { above(n).find(holds) };
+        let around = match holder {
+            None => window,
+            Some(h) => match self.frames.get(&h) {
+                Some(r) => {
+                    let [t, right, b, l] = self.style(h).border;
+                    Rect { x: r.x + l, y: r.y + t, w: (r.w - l - right).max(0), h: (r.h - t - b).max(0) }
+                }
+                // Within a line, which has no frame: where it would be.
+                None => Rect { x, y, w: room, h: 0 },
+            },
+        };
+        let [top, right, bottom, left] = [0, 1, 2, 3].map(|i| s.inset[i].of(if i % 2 == 0 { around.h } else { around.w }));
+        let margin = [0, 1, 2, 3].map(|i| s.margin[i].of(around.w));
+        let sum = |i: usize| margin[i].unwrap_or(0) + margin[i + 2].unwrap_or(0);
+        let (w_free, h_free) = (around.w - left.unwrap_or(0) - right.unwrap_or(0), around.h - top.unwrap_or(0) - bottom.unwrap_or(0));
+        let replaced = is_replaced(doc, n);
+        let edges = self.edges(s, around.w);
+
+        let (tall, link) = (self.tall.replace(around.h), self.link.take());
+        self.link = above(n).find(|a| match doc.tag(*a) {
+            "a" => doc.attr(*a, "href").is_some(),
+            tag => matches!(tag, "button" | "summary"),
+        });
+        match doc.tag(n) {
+            "a" if doc.attr(n, "href").is_some() => self.link = Some(n),
+            "button" => self.link = Some(n),
+            _ => {}
+        }
+        let w = self.own_width(n, around.w).unwrap_or_else(|| {
+            if left.is_some() && right.is_some() && !replaced {
+                return w_free;
+            }
+            if replaced {
+                return self.replaced_size(n, around.w).0 + edges[1] + edges[3] + sum(1);
+            }
+            let (min, max) = self.extent(n);
+            // Next to where it would be there is as much room as there.
+            let free = if left.is_none() && right.is_none() { room.max(around.w - (x - around.x)) } else { w_free };
+            let widest = s.max_width.of(around.w).map_or(i32::MAX, |m| m + edges[1] + edges[3] + sum(1));
+            max.min(free).max(min).min(widest)
+        });
+        if let (Some(_), Some(_), Length::Auto, false) = (top, bottom, s.height, replaced) {
+            self.least = (h_free - sum(0)).max(0);
+        }
+        if doc.attr(n, "id").is_some() {
+            self.items.push(Item::Anchor { node: n, y: 0 });
+        }
+        let outer = mem::replace(&mut self.flow, Flow::new(0, 0, around.w, n));
+        self.forced = Some((w - sum(1)).max(0));
+        let placed = self.block(n);
+        self.finish();
+        self.flow = outer;
+        (self.tall, self.link, self.least) = (tall, link, 0);
+        let mut items = mem::take(&mut self.items);
+
+        let r = placed.rect;
+        let place = |start: Option<i32>, end: Option<i32>, own: i32, from: i32, whole: i32, size: i32, margin: [Option<i32>; 2]| {
+            let [before, after] = margin.map(|m| m.unwrap_or(0));
+            match (start, end) {
+                (Some(a), Some(b)) if margin == [None; 2] => from + a + (whole - a - b - size).max(0) / 2,
+                (Some(a), _) => from + a + before,
+                (_, Some(b)) => from + whole - b - after - size,
+                _ => own + before,
+            }
+        };
+        let to_x = place(left, right, x, around.x, around.w, r.w, [margin[3], margin[1]]);
+        let to_y = place(top, bottom, y, around.y, around.h, r.h, [margin[0], margin[2]]);
+        shift(&mut items, to_x - r.x, to_y - r.y);
+
+        let r = Rect { x: to_x, y: to_y, ..r };
+        // Not seen in an element that shows only what is within it.
+        let holders = holder.into_iter().chain(holder.into_iter().flat_map(above));
+        let mut frames = holders.filter(|h| self.style(*h).clips && !matches!(doc.tag(*h), "html" | "body")).filter_map(|h| self.frames.get(&h));
+        let apart = |f: &Rect| r.x >= f.x + f.w || r.x + r.w <= f.x || r.y >= f.y + f.h || r.y + r.h <= f.y;
+        let moves = s.moved != [Length::px(0); 2];
+        // Without scripts nothing closes what covers the window.
+        let covers = fixed && !self.boxes && r.w as i64 * r.h as i64 > window.w as i64 * window.h as i64 * 3 / 4;
+        if covers || !moves && r.h > 0 && frames.any(apart) {
+            items.clear();
+        }
+        items
     }
 
     fn children(&mut self, n: usize) {
         if let Some(text) = self.styles.text(n, false) {
             self.text(n, text);
         }
-        for c in self.shown(n) {
-            self.child(c);
+        let (doc, styles) = (self.doc, self.styles);
+        for c in &doc.nodes[n].children {
+            if doc.is_text(*c) || styles.of(doc, *c).display != Display::None {
+                self.child(*c);
+            }
         }
         if let Some(text) = self.styles.text(n, true) {
             self.text(n, text);
@@ -445,6 +714,11 @@ impl<'a> Layout<'a> {
         }
         if self.doc.is_text(n) {
             return self.text(n, &self.doc.nodes[n].text);
+        }
+        if self.style(n).is_placed() {
+            let after = self.flow.line.place.map_or(0, |p| p.0 - self.flow.x + self.flow.line.w);
+            let below = self.flow.margin.0 + self.flow.margin.1;
+            return self.hole(n, self.flow.x + after, self.flow.y + if after == 0 { below } else { 0 });
         }
         let outer = self.link;
         let doc = self.doc;
@@ -559,7 +833,7 @@ impl<'a> Layout<'a> {
         if has_content(&self.flow.line) {
             let Some((pieces, bytes)) = self.flow.line.split.take() else {
                 if may_break {
-                    self.finish_line();
+                    self.wrap_line();
                     self.make_room(w, may_break);
                 }
                 return;
@@ -577,7 +851,7 @@ impl<'a> Layout<'a> {
                 }
             }
             let (pending, moved) = (mem::take(&mut line.pending), !rest.is_empty());
-            self.finish_line();
+            self.wrap_line();
             self.open_line();
             let line = &mut self.flow.line;
             line.w += rest.iter().map(|p| p.w).sum::<i32>();
@@ -617,7 +891,7 @@ impl<'a> Layout<'a> {
                 break;
             }
             self.add_text(n, &word[..end], self.measure.width(&word[..end], s.font));
-            self.finish_line();
+            self.wrap_line();
             word = &word[end..];
             w = self.measure.width(word, s.font);
         }
@@ -664,7 +938,7 @@ impl<'a> Layout<'a> {
         let s = self.style(n);
         let side = |i: usize| s.margin[i].of(self.flow.width).unwrap_or(0) + s.border[i] + s.padding[i].of(self.flow.width).unwrap_or(0);
         let (left, right) = (side(3), side(1));
-        let marked = left != 0 || right != 0 || !decoration(s, Rect::default()).is_empty();
+        let marked = left != 0 || right != 0 || s.position != Position::Static || !self.decoration(n, Rect::default()).is_empty();
         if marked {
             self.mark(Kind::Open(n), n, left);
         }
@@ -712,8 +986,15 @@ impl<'a> Layout<'a> {
             return self.finish_line();
         }
         self.finish_line();
+        self.breaks = (self.breaks + 1).min(10);
         self.flow.commit();
         self.flow.y += self.style(self.flow.node).line();
+    }
+
+    /// Ends a line because there is no more room in it.
+    fn wrap_line(&mut self) {
+        self.finish_line();
+        self.breaks = 0;
     }
 
     /// Puts what is in the line at its place.
@@ -802,7 +1083,7 @@ impl<'a> Layout<'a> {
                 let w = self.measure.width(&text, block.font);
                 let (font, color) = (block.font, block.color);
                 if !text.is_empty() && !block.hidden {
-                    self.items.push(Item::Text { x: x - w - 8, y: stand, w, text, font, color, underline: false, strike: false });
+                    self.items.push(Item::Text { x: x - w - 8, y: stand, w, text, font, color, underline: false, strike: false, line: 0, breaks: 0 });
                 }
             }
         }
@@ -837,9 +1118,22 @@ impl<'a> Layout<'a> {
         self.flow.line.open = open.iter().map(|o| o.0).collect();
         // Outer ones close later but are drawn first.
         for (n, rect) in fills.iter().rev() {
-            self.items.extend(decoration(self.style(*n), *rect));
+            if let Some(layer) = self.layer(*n, self.style(*n)) {
+                // Only for what is placed in it.
+                let layer = if matches!(layer, Layer::Own(..)) { Layer::Auto } else { layer };
+                self.items.extend([Item::Mark(Mark::Open { node: *n, rect: *rect, layer, own: 0 }), Item::Mark(Mark::Close)]);
+            }
+            self.items.extend(self.decoration(*n, *rect));
         }
 
+        // What is in boxes within the line has lines of its own and is there already.
+        let has_text = line.pieces.iter().any(|p| matches!(&p.kind, Kind::Text { text, .. } if !text.is_empty()));
+        let mut breaks = 0;
+        if has_text {
+            self.lines += 1;
+            breaks = mem::replace(&mut self.breaks, 1);
+        }
+        let number = self.lines;
         for (p, up) in line.pieces.into_iter().zip(places) {
             let s = self.style(p.node);
             let mut area = Rect { x, y: stand - up - ascent(s.font), w: p.w, h: ascent(s.font) + descent(s.font) };
@@ -850,7 +1144,7 @@ impl<'a> Layout<'a> {
             match p.kind {
                 Kind::Text { text, .. } if !s.hidden && !text.is_empty() => {
                     let (underline, strike) = (s.underline, s.strike);
-                    self.items.push(Item::Text { x, y: stand - up, w: p.w, text, font: s.font, color: s.color, underline, strike });
+                    self.items.push(Item::Text { x, y: stand - up, w: p.w, text, font: s.font, color: s.color, underline, strike, line: number, breaks });
                 }
                 Kind::Items(mut items) if !items.is_empty() => {
                     let y = match s.vertical {
@@ -898,7 +1192,7 @@ impl<'a> Layout<'a> {
     fn boxed_at(&mut self, n: usize, x: i32, y: i32, width: i32, forced: Option<i32>) -> ((i32, Option<i32>), Placed) {
         let around = if self.doc.is_text(n) { self.doc.nodes[n].parent } else { n };
         let outer = mem::replace(&mut self.flow, Flow::new(x, y, width, around));
-        let mut placed = Placed { rect: Rect { x, y, w: width, h: 0 }, at: self.items.len(), node: 0, pressed: false };
+        let mut placed = Placed { rect: Rect { x, y, w: width, h: 0 }, at: self.items.len(), node: 0, pressed: false, bare: false };
         if self.doc.is_text(n) {
             self.text(n, &self.doc.nodes[n].text);
         } else {
@@ -963,6 +1257,8 @@ impl<'a> Layout<'a> {
 
     fn block(&mut self, n: usize) -> Placed {
         let forced = self.forced.take();
+        let least_whole = mem::take(&mut self.least);
+        let around_tall = self.tall;
         self.finish_line();
         let s = self.style(n);
         let whole = self.flow.width;
@@ -1026,7 +1322,13 @@ impl<'a> Layout<'a> {
 
         self.flow.margin.add(s.margin[0].of(whole).unwrap_or(0));
         let at = self.items.len();
-        self.items.extend(decoration(s, Rect::default()));
+        let layer = self.layer(n, s);
+        let decoration = self.decoration(n, Rect::default());
+        if let Some(layer) = layer {
+            let own = decoration.len() as u8 + self.link.is_some() as u8 + self.boxes as u8;
+            self.items.push(Item::Mark(Mark::Open { node: n, rect: Rect::default(), layer, own }));
+        }
+        self.items.extend(decoration);
         let pressed = self.link;
         if let Some(node) = pressed {
             // All of the box can be pressed, not only the text; see `decorate`.
@@ -1043,8 +1345,20 @@ impl<'a> Layout<'a> {
         let around = (self.flow.x, self.flow.width, self.flow.node);
         (self.flow.x, self.flow.width, self.flow.node) = (x + edges[3], w - sides, n);
         let inside_top = self.flow.y;
-        self.contents(n, s);
+        // Percents are of the height of the outer box, if that is known.
+        let height = |l: Length| match around_tall {
+            _ if replaced => 0,
+            None if l.has_percent() => 0,
+            whole => l.of(whole.unwrap_or(0)).unwrap_or(0),
+        };
+        let upright = edges[0] + edges[2];
+        let least = height(s.height).max(height(s.min_height)) - if s.border_box { upright } else { 0 };
+        let least = least.max(least_whole - upright);
+        let known = s.height != Length::Auto && (around_tall.is_some() || !s.height.has_percent());
+        self.tall = (known || least_whole > 0).then_some(least.max(0));
+        self.contents(n, s, least);
         self.finish_line();
+        self.tall = around_tall;
         (self.flow.x, self.flow.width, self.flow.node) = around;
 
         if s.holds_floats {
@@ -1054,9 +1368,6 @@ impl<'a> Layout<'a> {
                 self.flow.y = self.flow.y.max(end);
             }
         }
-        // Heights in percent would need the height of the outer box, which is not known.
-        let height = |l: Length| if l.has_percent() || replaced { 0 } else { l.of(0).unwrap_or(0) };
-        let least = height(s.height).max(height(s.min_height)) - if s.border_box { edges[0] + edges[2] } else { 0 };
         if edges[2] > 0 || least > 0 {
             self.flow.commit();
             let top = self.flow.first.unwrap_or(self.flow.y) + edges[0];
@@ -1066,15 +1377,24 @@ impl<'a> Layout<'a> {
         self.flow.first = outer_first.or(self.flow.first);
         self.flow.margin.add(s.margin[2].of(whole).unwrap_or(0));
         self.flow.y = self.flow.y.min(1_000_000_000);
-        let placed = Placed { rect: Rect { x, y: top, w, h: self.flow.y.max(top) - top }, at, node: n, pressed: pressed.is_some() };
+        let placed = Placed { rect: Rect { x, y: top, w, h: self.flow.y.max(top) - top }, at, node: n, pressed: pressed.is_some(), bare: false };
         self.decorate(placed);
+        if layer.is_some() {
+            self.items.push(Item::Mark(Mark::Close));
+        }
         placed
     }
 
     fn decorate(&mut self, p: Placed) {
         if p.node != 0 {
             let mut at = p.at;
-            for item in decoration(self.style(p.node), p.rect) {
+            if let Some(Item::Mark(Mark::Open { node, rect, .. })) = self.items.get_mut(at).filter(|_| !p.bare) {
+                if *node == p.node {
+                    *rect = p.rect;
+                    at += 1;
+                }
+            }
+            for item in self.decoration(p.node, p.rect) {
                 self.items[at] = item;
                 at += 1;
             }
@@ -1088,13 +1408,17 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn contents(&mut self, n: usize, s: &'a Style) {
+    /// `least`: the height that this fills at least.
+    fn contents(&mut self, n: usize, s: &'a Style, least: i32) {
         if is_replaced(self.doc, n) {
             return self.replaced(n);
         }
         if self.doc.tag(n) == "input" {
             let usual = if self.doc.field_kind(n).eq_ignore_ascii_case("reset") { "Reset" } else { "Submit" };
             return self.text(n, self.doc.attr(n, "value").or(self.doc.attr(n, "alt")).unwrap_or(usual));
+        }
+        if matches!(s.display, Display::Flex | Display::Grid | Display::Table) {
+            self.holes(n);
         }
         match s.display {
             Display::ListItem => {
@@ -1104,10 +1428,11 @@ impl<'a> Layout<'a> {
                 self.finish_line();
                 self.flow.marker = None;
             }
-            Display::Flex if !s.column => self.flex(n, s),
-            Display::Flex => self.column(n, s),
-            Display::Grid if s.tracks.len() > 1 || matches!(s.tracks[..], [Track::Fill(_)]) => self.grid(n, s),
-            Display::Grid => self.column(n, s),
+            Display::Flex if !s.column => self.flex(n, s, least),
+            Display::Flex => self.column(n, s, least),
+            Display::Grid if s.tracks.len() > 1 || matches!(s.tracks[..], [Track::Fill(_)]) || !s.areas.is_empty() => self.grid(n, s, least),
+            Display::Grid if self.shown(n).any(|c| !self.doc.is_text(c) && self.style(c).place.iter().any(|p| p.from.is_some())) => self.grid(n, s, least),
+            Display::Grid => self.column(n, s, least),
             Display::Table => self.table(n, s),
             _ => {
                 if self.doc.tag(n) == "summary" {
@@ -1148,7 +1473,7 @@ impl<'a> Layout<'a> {
                 let of = |name| doc.attr(n, name)?.trim().trim_end_matches("px").parse::<i32>().ok().filter(|v| (1..10_000).contains(v));
                 Some((of("width")?, of("height")?))
             }),
-            "svg" => Some((24, 24)),
+            "svg" => Some(self.images.get(&n).copied().unwrap_or((24, 24))),
             "textarea" => Some((count("cols", 30) * 8 + 16, count("rows", 3) * (s.font.size as i32 * 5 / 4) + 12)),
             "select" => {
                 let widest = doc.nodes[n].children.iter().map(|o| self.measure.width(doc.text(*o).trim(), s.font)).max();
@@ -1161,7 +1486,10 @@ impl<'a> Layout<'a> {
         let field = !matches!(doc.tag(n), "img" | "svg");
         let (nw, nh) = natural.unwrap_or((0, 0));
         let width = s.width.of(whole);
-        let height = s.height.of(0).filter(|_| !s.height.has_percent());
+        let height = match self.tall {
+            Some(tall) => s.height.of(tall),
+            None => s.height.of(0).filter(|_| !s.height.has_percent()),
+        };
         let (mut w, mut h) = match (width, height) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) if field => (w, nh),
@@ -1173,7 +1501,9 @@ impl<'a> Layout<'a> {
         // Pictures are never wider than what they are in: nothing is cut off on a phone.
         let most = s.max_width.of(whole).unwrap_or(whole).min(whole).max(0);
         if w > most {
-            h = if field || w == 0 { h } else { (h as i64 * most as i64 / w as i64) as i32 };
+            // What is cut to its place keeps its height.
+            let cut = height.is_some() && s.fit != Fit::None;
+            h = if field || w == 0 || cut { h } else { (h as i64 * most as i64 / w as i64) as i32 };
             w = most;
         }
         if field {
@@ -1202,8 +1532,7 @@ impl<'a> Layout<'a> {
         let rect = Rect { x: self.flow.x, y: self.flow.y, w, h };
         if !s.hidden && w > 0 && h > 0 {
             match tag {
-                "img" => self.items.push(Item::Image { node: n, rect }),
-                "svg" => {}
+                "img" | "svg" => self.items.push(Item::Image { node: n, rect }),
                 "meter" | "progress" => self.items.push(Item::Fill { rect, color: 0xFFD8D8DE, radius: 4 }),
                 _ => self.items.push(Item::Field { node: n, rect, font: s.font }),
             }
@@ -1234,31 +1563,37 @@ impl<'a> Layout<'a> {
     }
 
     /// Puts boxes beside each other: element, left edge, outer width. Returns the height.
-    fn row(&mut self, members: &[(usize, i32, i32)], y: i32, items: Align) -> i32 {
+    /// `least`: how high the row is at least.
+    fn row(&mut self, members: &[(usize, i32, i32)], y: i32, items: Align, least: i32) -> i32 {
         let mut done = Vec::new();
         for (n, x, w) in members {
             let from = self.items.len();
             let (h, placed) = self.member(*n, *x, y, *w);
             done.push((*n, from..self.items.len(), h, placed));
         }
-        let tallest = done.iter().map(|d| d.2).max().unwrap_or(0);
-        for (n, range, h, mut placed) in done {
-            let own = if self.doc.is_text(n) { None } else { self.style(n).align_self };
-            let free = tallest - h;
-            match own.unwrap_or(items) {
-                Align::Center => shift(&mut self.items[range], 0, free / 2),
-                Align::End => shift(&mut self.items[range], 0, free),
-                Align::Stretch if free > 0 => {
-                    placed.rect.h += free;
-                    self.decorate(placed);
-                }
-                _ => {}
-            }
+        let tallest = done.iter().map(|d| d.2).max().unwrap_or(0).max(least);
+        for (n, range, h, placed) in done {
+            self.align(n, range, tallest - h, placed, items);
         }
         tallest
     }
 
-    fn flex(&mut self, n: usize, s: &'a Style) {
+    /// Uses the free height below a box.
+    fn align(&mut self, n: usize, range: core::ops::Range<usize>, free: i32, mut placed: Placed, items: Align) {
+        let own = if self.doc.is_text(n) { None } else { self.style(n).align_self };
+        match own.unwrap_or(items) {
+            _ if free <= 0 => {}
+            Align::Center => shift(&mut self.items[range], 0, free / 2),
+            Align::End => shift(&mut self.items[range], 0, free),
+            Align::Stretch if placed.node != 0 && self.style(placed.node).height == Length::Auto && !is_replaced(self.doc, n) => {
+                placed.rect.h += free;
+                self.decorate(placed);
+            }
+            _ => {}
+        }
+    }
+
+    fn flex(&mut self, n: usize, s: &'a Style, least: i32) {
         let members = self.members(n);
         self.flow.commit();
         let (left, whole, gap) = (self.flow.x, self.flow.width, s.gap[1]);
@@ -1348,7 +1683,9 @@ impl<'a> Layout<'a> {
                 places.push((m.0, x, w));
                 x += w + gap + between + each * autos(m.0, 1) as i32;
             }
-            y += self.row(&places, y, s.items);
+            // One row uses all of the height.
+            let least = if rest.is_empty() && count as usize == sizes.len() { least } else { 0 };
+            y += self.row(&places, y, s.items, least);
             if !rest.is_empty() {
                 y += s.gap[0];
             }
@@ -1356,9 +1693,10 @@ impl<'a> Layout<'a> {
         self.flow.y = y;
     }
 
-    fn column(&mut self, n: usize, s: &'a Style) {
+    fn column(&mut self, n: usize, s: &'a Style, least: i32) {
         let members = self.members(n);
         self.flow.commit();
+        let (top, mut starts) = (self.flow.y, Vec::new());
         let (left, whole) = (self.flow.x, self.flow.width);
         for (i, m) in members.into_iter().enumerate() {
             if i > 0 {
@@ -1383,15 +1721,34 @@ impl<'a> Layout<'a> {
                 Align::End => (whole - w).max(0),
                 _ => 0,
             };
+            starts.push(self.items.len());
             let (h, _) = self.member(m, left + x, self.flow.y, w);
             self.flow.y += h;
         }
+        // Room that is left goes between them, or above.
+        let free = top + least - self.flow.y;
+        if free > 0 && s.display == Display::Flex && !starts.is_empty() {
+            let count = starts.len() as i32;
+            let (first, each) = match s.justify {
+                Align::Center => (free / 2, 0),
+                Align::End => (free, 0),
+                Align::Between if count > 1 => (0, free / (count - 1)),
+                Align::Around => (free / count / 2, free / count),
+                _ => (0, 0),
+            };
+            starts.push(self.items.len());
+            for (i, range) in starts.windows(2).enumerate() {
+                shift(&mut self.items[range[0]..range[1]], 0, first + each * i as i32);
+            }
+            self.flow.y += first + each * (count - 1);
+        }
     }
 
-    fn grid(&mut self, n: usize, s: &'a Style) {
+    /// The columns of a grid, how many rows it has, and where each member goes: first row
+    /// and column, and how many of these.
+    fn cells(&mut self, n: usize, s: &'a Style, whole: i32) -> (Vec<Track>, usize, Vec<(usize, [usize; 4])>) {
         let members = self.members(n);
-        self.flow.commit();
-        let (left, whole, gap) = (self.flow.x, self.flow.width, s.gap[1]);
+        let gap = s.gap[1];
         let mut tracks = Vec::new();
         for t in &s.tracks {
             match t {
@@ -1402,25 +1759,176 @@ impl<'a> Layout<'a> {
                 t => tracks.push(*t),
             }
         }
-        let fixed: Vec<i32> = tracks.iter().map(|t| if let Track::Px(l) = t { l.of(whole).unwrap_or(0).max(0) } else { 0 }).collect();
-        let shares: Vec<f32> = tracks.iter().map(|t| if let Track::Share(n) = t { *n } else { 0.0 }).collect();
-        let free = (whole - gap * (tracks.len() as i32 - 1) - fixed.iter().sum::<i32>()).max(0);
-        let widths: Vec<i32> = fixed.iter().zip(share(free, &shares)).map(|(a, b)| a + b).collect();
-        let mut y = self.flow.y;
-        let (mut row, mut column, mut x) = (Vec::new(), 0, left);
+        let named = s.areas.iter().map(Vec::len).max().unwrap_or(0);
+        let wanted = |c: &usize| if self.doc.is_text(*c) { 1 } else {
+            let p = self.style(*c).place[1];
+            p.from.map_or(1, |f| f as usize - 1 + p.span.max(1)).min(24)
+        };
+        let count = members.iter().map(wanted).max().unwrap_or(1).max(named).max(tracks.len()).max(1);
+        tracks.resize(count, Track::Auto);
+
+        let mut taken: Vec<Vec<bool>> = Vec::new();
+        let mut cells: Vec<(usize, [usize; 4])> = Vec::new();
+        let is_free = |taken: &Vec<Vec<bool>>, [row, column, down, span]: [usize; 4]| {
+            (row..row + down).all(|r| taken.get(r).is_none_or(|t| !t[column..column + span].contains(&true)))
+        };
+        let (mut row, mut column) = (0, 0);
         for m in members {
-            let span = if self.doc.is_text(m) { 1 } else { self.style(m).span };
-            let span = if span == 0 { widths.len() } else { span.min(widths.len()) };
-            if column + span > widths.len() {
-                y += self.row(&mem::take(&mut row), y, s.items) + s.gap[0];
-                (column, x) = (0, left);
+            let c = self.style(m);
+            let text = self.doc.is_text(m);
+            let mut place = None;
+            if !text && !c.area.is_empty() {
+                let has = |r: &Vec<String>| r.contains(&c.area);
+                if let (Some(top), Some(end)) = (s.areas.iter().position(has), s.areas.iter().rposition(has)) {
+                    let cells = &s.areas[top];
+                    let from = cells.iter().position(|a| *a == c.area).unwrap_or(0);
+                    let to = cells.iter().rposition(|a| *a == c.area).unwrap_or(0);
+                    place = Some([top, from, end + 1 - top, to + 1 - from]);
+                }
             }
-            let w = widths[column..column + span].iter().sum::<i32>() + gap * (span as i32 - 1);
-            row.push((m, x, w));
-            x += w + gap;
-            column += span;
+            let place = place.unwrap_or_else(|| {
+                let [down, across] = if text { [crate::style::Place { from: None, span: 1 }; 2] } else { c.place };
+                let from = across.from.map(|f| (f as usize - 1).min(count - 1));
+                let span = if across.span == 0 { count - from.unwrap_or(0) } else { across.span.min(count - from.unwrap_or(0)) };
+                let rows = if down.span == 0 { s.areas.len().max(s.rows.len()).max(1) } else { down.span };
+                if let Some(top) = down.from.map(|f| f as usize - 1) {
+                    let at = from.or_else(|| (0..=count - span).find(|c| is_free(&taken, [top, *c, rows, span]))).unwrap_or(0);
+                    return [top, at, rows, span];
+                }
+                // The next free place, row after row.
+                loop {
+                    if let Some(from) = from {
+                        row += (column > from) as usize;
+                        column = from;
+                    }
+                    if column + span > count {
+                        (row, column) = (row + 1, 0);
+                        continue;
+                    }
+                    if is_free(&taken, [row, column, rows, span]) {
+                        return [row, column, rows, span];
+                    }
+                    if from.is_some() { row += 1 } else { column += 1 }
+                }
+            });
+            let end = place[0] + place[2];
+            if taken.len() < end {
+                taken.resize(end, alloc::vec![false; count]);
+            }
+            for t in &mut taken[place[0]..end] {
+                t[place[1]..place[1] + place[3]].fill(true);
+            }
+            cells.push((m, place));
         }
-        self.flow.y = y + self.row(&row, y, s.items);
+        (tracks, taken.len(), cells)
+    }
+
+    /// The least and the wanted width of what is in a grid.
+    fn grid_extent(&mut self, n: usize, s: &'a Style) -> (i32, i32) {
+        let (tracks, _, cells) = self.cells(n, s, 0);
+        let gap = s.gap[1];
+        let mut sizes: Vec<(i32, i32)> = tracks.iter().map(|t| match t {
+            Track::Px(l) if !l.has_percent() => l.of(0).map_or((0, 0), |w| (w.max(0), w.max(0))),
+            _ => (0, 0),
+        }).collect();
+        let mut wide = Vec::new();
+        for (m, [_, c, _, span]) in cells {
+            let size = self.extent(m);
+            match tracks[c] {
+                _ if span > 1 => wide.push((c, span, size)),
+                Track::Px(l) if !l.has_percent() => {}
+                _ => sizes[c] = (sizes[c].0.max(size.0), sizes[c].1.max(size.1)),
+            }
+        }
+        // Shares keep their proportions.
+        let part = tracks.iter().zip(&sizes).fold(0.0f32, |most, (t, size)| if let Track::Share(n) = t { most.max(size.1 as f32 / n.max(1.0)) } else { most });
+        for (t, size) in tracks.iter().zip(&mut sizes) {
+            if let Track::Share(n) = t {
+                size.1 = size.1.max((part * n) as i32);
+            }
+        }
+        for (c, span, (min, max)) in wide {
+            let gaps = gap * (span as i32 - 1);
+            let have = sizes[c..c + span].iter().fold((gaps, gaps), |sum, size| (sum.0 + size.0, sum.1 + size.1));
+            let last = &mut sizes[c + span - 1];
+            (last.0, last.1) = (last.0 + (min - have.0).max(0), last.1 + (max - have.1).max(0));
+        }
+        let gaps = gap * (sizes.len() as i32 - 1);
+        let sum = sizes.iter().fold((gaps, gaps), |sum, size| ((sum.0 + size.0).min(100_000), (sum.1 + size.1).min(100_000)));
+        (sum.0, sum.1.max(sum.0))
+    }
+
+    fn grid(&mut self, n: usize, s: &'a Style, least: i32) {
+        self.flow.commit();
+        let (left, whole, gap) = (self.flow.x, self.flow.width, s.gap[1]);
+        let (tracks, rows, cells) = self.cells(n, s, whole);
+        let count = tracks.len();
+        let mut widths: Vec<i32> = tracks.iter().map(|t| if let Track::Px(l) = t { l.of(whole).unwrap_or(0).max(0) } else { 0 }).collect();
+        let shares: Vec<f32> = tracks.iter().map(|t| if let Track::Share(n) = t { *n } else { 0.0 }).collect();
+        let gaps = gap * (count as i32 - 1);
+        let mut narrowest = alloc::vec![0; count];
+        for (m, [_, c, _, span]) in &cells {
+            if *span == 1 && tracks[*c] == Track::Auto {
+                let (min, max) = self.extent(*m);
+                (widths[*c], narrowest[*c]) = (widths[*c].max(max), narrowest[*c].max(min));
+            }
+        }
+        let free = whole - gaps - widths.iter().sum::<i32>();
+        if free < 0 {
+            let give: Vec<f32> = widths.iter().zip(&narrowest).zip(&tracks).map(|((w, n), t)| if *t == Track::Auto { (w - n).max(0) as f32 } else { 0.0 }).collect();
+            let most = give.iter().sum::<f32>() as i32;
+            widths.iter_mut().zip(share((-free).min(most), &give)).for_each(|(w, less)| *w -= less);
+        } else if shares.iter().any(|s| *s > 0.0) {
+            widths.iter_mut().zip(share(free, &shares)).for_each(|(w, more)| *w += more);
+        } else if matches!(s.justify, Align::Start | Align::Stretch) {
+            let open: Vec<f32> = tracks.iter().map(|t| (*t == Track::Auto) as u8 as f32).collect();
+            widths.iter_mut().zip(share(free, &open)).for_each(|(w, more)| *w += more);
+        }
+        let used = gaps + widths.iter().sum::<i32>();
+        let mut lefts = Vec::from([left + if s.justify == Align::Center { (whole - used).max(0) / 2 } else { 0 }]);
+        for w in &widths {
+            lefts.push(lefts[lefts.len() - 1] + w + gap);
+        }
+
+        // Each at the top first; then it is known how high the rows are.
+        let y = self.flow.y;
+        let mut heights: Vec<i32> = (0..rows).map(|r| match s.rows.get(r) {
+            Some(Track::Px(l)) if !l.has_percent() => l.of(0).unwrap_or(0).max(0),
+            _ => 0,
+        }).collect();
+        let mut done = Vec::new();
+        for (m, [r, c, down, span]) in cells {
+            let from = self.items.len();
+            let (h, placed) = self.member(m, lefts[c], y, lefts[c + span] - gap - lefts[c]);
+            done.push((m, from..self.items.len(), h, placed, r, down));
+        }
+        done.sort_by_key(|d| d.5);
+        for (_, _, h, _, r, down) in &done {
+            let missing = h - s.gap[0] * (*down as i32 - 1) - heights[*r..r + down].iter().sum::<i32>();
+            if missing > 0 {
+                heights[r + down - 1] += missing;
+            }
+        }
+        let spare = least - heights.iter().sum::<i32>() - s.gap[0] * (heights.len() as i32 - 1);
+        if spare > 0 && !heights.is_empty() {
+            let of = |r: usize| match s.rows.get(r) {
+                Some(Track::Share(n)) => *n,
+                Some(Track::Px(_)) => 0.0,
+                _ => 0.001,
+            };
+            let weights: Vec<f32> = (0..heights.len()).map(of).collect();
+            heights.iter_mut().zip(share(spare, &weights)).for_each(|(h, more)| *h += more);
+        }
+        let mut tops = Vec::from([0]);
+        for h in &heights {
+            tops.push(tops[tops.len() - 1] + h + s.gap[0]);
+        }
+        for (m, range, h, mut placed, r, down) in done {
+            shift(&mut self.items[range.clone()], 0, tops[r]);
+            placed.rect.y += tops[r];
+            self.align(m, range, tops[r + down] - s.gap[0] - tops[r] - h, placed, s.items);
+        }
+        self.flow.y = y + (tops[tops.len() - 1] - s.gap[0]).max(0);
     }
 
     // Tables.
@@ -1565,7 +2073,7 @@ impl<'a> Layout<'a> {
                 if self.style(ground).background == 0 && self.style(above).display == Display::RowGroup {
                     ground = above;
                 }
-                self.items.extend(decoration(self.style(ground), Rect::default()));
+                self.items.extend(self.decoration(ground, Rect::default()));
             }
             while let Some(c) = cells.next_if(|c| c.row == r) {
                 let w = lefts[c.column + c.span] - t.spacing - lefts[c.column];
@@ -1577,7 +2085,7 @@ impl<'a> Layout<'a> {
             for i in &ending[r] {
                 h = h.max(done[*i].2 - (y - tops[t.cells[*i].row]));
             }
-            grounds.push(Placed { rect: Rect { x: left, y, w: lefts[widths.len()] - left, h }, at, node: ground, pressed: false });
+            grounds.push(Placed { rect: Rect { x: left, y, w: lefts[widths.len()] - left, h }, at, node: ground, pressed: false, bare: true });
             y += h.max(0) + t.spacing;
         }
         for g in grounds {
@@ -1646,7 +2154,8 @@ impl<'a> Layout<'a> {
                     }
                     size
                 }
-                Display::Flex | Display::Grid => {
+                Display::Grid => self.grid_extent(n, s),
+                Display::Flex => {
                     let members = self.members(n);
                     let gaps = s.gap[1] * (members.len() as i32 - 1).max(0);
                     let (mut least, mut widest, mut sum_least, mut sum) = (0, 0, gaps, gaps);
@@ -1655,13 +2164,10 @@ impl<'a> Layout<'a> {
                         (least, widest) = (least.max(min), widest.max(max));
                         (sum_least, sum) = ((sum_least + min).min(100_000), (sum + max).min(100_000));
                     }
-                    let columns = s.tracks.len() as i32;
-                    match s.display {
-                        Display::Flex if s.column => (least, widest),
-                        Display::Flex if s.wraps => (least, sum),
-                        Display::Flex => (sum_least, sum),
-                        _ if columns > 1 => (least, (widest * columns + s.gap[1] * (columns - 1)).min(100_000)),
-                        _ => (least, widest),
+                    match () {
+                        _ if s.column => (least, widest),
+                        _ if s.wraps => (least, sum),
+                        _ => (sum_least, sum),
                     }
                 }
                 _ => {

@@ -16,6 +16,7 @@ vayra_vault = { path = "../vault" }
 vayra_link = { path = "../link" }
 vayra_web = { path = "../web" }
 vayra_media = { path = "../media" }
+vayra_picture = { path = "../picture" }
 vayra_script = { path = "../script" }
 # Network and cryptography come from established projects.
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dns", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns"] }

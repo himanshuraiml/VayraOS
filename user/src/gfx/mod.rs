@@ -1,7 +1,7 @@
 //! Drawing into memory: shapes with smooth edges, text and icons.
 
 mod aa_font;
-mod fonts;
+pub mod fonts;
 pub mod kit;
 pub mod theme;
 

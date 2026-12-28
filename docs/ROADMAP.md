@@ -143,7 +143,8 @@ only passes unit tests does not count.
 - [x] "Continue" opens the page on the other device at the same place
 - [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
 - [x] Sound: a driver for the sound card, a server that mixes what programs play (`soundd`), volume in
-      Settings and with the volume keys, the app Music and the command `play` for MP3 and WAV files
+      Settings and with the volume keys, the app Music and the command `play` for MP3, FLAC and WAV files, with
+      title, artist and picture
 - [x] Logging in to websites: cookies and forms that send data. You stay logged in after a restart if the
       site wants that; the start page lists the sites and logs out of all of them
 - [x] Scripts (JavaScript) with QuickJS-ng, in a program without access to files. Sites made with React,
@@ -151,6 +152,13 @@ only passes unit tests does not count.
 
 - [x] Pages that nobody sees take no memory: they sleep, and come back at the same place
 - [x] Tabs in the Browser
+- [x] Bookmarks, history, search in a page, and selecting and copying its text
+- [x] Downloads, and files that are sent with a form
+- [x] Saved passwords; tabs can be moved, and are there again when the Browser is opened
+- [x] Hindi on web pages
+- [x] WebP, GIF and SVG pictures, drawings in pages, and pictures behind elements
+- [x] Elements placed by hand (`position`, `z-index`), also those that stay in the window, and grids with
+      named areas
 
 - [x] Files with tabs, two folders side by side, lists, icons and columns, a preview, search and a trash
 - [x] QEMU's hardware acceleration on Macs with an Apple processor
@@ -158,7 +166,7 @@ only passes unit tests does not count.
 - [x] Programs give memory back before they end, and can have several threads
 - [x] Shell with pipes, redirection, patterns, history, completion, variables, aliases and scripts
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
-- [x] Pictures (PNG, JPEG, BMP) and Archive (zip, tar, tar.gz), opened from Files
+- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, tar, tar.gz), opened from Files
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -174,7 +182,9 @@ only passes unit tests does not count.
 - Apps say where the mouse should look different (text, links); `wm` does so at the edges of windows, while
   moving them, and for apps that do not answer.
 - In Settings, Ctrl+F searches, Up and Down go through the pages, Esc goes back.
-- The boot splash of the kit is not used.
+- `init` shows the boot splash of the kit, with the name VayraOS, from its first moment until the desktop
+  draws over it: for at least one second (`SHOWN_MS` in `user/src/splash.rs`), because starting can take
+  less than 0.2 s. The shell on the serial port does not wait for that.
 
 ### Files
 
@@ -213,6 +223,22 @@ only passes unit tests does not count.
 - Links that ask for a new window open a tab in front, Ctrl and a click opens one behind. Scripts may open
   one tab for each click or key of the user, never without.
 - At most 20 tabs in a window, and about 6 of them awake.
+- Dragging a tab moves it, and so do Ctrl+Shift+PageUp and PageDown.
+- The first window brings back its tabs when it is opened again. Closing every tab leaves nothing to
+  bring back. After a crash they come back asleep, so that a bad page cannot do it again.
+
+### Every day with the Browser
+
+- The star or Ctrl+D keeps a page as a bookmark, Ctrl+H shows the history. Both are pages of the Browser
+  itself, where entries can be deleted.
+- Ctrl+F finds text in a page. The mouse selects text in windows that are at least 560 pixels wide; in
+  narrower ones it moves the page. Ctrl+C copies, Ctrl+A selects everything.
+- What cannot be shown, or what a site sends to be saved, goes to `/Documents/Downloads`: at most 4 at once,
+  and never over another file. That folder is the only one the Browser may write to.
+- A form that wants a file opens Files, where the user chooses one. The Browser can then read this file and
+  no other. A page never learns its folder.
+- The Browser offers to keep a password after a login. It fills in only after a click, and only on the very
+  same site. Passwords are kept in its private folder, and only on encrypted disks.
 
 ### Memory of pages
 
@@ -255,12 +281,20 @@ only passes unit tests does not count.
 - `webscript` gets a copy of the page and sends it back when scripts have changed it; the Browser draws
   it. What a page writes to its console is shown on the serial port as `[page] ...`.
 
+### Pictures
+
+- `picture/` reads GIF, WebP and SVG. The decoder for WebP comes from the project `image-webp` (MIT or
+  Apache-2.0), changed to need no operating system; the rest is ours. Its tests compare with the original tools.
+- Drawings (SVG) are drawn in the size in which they are shown. Text, filters, masks and patterns in them are
+  left out. Films in WebP show their first picture; GIF films move in Pictures but not in the Browser.
+- Pictures never changes a file: what was cropped or turned is saved as a new PNG file next to it.
+
 ### Sound
 
 - Each program shares one second of memory with `soundd`, which checks every number in it. The device
   is off while nothing plays. Apps can play without asking, but only the desktop changes the volume.
 - `media/` reads files in small parts, so a long song needs no more memory than a short one. MP3 is
-  decoded by the crate `nanomp3`, which has no unsafe code.
+  decoded by the crate `nanomp3`, which has no unsafe code; FLAC by `media/src/flac.rs`.
 
 ### Fonts
 
@@ -272,22 +306,23 @@ only passes unit tests does not count.
 
 ## Known limits
 
-- Browser: no video, or WebP, GIF and SVG pictures. No background pictures.
-  Elements placed by hand (`position`) and grids with named areas are shown one below the other, so
-  some pages look different. No text selection, no search in a page, no saved bookmarks.
+- Browser: no video and no AVIF pictures. Of colours that flow into each other, only the first is shown behind
+  elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
+  hand that are fully outside. Pictures that are part of the address (`data:`) are not shown.
 - Scripts: no canvas, WebSocket, workers, frames, and no events when the mouse only moves over
   something. Questions of a page (`confirm`) are answered with no. `Content-Security-Policy` is not
   read, and requests to other sites that would need to ask first (CORS preflight) are refused. Dates and
   numbers are written in English. Checks against robots (Cloudflare, for example) do not let us in.
 - Large sites need more memory with scripts: with 128 MB some are shown without them. `scripts/run.sh`
   gives the machine 4 GB. They are slow in QEMU.
-- What a page keeps only in its memory, such as a game, is lost when it sleeps. Tabs cannot be moved, and
-  are not kept when the window is closed.
-- No saved passwords, no passkeys and no sending of files.
-- Web pages show no Hindi yet, although the apps do. Chinese, Arabic and emoji are missing everywhere.
+- What a page keeps only in its memory, such as a game, is lost when it sleeps. Only the tabs
+  of the first window are kept when it is closed.
+- No passkeys, and no passwords kept on disks without encryption. A form can send one file for each field,
+  and scripts cannot look into a chosen file, so sites that send files with scripts do not work yet.
+- Chinese, Arabic and emoji are missing everywhere.
 
-- Music reads no titles or pictures inside the files, and there are no FLAC, AAC or OGG files, no
-  recording, and no sound in the Browser. Lengths of some MP3 files are estimates.
+- Music plays no AAC or OGG files. There is no recording, and no sound in the
+  Browser. Lengths of some MP3 files are estimates.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
@@ -300,8 +335,7 @@ only passes unit tests does not count.
 - Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
 - Keyboards have the US layout, so Hindi and other scripts can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
-- Pictures shows no GIF, WebP or SVG and does not change files. Archives with a password, 7z and rar cannot
-  be opened.
+- Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
 - If `fsd` itself stops, files are unavailable until a restart.
 - The shell runs nothing in the background (`&`), and `if`, `while` and `for` cannot be part of a pipe.

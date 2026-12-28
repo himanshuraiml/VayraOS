@@ -617,6 +617,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_picture"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "vayra_web",
+]
+
+[[package]]
 name = "vayra_script"
 version = "0.1.0"
 dependencies = [

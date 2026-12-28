@@ -193,3 +193,87 @@ fn damaged_files_do_no_harm() {
     noise[..12].copy_from_slice(b"RIFF\0\0\0\0WAVE");
     assert!(open(&noise).is_err(), "{}", format!("{:?}", &noise[..12]));
 }
+
+const FLAC: [(&str, &[u8]); 3] =
+    [("stereo", include_bytes!("samples/stereo.flac")), ("deep", include_bytes!("samples/deep.flac")), ("noise", include_bytes!("samples/noise.flac"))];
+
+/// Number of pairs, and a sum of all bytes.
+const STEREO: (usize, u64) = (24000, 0x2f9f30f3917ce7e5);
+const DEEP: (usize, u64) = (14400, 0x3a6de4b625c565d5);
+const NOISE: (usize, u64) = (48000, 0x19e8ab755b13879d);
+
+#[test]
+fn flac_files_give_exactly_what_was_packed() {
+    for (name, data) in FLAC {
+        let all = rest(&mut open(data).unwrap());
+        // What ffmpeg says is in them, as 16 bits.
+        let sum = all.iter().flatten().flat_map(|s| s.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+        let wanted = match name {
+            "stereo" => STEREO,
+            "deep" => DEEP,
+            _ => NOISE,
+        };
+        assert_eq!((all.len(), sum), wanted, "{name}");
+    }
+}
+
+#[test]
+fn flac_files_go_on_anywhere() {
+    let whole = rest(&mut open(FLAC[2].1).unwrap());
+    for to in [0, 5_000, 40_000, 47_000, 48_000] {
+        let mut s = open(FLAC[2].1).unwrap();
+        s.seek(to);
+        let at = s.position() as usize;
+        assert!(at <= to as usize && to as usize - at < 40_000, "{to}: {at}");
+        assert_eq!(rest(&mut s), &whole[at..], "{to}");
+    }
+}
+
+#[test]
+fn what_files_say_about_themselves() {
+    let of = |data: &[u8]| tags(&mut File(data.to_vec()));
+    let t = of(FLAC[0].1);
+    assert_eq!((&*t.title, &*t.artist, &*t.album), ("Ein Stück", "Somebody", "हिन्दी"));
+    assert!(t.picture.starts_with(b"\x89PNG"));
+    let t = of(include_bytes!("samples/tagged.mp3"));
+    assert_eq!((&*t.title, &*t.artist, &*t.album), ("Ein Stück", "Somebody", "हिन्दी"));
+    assert!(t.picture.starts_with(b"\x89PNG"));
+    // The oldest kinds.
+    let mut old = Vec::from(*b"TAG");
+    old.resize(128, 0);
+    old[3..7].copy_from_slice(b"Song");
+    old[33..36].copy_from_slice(b"Two");
+    let t = of(&[&[0; 200][..], &old].concat());
+    assert_eq!((&*t.title, &*t.artist), ("Song", "Two"));
+    assert_eq!(of(b"ID3\x02\0\0\0\0\0\x0dTT2\0\0\x05\0Song").title, "Song");
+    assert_eq!(of(b""), Tags::default());
+}
+
+#[test]
+fn damaged_flac_files_and_tags() {
+    let mut seed = 7u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for round in 0..300 {
+        for file in [FLAC[0].1, FLAC[1].1, include_bytes!("samples/tagged.mp3")] {
+            let mut data = file.to_vec();
+            // Mostly at the start, where sizes stand.
+            for _ in 0..1 + random() % 5 {
+                let at = random() % if round % 2 == 0 { 400 } else { data.len() };
+                data[at] = random() as u8;
+            }
+            if round % 5 == 0 {
+                data.truncate(random() % data.len());
+            }
+            tags(&mut File(data.clone()));
+            if let Ok(mut s) = open(&data) {
+                s.seek(random() as u64 % 100_000);
+                rest(&mut s);
+            }
+        }
+    }
+}

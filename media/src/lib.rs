@@ -1,4 +1,4 @@
-//! Reads sound files (MP3 and WAV) and brings them to the format of the sound server:
+//! Reads sound files (MP3, FLAC and WAV) and brings them to the format of the sound server:
 //! 48 kHz, left and right, 16 bits. Only small parts of a file are in memory at a time.
 //!
 //! Files come from strangers: whatever they contain, reading ends, does not panic and needs
@@ -8,9 +8,13 @@
 
 extern crate alloc;
 
+mod flac;
 mod mp3;
 mod rate;
+mod tags;
 mod wav;
+
+pub use tags::{tags, Tags};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -53,6 +57,7 @@ struct Facts {
 
 enum Decoder {
     Mp3(mp3::Mp3),
+    Flac(flac::Flac),
     Wav(wav::Wav),
 }
 
@@ -73,6 +78,9 @@ impl<S: Source> Sound<S> {
         let (decoder, facts) = if is_wav {
             let (d, f) = wav::Wav::open(&mut source)?;
             (Decoder::Wav(d), f)
+        } else if let Some(at) = flac::start(&mut source)? {
+            let (d, f) = flac::Flac::open(&mut source, at)?;
+            (Decoder::Flac(d), f)
         } else {
             let (d, f) = mp3::Mp3::open(&mut source)?;
             (Decoder::Mp3(d), f)
@@ -106,6 +114,7 @@ impl<S: Source> Sound<S> {
         let to = ((to as u128 * self.facts.rate as u128 / RATE as u128) as u64).min(length);
         self.position = match &mut self.decoder {
             Decoder::Mp3(d) => d.seek(to, length),
+            Decoder::Flac(d) => d.seek(&mut self.source, to),
             Decoder::Wav(d) => d.seek(to),
         };
         self.converter = Converter::new(self.facts.rate);
@@ -117,6 +126,7 @@ impl<S: Source> Sound<S> {
         self.decoded.clear();
         let (more, rate) = match &mut self.decoder {
             Decoder::Mp3(d) => d.read(&mut self.source, &mut self.decoded)?,
+            Decoder::Flac(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
             Decoder::Wav(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
         };
         self.position += self.decoded.len() as u64;

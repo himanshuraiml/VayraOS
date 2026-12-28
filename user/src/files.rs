@@ -164,7 +164,10 @@ fn call(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn call_cap(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<(Vec<u8>, Option<Cap>)> {
-    let to = env::files().ok_or(FileError::NoFiles)?;
+    call_with(env::files().ok_or(FileError::NoFiles)?, op, path, a, b, data)
+}
+
+fn call_with(to: Cap, op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<(Vec<u8>, Option<Cap>)> {
     if path.len() > MAX_PATH || data.len() > CHUNK {
         return Err(FileError::PathTooLong);
     }
@@ -217,6 +220,47 @@ fn decode_usage(b: &[u8]) -> Usage {
 
 pub fn stat(path: &str) -> Result<Stat> {
     call(Op::Stat, path, 0, 0, &[]).map(|b| decode_stat(&b))
+}
+
+/// A file that the user has chosen for this program (see `windows::choose`). It reaches
+/// nothing else.
+pub struct Chosen {
+    pub path: String,
+    pub size: u64,
+    files: Cap,
+}
+
+impl Chosen {
+    /// `None` if it is not a file that can be read.
+    pub fn new(path: String, files: Cap) -> Option<Self> {
+        let mut chosen = Self { path, size: 0, files };
+        let stat = decode_stat(&call_with(files, Op::Stat, &chosen.path, 0, 0, &[]).ok()?.0);
+        chosen.size = stat.size;
+        (stat.kind == Kind::File).then_some(chosen)
+    }
+
+    pub fn name(&self) -> &str {
+        file_name(&self.path)
+    }
+
+    /// Up to `most` bytes; fewer only at the end of the file or if there is an error.
+    pub fn read(&self, from: u64, most: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < most {
+            let wanted = CHUNK.min(most - out.len()) as u64;
+            match call_with(self.files, Op::Read, &self.path, from + out.len() as u64, wanted, &[]) {
+                Ok((part, _)) if !part.is_empty() => out.extend_from_slice(&part),
+                _ => break,
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Chosen {
+    fn drop(&mut self) {
+        let _ = self.files.close();
+    }
 }
 
 pub fn make_folder(path: &str) -> Result<()> {

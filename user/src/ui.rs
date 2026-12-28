@@ -99,6 +99,9 @@ pub trait App {
         None
     }
 
+    /// The user has chosen a file (see [`windows::choose`]).
+    fn chosen(&mut self, _ui: &mut Ui, _file: files::Chosen) {}
+
     /// Whether the window may close now.
     fn close(&mut self, _ui: &mut Ui) -> bool {
         true
@@ -116,6 +119,8 @@ pub struct Ui {
     pub modifiers: i32,
     /// After how long something that nobody sees should sleep.
     pub sleep_after_ms: u64,
+    /// It quits because the server has got what [`App::rest`] returned.
+    sleeps: bool,
     title: String,
     wake_at: Option<u64>,
     /// See [`Ui::cursor`]; and what the server knows.
@@ -165,6 +170,7 @@ fn open_and_run(
         area: Rect::default(),
         event: Event::None,
         quit: false,
+        sleeps: false,
         modifiers: 0,
         sleep_after_ms: 300_000,
         title: title.into(),
@@ -200,7 +206,7 @@ fn open_and_run(
             if is_extra {
                 app.message(&mut ui, data, r.cap, &r);
             } else {
-                resized |= ui.handle(app, data, server)?;
+                resized |= ui.handle(app, data, r.cap, server)?;
             }
         }
         if ui.area.is_empty() || ui.quit {
@@ -230,6 +236,9 @@ fn open_and_run(
             }
         }
     }
+    // The server hears of the end of a program on another way than of its state. If that came
+    // first, it would remove the window. It closes `events` once it has the state.
+    while ui.sleeps && events.receive(&mut buf).is_ok() {}
     Ok(())
 }
 
@@ -250,7 +259,7 @@ fn copy_changed(picture: &[u32], shown: *mut u32, width: usize) -> Option<(i32, 
 
 impl Ui {
     /// Returns whether the size changed.
-    fn handle(&mut self, app: &mut impl App, m: &[u8], server: Cap) -> Result<bool, SysError> {
+    fn handle(&mut self, app: &mut impl App, m: &[u8], cap: Option<Cap>, server: Cap) -> Result<bool, SysError> {
         let ([a, b, c, d, modifiers], _) = decode::<5>(m);
         match m.first().copied().unwrap_or(0) {
             event::RESIZE => {
@@ -302,7 +311,13 @@ impl Ui {
                     memory.close()?;
                     sent?;
                     app.close(self);
-                    self.quit = true;
+                    (self.quit, self.sleeps) = (true, true);
+                }
+            }
+            event::CHOSEN => {
+                let path = String::from_utf8_lossy(&m[1..]).into_owned();
+                if let Some(file) = cap.and_then(|c| files::Chosen::new(path, c)) {
+                    app.chosen(self, file);
                 }
             }
             event::CLOSE => {
@@ -483,6 +498,12 @@ impl Ui {
                     let text = windows::paste().unwrap_or_default();
                     field.insert(text.lines().next().unwrap_or(""));
                 }
+                (_, Some(b'a')) => field.select_all(),
+                (_, Some(c @ (b'c' | b'x'))) => {
+                    if field.replace && !field.secret && windows::copy(&field.text) && c == b'x' {
+                        field.insert("");
+                    }
+                }
                 _ => field.key(k),
             }
         }
@@ -613,6 +634,11 @@ impl Field {
             replace: !text.is_empty(),
             secret: false,
         }
+    }
+
+    pub fn select_all(&mut self) {
+        self.cursor = self.text.len();
+        self.replace = !self.text.is_empty();
     }
 
     fn insert(&mut self, new: &str) {

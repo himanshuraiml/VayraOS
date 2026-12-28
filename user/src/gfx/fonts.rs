@@ -27,7 +27,7 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    pub fn as_glyph(&self) -> Glyph<'_> {
+    pub(super) fn as_glyph(&self) -> Glyph<'_> {
         let Self { x, y, w, h, advance, .. } = *self;
         Glyph { coverage: &self.coverage, x, y, w, h, advance }
     }
@@ -57,7 +57,8 @@ struct Fonts {
 
 static FONTS: Mutex<Option<Fonts>> = Mutex::new(None);
 
-fn is_devanagari(c: char) -> bool {
+/// Letters that are joined, so that a text cannot be drawn one by one.
+pub fn is_devanagari(c: char) -> bool {
     matches!(c, '\u{900}'..='\u{97F}' | '\u{A8E0}'..='\u{A8FF}' | '\u{1CD0}'..='\u{1CFF}')
 }
 
@@ -66,6 +67,14 @@ fn is_devanagari(c: char) -> bool {
 pub fn part(font: Font, text: &str) -> usize {
     if font == Font::Mono || !text.starts_with(is_devanagari) {
         return syllable(text).max(1);
+    }
+    joined(text)
+}
+
+/// How many bytes at the start of `text` are words of Devanagari; 0 if it begins otherwise.
+pub fn joined(text: &str) -> usize {
+    if !text.starts_with(is_devanagari) {
+        return 0;
     }
     let other = |c: char| !is_devanagari(c) && !matches!(c, '\u{200C}' | '\u{200D}');
     text.find(other).unwrap_or(text.len())

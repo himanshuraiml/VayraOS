@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub use new_os_hal::http::Url;
-pub use new_os_hal::http::{is_token, may_add, Extras, Form};
+pub use new_os_hal::http::{is_token, may_add, Extras, Form, Save};
 use new_os_hal::http::{parse_head, Head, HttpError};
 
 use crate::net::Stream;
@@ -85,6 +85,11 @@ pub fn follow(url: &Url, to: &str) -> Result<Url, &'static str> {
 
 /// Asks for `url` once: the answer may be a redirection (see [`Download::moved`]) or an error.
 pub fn ask(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extras) -> Result<Download, String> {
+    ask_with(url, authority, compressed, extras, &mut |_, _| None)
+}
+
+/// Like [`ask`]. `part` gives the next part of a file of the form: its number, and from where on.
+pub fn ask_with(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extras, part: Part) -> Result<Download, String> {
     let at = |e: String| format!("{}: {e}", url.host);
     let stream = Stream::connect(&url.host, url.port, TIMEOUT_MS).map_err(|e| at(e.to_string()))?;
     let mut connection = if url.secure {
@@ -93,8 +98,8 @@ pub fn ask(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extra
         Connection::Plain(stream)
     };
     connection.send(url.request(compressed, extras).as_bytes()).map_err(at)?;
-    if let Some(form) = extras.form.as_ref().filter(|f| !f.data.is_empty()) {
-        connection.send(&form.data).map_err(at)?;
+    if let Some(form) = &extras.form {
+        send_form(form, &mut connection, part).map_err(at)?;
     }
     let mut data = Vec::new();
     let (head, used) = loop {
@@ -117,6 +122,27 @@ pub fn ask(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extra
         connection,
         rest: data,
     })
+}
+
+/// See [`ask_with`].
+pub type Part<'a> = &'a mut dyn FnMut(usize, u64) -> Option<Vec<u8>>;
+
+/// Exactly as long as [`Form::len`] says, or an error.
+fn send_form(form: &Form, connection: &mut Connection, part: Part) -> Result<(), String> {
+    let mut sent = 0;
+    let mut send = |data: &[u8]| if data.is_empty() { Ok(()) } else { connection.send(data) };
+    for (i, (at, len)) in form.files.iter().enumerate() {
+        send(form.data.get(sent..*at).unwrap_or(&[]))?;
+        sent = *at;
+        let mut done = 0;
+        while done < *len {
+            let data = part(i, done).filter(|d| !d.is_empty()).ok_or("a file to be sent could not be read")?;
+            let fits = data.len().min((*len - done).min(usize::MAX as u64) as usize);
+            send(&data[..fits])?;
+            done += fits as u64;
+        }
+    }
+    send(form.data.get(sent..).unwrap_or(&[]))
 }
 
 impl Download {

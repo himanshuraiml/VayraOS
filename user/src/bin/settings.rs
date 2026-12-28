@@ -512,6 +512,9 @@ impl Settings {
             access.internet ^= true;
         }
         p.note("Changes count when the app is started again.");
+        if APPS[i].name == "browser" {
+            p.note("It can always save downloads in Documents/Downloads. Files that you send are chosen in Files; it sees no others.");
+        }
         if access != self.access[i] {
             self.access[i] = access;
             self.keep(settings::save_access(&APPS[i], access));

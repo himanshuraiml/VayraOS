@@ -100,6 +100,10 @@ struct Files {
     reports: Cap,
     /// A program that does something with files, and what it said.
     helper: Option<Helper>,
+    /// The user is to choose a file for another app.
+    choose: bool,
+    /// It was started for that and is not needed any more.
+    done: bool,
 }
 
 fn main(_: u64) -> u32 {
@@ -108,7 +112,8 @@ fn main(_: u64) -> u32 {
         return 1;
     }
 
-    let start = match env::args().get(1) {
+    let choose = env::args().get(1).is_some_and(|a| a == windows::CHOOSE);
+    let start = match env::args().get(1).filter(|_| !choose) {
         Some(path) => files::full_path(path),
         None => "/Documents".into(),
     };
@@ -152,6 +157,8 @@ fn main(_: u64) -> u32 {
         status: Ok(String::new()),
         reports,
         helper: None,
+        choose,
+        done: false,
     };
 
     app.discover_places();
@@ -436,6 +443,9 @@ impl Files {
         let is_dir = item.entry.stat.kind == Kind::Dir;
         if is_dir {
             self.navigate_active(&path);
+        } else if self.choose {
+            let message = windows::encode(windows::request::CHOSEN, &[], path.as_bytes());
+            self.done = env::windows().is_some_and(|w| w.send(&message).is_ok());
         } else {
             // The archive app makes a folder next to the archive.
             let folder = parent(&path);
@@ -1322,6 +1332,21 @@ impl App for Files {
         // 4. Bottom status bar
         let status_r = area.cut_bottom(26);
 
+        if self.choose {
+            let row = area.cut_bottom(46);
+            ui.canvas.fill(row, ui.theme.sidebar);
+            ui.canvas.fill(Rect::new(row.x, row.y, row.w, 1), ui.theme.border);
+            let is_file = self.tab().current().is_some_and(|i| i.entry.stat.kind != Kind::Dir);
+            let yes = Rect::new(row.right() - 104, row.y + 8, 94, 30);
+            let no = Rect::new(yes.x - 100, yes.y, 94, 30);
+            ui.canvas.label(Rect::new(row.x + 12, row.y, no.x - row.x - 20, row.h), "Choose a file for the other app", Font::Ui, ui.theme.text);
+            let escape = ui.key().is_some_and(|k| k.code == key::ESC) && !self.search_open && !self.editing_address;
+            self.done |= ui.button(no, "Cancel", true) || escape;
+            if ui.button(yes, "Choose", is_file) {
+                self.open_selected();
+            }
+        }
+
         // 5. Optional Sidebar (auto-hidden on narrow widths)
         let use_sidebar = self.show_sidebar && !narrow;
         self.places_open &= narrow;
@@ -1415,6 +1440,7 @@ impl App for Files {
         if open {
             self.open_selected();
         }
+        ui.quit |= self.done;
         if let Some(held) = held {
             ui.event = held;
         }
