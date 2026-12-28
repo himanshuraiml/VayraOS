@@ -64,6 +64,8 @@ struct Setup {
     message: String,
     targets: Vec<Target>,
     target: Option<usize>,
+    /// There is a drive with VayraOS: the stick may only have been forgotten.
+    is_there: bool,
     typed: Field,
     job: Option<Job>,
     place: Option<usize>,
@@ -92,6 +94,7 @@ fn main(_: u64) -> u32 {
         message: String::new(),
         targets: Vec::new(),
         target: None,
+        is_there: install::targets().iter().any(|t| t.contents == "VayraOS"),
         typed: Field::default(),
         job: None,
         place: time::PLACES.iter().position(|p| p.1 == zone && zone != 0),
@@ -252,7 +255,7 @@ impl Setup {
 
     fn buttons(&self) -> Buttons {
         let (back, next, enabled, color) = match self.step {
-            Step::Welcome => ("Try it", "Install", true, BLUE),
+            Step::Welcome => ("Try it", if self.is_there { "Install again" } else { "Install" }, true, BLUE),
             Step::Drives => ("Back", "Next", self.target.is_some(), BLUE),
             Step::Erase => ("Back", "Erase and install", self.typed.text == WORD, RED),
             Step::Working => ("", "", false, BLUE),
@@ -342,6 +345,11 @@ impl Setup {
 
     fn welcome(&mut self, p: &mut Page) {
         p.note("");
+        if self.is_there {
+            p.group(1);
+            p.value("VayraOS is already installed on this computer", "");
+            p.note("To use it, take the USB stick out and turn the computer off and on again. Installing again erases the files on the drive.");
+        }
         p.group(2);
         p.value("Try it", "Look around first");
         p.value("Install", "Put VayraOS on a drive");
