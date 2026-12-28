@@ -3,24 +3,33 @@
 
 Usage: scripts/boot_test.py [part of a test name ...]    (needs qemu-system-aarch64, openssl)
 ACCEL=tcg emulates the processor instead of using the one of this Mac.
+MACHINE=pc tests the version for laptops with an Intel or AMD processor, which is always
+emulated on a Mac with an Apple processor (needs qemu-system-x86_64 and its UEFI firmware).
 Independent virtual machines run at the same time.
 Uses temporary disks only; never touches vayraos_disk.img.
 """
-import base64, codecs, io
+import base64, codecs, hashlib, io
 import cmath, gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
-import shutil, tarfile, tempfile, threading, time, zipfile, zlib
+import shutil, tarfile, tempfile, threading, time, uuid, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 from switch import Switch, cables
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGET = "aarch64-unknown-none"
+PC = os.environ.get("MACHINE") == "pc"
+TARGET = "x86_64-unknown-none" if PC else "aarch64-unknown-none"
+# Test drives of PCs have a list of partitions, and this is where the one for files begins.
+FILES_AT = 1 << 20 if PC else 0
 failures = 0
 
 
 def processor():
     """Macs with an Apple processor run the machine directly; ACCEL=tcg emulates it."""
     accel = os.environ.get("ACCEL")
+    if PC:
+        accel = accel or ("hvf" if os.uname().machine == "x86_64" and sys.platform == "darwin" else "tcg")
+        # Has everything that the emulator knows.
+        return ["-accel", accel, "-cpu", "max" if accel == "tcg" else "host"]
     if not accel:
         able = os.uname().machine == "arm64" and subprocess.run(
             ["sysctl", "-n", "kern.hv_support"], capture_output=True, text=True).stdout.strip() == "1"
@@ -40,10 +49,62 @@ def check(name, ok, log=""):
 
 
 def build(target_dir, *extra):
+    """Returns what `machine` starts: a kernel, or for a PC the drive it is on."""
+    if PC:
+        target_dir = target_dir.replace("target", "target/pc", 1).replace("pc/", "pc-")
     subprocess.run(
         ["cargo", "build", "-q", "--release", "-p", "new_os_kernel", "--target", TARGET,
          "--target-dir", os.path.join(ROOT, target_dir), *extra], cwd=ROOT, check=True)
-    return os.path.join(ROOT, target_dir, TARGET, "release", "new_os_kernel")
+    kernel = os.path.join(ROOT, target_dir, TARGET, "release", "new_os_kernel")
+    if not PC:
+        return kernel
+    loader = "x86_64-unknown-uefi"
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "vayra_loader", "--target", loader,
+                    "--target-dir", os.path.join(ROOT, target_dir)], cwd=ROOT, check=True)
+    target_dir = os.path.join(ROOT, target_dir)
+    return make_start(os.path.join(target_dir, "start.img"), target_dir, kernel)
+
+
+def firmware():
+    """The folder with the UEFI firmware that comes with QEMU."""
+    program = os.path.realpath(shutil.which("qemu-system-x86_64") or "")
+    return os.path.join(os.path.dirname(os.path.dirname(program)), "share", "qemu")
+
+
+def make_start(drive, target_dir, kernel, options=""):
+    """The drive or stick that a PC starts from."""
+    loader = os.path.join(target_dir, "x86_64-unknown-uefi", "release", "vayra_loader.efi")
+    subprocess.run(["cargo", "run", "-q", "--release", "-p", "new_os_hal", "--example", "pc_image", "--", drive,
+                    loader, kernel, options], cwd=ROOT, check=True)
+    return drive
+
+
+def machine(kernel, cpus, memory, tmp, kind=None, stick=None):
+    """The command for a machine without devices, except for the drive a PC starts from:
+    `stick` is one at USB instead, or "" for none."""
+    if not PC:
+        return ["qemu-system-aarch64", "-machine", kind or "virt,gic-version=3", "-smp", str(cpus),
+                "-global", "virtio-mmio.force-legacy=false", *PROCESSOR, "-m", memory,
+                "-display", "none", "-kernel", kernel]
+    # The firmware needs a part of it, and the screen has its own.
+    if memory == "128M":
+        memory = "256M"
+    settings = f"{tmp}/uefi{time.monotonic_ns()}"
+    shutil.copy(f"{firmware()}/edk2-i386-vars.fd", settings)
+    return ["qemu-system-x86_64", "-machine", kind or "q35", "-smp", str(cpus), *PROCESSOR, "-m", memory,
+            "-display", "none", "-vga", "none", "-nic", "none",
+            "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={firmware()}/edk2-x86_64-code.fd",
+            "-drive", f"if=pflash,format=raw,unit=1,file={settings}",
+            *([] if stick == "" else ["-drive", f"if=none,id=start,format=raw,snapshot=on,file={stick or kernel}"]),
+            *({None: ["-device", "ide-hd,drive=start,bus=ide.0,bootindex=0"], "": []}.get(
+                stick, ["-device", "qemu-xhci,id=ports", "-device", "usb-storage,bus=ports.0,drive=start,bootindex=0"]))]
+
+
+def devices(options):
+    """The same devices as a PC has them."""
+    if not PC:
+        return list(options)
+    return [o.replace("virtio-net-device", "e1000e").replace("sound-device", "sound-pci") for o in options]
 
 
 class CpuBudget:
@@ -90,34 +151,39 @@ def cpu_seconds(pid):
 
 # The guest reaches this computer at 10.0.2.2.
 NETWORK = ["-netdev", "user,id=n", "-device", "virtio-net-device,netdev=n"]
-RANDOM = ["-device", "virtio-rng-device"]
+# A PC has this in its processor.
+RANDOM = [] if PC else ["-device", "virtio-rng-device"]
+FILE_DISK = "ide-hd,drive=f,bus=ide.1" if PC else "virtio-blk-device,drive=f"
+
+
+def screen(width, height):
+    """Screen, keyboard and mouse. A PC has the last two anyway."""
+    if PC:
+        return ["-device", f"VGA,xres={width},yres={height}"]
+    return ["-device", f"virtio-gpu-device,xres={width},yres={height}",
+            "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]
 
 
 def file_disk_args(path, log=None):
     if not log:
         return ["-drive", f"file={path},if=none,format=raw,id=f",
-                "-device", "virtio-blk-device,drive=f"]
+                "-device", FILE_DISK]
     # Records every write and flush, to replay power cuts from.
     return ["-blockdev", f"driver=file,filename={path},node-name=data",
             "-blockdev", f"driver=file,filename={log},node-name=log",
             "-blockdev", "driver=blklogwrites,file=data,log=log,node-name=f",
-            "-device", "virtio-blk-device,drive=f"]
+            "-device", FILE_DISK]
 
 
 def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), settle=0.0,
-           machine="virt,gic-version=3", idle=None, files=None):
+           kind=None, idle=None, files=None):
     """Boots, waits for `until` in the serial log, types `keys`, returns the log."""
     with tempfile.TemporaryDirectory() as tmp:
         log_path = os.path.join(tmp, "serial.log")
-        cmd = ["qemu-system-aarch64", "-machine", machine, "-smp", str(cpus),
-               "-global", "virtio-mmio.force-legacy=false", *PROCESSOR,
-               "-m", memory, "-display", "none", "-monitor", "stdio",
-               "-serial", "file:" + log_path, "-kernel", kernel]
+        cmd = [*machine(kernel, cpus, memory, tmp, kind), "-monitor", "stdio", "-serial", "file:" + log_path]
         if disk:
-            cmd += ["-device", "virtio-gpu-device", "-device", "virtio-keyboard-device",
-                    "-device", "virtio-tablet-device",
-                    "-drive", f"file={disk},if=none,format=raw,id=h",
-                    "-device", "virtio-blk-device,drive=h", *NETWORK, *RANDOM]
+            cmd += ["-drive", f"file={disk},if=none,format=raw,id=h",
+                    "-device", FILE_DISK.replace("=f", "=h"), *screen(1280, 800), *devices(NETWORK), *RANDOM]
         if files:
             cmd += file_disk_args(files)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
@@ -156,33 +222,65 @@ def selftest(cpus, verbose=False, expect=(), **options):
 
 def memory_size(mem, want):
     log = boot(kernel, r"\n/\$ |PANIC", memory=mem)
+    if PC:  # The firmware keeps a little.
+        kib = int(mem[:-1]) << (20 if mem[-1] == "G" else 10)
+        found = re.search(r"free=\d+ KiB of (\d+) KiB", log)
+        fits = found and kib * 0.98 < int(found[1]) < kib
+    else:
+        fits = want in log
     check(f"boots to a shell with {mem}, without a disk",
-          want in log and "/$ " in log and "PANIC" not in log, log)
+          fits and "/$ " in log and "PANIC" not in log, log)
 
 
-def new_disk(tmp, mib=1):
-    disk = os.path.join(tmp, f"disk{mib}.img")
+def partitions(sectors, parts):
+    """Start and end of a drive with these `(kind, first, last)`, as other systems divide it."""
+    entries = b"".join(uuid.UUID(kind).bytes_le + uuid.uuid4().bytes_le + struct.pack("<3Q", first, last, 0)
+                       + "VayraOS".encode("utf-16le").ljust(72, b"\0") for kind, first, last in parts).ljust(16384, b"\0")
+    drive = uuid.uuid4().bytes_le
+
+    def head(here, other, at):
+        h = lambda crc: struct.pack("<8s4I4Q16sQ3I", b"EFI PART", 0x10000, 92, crc, 0, here, other, 34, sectors - 34,
+                                    drive, at, 128, 128, zlib.crc32(entries))
+        return h(zlib.crc32(h(0))).ljust(512, b"\0")
+
+    old = b"\0" * 446 + struct.pack("<8B2I", 0, 0, 2, 0, 0xEE, 255, 255, 255, 1, sectors - 1) + b"\0" * 48 + b"\x55\xaa"
+    return old + head(1, sectors - 1, 2) + entries, entries + head(sectors - 1, 1, sectors - 33)
+
+
+FILES_KIND = "56415952-414F-4653-8A01-6C1D5B0E9327"
+
+
+def new_disk(tmp, mib=1, name=None, content=b""):
+    """An empty disk for files. For a PC that is a part of a drive."""
+    disk = os.path.join(tmp, name or f"disk{mib}.img")
     with open(disk, "wb") as f:
-        f.truncate(mib << 20)
+        f.truncate((mib << 20) + 2 * FILES_AT)
+        if PC:
+            sectors = (mib + 2) * 2048
+            start, end = partitions(sectors, [(FILES_KIND, 2048, (mib + 1) * 2048 - 1)])
+            f.write(start)
+            f.seek(-len(end), 2)
+            f.write(end)
+        f.seek(FILES_AT)
+        f.write(content)
     return disk
 
 
 class Shell:
     """A machine without display, driven through the shell on its serial port."""
 
-    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True, reserved=False, memory="128M"):
+    def __init__(self, files=None, log=None, cpus=2, extra=(), random=True, reserved=False, memory="128M",
+                 stick=None):
         self.cpus = 0 if reserved else cpus
-        budget.take(self.cpus)
-        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-smp", str(cpus),
-               "-global", "virtio-mmio.force-legacy=false", *PROCESSOR, "-m", memory,
-               "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
-               *(RANDOM if random else []), *extra]
+        self.p, self.text, self.at = None, "", 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.folder = tempfile.TemporaryDirectory()
+        cmd = [*machine(kernel, cpus, memory, self.folder.name, stick=stick), "-monitor", "none", "-serial", "stdio",
+               *(RANDOM if random else []), *devices(extra)]
         if files:
             cmd += file_disk_args(files, log)
+        budget.take(self.cpus)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-        self.text = ""
-        self.at = 0
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def __enter__(self):
         return self
@@ -195,6 +293,7 @@ class Shell:
             self.p.kill()
             self.p.wait()
             self.p = None
+            self.folder.cleanup()
             budget.give(self.cpus)
 
     def type(self, text):
@@ -254,7 +353,7 @@ def storage(name, test, cpus=0):
             for s in shells:
                 s.cut_power()
             budget.give(cpus)
-        logs = "\n=== next machine ===\n".join(s.text[-3000:] for s in shells)
+        logs = "\n=== next machine ===\n".join(s.text[-int(os.environ.get("LOG", 3000)):] for s in shells)
         panicked = any("PANIC" in s.text for s in shells)
         check(name, not problems and not panicked, f"wrong: {problems}\n{logs}")
 
@@ -402,6 +501,9 @@ def restarts(tmp, start):
                           for n, t in [("netd", "running"), ("linkd", "running"), ("soundd", "not available")])
         for i in range(1, 4):
             out = s.run("service restart netd")
+            # Its line would get into the next command.
+            if s.text.count("linkd has stopped") < i:
+                s.until("linkd has stopped\n")
             yield f"network works after restart {i}: {out!r}", get().endswith("hello\n")
         listing = s.run("service")
         yield f"both were started again: {listing}", all(
@@ -447,12 +549,9 @@ def other_disks(tmp, start):
         s.run("sync")
     with open(disk, "r+b") as f:  # Both superblocks, as only a broken disk would do.
         for at in (100, 4196):
-            f.seek(at)
+            f.seek(FILES_AT + at)
             f.write(b"\xff" * 8)
-    foreign = os.path.join(tmp, "foreign.img")
-    with open(foreign, "wb") as f:
-        f.write(b"\0" * 1024 + os.urandom(1 << 20))
-        f.truncate(16 << 20)
+    foreign = new_disk(tmp, 16, "foreign.img", b"\0" * 1024 + os.urandom(1 << 20))
     for path, message in ((disk, "Cannot open the disk"), (foreign, "does not know")):
         before = open(path, "rb").read()
         with start(path) as s:
@@ -498,20 +597,27 @@ def power_cuts(tmp, start, seed):
         time.sleep(rng.random() / 5)
         s.cut_power()
         synced = int(re.findall(r"synced (\d+)\n", s.text)[-1])
-    total = sum(1 for _ in replay(log, 8 << 20))
+    size = os.path.getsize(disk)
+    with open(disk, "rb") as f:
+        # Nothing writes to these, so they are not in the log.
+        around = f.read(FILES_AT), size - FILES_AT
+        f.seek(around[1])
+        around += (f.read(),)
+    total = sum(1 for _ in replay(log, size))
     yield f"log has enough entries ({total})", total > 60
     if total <= 60:
         return
     # Writes of the header and the superblocks are the interesting moments: try right after some of them, too.
-    heads = [i for i, (_, w) in enumerate(replay(log, 8 << 20)) if w and w[-1][0] < 16384]
+    heads = [i for i, (_, w) in enumerate(replay(log, size)) if w and w[-1][0] < FILES_AT + 16384]
     cuts = {total - 1} | set(rng.sample(range(total), 3)) | set(rng.sample(heads, 3))
-    for i, (image, pending) in enumerate(replay(log, 8 << 20)):
+    for i, (image, pending) in enumerate(replay(log, size)):
         if i not in cuts:
             continue
         after = bytearray(image)
         for at, d in pending:
             keep = rng.choice([0, len(d), rng.randrange(len(d) // 512) * 512])
             after[at:at + keep] = d[:keep]
+        after[:FILES_AT], after[around[1]:] = around[0], around[2]
         path = os.path.join(tmp, f"cut{i}.img")
         with open(path, "wb") as f:
             f.write(after)
@@ -538,10 +644,9 @@ class Desktop(Shell):
         self.qmp = None
         self.qmp_path = f"{tmp}/qmp{time.monotonic_ns()}"
         self.size = size
+        self.pointer = None
         super().__init__(files, extra=[
-            "-device", f"virtio-gpu-device,xres={size[0]},yres={size[1]}",
-            "-device", "virtio-keyboard-device", "-device", "virtio-tablet-device",
-            *state_disk, *network,
+            *screen(*size), *state_disk, *network,
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off"], **options)
 
     def command(self, name, **arguments):
@@ -573,8 +678,22 @@ class Desktop(Shell):
 
     def move(self, x, y):
         w, h = self.size
+        if PC:  # This mouse only knows how far it was moved. In the corner it stops.
+            if not self.pointer:
+                self.slide(-2 * w, -2 * h)
+                self.pointer = 0, 0
+            self.slide(x - self.pointer[0], y - self.pointer[1])
+            self.pointer = x, y
+            return
         self.events(("abs", {"axis": "x", "value": (x * 32768 + w // 2) // w}),
                     ("abs", {"axis": "y", "value": (y * 32768 + h // 2) // h}))
+
+    def slide(self, x, y):
+        """Moves the mouse in steps that QEMU can hand over in one go."""
+        steps = max(abs(x), abs(y)) // 240 + 1
+        part = lambda whole, i: whole * (i + 1) // steps - whole * i // steps
+        for i in range(steps):
+            self.events(("rel", {"axis": "x", "value": part(x, i)}), ("rel", {"axis": "y", "value": part(y, i)}))
 
     def button(self, down):
         self.events(("btn", {"button": "left", "down": down}))
@@ -621,7 +740,7 @@ class Desktop(Shell):
             if new == old:
                 return new
             old = new
-            time.sleep(0.12)
+            time.sleep(0.3 if PC else 0.12)
         raise TimeoutError("the screen keeps changing")
 
     def open(self, app):
@@ -891,9 +1010,10 @@ def downloads(tmp, start):
             with start(disk, extra=[*NETWORK, "-rtc", f"base={year}-01-01"]) as s:
                 s.prompt()
                 yield f"in {year}: {reason}", reason in s.run(f"get -c /ca {site.url}/text -")
-    with start(disk, extra=NETWORK, random=False) as s:
-        s.prompt()
-        yield "no source of random numbers: no network", "get: " in s.run("get example.com -")
+    if not PC:  # Every PC has some.
+        with start(disk, extra=NETWORK, random=False) as s:
+            s.prompt()
+            yield "no source of random numbers: no network", "get: " in s.run("get example.com -")
     with start(disk) as s:
         s.prompt()
         yield "no network card", "no network" in s.run("get example.com -")
@@ -1296,6 +1416,9 @@ def settings_pages(tmp, start):
         s.settle("wallpaper-orbit")
         yield "wallpaper is kept", "wallpaper=sutra-dark" in settings(s)
         orbit = s.screenshot()
+        if pixel(orbit, 60, 100) == pixel(midnight, 60, 100):
+            s.see(lambda p: pixel(p, 60, 100) != pixel(midnight, 60, 100))
+            orbit = s.settle()
         yield "and shown", pixel(orbit, 60, 100) != pixel(midnight, 60, 100)
         s.click(230, 300)  # Appearance, in the list
         s.settle()
@@ -1307,13 +1430,14 @@ def settings_pages(tmp, start):
         yield "wallpaper of the theme", s.see(lambda p: sum(pixel(p, 60, 100)) > 500)
         s.settle("settings-light-wallpaper")
         page(s, "volume")
-        s.click(809, 186)
-        s.settle("settings-sound")
-        loud = next((int(v[7:]) for v in settings(s) if v.startswith("volume=")), 0)
-        yield f"volume with the mouse: {loud}", 75 <= loud <= 85
-        s.press("left")
-        s.settle()
-        yield "and with keys", f"volume={loud - 5}" in settings(s)
+        if not PC:  # It has no sound yet.
+            s.click(809, 186)
+            s.settle("settings-sound")
+            loud = next((int(v[7:]) for v in settings(s) if v.startswith("volume=")), 0)
+            yield f"volume with the mouse: {loud}", 75 <= loud <= 85
+            s.press("left")
+            s.settle()
+            yield "and with keys", f"volume={loud - 5}" in settings(s)
         s.press("down")  # Password
         s.keyboard("one")
         s.settle("settings-keys")
@@ -1428,7 +1552,9 @@ def login(tmp, start):
         s.click(426 + 54 * APPS.index("term"), 681)
         s.press("meta_l")
         s.press("esc")
-        after = enter(s, "first pass")
+        s.keyboard("first pass\n")
+        s.see(lambda p: pixel(p, 475, 681) == pixel(desktop, 475, 681), 20)
+        after = s.settle()
         s.screenshot("unlocked")
         yield "the right one opens the desktop", pixel(after, 475, 681) == pixel(desktop, 475, 681)
         s.type("ps\n")
@@ -2344,7 +2470,8 @@ def web_daily_files(tmp, start):
             kind, data = site.uploads[-1]
             line = kind.split("boundary=")[1].encode()
             parts = data.split(b"--" + line)
-            yield "with the file exactly as it is", (len(parts) == 4 and parts[1].endswith(b'name="a"\r\n\r\n1\r\n')
+            sent = [(len(p), p[:120]) for p in parts]
+            yield f"with the file ({len(d.photo)}) exactly as it is: {sent}", (len(parts) == 4 and parts[1].endswith(b'name="a"\r\n\r\n1\r\n')
                 and b'filename="photo.png"\r\nContent-Type: image/png\r\n' in parts[2] and parts[2].endswith(b"\r\n\r\n" + d.photo + b"\r\n"))
 
 
@@ -2878,7 +3005,7 @@ def archives(tmp, start):
         s.settle()
         s.click(500, 223)  # The folder `a`
         s.click(620, 164)  # Zip
-        yield "Files compresses", eventually(lambda: "a.zip.zip" in s.run("ls /Documents") or "a copy.zip" in s.run("ls /Documents"))
+        yield "Files compresses", eventually(lambda: "a copy.zip\n" in s.run("ls /Documents"))
         s.settle("files-compressed")
         yield "with all that is inside", "a/in/noise" in s.run("unzip -l '/Documents/a copy.zip'")
 
@@ -3276,11 +3403,354 @@ def idle_desktop(tmp, start):
         yield f"five open apps keep the CPU busy ({used:.1%})", used < 0.012
 
 
+def turning_off(tmp, start):
+    """Shutting down and restarting, from the console and from the desktop."""
+    disk = new_disk(tmp, 16)
+
+    def is_off(s):
+        """Also takes what it still says."""
+        try:
+            while True:
+                s.until("never", 15)
+        except EOFError:
+            return True
+        except TimeoutError:
+            return False
+
+    with start(disk) as s:
+        s.prompt()
+        s.run("echo first > /Documents/a.txt")
+        s.type("restart\n")
+        s.until("Starting anew.")
+        s.until("Type help")
+        s.prompt()
+        yield "starts anew with the file", s.content("/Documents/a.txt") == "first\n"
+        s.run("echo second > /Documents/a.txt")
+        s.type("shutdown\n")
+        s.until("Turning off.")
+        yield "turns off", is_off(s)
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.wait_for_desktop()
+        yield "the last change is there", s.content("/Documents/a.txt") == "second\n"
+        s.open("edit")
+        s.keyboard("not saved")
+        s.settle()
+
+        def shut_down():
+            s.click(426, 681)
+            s.settle("power-launcher")
+            s.click(765, 605)
+
+        shut_down()
+        s.settle("power-asked")
+        yield "a text that is not saved stops it", len(re.findall(r" edit$", s.run("ps"), re.M)) == 1
+        s.click(603, 301)  # Discard
+        s.running("edit", 0)
+        s.open("calc")
+        s.type("rm /Documents/a.txt\n")
+        s.prompt()
+        shut_down()
+        yield "turns off from the launcher", is_off(s)
+    with start(disk) as s:
+        s.prompt()
+        yield "and all was saved", "a.txt" not in s.run("ls /Documents")
+
+
+def usb_input(tmp, start):
+    """Keyboards and mice at USB, which come and go. The PC has others inside."""
+    for controller in ["qemu-xhci", "nec-usb-xhci"]:
+        extra = [*NETWORK, "-device", f"{controller},id=usb"]
+        with start(new_disk(tmp, 16), tmp, network=[*extra, "-device", "usb-kbd,bus=usb.0,id=k1",
+                                                    "-device", "usb-mouse,bus=usb.0,id=m1"], kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.until("[usb] port") if s.text.count("[usb] port") < 2 else None
+            s.open("edit")
+            s.keyboard("one Two")
+            s.command("input-send-event", events=[{"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": "z"}}}])
+            time.sleep(1)
+            s.command("input-send-event", events=[{"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": "z"}}}])
+            s.settle("usb-typed")
+
+            def text(name):
+                s.press("ctrl", "shift", "s")
+                s.settle()
+                s.press("ctrl", "a")
+                s.keyboard(f"/Documents/{name}\n")
+                eventually(lambda: name in s.run("ls /Documents"))
+                return s.content(f"/Documents/{name}")
+
+            typed = text("a.txt")
+            yield f"{controller}: typed {typed!r}", re.fullmatch("one Twoz{5,30}\n?", typed)
+            for i in range(3):
+                s.command("device_del", id="k1")
+                s.until("gone")
+                s.command("device_add", driver="usb-kbd", bus="usb.0", id="k1")
+                s.until("keyboard(s)")
+            s.press("ctrl", "a")
+            s.keyboard("again")
+            typed = text("b.txt")
+            yield f"{controller}: after it was plugged in again: {typed!r}", typed.strip() == "again"
+            s.command("device_add", driver="usb-tablet", bus="usb.0", id="t1")
+            s.until("not used")
+            yield "the rest goes on", "KiB" in s.run("free")
+
+
+def crash_screen(tmp, start):
+    """A laptop has no serial port: what went wrong with the kernel is on its screen."""
+    with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        before = s.settle()
+        s.command("inject-nmi")
+        s.until("[PANIC]")
+        yield "it is shown", s.see(lambda p: pixel(p, 5, 5) != pixel(before, 5, 5) and pixel(p, 5, 5) == pixel(p, 1270, 700))
+        s.settle("crash")
+        s.text = s.text.replace("[PANIC]", "")  # This one was wanted.
+
+
+def make_stick(tmp):
+    folder = os.path.join(ROOT, "target", "pc")
+    built = os.path.join(folder, TARGET, "release", "new_os_kernel")
+    return make_start(f"{tmp}/stick.img", folder, built, "live")
+
+
+def other_drive(path, mib):
+    """A drive with files of another system."""
+    sectors = mib * 2048
+    linux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+    start, end = partitions(sectors, [(linux, 2048, sectors - 4096)])
+    with open(path, "wb") as f:
+        f.truncate(sectors * 512)
+        f.write(start)
+        for at in range(1 << 20, sectors * 512 - (2 << 20), 50 << 20):
+            f.seek(at)
+            f.write(b"old files" * 1000)
+        f.seek(-len(end), 2)
+        f.write(end)
+    return path
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha1").hexdigest()
+
+
+NEXT, BACK = (885, 683), (395, 683)
+
+
+def install(s, name="install"):
+    """From the first page of Setup until it is done."""
+    s.settle(f"{name}-welcome")
+    s.click(*NEXT)
+    s.settle()
+    s.press("down")
+    s.settle(f"{name}-drives")
+    s.press("ret")
+    s.settle()
+    s.keyboard("erase")
+    s.settle(f"{name}-erase")
+    s.press("ret")
+
+
+def installing(tmp, start):
+    """From a USB stick onto a drive, and the questions of the first start."""
+    stick, disk = make_stick(tmp), other_drive(f"{tmp}/drive.img", 1500)
+    before = digest(disk)
+    with start(disk, tmp, kind=Desktop, stick=stick, memory="1G") as s:
+        s.prompt()
+        s.wait_for_desktop()
+        s.running("setup")
+        s.settle("install-welcome")
+        s.click(*BACK)
+        s.running("setup", 0)
+        desktop = s.settle("install-try")
+        s.run("echo mine > /Documents/a.txt; sync")
+        yield "files can be tried", s.content("/Documents/a.txt") == "mine\n"
+        yield "trying changes nothing on the drive", digest(disk) == before
+        s.click(1010, 17)
+        s.running("setup")
+        install(s)
+        time.sleep(1)
+        s.screenshot("install-working")
+        # The bar is gone, and the button to restart is there.
+        blue = lambda p: pixel(p, 830, 683)
+        s.see(lambda p: blue(p) == (0x25, 0x63, 0xEB), 120)
+        s.settle("install-done")
+        yield "nothing is changed without the word", digest(disk) != before
+        s.click(*NEXT)
+        s.until("Starting anew.")
+    # Without the stick, with another keyboard and a password that it types differently.
+    with start(disk, tmp, kind=Desktop, stick="", memory="1G") as s:
+        s.prompt()
+        s.wait_for_desktop()
+        s.running("setup")
+        first = s.settle("setup-region")
+        s.press("meta_l")
+        s.press("alt", "f4")
+        yield "nothing else can be opened", s.settle() == first
+        s.click(640, 228)  # English (UK)
+        s.press("shift", "3")
+        s.press("backslash")
+        for _ in range(1):
+            s.press("down")
+        s.settle("setup-region-chosen")
+        s.press("ret")
+        s.settle()
+        s.keyboard("Test Person\tMy laptop\tpass")
+        s.press("backslash")  # Is # here, and \\ on the keyboard that the lock screen begins with.
+        s.keyboard("1\tpass")
+        s.press("backslash")
+        s.settle()
+        s.keyboard("2\n")
+        s.settle("setup-different")
+        s.press("backspace")
+        s.keyboard("1")
+        s.settle("setup-you")
+        s.press("ret")
+        s.settle("setup-look")
+        s.press("right")
+        s.settle("setup-look-light")
+        s.press("ret")
+        time.sleep(1)
+        s.settle("setup-privacy")
+        s.click(640, 293)  # Scripts
+        s.settle("setup-no-scripts")
+        s.press("ret")
+        s.settle("setup-ready")
+        s.press("ret")
+        s.running("setup", 0, 20)
+        s.settle("setup-over")
+        text = s.content("/System/settings")
+        for line in ["keyboard=uk", "utc_offset=330", "user=Test Person", "device=My laptop", "theme=", "setup=done"]:
+            yield f"{line} in {text!r}", line in text
+        yield "scripts are off", "no-scripts" in s.run("ls /System/private/browser")
+        s.run("echo kept > /Documents/a.txt; sync")
+    with start(disk, tmp, kind=Desktop, stick="", memory="1G") as s:
+        s.until("Desktop ready.")
+        s.settle("setup-locked")
+        s.keyboard("pass")
+        s.press("backslash")
+        s.keyboard("1\n")
+        s.see(lambda p: pixel(p, 640, 5) == (255, 255, 255), 30)  # The bar
+        s.settle("setup-unlocked")
+        s.at = 0
+        s.until("Password: ")
+        s.type("pass#1\n")
+        s.prompt()
+        s.open("edit")
+        s.press("shift", "3")
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard("/Documents/typed.txt\n")
+        eventually(lambda: "typed.txt" in s.run("ls /Documents"))
+        yield "the keyboard is still the chosen one", s.content("/Documents/typed.txt") == "\u00a3"
+        yield "the file is there", s.content("/Documents/a.txt") == "kept\n"
+        yield "no more questions", " setup" not in s.run("ps")
+
+
+def system_copy(disk, number):
+    """The page about copy 1 or 2 of the system: number, tries, works."""
+    with open(disk, "rb") as f:
+        f.seek((65 + 256 * (number - 1)) << 20)
+        page = f.read(4096)
+    assert page[:8] == b"VAYRASYS" and zlib.crc32(page[:-4]) == struct.unpack("<I", page[-4:])[0]
+    return struct.unpack("<Q", page[24:32]) + struct.unpack("<II", page[44:52])
+
+
+def change_copy(disk, number, version, tries, works):
+    with open(disk, "r+b") as f:
+        f.seek((65 + 256 * (number - 1)) << 20)
+        page = bytearray(f.read(4096))
+        page[24:32] = struct.pack("<Q", version)
+        page[44:52] = struct.pack("<II", tries, works)
+        page[-4:] = struct.pack("<I", zlib.crc32(page[:-4]))
+        f.seek(-4096, 1)
+        f.write(page)
+
+
+def install_trouble(tmp, start):
+    """Drives that do not fit, power cuts, and copies of the system that do not start."""
+    stick, disk = make_stick(tmp), other_drive(f"{tmp}/drive.img", 1100)
+    small = other_drive(f"{tmp}/small.img", 500)
+    before = digest(small)
+    two = [*NETWORK, "-drive", f"file={small},if=none,format=raw,id=s", "-device", "ide-hd,drive=s,bus=ide.0,model=SMALL"]
+
+    def first_sector(n=1):
+        with open(disk, "rb") as f:
+            f.seek(512 * n)
+            return f.read(8)
+
+    with start(None, tmp, kind=Desktop, stick=stick, memory="1G") as s:
+        s.prompt()
+        s.running("setup")
+        s.settle()
+        s.click(*NEXT)
+        page = s.settle("install-no-drive")
+        s.click(*NEXT)
+        yield "without a drive it does not go on", s.settle() == page
+    for cut in [True, False]:
+        # Slow enough to be cut in the middle.
+        slow = ["-drive", f"file={disk},if=none,format=raw,id=f,throttling.bps-write=20000000", "-device", FILE_DISK]
+        with start(None if cut else disk, tmp, kind=Desktop, stick=stick, memory="1G",
+                   network=[*two, *slow] if cut else two) as s:
+            s.prompt()
+            s.running("setup")
+            install(s, "install-two")
+            if cut:
+                eventually(lambda: first_sector() == b"\0" * 8)
+                time.sleep(1)
+                s.cut_power()
+                yield "after a power cut the drive starts nothing", first_sector() != b"EFI PART"
+                continue
+            yield "is done the second time", s.see(lambda p: pixel(p, 830, 683) == (0x25, 0x63, 0xEB), 120)
+    yield "the other drive is not touched", digest(small) == before
+    yield "both copies are there", system_copy(disk, 1) == system_copy(disk, 2) == (1, 3, 1)
+
+    def boots(copy, extra=()):
+        s = start(disk, stick="", extra=extra)
+        s.until(f"[boot] copy {copy} of")
+        s.prompt()
+        return s
+
+    # As after an update that never works: three attempts, then the old one again.
+    change_copy(disk, 2, 2, 3, 0)
+    for left in [2, 1, 0]:
+        boots(2).cut_power()
+        yield f"{left} more attempts", system_copy(disk, 2) == (2, left, 0)
+    # Another drive with files of VayraOS comes first, but they are not its own.
+    other = new_disk(tmp, 16)
+    with boots(1, ["-drive", f"file={other},if=none,format=raw,id=s", "-device", "ide-hd,drive=s,bus=ide.0"]) as s:
+        s.run("echo own > /Documents/a.txt; sync")
+    with boots(1) as s:
+        yield "uses its own files", s.content("/Documents/a.txt") == "own\n"
+    with open(disk, "r+b") as f:
+        f.seek((65 << 20) + 5_000_000)
+        f.write(b"damaged")
+    with boots(2) as s:
+        yield "a damaged copy is passed over", s.content("/Documents/a.txt") == "own\n"
+
+
+def screens(tmp, start):
+    """Sizes of real laptops, some larger than what fits into one request for memory."""
+    for size in [(1440, 900), (1920, 1080), (2560, 1600)]:
+        with start(new_disk(tmp, 16), tmp, size=size, memory="512M", kind=Desktop) as s:
+            s.until("Desktop ready.")
+            shown = s.settle(f"screen-{size[0]}")
+            yield f"{size}: {len(shown[0]) // 3} x {len(shown)}", (len(shown[0]) // 3, len(shown)) == size
+            s.click(size[0] // 2 - 214 + 54 * APPS.index("edit"), size[1] - 39)
+            s.running("edit")
+            s.settle()
+            before = s.settle()
+            s.click(size[0] // 2, 60, 2)  # As large as the screen.
+            large = s.settle(f"screen-{size[0]}-window")
+            yield f"{size}: a large window", large != before
+
+
 def selftest_desktop():
     with tempfile.TemporaryDirectory() as tmp:
-        log = boot(test_kernel, DONE, cpus=4, disk=new_disk(tmp))
+        log = boot(test_kernel, DONE, cpus=4, disk=new_disk(tmp, 16))
         check("self-test while keyboard, mouse and screen are attached",
-              "ALL PASSED" in log and "[virtio-gpu] display" in log and "PANIC" not in log, log)
+              "ALL PASSED" in log and ("[screen] 1280x800" if PC else "[virtio-gpu] display") in log and "PANIC" not in log, log)
 
 
 if __name__ == "__main__":
@@ -3297,8 +3767,8 @@ if __name__ == "__main__":
                               lambda tmp, start, s=seed + i: power_cuts(tmp, start, s))
            for i in range(3)},
         "selftest-8": (selftest, 8),
-        "selftest-3G": (lambda: selftest(4, memory="3G", expect=["ok   more than 1 GiB"]),),
-        "selftest-el2": (lambda: selftest(2, machine="virt,gic-version=3,virtualization=on"),),
+        "selftest-3G": (lambda: selftest(4, memory="3G", timeout=180 if PC else 60, expect=["ok   more than 1 GiB"]),),
+        "selftest-el2": (lambda: selftest(2, kind="virt,gic-version=3,virtualization=on"),),
         "selftest-1": (selftest, 1),
         "selftest-2": (selftest, 2),
         "selftest-desktop": (selftest_desktop,),
@@ -3319,6 +3789,8 @@ if __name__ == "__main__":
         "downloads": (storage, "downloads from good and bad servers", downloads),
         "splash": (storage, "the picture while starting", boot_splash),
         "login": (storage, "password, lock screen and encrypted disk", login),
+        "power-off": (storage, "shutting down and restarting", turning_off),
+        "screens": (storage, "small and large screens", screens),
         "link": (storage, "pairing two devices and sending files", link_devices, 3),
         "link-strangers": (storage, "strangers on the network", link_strangers, 3),
         "link-restarts": (storage, "finding the other device again", link_restarts, 2),
@@ -3347,6 +3819,14 @@ if __name__ == "__main__":
         "memory-512M": (memory_size, "512M", "size=0x20000000"),
         "memory-6G": (memory_size, "6G", "size=0x180000000"),
     }
+    if PC:
+        # Without old state, a phone, sound, and more than one level of the processor.
+        jobs["usb"] = (storage, "USB keyboards and mice", usb_input)
+        jobs["install"] = (storage, "installing from a USB stick", installing)
+        jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
+        jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
+        for name in ["selftest-el2", "old-state", "mobile", "sound", "splash", "link-desktops", "old-disk"]:
+            del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:
         sys.exit("no such test; choose from: " + " ".join(jobs))

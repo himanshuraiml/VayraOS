@@ -15,6 +15,40 @@ pub const ZONES: [i32; 38] = [
     780, 840,
 ];
 
+/// Places to choose from at the first start, and their offsets without summer time.
+pub const PLACES: [(&str, i32); 30] = [
+    ("India", 330),
+    ("Nepal", 345),
+    ("Pakistan", 300),
+    ("Sri Lanka", 330),
+    ("Bangladesh", 360),
+    ("Arab Emirates", 240),
+    ("Saudi Arabia", 180),
+    ("United Kingdom, Ireland", 0),
+    ("Central Europe", 60),
+    ("Eastern Europe", 120),
+    ("Turkey", 180),
+    ("Nigeria", 60),
+    ("South Africa", 120),
+    ("Kenya", 180),
+    ("Thailand, Vietnam", 420),
+    ("Indonesia (Jakarta)", 420),
+    ("Singapore, Malaysia", 480),
+    ("China", 480),
+    ("Philippines", 480),
+    ("Japan, Korea", 540),
+    ("Australia (Perth)", 480),
+    ("Australia (Sydney)", 600),
+    ("New Zealand", 720),
+    ("Brazil (S\u{e3}o Paulo)", -180),
+    ("Argentina", -180),
+    ("USA, Canada: East", -300),
+    ("USA, Canada: Central", -360),
+    ("USA, Canada: Mountain", -420),
+    ("USA, Canada: West", -480),
+    ("World time (UTC)", 0),
+];
+
 /// `UTC+5:30`
 pub fn zone(offset: i32) -> String {
     let sign = if offset < 0 { '-' } else { '+' };

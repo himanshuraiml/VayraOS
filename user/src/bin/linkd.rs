@@ -940,7 +940,7 @@ impl Server {
                 }
                 self.drop_events();
                 if let Some(name) = core::str::from_utf8(data).ok().filter(|n| !n.is_empty()) {
-                    self.name = name.into();
+                    self.name = vayra_link::fitting(name).into();
                 }
                 if self.me.is_none() && self.load_at != u64::MAX {
                     self.load_at = 0;

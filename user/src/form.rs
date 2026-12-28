@@ -3,8 +3,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::gfx::theme::Theme;
-use crate::gfx::{mix, Font, Rect, WHITE};
+use crate::gfx::theme::{Theme, THEMES};
+use crate::gfx::{kit, mix, Font, Rect, WHITE};
+use crate::pictures::Picture;
+use crate::settings::{self, KEYBOARDS, WALLPAPERS};
 use crate::ui::{key, Event, Ui};
 
 pub const ROW: i32 = 44;
@@ -278,6 +280,82 @@ impl<'a> Page<'a> {
             false => self.ui.canvas.round_across(full, r.h / 2, 0x1D_4ED8, 0x06_B6D4),
         }
     }
+}
+
+/// Settings that are also asked for at the first start.
+impl Page<'_> {
+    /// The number of a theme, if another one was chosen.
+    pub fn themes(&mut self, samples: &mut Samples) -> Option<usize> {
+        let t = self.theme();
+        let mut to = None;
+        let columns = if self.width() < 440 { 2 } else { 4 };
+        let inside = self.card(4 / columns * 112 + 20);
+        let w = (inside.w + 12) / columns;
+        for (i, theme) in THEMES.iter().enumerate() {
+            let (x, y) = (i as i32 % columns * w, i as i32 / columns * 112);
+            let all = Rect::new(inside.x + x, inside.y + y, w - 12, 104);
+            let sample = Rect::new(all.x, all.y, all.w, 72);
+            samples.draw(self.ui, sample, settings::wallpaper_of(i));
+            // A window on it.
+            let window = Rect::new(sample.x + sample.w / 5, sample.y + 16, sample.w * 3 / 5, 42);
+            let c = &mut self.ui.canvas;
+            c.round(window, 5, theme.window);
+            c.outline(window, 5, theme.border);
+            c.fill(Rect::new(window.x + 1, window.y + 8, window.w / 3, 28), theme.sidebar);
+            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 14, window.w / 3, 5), 2, theme.accent);
+            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 24, window.w / 2, 4), 2, theme.muted);
+            let chosen = core::ptr::eq(theme, t);
+            frame_sample(self.ui, sample, chosen);
+            let color = if chosen { t.accent } else { t.text };
+            self.ui.canvas.centered(Rect::new(all.x, sample.bottom() + 6, all.w, 26), theme.name, Font::Ui, color);
+            if self.ui.pressed(all).is_some() && !chosen {
+                to = Some(i);
+            }
+        }
+        to
+    }
+
+    /// The number of a keyboard, if another one was chosen.
+    pub fn keyboards(&mut self, now: usize) -> Option<usize> {
+        self.group(KEYBOARDS.len());
+        let mut to = None;
+        for (i, (_, name, about)) in KEYBOARDS.into_iter().enumerate() {
+            if self.choice(name, about, i == now) {
+                to = Some(i);
+            }
+        }
+        to
+    }
+}
+
+/// Small pictures of the wallpapers, once they were needed.
+#[derive(Default)]
+pub struct Samples(Vec<Option<Picture>>);
+
+impl Samples {
+    pub fn draw(&mut self, ui: &mut Ui, r: Rect, number: usize) {
+        if self.0.is_empty() {
+            let load = |w: &(&str, &str)| kit::picture(&alloc::format!("small/{}", w.0), 1 << 16);
+            self.0 = WALLPAPERS.iter().map(load).collect();
+        }
+        match &self.0[number] {
+            Some(p) => ui.canvas.picture(r, &p.pixels, p.w as i32, p.h as i32),
+            None => ui.canvas.fill(r, ui.theme.sidebar),
+        }
+    }
+}
+
+pub fn frame_sample(ui: &mut Ui, r: Rect, chosen: bool) {
+    let t = ui.theme;
+    if !chosen {
+        return ui.canvas.outline(r, 0, t.border);
+    }
+    for i in 0..3 {
+        ui.canvas.outline(r.inset(-i), 0, t.accent);
+    }
+    let r = Rect::new(r.right() - 24, r.bottom() - 24, 18, 18);
+    ui.canvas.circle(r.x + 9, r.y + 9, 9, t.accent);
+    ui.canvas.symbol(r.inset(3), "check", WHITE, WHITE);
 }
 
 /// For lines that should hardly be seen.

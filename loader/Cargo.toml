@@ -1,0 +1,15 @@
+[package]
+name = "vayra_loader"
+version = "0.1.0"
+edition = "2021"
+description = "Starts VayraOS on PCs with UEFI: becomes EFI/BOOT/BOOTX64.EFI."
+
+[[bin]]
+name = "vayra_loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+new_os_hal = { path = "../hal" }
+r-efi = "5"

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 pub mod codes;
 mod engine;
-#[cfg(target_os = "none")]
+#[cfg(vayra)]
 mod libc;
 #[cfg(test)]
 mod tests;

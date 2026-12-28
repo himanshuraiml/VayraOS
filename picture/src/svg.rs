@@ -383,15 +383,17 @@ impl Path {
             return self.clone();
         }
         let mut out = Self::default();
+        // Every part starts at the same place in the dashes.
+        let mut first = 0;
+        let twice = sum * 2.0;
+        let mut into = start - floorf(start / twice) * twice;
+        while into >= dashes[first % dashes.len()] && first < 10_000 {
+            into -= dashes[first % dashes.len()];
+            first += 1;
+        }
         for (points, closed) in &self.parts {
-            let mut i = 0;
-            let twice = sum * 2.0;
-            let mut left = start - floorf(start / twice) * twice;
-            while left >= dashes[i % dashes.len()] && i < 10_000 {
-                left -= dashes[i % dashes.len()];
-                i += 1;
-            }
-            let mut left = dashes[i % dashes.len()] - left;
+            let mut i = first;
+            let mut left = dashes[i % dashes.len()] - into;
             if i % 2 == 0 {
                 out.start(points[0]);
             }
@@ -852,7 +854,18 @@ impl<'a> Drawing<'a> {
         }
     }
 
-    fn shape(&self, n: usize, scale: f32) -> Option<Path> {
+    /// The shape of an element, and counts the work for it.
+    fn shape(&mut self, n: usize, scale: f32) -> Option<Path> {
+        if self.work > MAX_WORK {
+            return None;
+        }
+        self.work += ["d", "points"].iter().filter_map(|a| self.doc.attr(n, a)).map(str::len).sum::<usize>() * 4;
+        let path = self.outline(n, scale)?;
+        self.work += path.count * 16;
+        Some(path)
+    }
+
+    fn outline(&self, n: usize, scale: f32) -> Option<Path> {
         let doc = self.doc;
         let (vw, vh) = self.view;
         let x = |name| self.number(n, name, vw);
@@ -896,10 +909,14 @@ impl<'a> Drawing<'a> {
         if self.doc.attr(clip, "clippathunits") == Some("objectBoundingBox") {
             return mask;
         }
+        self.work += self.out.w * self.out.h;
+        if self.work > MAX_WORK {
+            return mask;
+        }
         let mut all = vec![0u8; self.out.w * self.out.h];
-        self.work += all.len();
         let place = place.with(self.doc.attr(clip, "transform").map_or(Matrix::SAME, Matrix::parse));
-        for c in self.doc.nodes[clip].children.iter().copied().take(200) {
+        let doc = self.doc;
+        for c in doc.nodes[clip].children.iter().copied().take(200) {
             let mut c = c;
             if self.doc.is_text(c) {
                 continue;
@@ -938,6 +955,11 @@ impl<'a> Drawing<'a> {
         if look.pen.width > 0.0 {
             if let Some(ink) = self.ink(&look.stroke, look, bounds, place) {
                 let path = if look.pen.dashes.is_empty() { path.clone() } else { path.dashed(&look.pen.dashes, look.pen.start) };
+                // Each point may become a round corner.
+                self.work += path.count * 64;
+                if self.work > MAX_WORK {
+                    return;
+                }
                 let mut path = path.stroked(&look.pen, place.scale()).moved(&place);
                 if place.area() < 0.0 {
                     path.parts.iter_mut().for_each(|p| p.0.reverse());
@@ -964,6 +986,10 @@ impl<'a> Drawing<'a> {
 
     /// Calls `put` with how much of each pixel is inside, if it is any.
     fn cover(&mut self, path: &Path, even: bool, mut put: impl FnMut(usize, usize, f32)) {
+        self.work += path.count * 16;
+        if self.work > MAX_WORK {
+            return;
+        }
         let (w, h) = (self.out.w, self.out.h);
         let fine = FINE as f32;
         // From the top to the bottom: start and end in fine lines, x there and how it changes.

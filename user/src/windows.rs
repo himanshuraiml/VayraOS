@@ -28,7 +28,7 @@ pub mod request {
     pub const COPY: u8 = 7;
     /// Attached: where to send the clipboard, as length and shared memory.
     pub const PASTE: u8 = 8;
-    /// The app has seen `CLOSE`.
+    /// The app has seen `CLOSE`. Once more with 1 if it stays, because it has a question.
     pub const CLOSING: u8 = 9;
     /// Pid of a program to end. Only works for those started from the desktop.
     pub const END: u8 = 10;
@@ -55,6 +55,12 @@ pub mod request {
     pub const CHOOSE: u8 = 19;
     /// From Files, if it was started for that: the path of the file.
     pub const CHOSEN: u8 = 20;
+    /// Number of the keyboard to use. From Settings and Setup.
+    pub const KEYBOARD: u8 = 21;
+    /// This device has another name. From Settings and Setup.
+    pub const DEVICE: u8 = 22;
+    /// Close everything and start the computer anew. From Setup.
+    pub const RESTART: u8 = 23;
 }
 
 /// From the server to an app.
@@ -255,6 +261,17 @@ pub const APPS: [AppInfo; 10] = [
         access: access(FileAccess::Documents, false),
     },
 ];
+
+/// Installs VayraOS, and asks the questions of the first start. It covers the whole screen,
+/// and only the window server starts it.
+pub const SETUP: AppInfo = AppInfo {
+    name: "setup",
+    title: "Setup",
+    icon: Icon::Settings,
+    continues: false,
+    keeps_data: false,
+    access: access(FileAccess::Settings, false),
+};
 
 pub fn app(name: &str) -> Option<&'static AppInfo> {
     APPS.iter().find(|a| a.name == name)

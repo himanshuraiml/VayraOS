@@ -14,6 +14,9 @@ pub mod request {
     /// Name of a server to end; it is then started again. Attached: where to answer, with
     /// nothing or with what went wrong.
     pub const RESTART: u8 = 3;
+    /// Turn the computer off, or start it anew if a 1 follows. Attached: where to send what
+    /// went wrong. The desktop may ask for this, too.
+    pub const POWER: u8 = 4;
 }
 
 /// For a server: `message` will be sent to it again whenever it has to start anew.
@@ -32,6 +35,11 @@ fn ask(message: &[u8]) -> Result<String, String> {
 
 pub fn list() -> Result<String, String> {
     ask(&[request::LIST])
+}
+
+/// Saves everything and turns the computer off, or starts it anew. Returns if that failed.
+pub fn power(restart: bool) -> String {
+    ask(&[request::POWER, restart as u8]).unwrap_or_else(|e| e)
 }
 
 pub fn restart(name: &str) -> Result<(), String> {

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use new_os_abi::syscall::{
     layout, ProcInfo, SysError, SyscallNumber, DISK_BLOCK, MAX_DISK_RUN, MAX_FRAME, MAX_LABEL,
-    MAX_MAP, MAX_MESSAGE, MAX_RANDOM, NAME_LEN, SOUND_PART,
+    MAX_MAP, MAX_MESSAGE, MAX_RANDOM, MAX_SHARED, NAME_LEN, SOUND_PART,
 };
 use new_os_abi::{CapabilityHandle, Rights};
 use new_os_hal::frames::PAGE_SIZE;
@@ -12,13 +12,13 @@ use new_os_hal::objects::{Cap, Device, IpcError, Message};
 use new_os_hal::scheduler::TaskState;
 use new_os_hal::SerialPort;
 
-use crate::blk::{Op, SECTORS_PER_BLOCK};
-use crate::interrupts::TrapFrame;
+use crate::arch::blk::{Op, SECTORS_PER_BLOCK, SECTOR_SIZE};
+use crate::arch::interrupts::TrapFrame;
 use crate::kalloc::FRAMES;
-use crate::mmu::{alloc_zeroed, Access};
-use crate::proc::{self, cpu_count, Kernel, Mapping, MAX_PROCS, NOBODY};
-use crate::serial::{self, Pl011Serial};
-use crate::{net, random, sound, timer};
+use crate::arch::mmu::{alloc_zeroed, Access};
+use crate::proc::{self, cpu_count, Kernel, Mapping, SharedDisk, MAX_PROCS, NOBODY};
+use crate::serial::{self, Serial};
+use crate::arch::{net, random, sound, timer};
 
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
@@ -60,19 +60,19 @@ fn within<T>(ns: u64, result: Result<T, Stop>) -> Result<T, Stop> {
 
 impl Kernel {
     pub fn handle_syscall(&mut self, f: &mut TrapFrame) -> *mut TrapFrame {
-        let [a0, a1, a2, a3, a4] = [f.x[0], f.x[1], f.x[2], f.x[3], f.x[4]];
+        let [a0, a1, a2, a3, a4] = f.args();
         let one = |v: u64| [v, 0, 0];
-        let result: Result<[u64; 3], Stop> = match SyscallNumber::from_raw(f.x[8]) {
+        let result: Result<[u64; 3], Stop> = match SyscallNumber::from_raw(f.number()) {
             Some(SyscallNumber::Exit) => {
                 self.terminate_current(a0 & 0xFFFF_FFFF);
                 return self.switch(f);
             }
             Some(SyscallNumber::Yield) => {
-                f.x[0] = 0;
+                f.set_status(0);
                 return self.switch(f);
             }
             Some(SyscallNumber::SleepNs) => {
-                f.x[0] = 0;
+                f.set_status(0);
                 let wake_at_ns = timer::now_ns().saturating_add(a0);
                 let pid = self.current_task().pid;
                 self.sched.set_state(pid, TaskState::Sleeping { wake_at_ns });
@@ -85,7 +85,7 @@ impl Kernel {
             Some(SyscallNumber::FutexWait) => within(a2, self.wait_for_change(a0, a1)),
             Some(SyscallNumber::Wait) => match self.wait(a0) {
                 Ok(Some(status)) => Ok(one(status)),
-                Ok(None) => return self.switch(f), // `x0` is filled in when the child exits
+                Ok(None) => return self.switch(f), // the result is filled in when the child exits
                 Err(e) => Err(e.into()),
             },
             Some(SyscallNumber::SendIpc) => self.send(a0, a1, a2, a3).map(|_| one(0)),
@@ -119,7 +119,7 @@ impl Kernel {
                     pid.and_then(|pid| self.kill(me, pid)).map(|_| one(0))
                 }
                 Some(SyscallNumber::ProcList) => self.list(a0, a1).map(one),
-                Some(SyscallNumber::DiskSize) => self.disk_size(a0).map(one),
+                Some(SyscallNumber::DiskSize) => self.disk_size(a0).map(|s| [s / SECTORS_PER_BLOCK, s, 0]),
                 Some(SyscallNumber::CpuCount) => Ok(one(cpu_count() as u64)),
                 Some(SyscallNumber::EndpointCreate) => self.create_endpoint().map(one),
                 Some(SyscallNumber::ShmCreate) => self.create_shared(a0).map(one),
@@ -145,6 +145,7 @@ impl Kernel {
                     Ok(one(self.mac))
                 }),
                 Some(SyscallNumber::SoundPlay) => self.play_sound(a0, a1, a2).map(|_| one(0)),
+                Some(SyscallNumber::Power) => self.power(a0, a1).map(|_| one(0)),
                 Some(SyscallNumber::CapDerive) => self.derive(a0, a1).map(one),
                 Some(SyscallNumber::CapClose) => self.close(a0).map(|_| one(0)),
                 _ => Err(SysError::Invalid),
@@ -154,11 +155,11 @@ impl Kernel {
         let mut deadline = None;
         let object = match result {
             Ok(values) => {
-                f.x[..3].copy_from_slice(&values);
+                f.set_results(values);
                 None
             }
             Err(Stop::Error(e)) => {
-                f.x[0] = e as u64;
+                f.set_status(e as u64);
                 None
             }
             Err(Stop::RetryOn(object)) => Some(object),
@@ -169,7 +170,7 @@ impl Kernel {
                 if now < end && ns >= 1000 {
                     Some(object)
                 } else {
-                    f.x[0] = SysError::TimedOut as u64;
+                    f.set_status(SysError::TimedOut as u64);
                     deadline = None;
                     None
                 }
@@ -181,7 +182,7 @@ impl Kernel {
             self.dispatch();
             return f;
         }
-        f.elr -= 4; // Back to the `svc` instruction, arguments untouched.
+        f.repeat_call();
         p.blocked_on = object.unwrap_or_default();
         let pid = p.pid;
         let state = match deadline {
@@ -224,6 +225,18 @@ impl Kernel {
             count += 1;
         }
         Ok(count)
+    }
+
+    fn power(&mut self, handle: u64, what: u64) -> Result<(), SysError> {
+        let id = self.cap(handle, Rights::WRITE)?.object;
+        if !self.objects.is_device(id, Device::Power) || what > 1 {
+            return Err(SysError::Invalid);
+        }
+        for d in &mut self.disks {
+            d.disk.prepare_power_off();
+        }
+        crate::arch::power(what == 1);
+        Err(SysError::Unsupported)
     }
 
     fn screen(&mut self, handle: u64) -> Result<(), SysError> {
@@ -337,12 +350,10 @@ impl Kernel {
         Ok(())
     }
 
+    /// In sectors.
     fn disk_size(&mut self, handle: u64) -> Result<u64, SysError> {
         let id = self.cap(handle, Rights::NONE)?.object;
-        match &self.disk {
-            Some(disk) if self.objects.is_device(id, Device::Disk) => Ok(disk.sectors / SECTORS_PER_BLOCK),
-            _ => Err(SysError::Invalid),
-        }
+        self.disks.iter().find(|d| d.object == id).map(|d| d.disk.sectors).ok_or(SysError::Invalid)
     }
 
     /// Runs once to start the request and again, after the interrupt, to collect it.
@@ -356,22 +367,25 @@ impl Kernel {
     ) -> Result<[u64; 3], Stop> {
         let needed = if op == Op::Read { Rights::READ } else { Rights::WRITE };
         let id = self.cap(handle, needed)?.object;
-        let blocks = self.disk_size(handle)?;
+        let sectors = self.disk_size(handle)?;
         let (me, program) = (self.current_task().pid, self.current_proc().pid);
-        self.collect_abandoned_request();
+        let number = self.disks.iter().position(|d| d.object == id).ok_or(SysError::Invalid)?;
+        self.collect_abandoned_request(number);
         let slot = self.slot_of(program).expect("current program");
         let space = self.procs[slot].as_ref().and_then(|p| p.space.as_ref());
-        let (Some(disk), Some(space)) = (self.disk.as_mut(), space) else {
-            return Err(SysError::Unsupported.into());
-        };
+        let Some(space) = space else { return Err(SysError::Unsupported.into()) };
+        let SharedDisk { disk, owner, .. } = &mut self.disks[number];
         let len = (count.min(MAX_DISK_RUN as u64) as usize) * DISK_BLOCK;
+        // The last block of a drive may be a part of one.
+        let left = sectors.saturating_sub(block.saturating_mul(SECTORS_PER_BLOCK)).saturating_mul(SECTOR_SIZE as u64);
+        let len = len.min(usize::try_from(left).unwrap_or(usize::MAX));
 
-        if self.disk_owner == Some(me) {
+        if *owner == Some(me) {
             let Some(ok) = disk.finished() else {
                 return Err(Stop::RetryOn([Some(id), None]));
             };
             let copied = op != Op::Read || !ok || space.copy_out(ptr, &disk.buffer[..len]);
-            self.disk_owner = None;
+            *owner = None;
             self.wake_blocked(Some(id));
             return match (ok, copied) {
                 (false, _) => Err(SysError::Io.into()),
@@ -381,11 +395,11 @@ impl Kernel {
         }
         if op != Op::Flush {
             let end = block.checked_add(count).ok_or(SysError::Invalid)?;
-            if count == 0 || count > MAX_DISK_RUN as u64 || end > blocks {
+            if count == 0 || count > MAX_DISK_RUN as u64 || end > sectors.div_ceil(SECTORS_PER_BLOCK) {
                 return Err(SysError::Invalid.into());
             }
         }
-        if self.disk_owner.is_some() {
+        if owner.is_some() {
             return Err(Stop::RetryOn([Some(id), None]));
         }
         let accessible = match op {
@@ -397,16 +411,18 @@ impl Kernel {
             return Err(SysError::Fault.into());
         }
         disk.start(op, block * SECTORS_PER_BLOCK, len);
-        self.disk_owner = Some(me);
+        *owner = Some(me);
+        if disk.is_memory() {
+            return self.disk_io(op, handle, block, ptr, count); // It is done already.
+        }
         Err(Stop::RetryOn([Some(id), None]))
     }
 
     /// Frees the disk if it finished the request of a program that has ended.
-    pub fn collect_abandoned_request(&mut self) {
-        if let Some(disk) = self.disk.as_mut() {
-            if self.disk_owner == Some(NOBODY) && disk.finished().is_some() {
-                self.disk_owner = None;
-            }
+    pub fn collect_abandoned_request(&mut self, number: usize) {
+        let d = &mut self.disks[number];
+        if d.owner == Some(NOBODY) && d.disk.finished().is_some() {
+            d.owner = None;
         }
     }
 
@@ -423,7 +439,7 @@ impl Kernel {
         let n = len.min(buf.len() as u64) as usize;
         self.copy_in(ptr, &mut buf[..n])?;
         let _lock = serial::exclusive();
-        let mut serial = Pl011Serial::attach();
+        let mut serial = Serial;
         for &b in &buf[..n] {
             if b == b'\n' {
                 serial.write_byte(b'\r');
@@ -558,7 +574,7 @@ impl Kernel {
     }
 
     fn create_shared(&mut self, bytes: u64) -> Result<u64, SysError> {
-        if bytes == 0 || bytes > MAX_MAP {
+        if bytes == 0 || bytes > MAX_SHARED {
             return Err(SysError::Invalid);
         }
         if self.current_proc().caps.is_full() {

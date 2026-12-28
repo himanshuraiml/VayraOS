@@ -67,7 +67,7 @@ VayraOS is actively developed and already boots to a working desktop and phone l
 | **Sutra Link** | Secure pairing, file sharing, shared clipboard, continue-on-other-device | Done |
 | **Browser & Media** | Native web browser, sound, JavaScript support, tabs & sleeping pages | In Progress |
 | **App Ecosystem & Polish** | Richer web parity, better media/script support, mobile UX, multi-language input | Upcoming |
-| **Real Hardware & Product** | App installer, signed updates, crash reports, booting on real laptops & phones | Planned |
+| **Real Hardware & Product** | Intel/AMD PCs with UEFI, USB stick to try or install, first-start setup (done in QEMU); real laptops, updates, crash reports, app installer (next) | In Progress |
 
 For a more detailed view of what's completed and what's ahead, see [docs/ROADMAP.md](docs/ROADMAP.md).
 

@@ -10,6 +10,8 @@ pub mod files;
 pub mod form;
 pub mod gfx;
 mod heap;
+#[cfg(target_arch = "x86_64")]
+mod builtins;
 pub mod http;
 pub mod link;
 pub mod load;
@@ -38,6 +40,9 @@ pub use new_os_abi::syscall::{
 pub use new_os_abi::Rights;
 use new_os_abi::syscall::SyscallNumber;
 
+/// The kind of processor.
+pub const ARCH: &str = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+
 /// Raw system call, for wrappers and for testing how the kernel treats bad arguments.
 pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 3], SysError> {
     let [a, b, c, d] = args;
@@ -46,6 +51,20 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 3], SysError> {
 
 fn syscall5(number: u64, args: [u64; 5]) -> Result<[u64; 3], SysError> {
     let (r0, r1, r2): (u64, u64, u64);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") number => r0,
+            in("rdi") args[0],
+            inlateout("rsi") args[1] => r1,
+            inlateout("rdx") args[2] => r2,
+            in("r10") args[3],
+            in("r8") args[4],
+            options(nostack)
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!(
             "svc #0",
@@ -361,6 +380,11 @@ impl Cap {
         call(SyscallNumber::DiskSize, self.0, 0, 0)
     }
 
+    /// Its size in sectors of 512 bytes: the last block may not be a whole one.
+    pub fn disk_sectors(self) -> Result<u64, SysError> {
+        syscall(SyscallNumber::DiskSize as u64, [self.0, 0, 0, 0]).map(|r| r[1])
+    }
+
     /// Reads whole blocks, at most [`MAX_DISK_RUN`] at once.
     pub fn disk_read(self, block: u64, out: &mut [u8]) -> Result<(), SysError> {
         let args = [self.0, block, out.as_mut_ptr() as u64, (out.len() / DISK_BLOCK) as u64];
@@ -395,6 +419,11 @@ pub fn processes() -> Result<alloc::vec::Vec<ProcInfo>, SysError> {
 pub fn memory() -> (u64, u64) {
     let r = syscall(SyscallNumber::MemFree as u64, [0; 4]).unwrap_or([0; 3]);
     (r[0], r[1])
+}
+
+/// Turns the computer off or starts it anew, at once. Returns if it cannot.
+pub fn power(right: Cap, restart: bool) -> SysError {
+    call(SyscallNumber::Power, right.0, restart as u64, 0).err().unwrap_or(SysError::Unsupported)
 }
 
 pub fn cpu_count() -> u64 {

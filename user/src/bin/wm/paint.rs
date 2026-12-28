@@ -6,7 +6,7 @@ use vayra_user::gfx::{kit, Canvas, Font, Icon, Rect, WHITE};
 use vayra_user::windows::{APPS, DOCK_APPS};
 use vayra_user::*;
 
-use crate::{panel, Desktop, Lock, Window, BAR, RADIUS, SHADOW, TITLE};
+use crate::{panel, Desktop, Lock, Window, BAR, EXITS, INSTALL, RADIUS, SHADOW, TITLE};
 
 /// Rows put together at a time.
 const TILE_ROWS: i32 = 64;
@@ -95,7 +95,7 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
         false => &d.windows,
     };
     let covering = |w: &Window| {
-        let solid = if d.phone || w.maximized { 0 } else { RADIUS };
+        let solid = if d.phone || w.maximized || w.full { 0 } else { RADIUS };
         w.shown() && Rect::new(w.frame.x, w.frame.y + solid, w.frame.w, w.frame.h - solid).covers(part)
     };
     let lowest = windows.iter().rposition(covering);
@@ -115,16 +115,18 @@ fn compose(d: &Desktop, c: &mut Canvas, part: Rect) {
         lock_screen(d, c, lock);
         return cursor(d, c);
     }
-    if d.launcher.is_some() {
-        launcher(d, c);
+    if !d.is_full() {
+        if d.launcher.is_some() {
+            launcher(d, c);
+        }
+        bar(d, c);
+        panel::paint_bell(d, c);
+        match d.phone {
+            true => navigation(d, c),
+            false => dock(d, c),
+        }
+        panel::paint(d, c);
     }
-    bar(d, c);
-    panel::paint_bell(d, c);
-    match d.phone {
-        true => navigation(d, c),
-        false => dock(d, c),
-    }
-    panel::paint(d, c);
     if let Some((text, _)) = &d.notice {
         let r = d.notice_area(text);
         c.round(r, 10, d.theme.card);
@@ -149,7 +151,8 @@ fn lock_screen(d: &Desktop, c: &mut Canvas, lock: &Lock) {
     c.round(field, 8, t.sidebar);
     c.outline(field, 8, t.accent);
     match lock.typed.len() {
-        0 => c.centered(field, "Password", Font::Ui, t.muted),
+        0 if d.user.is_empty() => c.centered(field, "Password", Font::Ui, t.muted),
+        0 => c.centered(field, &alloc::format!("Password of {}", d.user), Font::Ui, t.muted),
         n => {
             let shown = n.min(24) as i32;
             let left = field.x + (field.w - shown * 12) / 2 + 6;
@@ -172,7 +175,7 @@ fn cursor(d: &Desktop, c: &mut Canvas) {
 fn window(d: &Desktop, c: &mut Canvas, w: &Window, focused: bool) {
     let t = d.theme;
     let f = w.frame;
-    if !d.phone {
+    if !d.phone && !w.full {
         if !w.maximized {
             let clip = c.clip();
             let outside = [
@@ -242,6 +245,11 @@ fn bar(d: &Desktop, c: &mut Canvas) {
         c.text(chip.x + 24, y, &text, Font::Ui, t.text);
         end = end.min(chip.x - 10);
     }
+    if let Some(chip) = d.install_chip() {
+        c.round_across(chip, 9, 0x1D_4ED8, 0x08_91B2);
+        c.centered(chip, INSTALL, Font::Ui, WHITE);
+        end = end.min(chip.x - 10);
+    }
     if let Some(w) = d.top() {
         let room = Rect::new(x + 18, 0, (end - x - 18).max(0), BAR);
         c.label(room, &w.title, Font::Ui, t.muted);
@@ -288,5 +296,11 @@ fn launcher(d: &Desktop, c: &mut Canvas) {
         let label = Rect::new(cell.x, cell.y + 76, cell.w, 24);
         let color = if d.phone { WHITE } else { t.text };
         c.centered(label, app.title, Font::Ui, color);
+    }
+    for (i, name) in EXITS.iter().enumerate() {
+        let r = d.launcher_exit(i);
+        c.round(r, 10, if d.launcher == Some(DOCK_APPS + i) { t.accent_soft } else { t.card });
+        c.outline(r, 10, t.border);
+        c.centered(r, name, Font::Ui, t.text);
     }
 }

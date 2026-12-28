@@ -8,7 +8,7 @@ description = "Runs the scripts of web pages: the engine QuickJS-ng, and the obj
 vayra_web = { path = "../web" }
 
 # Other systems have a C library.
-[target.'cfg(target_os = "none")'.dependencies]
+[target.'cfg(any(target_os = "none", target_env = "musl"))'.dependencies]
 libm = "0.2"
 
 [build-dependencies]

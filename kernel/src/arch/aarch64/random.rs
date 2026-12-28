@@ -4,9 +4,9 @@
 use core::ptr::{addr_of, addr_of_mut, write_volatile};
 
 use crate::lock::IrqLock;
-use crate::timer;
-use crate::virtio::{self, VIRTQ_DESC_F_WRITE};
-use crate::virtqueue::SplitVirtqueue;
+use super::timer;
+use super::virtio::{self, VIRTQ_DESC_F_WRITE};
+use super::virtqueue::SplitVirtqueue;
 
 const POOL: usize = 1024;
 const TIMEOUT_NS: u64 = 100_000_000;

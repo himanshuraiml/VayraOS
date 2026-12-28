@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 27] = [
+const APPS: [&str; 28] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
     "linkd", "link", "browser", "webload", "webscript", "soundd", "play", "music", "view",
-    "archive",
+    "archive", "setup",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 26] = [
@@ -25,7 +25,15 @@ const FONTS: [&str; 5] = [
     "DejaVuSans.ttf",
     "NotoSansDevanagari-Regular.ttf",
 ];
-const TARGET: &str = "aarch64-unknown-none";
+/// What programs are built for. For a PC that is the target for Linux without a C library,
+/// because the one without a system has no hardware floating point. Nothing of Linux gets
+/// into the programs: `user/` brings its own start, system calls and memory functions.
+fn user_target() -> &'static str {
+    match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "x86_64" => "x86_64-unknown-linux-musl",
+        _ => "aarch64-unknown-none",
+    }
+}
 
 /// Place and length of each font and of the pictures, the files, and zeros up to a whole page.
 fn fonts(folder: &Path) -> Vec<u8> {
@@ -60,9 +68,9 @@ fn archiver() -> Option<PathBuf> {
 fn main() {
     let root = env::var("CARGO_MANIFEST_DIR").unwrap();
     let out = env::var("OUT_DIR").unwrap();
-    println!("cargo:rustc-link-arg-bins=-T{root}/aarch64.ld");
-    println!("cargo:rerun-if-changed=aarch64.ld");
-    println!("cargo:rerun-if-changed=src/boot.S");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    println!("cargo:rustc-link-arg-bins=-T{root}/src/arch/{arch}/kernel.ld");
+    println!("cargo:rerun-if-changed=src/arch");
     println!("cargo:rerun-if-changed=../user");
     println!("cargo:rerun-if-changed=../abi/src");
     println!("cargo:rerun-if-changed=../hal/src");
@@ -70,33 +78,51 @@ fn main() {
     println!("cargo:rerun-if-changed=../link/src");
     println!("cargo:rerun-if-changed=../web/src");
     println!("cargo:rerun-if-changed=../media/src");
+    println!("cargo:rerun-if-changed=../picture/src");
     println!("cargo:rerun-if-changed=../script");
 
     let target_dir = Path::new(&out).join("user-target");
-    let status = Command::new(env::var("CARGO").unwrap())
-        .args(["build", "--release", "--target", TARGET, "--manifest-path"])
+    let target = user_target();
+    let name = target.replace('-', "_");
+    let headers = Path::new(&root).join("../user/c-headers");
+    let mut cargo = Command::new(env::var("CARGO").unwrap());
+    if arch == "x86_64" {
+        cargo
+            .env(format!("CARGO_TARGET_{}_LINKER", name.to_uppercase()), "rust-lld")
+            // Programs are far from address 0, which only this kind of code allows.
+            .env(
+                format!("CARGO_TARGET_{}_RUSTFLAGS", name.to_uppercase()),
+                "-Clinker-flavor=ld.lld -Clink-self-contained=no -Cdefault-linker-libraries=no \
+                 -Crelocation-model=pic -Clink-arg=--no-pie",
+            )
+            .env(format!("CC_{name}"), "clang")
+            .env(
+                format!("CFLAGS_{name}"),
+                format!("--target=x86_64-unknown-none-elf -ffreestanding -fPIC -I{}", headers.display()),
+            );
+    } else {
+        // The C parts of `ring` expect two standard headers, which this target lacks.
+        cargo.env(format!("CFLAGS_{name}"), format!("-I{}", headers.display()));
+    }
+    let status = cargo
+        .args(["build", "--release", "--target", target, "--manifest-path"])
         .arg(Path::new(&root).join("../user/Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        // The C parts of `ring` expect two standard headers, which this target lacks.
-        .env(
-            "CFLAGS_aarch64_unknown_none",
-            format!("-I{}", Path::new(&root).join("../user/c-headers").display()),
-        )
         // Not found: the compiler of the host is tried, which is fine on Linux.
-        .envs(archiver().map(|ar| ("AR_aarch64_unknown_none", ar)))
+        .envs(archiver().map(|ar| (format!("AR_{name}"), ar)))
         .status()
         .expect("could not start cargo for user programs");
     assert!(status.success(), "building user programs failed");
 
     let mut table = String::from("pub static APPS: &[(&str, &[u8])] = &[\n");
     for app in APPS {
-        let path = target_dir.join(TARGET).join("release").join(app);
+        let path = target_dir.join(target).join("release").join(app);
         table += &format!("    ({app:?}, include_bytes!({path:?})),\n");
     }
-    let tools = target_dir.join(TARGET).join("release").join("tools");
+    let tools = target_dir.join(target).join("release").join("tools");
     for tool in TOOLS {
         table += &format!("    ({tool:?}, TOOLS),\n");
     }

@@ -74,6 +74,10 @@ impl TicklessTimer for ArmGenericTimer {
     }
 }
 
+pub fn set_deadline(deadline_ns: Option<u64>) {
+    ArmGenericTimer::init().set_next_deadline_ns(deadline_ns);
+}
+
 /// Nanoseconds since the counter started.
 pub fn now_ns() -> u64 {
     ArmGenericTimer::init().now_ns()

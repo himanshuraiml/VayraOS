@@ -16,10 +16,10 @@ use crate::net::Stream;
 
 const TIMEOUT_MS: u64 = 30_000;
 
-getrandom::register_custom_getrandom!(random);
-
-fn random(out: &mut [u8]) -> Result<(), getrandom::Error> {
-    crate::random(out).map_err(|_| getrandom::Error::UNSUPPORTED)
+/// For the crates that need random numbers (see `user/getrandom`).
+#[no_mangle]
+fn vayra_random(out: &mut [u8]) -> bool {
+    crate::random(out).is_ok()
 }
 
 #[derive(Debug)]

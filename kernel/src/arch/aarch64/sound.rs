@@ -6,8 +6,8 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use new_os_abi::syscall::SOUND_PART;
 
 use crate::lock::IrqLock;
-use crate::virtio::{self, VIRTQ_DESC_F_WRITE};
-use crate::virtqueue::SplitVirtqueue;
+use super::virtio::{self, VIRTQ_DESC_F_WRITE};
+use super::virtqueue::SplitVirtqueue;
 
 const QUEUE: usize = 32;
 const CONTROL: u32 = 0;

@@ -10,11 +10,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use vayra_user::files::{DiskState, FileError, FsError};
-use vayra_user::form::{self, matches, Page};
+use vayra_user::form::{self, matches, Page, Samples};
 use vayra_user::gfx::theme::THEMES;
-use vayra_user::gfx::{kit, Font, Rect, WHITE};
-use vayra_user::pictures::Picture;
-use vayra_user::settings::{Access, FileAccess, WALLPAPERS};
+use vayra_user::gfx::{Font, Rect};
+use vayra_user::settings::{Access, FileAccess, Name, WALLPAPERS};
 use vayra_user::trees::Outcome;
 use vayra_user::ui::{self, key, App, Event, Field, Ui};
 use vayra_user::windows::{encode, request, APPS};
@@ -62,9 +61,9 @@ impl Place {
             Self::Sound => ("Sound", "audio", (0xF4_72B6, 0xDB_2777), "volume loud quiet"),
             Self::Password => ("Password", "lock", (0x34_D399, 0x05_9669), "lock login encryption security"),
             Self::Apps => ("App Permissions", "capabilities", (0x60_A5FA, 0x25_63EB), "apps access files internet privacy"),
-            Self::Time => ("Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour"),
+            Self::Time => ("Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour keyboard language layout"),
             Self::Storage => ("Storage", "storage", (0x94_A3B8, 0x47_5569), "disk space free"),
-            Self::About => ("About", "info", (0x94_A3B8, 0x47_5569), "version memory processor system"),
+            Self::About => ("About", "info", (0x94_A3B8, 0x47_5569), "version memory processor system name device"),
         }
     }
 }
@@ -80,12 +79,12 @@ struct Settings {
     search: Field,
     searching: bool,
     zone: i32,
+    keyboard: usize,
     volume: i32,
     /// The volume is being changed with the mouse.
     sliding: bool,
     wallpaper: Option<usize>,
-    /// Small pictures of `WALLPAPERS`, once they were needed.
-    samples: Vec<Option<Picture>>,
+    samples: Samples,
     /// The state of each app, in the order of `APPS`.
     access: [Access; APPS.len()],
     disk: DiskState,
@@ -98,6 +97,10 @@ struct Settings {
     entering: Option<([u8; 4], String, String)>,
     /// Asking whether to end the pairing.
     forgetting: bool,
+    /// Of the user and of the device, in the order of `Name::ALL`.
+    names: [String; 2],
+    /// The one that is being changed.
+    naming: Option<(Name, Field)>,
 }
 
 fn main(_: u64) -> u32 {
@@ -110,10 +113,13 @@ fn main(_: u64) -> u32 {
         search: Field::default(),
         searching: false,
         zone: settings::load_zone(),
+        keyboard: settings::load_keyboard(),
+        names: Name::ALL.map(settings::load_name),
+        naming: None,
         volume: settings::load_volume(),
         sliding: false,
         wallpaper: settings::load_wallpaper(),
-        samples: Vec::new(),
+        samples: Samples::default(),
         access: APPS.each_ref().map(settings::load_access),
         disk: files::disk_state().unwrap_or_default(),
         fields: empty_fields(),
@@ -138,7 +144,7 @@ fn tell_desktop(op: u8, number: i32) {
 
 impl App for Settings {
     fn frame(&mut self, ui: &mut Ui) {
-        let held = self.forgetting.then(|| ui.hold_event());
+        let held = (self.forgetting || self.naming.is_some()).then(|| ui.hold_event());
         if held == Some(Event::Tick) {
             self.look_at_link();
         }
@@ -157,6 +163,16 @@ impl App for Settings {
         }
         if let Some(held) = held {
             ui.event = held;
+            if let Some((name, field)) = &mut self.naming {
+                if let Some(answer) = ui.ask_name(name.title(), field, "Save") {
+                    let name = *name;
+                    self.naming = None;
+                    if let Some(text) = answer {
+                        self.rename(name, &text);
+                    }
+                }
+                return;
+            }
             let question = format!("{} will not be connected any more.", self.link.partner);
             if let Some(answer) = ui.ask("Forget this device?", &question, &["Cancel", "Forget"], true) {
                 self.forgetting = false;
@@ -345,7 +361,7 @@ impl Settings {
             Place::Apps => self.apps(&mut p),
             Place::Time => self.time(&mut p),
             Place::Storage => storage(&mut p),
-            Place::About => about(&mut p, self.disk),
+            Place::About => self.about(&mut p),
         }
         let (place, app) = (self.place, self.app);
         p.end();
@@ -364,46 +380,11 @@ impl Settings {
         self.app.map_or(self.place.info().0, |i| APPS[i].title)
     }
 
-    /// Draws a small wallpaper.
-    fn sample(&mut self, ui: &mut Ui, r: Rect, number: usize) {
-        if self.samples.is_empty() {
-            let load = |w: &(&str, &str)| kit::picture(&format!("small/{}", w.0), 1 << 16);
-            self.samples = WALLPAPERS.iter().map(load).collect();
-        }
-        match &self.samples[number] {
-            Some(p) => ui.canvas.picture(r, &p.pixels, p.w as i32, p.h as i32),
-            None => ui.canvas.fill(r, ui.theme.sidebar),
-        }
-    }
-
     fn appearance(&mut self, p: &mut Page) {
-        let t = p.theme();
         p.caption("Theme");
-        let columns = if p.width() < 440 { 2 } else { 4 };
-        let lines = 4 / columns;
-        let inside = p.card(lines * 112 + 20);
-        let w = (inside.w + 12) / columns;
-        for (i, theme) in THEMES.iter().enumerate() {
-            let (x, y) = (i as i32 % columns * w, i as i32 / columns * 112);
-            let all = Rect::new(inside.x + x, inside.y + y, w - 12, 104);
-            let sample = Rect::new(all.x, all.y, all.w, 72);
-            self.sample(p.ui, sample, settings::wallpaper_of(i));
-            // A window on it.
-            let window = Rect::new(sample.x + sample.w / 5, sample.y + 16, sample.w * 3 / 5, 42);
-            let c = &mut p.ui.canvas;
-            c.round(window, 5, theme.window);
-            c.outline(window, 5, theme.border);
-            c.fill(Rect::new(window.x + 1, window.y + 8, window.w / 3, 28), theme.sidebar);
-            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 14, window.w / 3, 5), 2, theme.accent);
-            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 24, window.w / 2, 4), 2, theme.muted);
-            let chosen = core::ptr::eq(theme, t);
-            frame_sample(p.ui, sample, chosen);
-            let color = if chosen { t.accent } else { t.text };
-            p.ui.canvas.centered(Rect::new(all.x, sample.bottom() + 6, all.w, 26), theme.name, Font::Ui, color);
-            if p.ui.pressed(all).is_some() && !chosen {
-                self.keep(settings::save_theme(i));
-                tell_desktop(request::THEME, i as i32);
-            }
+        if let Some(i) = p.themes(&mut self.samples) {
+            self.keep(settings::save_theme(i));
+            tell_desktop(request::THEME, i as i32);
         }
         p.group(1);
         let name = self.wallpaper.map_or("Goes with the theme", |n| WALLPAPERS[n].1);
@@ -430,9 +411,9 @@ impl Settings {
         for (i, (_, name)) in WALLPAPERS.iter().enumerate() {
             let (x, y) = (i as i32 % columns * w, i as i32 / columns * step);
             let sample = Rect::new(inside.x + x, inside.y + y, w - 14, sample_h);
-            self.sample(p.ui, sample, i);
+            self.samples.draw(p.ui, sample, i);
             let shown = self.wallpaper.unwrap_or(own) == i;
-            frame_sample(p.ui, sample, shown);
+            form::frame_sample(p.ui, sample, shown);
             let color = if shown { t.accent } else { t.text };
             p.ui.canvas.centered(Rect::new(sample.x, sample.bottom() + 5, sample.w, 26), name, Font::Ui, color);
             if p.ui.pressed(Rect { h: step - 6, ..sample }).is_some() {
@@ -493,6 +474,12 @@ impl Settings {
             tell_desktop(request::ZONE, self.zone);
         }
         p.note("The difference to world time (UTC). Summer time is not added by itself.");
+        p.caption("Keyboard");
+        if let Some(i) = p.keyboards(self.keyboard) {
+            self.keyboard = i;
+            self.keep(settings::save_keyboard(i));
+            tell_desktop(request::KEYBOARD, i as i32);
+        }
     }
 
     fn apps(&mut self, p: &mut Page) {
@@ -787,19 +774,6 @@ fn hero(p: &mut Page, icon: &str, title: &str, about: &str) -> Rect {
     r
 }
 
-fn frame_sample(ui: &mut Ui, r: Rect, chosen: bool) {
-    let t = ui.theme;
-    if !chosen {
-        return ui.canvas.outline(r, 0, t.border);
-    }
-    for i in 0..3 {
-        ui.canvas.outline(r.inset(-i), 0, t.accent);
-    }
-    let r = Rect::new(r.right() - 24, r.bottom() - 24, 18, 18);
-    ui.canvas.circle(r.x + 9, r.y + 9, 9, t.accent);
-    ui.canvas.symbol(r.inset(3), "check", WHITE, WHITE);
-}
-
 /// A box for each digit, in the middle.
 fn draw_code(ui: &mut Ui, area: Rect, code: &str) {
     let t = ui.theme;
@@ -836,16 +810,34 @@ fn storage(p: &mut Page) {
     p.value("Folders", &format!("{}", u.dirs));
 }
 
-fn about(p: &mut Page, disk: DiskState) {
-    let t = p.theme();
-    let r = p.card(170);
-    p.ui.canvas.mark(Rect::new(r.x + r.w / 2 - 44, r.y, 88, 88), t);
-    p.ui.canvas.centered(Rect::new(r.x, r.y + 92, r.w, 28), "VayraOS", Font::Title, t.text);
-    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-    p.ui.canvas.centered(Rect::new(r.x, r.y + 120, r.w, 22), version, Font::Ui, t.muted);
-    let (free, total) = memory();
-    p.group(3);
-    p.value("Processor", &format!("{} cores", cpu_count()));
-    p.value("Memory", &format!("{} free of {}", ui::size(free), ui::size(total)));
-    p.value("Disk encryption", if disk.encrypted { "On" } else { "Off" });
+impl Settings {
+    fn about(&mut self, p: &mut Page) {
+        let t = p.theme();
+        let r = p.card(170);
+        p.ui.canvas.mark(Rect::new(r.x + r.w / 2 - 44, r.y, 88, 88), t);
+        p.ui.canvas.centered(Rect::new(r.x, r.y + 92, r.w, 28), "VayraOS", Font::Title, t.text);
+        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        p.ui.canvas.centered(Rect::new(r.x, r.y + 120, r.w, 22), version, Font::Ui, t.muted);
+        let (free, total) = memory();
+        p.group(3);
+        p.value("Processor", &format!("{} cores", cpu_count()));
+        p.value("Memory", &format!("{} free of {}", ui::size(free), ui::size(total)));
+        p.value("Disk encryption", if self.disk.encrypted { "On" } else { "Off" });
+        p.group(2);
+        for (name, value) in Name::ALL.into_iter().zip(&self.names) {
+            let icon = if name == Name::User { "appearance" } else { "laptop" };
+            if p.link(|ui, r| ui.canvas.tile(r, icon, Place::About.info().2), name.title(), value) {
+                self.naming = Some((name, Field::new(value)));
+            }
+        }
+        p.note("Your other devices see the name of this one.");
+    }
+
+    fn rename(&mut self, name: Name, text: &str) {
+        self.keep(settings::save_name(name, text));
+        self.names = Name::ALL.map(settings::load_name);
+        if name == Name::Device {
+            tell_desktop(request::DEVICE, 0);
+        }
+    }
 }

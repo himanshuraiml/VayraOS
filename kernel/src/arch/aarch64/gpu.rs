@@ -4,14 +4,14 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use crate::virtqueue::SplitVirtqueue;
+use super::virtqueue::SplitVirtqueue;
 use crate::kalloc::FRAMES;
 use new_os_hal::frames::PAGE_SIZE;
 
 /// Used when the display does not say what it prefers.
 const DEFAULT_SIZE: (u32, u32) = (1280, 720);
 /// Windows must fit into one shared memory object.
-const MAX_BYTES: usize = new_os_abi::syscall::MAX_MAP as usize;
+const MAX_BYTES: usize = new_os_abi::syscall::MAX_SHARED as usize;
 
 pub struct Display {
     base: usize,
@@ -232,7 +232,7 @@ unsafe fn ask<T>(base: usize, req: &T) -> Option<u32> {
     fence(Ordering::SeqCst);
     write_volatile((base + REG_QUEUE_NOTIFY) as *mut u32, 0);
 
-    if !crate::virtio::wait_used(base, &q.used.idx, GPU_LAST_USED) {
+    if !super::virtio::wait_used(base, &q.used.idx, GPU_LAST_USED) {
         return None;
     }
     GPU_LAST_USED = GPU_LAST_USED.wrapping_add(1);
@@ -343,3 +343,6 @@ pub unsafe fn init(base: usize) -> Option<Display> {
     };
     send_cmd(base, &scanout).then_some(display)
 }
+
+/// After a panic. The device would need answers for this; there is always a serial port.
+pub fn report(_: core::fmt::Arguments) {}

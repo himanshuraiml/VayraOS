@@ -2,12 +2,13 @@
 
 use core::cell::UnsafeCell;
 
-use new_os_hal::psci::PSCI_CPU_ON_64;
+use new_os_hal::psci::{PSCI_CPU_ON_64, PSCI_SYSTEM_OFF, PSCI_SYSTEM_RESET};
 use new_os_hal::TicklessTimer;
 
+use super::timer::ArmGenericTimer;
+use super::{gic, interrupts, mmu};
+use crate::proc;
 use crate::serial::kprintln;
-use crate::timer::ArmGenericTimer;
-use crate::{gic, interrupts, mmu, proc};
 
 pub const MAX_CPUS: usize = 8;
 const STACK_SIZE: usize = 16 * 1024;
@@ -37,10 +38,23 @@ pub unsafe fn init_boot_cpu() {
     core::arch::asm!("msr tpidr_el1, xzr", options(nomem, nostack));
 }
 
-pub fn affinity() -> u64 {
+/// The number that the hardware knows this CPU by.
+pub fn hardware_id() -> u64 {
     let mpidr: u64;
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
     mpidr & 0xFF_00FF_FFFF
+}
+
+/// Asks the firmware to turn the machine off or to start it anew. Returns if it refuses.
+pub fn power(restart: bool, use_smc: bool) {
+    let function = if restart { PSCI_SYSTEM_RESET } else { PSCI_SYSTEM_OFF };
+    unsafe {
+        if use_smc {
+            core::arch::asm!("smc #0", inout("x0") function => _, clobber_abi("C"));
+        } else {
+            core::arch::asm!("hvc #0", inout("x0") function => _, clobber_abi("C"));
+        }
+    }
 }
 
 fn cpu_on(target: u64, entry: u64, context: u64, use_smc: bool) -> i64 {
@@ -74,7 +88,7 @@ pub fn start_secondaries(cpus: &[u64], use_smc: bool) {
         static __secondary_entry: u8;
     }
     let entry = core::ptr::addr_of!(__secondary_entry) as u64;
-    let me = affinity();
+    let me = hardware_id();
     let mut index = 1;
     for &target in cpus.iter().filter(|c| **c != me) {
         if index == MAX_CPUS {

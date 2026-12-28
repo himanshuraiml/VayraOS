@@ -2,6 +2,7 @@
 //! memory, when they are first needed.
 
 use ab_glyph::{point, Font as _, FontRef, GlyphId, PxScale};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -13,6 +14,7 @@ use rustybuzz::{Face, UnicodeBuffer};
 use super::{Font, Glyph, MONO_W};
 use crate::env;
 use crate::sync::Mutex;
+use crate::thread;
 
 /// Parts of text that stay drawn.
 const MAX_KEPT: usize = 2000;
@@ -55,7 +57,7 @@ struct Fonts {
     kept: BTreeMap<(usize, String), Option<Arc<Drawn>>>,
 }
 
-static FONTS: Mutex<Option<Fonts>> = Mutex::new(None);
+static FONTS: Mutex<Option<Box<Fonts>>> = Mutex::new(None);
 
 /// Letters that are joined, so that a text cannot be drawn one by one.
 pub fn is_devanagari(c: char) -> bool {
@@ -103,7 +105,13 @@ struct Placed {
 }
 
 impl Fonts {
-    fn load() -> Self {
+    /// Needs more stack than an app may have left.
+    fn load() -> Box<Self> {
+        let loaded = thread::spawn(|| Box::new(Self::read())).ok().map(|t| t.join());
+        loaded.unwrap_or_else(|| Box::new(Self { files: [const { None }; COUNT], devanagari: None, kept: BTreeMap::new() }))
+    }
+
+    fn read() -> Self {
         let files: [Option<&'static [u8]>; COUNT] = core::array::from_fn(file);
         Self {
             files: files.map(|f| FontRef::try_from_slice(f?).ok()),

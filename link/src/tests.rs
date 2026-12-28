@@ -47,6 +47,13 @@ fn pair(shown: &str, typed: &str, mut meddle: impl FnMut(usize, &mut Vec<u8>)) -
 }
 
 #[test]
+fn long_names_are_cut() {
+    assert_eq!(crate::fitting("Laptop"), "Laptop");
+    let long = "\u{939}".repeat(20);
+    assert_eq!(crate::fitting(&long), "\u{939}".repeat(13));
+}
+
+#[test]
 fn pairing_makes_partners() {
     let (mut l, mut p) = pair("012345", "012345", |_, _| ()).ok().unwrap();
     assert_eq!((l.partner.name.as_str(), p.partner.name.as_str()), ("Phone", "Laptop"));

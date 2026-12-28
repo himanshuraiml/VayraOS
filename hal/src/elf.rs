@@ -1,4 +1,4 @@
-//! Validating ELF64 (AArch64, static executable) parser (`no_std`).
+//! Validating ELF64 (static executable for this processor) parser (`no_std`).
 //!
 //! Every field is treated as untrusted: a malformed file yields `Err`, never a panic.
 
@@ -10,6 +10,9 @@ const PF_W: u32 = 2;
 const EHDR_LEN: usize = 64;
 const PHDR_LEN: usize = 56;
 const PAGE: u64 = 4096;
+/// The kind of processor, and what every instruction's address can be divided by.
+const MACHINE: u16 = if cfg!(target_arch = "x86_64") { 0x3E } else { 0xB7 };
+const INSTRUCTION: u64 = if cfg!(target_arch = "x86_64") { 1 } else { 4 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElfError {
@@ -65,7 +68,7 @@ impl<'a> Elf<'a> {
         // Magic, 64-bit, little-endian, version 1.
         if ident != *b"\x7fELF\x02\x01\x01"
             || u16_at(bytes, 16)? != 2 // ET_EXEC
-            || u16_at(bytes, 18)? != 0xB7 // EM_AARCH64
+            || u16_at(bytes, 18)? != MACHINE
             || u16_at(bytes, 54)? as usize != PHDR_LEN
         {
             return Err(ElfError::BadHeader);
@@ -87,7 +90,7 @@ impl<'a> Elf<'a> {
             let seg = seg?;
             entry_ok |= seg.exec && (seg.vaddr..seg.vaddr + seg.mem_size).contains(&elf.entry);
         }
-        if entry_ok && elf.entry % 4 == 0 {
+        if entry_ok && elf.entry % INSTRUCTION == 0 {
             Ok(elf)
         } else {
             Err(ElfError::BadHeader)
@@ -157,7 +160,7 @@ mod tests {
         let mut v = vec![0u8; 256];
         v[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         v[16..18].copy_from_slice(&2u16.to_le_bytes());
-        v[18..20].copy_from_slice(&0xB7u16.to_le_bytes());
+        v[18..20].copy_from_slice(&MACHINE.to_le_bytes());
         v[24..32].copy_from_slice(&LO.to_le_bytes());
         v[32..40].copy_from_slice(&64u64.to_le_bytes());
         v[54..56].copy_from_slice(&56u16.to_le_bytes());

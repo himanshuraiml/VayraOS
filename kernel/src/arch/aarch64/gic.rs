@@ -29,7 +29,7 @@ const GICR_IPRIORITYR: usize = 0x1_0400;
 
 /// Finds this CPU's Redistributor by hardware id.
 unsafe fn redistributor() -> usize {
-    let mpidr = crate::smp::affinity();
+    let mpidr = super::smp::hardware_id();
     let wanted = (mpidr >> 32 << 24 | mpidr & 0xFF_FFFF) as u32;
     let mut base = GICR_BASE;
     loop {
@@ -56,7 +56,7 @@ pub unsafe fn enable_device_irq(irq: u32, edge_triggered: bool) {
     let edge = 0b10 << (n % 16 * 2);
     let others = read_volatile(config) & !edge;
     write_volatile(config, others | if edge_triggered { edge } else { 0 });
-    write_volatile((GICD_IROUTER + n * 8) as *mut u64, crate::smp::affinity());
+    write_volatile((GICD_IROUTER + n * 8) as *mut u64, super::smp::hardware_id());
     write_volatile((GICD_ISENABLER + word) as *mut u32, bit);
 }
 

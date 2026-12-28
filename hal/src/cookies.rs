@@ -387,10 +387,15 @@ fn date(text: &str) -> Option<u64> {
     if year < 1970 {
         return Some(0);
     }
-    // Days since 1970, counting years from March on.
-    let (y, mo) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
-    let days = y * 365 + y / 4 - y / 100 + y / 400 + (mo * 153 + 2) / 5 + day - 1 - 719_468;
+    let days = days_from_date(year, month, day);
     Some(days * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// Days since 1970 of a date from then on (month and day count from 1).
+pub fn days_from_date(year: u64, month: u64, day: u64) -> u64 {
+    // Years count from March on, so that the day more comes last.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    (y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day).saturating_sub(719_469)
 }
 
 #[cfg(test)]

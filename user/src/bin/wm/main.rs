@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use keys::Keyboard;
+use keys::{Keyboard, LAYOUTS};
 use paint::Screen;
 use panel::{Panel, Tab};
 use vayra_user::env::Command;
@@ -24,9 +24,10 @@ use vayra_user::gfx::theme::{theme, Theme, THEMES};
 use vayra_user::gfx::{Font, Rect};
 use vayra_link::message::Kind;
 use vayra_user::link::role;
+use vayra_user::settings::Name;
 use vayra_user::ui::key;
 use vayra_user::gfx::kit;
-use vayra_user::windows::{Cursor, MAX_CURSORS};
+use vayra_user::windows::{AppInfo, Cursor, MAX_CURSORS, SETUP};
 use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS, CHOOSE, DOCK_APPS, DOWNLOADS};
 use vayra_user::*;
 
@@ -92,6 +93,8 @@ pub struct Window {
     cursors: Vec<(Rect, Cursor)>,
     /// Since when nobody can see it, or when it was last asked to sleep.
     hidden_at: Option<u64>,
+    /// It covers the whole screen, with nothing in front of it: Setup.
+    full: bool,
 }
 
 /// A window that nobody sees needs no program: it ends, and is started again when needed.
@@ -119,7 +122,7 @@ impl Window {
             right: x >= f.right() - EDGE,
             bottom: y >= f.bottom() - EDGE,
         };
-        (!self.maximized && (edges.left || edges.right || edges.bottom)).then_some(edges)
+        (!self.maximized && !self.full && (edges.left || edges.right || edges.bottom)).then_some(edges)
     }
 
     fn can_sleep(&self) -> bool {
@@ -128,7 +131,7 @@ impl Window {
 
     fn content_area(&self, phone: bool) -> Rect {
         let mut area = self.frame;
-        if !phone {
+        if !phone && !self.full {
             area.cut_top(TITLE);
             if !self.maximized {
                 area = Rect::new(area.x + 1, area.y, area.w - 2, area.h - 1);
@@ -218,11 +221,24 @@ pub struct Desktop {
     sleep_after: u64,
     /// Numbers for windows without a program.
     asleep: u64,
+    /// Once every window is closed, turn the computer off, or start it anew.
+    leaving: Option<bool>,
+    user: String,
+    /// Started from a USB stick: VayraOS can be installed.
+    live: bool,
 }
+
+/// Below the apps in the launcher.
+pub const EXITS: [&str; 3] = ["Lock", "Restart", "Shut down"];
+const EXIT: i32 = 36;
+pub const INSTALL: &str = "Install VayraOS";
 
 /// The link to the user's other device.
 struct Link {
     server: Cap,
+    /// Where it sends its events, and what the other device calls this one.
+    events: Cap,
+    name: String,
     /// For Files, which may only send.
     sender: Option<Cap>,
     /// For Settings.
@@ -246,7 +262,8 @@ struct Child {
 /// The screen is locked: nothing but this is shown or can be used.
 #[derive(Default)]
 pub struct Lock {
-    typed: String,
+    /// Each character on every keyboard.
+    typed: Vec<[char; LAYOUTS]>,
     /// The password is about to be checked, which takes a moment.
     checking: bool,
     message: &'static str,
@@ -302,9 +319,15 @@ fn run() -> Result<u32, String> {
         muted: false,
         sleep_after: 0,
         asleep: 0,
+        leaving: None,
+        user: String::new(),
+        live: env::has_option("live"),
     };
     d.lock();
     d.load_settings();
+    if d.live {
+        d.start(&SETUP, &[], &[], None);
+    }
     paint::paint(&mut d);
     println!("Desktop ready.");
 
@@ -335,6 +358,11 @@ fn run() -> Result<u32, String> {
             d.remove(i);
         }
         d.end_unresponsive(now);
+        if let Some(restart) = d.leaving.take_if(|_| d.windows.is_empty()) {
+            paint::paint(&mut d);
+            let problem = services::power(restart);
+            d.show_notice(problem);
+        }
         if d.notice.as_ref().is_some_and(|(_, until)| *until <= now) {
             d.damage_notice();
             d.notice = None;
@@ -343,6 +371,7 @@ fn run() -> Result<u32, String> {
             minute = unix_time() / 60;
             d.damage_bar();
         }
+        d.keep_full_in_front();
         d.look_after_sleep(now);
         d.update_focus();
         d.update_cursor();
@@ -383,6 +412,12 @@ impl Desktop {
         self.volume = settings::load_volume();
         self.sleep_after = settings::load_sleep_after() * 1000;
         sound::set_volume(self.volume);
+        self.keyboard.layout = settings::load_keyboard();
+        self.user = settings::load_name(Name::User);
+        self.tell_device_name();
+        if settings::needs_setup() {
+            self.start(&SETUP, &[], &[], None);
+        }
     }
 
     /// For the keys that many keyboards have for this. They work on a locked screen, too.
@@ -421,7 +456,19 @@ impl Desktop {
 
     fn check_password(&mut self) {
         let Some(lock) = &mut self.lock else { return };
-        let result = files::unlock(&lock.typed);
+        // The chosen keyboard is in the settings, which are locked as well: at the start any of
+        // them may be the right one. Most passwords are the same on all.
+        let now = self.keyboard.layout;
+        let mut tried: Vec<String> = Vec::new();
+        let mut result = Err(FileError::Fs(FsError::Denied));
+        for layout in (now..LAYOUTS).chain(0..now) {
+            let password: String = lock.typed.iter().map(|c| c[layout]).filter(|c| *c != '\0').collect();
+            if result != Err(FileError::Fs(FsError::Denied)) || tried.contains(&password) {
+                continue;
+            }
+            result = files::unlock(&password);
+            tried.push(password);
+        }
         self.screen.add_damage(self.screen.area);
         if result.is_ok() {
             self.lock = None;
@@ -478,7 +525,7 @@ impl Desktop {
             return self.work_area();
         }
         let s = self.screen.area;
-        let h = DOCK_APPS.div_ceil(3) as i32 * 112 + 28;
+        let h = DOCK_APPS.div_ceil(3) as i32 * 112 + 28 + EXIT + 6;
         Rect::new((s.w - 400) / 2, s.h - DOCK - 10 - h, 400, h)
     }
 
@@ -486,6 +533,33 @@ impl Desktop {
         let r = self.launcher_area().inset(14);
         let w = r.w / 3;
         Rect::new(r.x + i as i32 % 3 * w, r.y + i as i32 / 3 * 112, w, 112)
+    }
+
+    fn launcher_exit(&self, i: usize) -> Rect {
+        let r = self.launcher_area().inset(14);
+        let w = (r.w - 16) / 3;
+        Rect::new(r.x + i as i32 * (w + 8), r.bottom() - EXIT, w, EXIT)
+    }
+
+    fn leave(&mut self, i: usize) {
+        if i == 0 {
+            self.set_launcher(self.phone.then_some(0));
+            if !files::needs_password() {
+                self.show_briefly("Set a password in Settings first".into());
+            }
+            return self.lock();
+        }
+        self.close_all(i == 1);
+    }
+
+    /// The computer goes off, or starts anew, once all windows are closed.
+    fn close_all(&mut self, restart: bool) {
+        self.leaving = Some(restart);
+        self.set_launcher(None);
+        // The one in front is asked last, so that it stays there if it has a question.
+        for i in 0..self.windows.len() {
+            self.close(i);
+        }
     }
 
     fn notice_area(&self, text: &str) -> Rect {
@@ -666,6 +740,10 @@ impl Desktop {
         self.children.iter().any(|c| c.pid == pid && c.title == title)
     }
 
+    fn is_system_app(&self, pid: u64) -> bool {
+        self.is_app(pid, "Settings") || self.is_app(pid, SETUP.title)
+    }
+
     /// The files among `args`, with the access that `sender` has to them itself, so that
     /// an app cannot have others open what it may not use. `None` if there is such a file.
     fn passed_on(&self, args: &[String], sender: u64) -> Option<Vec<Grant>> {
@@ -722,6 +800,11 @@ impl Desktop {
         if let Some(i) = self.windows.iter().position(|w| info.name == "music" && w.app == name) {
             self.close(i);
         }
+        self.start(info, args, opened, state)
+    }
+
+    fn start(&mut self, info: &'static AppInfo, args: &[String], opened: &[Grant], state: Option<(Cap, u32)>) -> Option<u64> {
+        let is_setup = info.name == SETUP.name;
         let access = settings::load_access(info);
         // Without files if there is no disk, or it is locked.
         let mut grants = access.files.grants(opened);
@@ -733,13 +816,18 @@ impl Desktop {
             // Not in `grants`: it cannot let others in.
             all.push(Grant { path: info.own_folder(), write: true });
         }
+        // It may say whether pages can have scripts, which the Browser keeps there.
+        for browser in app("browser").filter(|b| is_setup && trees::make_folders(&b.own_folder()).is_ok()) {
+            all.push(Grant { path: browser.own_folder(), write: true });
+        }
         let files = files::grant(&all).ok();
         let started = Command {
             files,
-            network: env::network().filter(|_| access.internet),
+            network: env::network().filter(|_| access.internet || is_setup),
+            installs: is_setup,
             link: self.link.as_ref().and_then(|l| match info.name {
                 "files" => l.sender,
-                "settings" => l.owner,
+                "settings" | "setup" => l.owner,
                 _ => None,
             }),
             sound: self.player,
@@ -845,6 +933,39 @@ impl Desktop {
         self.ask_size(i);
     }
 
+    /// Whether the window in front covers everything.
+    fn is_full(&self) -> bool {
+        self.windows.last().is_some_and(|w| w.full)
+    }
+
+    /// Something else may have opened a window.
+    fn keep_full_in_front(&mut self) {
+        let last = self.windows.len().saturating_sub(1);
+        if let Some(i) = self.windows.iter().position(|w| w.full).filter(|i| *i != last) {
+            let w = self.windows.remove(i);
+            self.windows.push(w);
+            self.screen.add_damage(self.screen.area);
+        }
+    }
+
+    /// In the bar: goes on with the installation after trying VayraOS.
+    fn install_chip(&self) -> Option<Rect> {
+        if !self.live || self.is_full() {
+            return None;
+        }
+        let right = self.link_chip().map_or(self.bell().x, |c| c.0.x) - 8;
+        let w = Font::Ui.width(INSTALL) + 24;
+        Some(Rect::new(right - w, 4, w, BAR - 8))
+    }
+
+    fn tell_device_name(&mut self) {
+        let name = settings::load_name(Name::Device);
+        if let Some(link) = self.link.as_mut().filter(|l| !name.is_empty() && l.name != name) {
+            link.name = name;
+            link.subscribe();
+        }
+    }
+
     fn set_launcher(&mut self, selected: Option<usize>) {
         if selected.is_some() {
             self.set_panel(None);
@@ -906,7 +1027,8 @@ impl Desktop {
                 let mut parts = text.split('\0');
                 let name = parts.next()?;
                 let args: Vec<_> = parts.map(String::from).collect();
-                match self.passed_on(&args, sender) {
+                match app(name).and_then(|_| self.passed_on(&args, sender)) {
+                    None if app(name).is_none() => {}
                     Some(opened) => self.launch(name, &args, &opened),
                     None => self.show_notice("An app tried to open a file it may not use".into()),
                 }
@@ -932,6 +1054,11 @@ impl Desktop {
                 (self.volume, self.muted) = (a.clamp(0, 100), false);
                 sound::set_volume(self.volume);
             }
+            (request::KEYBOARD, ..) if self.is_system_app(sender) && (0..LAYOUTS as i32).contains(&a) => {
+                self.keyboard.layout = a as usize;
+            }
+            (request::DEVICE, ..) if self.is_system_app(sender) => self.tell_device_name(),
+            (request::RESTART, ..) if self.is_app(sender, SETUP.title) => self.close_all(true),
             (request::LOCK, ..) if self.is_app(sender, "Settings") => self.lock(),
             // The clipboard belongs to the program the user is working with.
             (request::COPY, Some(_), Some(memory)) if self.focused == Some(sender) => {
@@ -973,7 +1100,13 @@ impl Desktop {
                 self.give_file(sender, path);
             }
             (request::STATE, Some(i), Some(memory)) => self.send_state(i, memory, a),
-            (request::CLOSING, Some(i), _) => self.windows[i].close_by = None,
+            (request::CLOSING, Some(i), _) => {
+                self.windows[i].close_by = None;
+                // It has something that is not saved, and asks.
+                if a == 1 && self.leaving.take().is_some() {
+                    self.raise(i);
+                }
+            }
             // The kernel refuses programs that were not started from this desktop.
             (request::END, ..) if self.is_app(sender, "Activity") => {
                 let _ = kill(a as u32 as u64);
@@ -1004,7 +1137,10 @@ impl Desktop {
         let work = self.work_area();
         let mut parts = text.splitn(2, |b| *b == 0);
         let name = title(parts.next().unwrap_or(&[]));
-        let frame = if self.phone {
+        let full = self.is_app(pid, SETUP.title);
+        let frame = if full {
+            self.screen.area
+        } else if self.phone {
             work
         } else {
             let w = size.0.min(work.w - 40).max(MIN_SIZE.0);
@@ -1034,7 +1170,11 @@ impl Desktop {
             asked_to_sleep: false,
             cursors: Vec::new(),
             hidden_at: None,
+            full,
         });
+        if full {
+            self.screen.add_damage(self.screen.area);
+        }
         self.ask_size(self.windows.len() - 1);
         self.set_launcher(None);
         self.damage_bar();
@@ -1177,7 +1317,7 @@ impl Desktop {
             None => {}
         }
         let is_covered = self.lock.is_some() || self.launcher.is_some() || self.panel_covers(x, y);
-        if is_covered || !self.work_area().contains(x, y) {
+        if is_covered || !self.is_full() && !self.work_area().contains(x, y) {
             return Cursor::Default;
         }
         let Some(i) = self.window_at(x, y, EDGE) else { return Cursor::Default };
@@ -1186,7 +1326,7 @@ impl Desktop {
             return Cursor::Wait;
         }
         let content = w.content_area(self.phone);
-        if !self.phone && !content.inset(EDGE / 2).contains(x, y) {
+        if !self.phone && !w.full && !content.inset(EDGE / 2).contains(x, y) {
             return match w.edges_at(x, y) {
                 Some(edges) => of_edges(edges),
                 None => Cursor::Default,
@@ -1219,7 +1359,7 @@ impl Desktop {
 
     fn window_at(&self, x: i32, y: i32, margin: i32) -> Option<usize> {
         self.windows.iter().rposition(|w| {
-            let margin = if w.maximized || self.phone { 0 } else { margin };
+            let margin = if w.maximized || w.full || self.phone { 0 } else { margin };
             w.shown() && w.frame.inset(-margin).contains(x, y)
         })
     }
@@ -1232,7 +1372,7 @@ impl Desktop {
             return self.panel_wheel(steps);
         }
         let (x, y) = self.mouse;
-        if self.launcher.is_none() && self.work_area().contains(x, y) {
+        if self.launcher.is_none() && (self.is_full() || self.work_area().contains(x, y)) {
             if let Some(i) = self.window_at(x, y, 0) {
                 let pid = self.windows[i].pid;
                 let m = encode(event::MOUSE, &[event::MOUSE_WHEEL, 0, steps, 0], &[]);
@@ -1266,6 +1406,11 @@ impl Desktop {
         }
         let (x, y) = self.mouse;
         let clicks = self.count_click();
+        if self.is_full() {
+            let pid = self.windows[self.windows.len() - 1].pid;
+            self.grab = Some(Grab::Content(pid));
+            return self.send_mouse(pid, event::MOUSE_DOWN, clicks);
+        }
         if self.panel_press(x, y) {
             return;
         }
@@ -1291,12 +1436,20 @@ impl Desktop {
             }
             return;
         }
+        if self.install_chip().is_some_and(|r| r.contains(x, y)) {
+            self.start(&SETUP, &[], &[], None);
+            return;
+        }
         if self.link_chip().is_some_and(|(r, _)| r.contains(x, y)) {
             return self.continue_elsewhere();
         }
         if self.launcher.is_some() {
             match (0..DOCK_APPS).find(|i| self.launcher_cell(*i).contains(x, y)) {
                 Some(i) => self.launch(APPS[i].name, &[], &[]),
+                None if (0..EXITS.len()).any(|i| self.launcher_exit(i).contains(x, y)) => {
+                    let i = (0..EXITS.len()).find(|i| self.launcher_exit(*i).contains(x, y));
+                    self.leave(i.unwrap_or(0));
+                }
                 None if self.phone || self.launcher_area().contains(x, y) => {}
                 None => self.set_launcher(None),
             }
@@ -1365,6 +1518,7 @@ impl Desktop {
         }
         let modifiers = self.keyboard.modifiers();
         match code {
+            _ if self.is_full() => {}
             keys::SUPER => return self.toggle_launcher(),
             keys::L if self.super_held => {
                 self.set_launcher(None);
@@ -1391,20 +1545,27 @@ impl Desktop {
         if let Some(selected) = self.launcher {
             let last = DOCK_APPS - 1;
             let to = match code {
+                key::ENTER if selected > last => return self.leave(selected - DOCK_APPS),
                 key::ENTER => return self.launch(APPS[selected].name, &[], &[]),
                 key::ESC if !self.phone => None,
                 key::LEFT => Some(selected.saturating_sub(1)),
-                key::RIGHT => Some((selected + 1).min(last)),
+                key::RIGHT => Some((selected + 1).min(last + EXITS.len())),
+                key::UP if selected > last => Some((selected - DOCK_APPS + last / 3 * 3).min(last)),
                 key::UP => Some(if selected >= 3 { selected - 3 } else { selected }),
-                key::DOWN => Some(if selected + 3 <= last { selected + 3 } else { selected }),
+                key::DOWN => Some(match selected {
+                    s if s + 3 <= last => s + 3,
+                    s if s <= last => DOCK_APPS + s % 3,
+                    s => s,
+                }),
                 _ => Some(selected),
             };
             return self.set_launcher(to);
         }
-        let char = self.keyboard.character(code) as i32;
+        let char = self.keyboard.character(code);
+        let modifiers = self.keyboard.modifiers_with(char);
         while self.top().is_some() {
             let last = self.windows.len() - 1;
-            self.windows[last].send(encode(event::KEY, &[code, char, modifiers], &[]));
+            self.windows[last].send(encode(event::KEY, &[code, char as i32, modifiers], &[]));
             if !self.windows[last].gone {
                 break;
             }
@@ -1417,18 +1578,19 @@ impl Desktop {
 /// Asks for events about the other device. Nothing here waits for the network.
 fn start_link(clients: Cap, phone: bool) -> Option<Link> {
     let server = env::link()?;
+    let events = clients.label(LINK).ok()?;
     let link = Link {
         server,
+        events,
+        name: String::new(),
         sender: link::grant(role::SENDER),
         owner: link::grant(role::OWNER),
         partner: None,
         unshared: false,
         asked: None,
     };
-    let events = clients.label(LINK).ok()?;
-    let name = if phone { "Phone" } else { "Laptop" };
-    let _ = server.send_with(&[&[link::request::SUBSCRIBE], name.as_bytes()].concat(), events);
-    let _ = events.close();
+    let link = Link { events, name: if phone { "Phone" } else { "Laptop" }.into(), ..link };
+    link.subscribe();
     Some(link)
 }
 
@@ -1530,6 +1692,10 @@ impl Desktop {
 }
 
 impl Link {
+    fn subscribe(&self) {
+        let _ = self.server.send_with(&[&[link::request::SUBSCRIBE], self.name.as_bytes()].concat(), self.events);
+    }
+
     fn share(&self, kind: Kind, label: &str, memory: Cap, len: i32) -> Result<(), SysError> {
         let head = [link::request::SHARE, kind as u8];
         let m = [&head[..], &(len.max(0) as u32).to_le_bytes(), label.as_bytes()].concat();
@@ -1539,14 +1705,14 @@ impl Link {
 
 impl Desktop {
     fn lock_key(&mut self, code: i32) {
-        let char = self.keyboard.character(code);
+        let typed: [char; LAYOUTS] = core::array::from_fn(|i| self.keyboard.character_on(i, code));
         let Some(lock) = self.lock.as_mut().filter(|l| !l.checking) else { return };
         lock.message = "";
         match code {
             key::ENTER => lock.checking = !lock.typed.is_empty(),
             key::BACKSPACE => drop(lock.typed.pop()),
             key::ESC => lock.typed.clear(),
-            _ if char >= b' ' && lock.typed.len() < 256 => lock.typed.push(char as char),
+            _ if typed.iter().any(|c| *c >= ' ') && lock.typed.len() < 256 => lock.typed.push(typed),
             _ => {}
         }
         let card = self.lock_card();

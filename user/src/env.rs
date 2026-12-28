@@ -35,6 +35,9 @@ struct Env {
     input: Input,
     fonts: Option<Cap>,
     services: Option<Cap>,
+    power: Option<Cap>,
+    drives: Vec<(String, Cap)>,
+    package: Option<Cap>,
     variables: Vec<(String, String)>,
 }
 
@@ -85,6 +88,9 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     input: Input::Console,
     fonts: None,
     services: None,
+    power: None,
+    drives: Vec::new(),
+    package: None,
     variables: Vec::new(),
 }));
 
@@ -157,6 +163,9 @@ pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
             },
             startup::FONTS => e.fonts = r.cap,
             startup::SERVICES => e.services = r.cap,
+            startup::POWER => e.power = r.cap,
+            startup::DRIVE => e.drives.extend(r.cap.map(|c| (String::from_utf8_lossy(data).into_owned(), c))),
+            startup::PACKAGE => e.package = r.cap,
             startup::VARIABLES => {
                 let text = String::from_utf8_lossy(data);
                 let all = text.split_terminator('\0').filter_map(|v| v.split_once('='));
@@ -267,6 +276,11 @@ pub fn option(name: &str) -> Option<&'static str> {
     all.find_map(|o| o.strip_prefix(name)?.strip_prefix('='))
 }
 
+/// Whether the kernel was given this word.
+pub fn has_option(word: &str) -> bool {
+    env().options.split_whitespace().any(|o| o == word)
+}
+
 /// A sector of an old desktop state disk (see `new_os_hal::legacy`).
 pub fn old_state() -> &'static [u8] {
     &env().old_state
@@ -286,6 +300,22 @@ pub fn fonts() -> Option<Cap> {
 /// Who looks after the servers (see `services`).
 pub fn services() -> Option<Cap> {
     env().services
+}
+
+/// The right to turn the computer off, which only `init` has.
+pub fn power() -> Option<Cap> {
+    env().power
+}
+
+/// Whole drives that VayraOS can be installed on, with their names. Only when it was started
+/// from a USB stick, and only for the programs that hand them to `setup`.
+pub fn drives() -> &'static [(String, Cap)] {
+    &env().drives
+}
+
+/// Memory with what an installation needs (see `new_os_hal::system::package`).
+pub fn package() -> Option<Cap> {
+    env().package
 }
 
 pub fn set_services(cap: Option<Cap>) {
@@ -551,6 +581,8 @@ pub struct Command<'a> {
     pub windows: Option<Cap>,
     /// Shared memory and its length, for [`take_state`].
     pub state: Option<(Cap, u32)>,
+    /// With this program's drives and package.
+    pub installs: bool,
 }
 
 impl<'a> Command<'a> {
@@ -576,6 +608,7 @@ impl<'a> Command<'a> {
             link: link(),
             windows: windows(),
             state: None,
+            installs: false,
         }
     }
 
@@ -624,6 +657,12 @@ impl<'a> Command<'a> {
                 if let Some(cap) = cap {
                     to.send_with(&[tag], cap)?;
                 }
+            }
+            for (name, drive) in drives().iter().filter(|_| self.installs) {
+                to.send_with(&[&[startup::DRIVE], name.as_bytes()].concat(), *drive)?;
+            }
+            if let Some(memory) = package().filter(|_| self.installs) {
+                to.send_with(&[startup::PACKAGE], memory)?;
             }
             if let Some((memory, len)) = self.state {
                 to.send_with(&[&[startup::STATE], &len.to_le_bytes()[..]].concat(), memory)?;

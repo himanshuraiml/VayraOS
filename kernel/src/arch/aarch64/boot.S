@@ -78,12 +78,12 @@ _start:
 
 .Lbss_done:
     /* Real processors allow neither locks nor unaligned access without the MMU, and
-       `kernel_main` uses both. */
+       the rest uses both. */
     bl      early_init
 
     /* Pass preserved DTB pointer as first argument (x0) to Rust kernel entry. */
     mov     x0, x19
-    bl      kernel_main
+    bl      arch_main
 
     /* If kernel_main ever returns, sleep indefinitely. */
 .Lhalt:

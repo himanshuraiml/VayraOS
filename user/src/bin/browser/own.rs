@@ -521,7 +521,7 @@ impl Browser {
         self.downloads.retain(|d| !matches!(d.state, State::Done(_)));
         let running = self.downloads.iter().filter(|d| d.runs()).count();
         let download = match running < MAX_DOWNLOADS {
-            true => Download::new(pid, name, length),
+            true => Download::new(pid, name, length, self.downloads.iter().map(Download::left).sum()),
             false => Err("There are too many downloads at once".into()),
         };
         match download {

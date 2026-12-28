@@ -84,6 +84,63 @@ pub fn wallpaper_of(theme: usize) -> usize {
     WALLPAPERS.iter().position(same).unwrap_or(0)
 }
 
+/// Keyboards: their name in the file, for the user, and what is different.
+pub const KEYBOARDS: [(&str, &str, &str); 3] = [
+    ("us", "English (US)", ""),
+    ("uk", "English (UK)", "\u{a3} above the 3"),
+    ("in", "English (India)", "\u{20b9} with right Alt + 4"),
+];
+
+/// The number of the chosen keyboard.
+pub fn load_keyboard() -> usize {
+    let name = get("keyboard").unwrap_or_default();
+    KEYBOARDS.iter().position(|k| k.0 == name).unwrap_or(0)
+}
+
+pub fn save_keyboard(number: usize) -> Outcome {
+    KEYBOARDS.get(number).map_or(Ok(()), |k| set("keyboard", k.0))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Name {
+    User,
+    Device,
+}
+
+impl Name {
+    pub const ALL: [Self; 2] = [Self::User, Self::Device];
+    /// In characters.
+    pub const MOST: usize = 32;
+
+    pub fn title(self) -> &'static str {
+        if self == Self::User { "Your name" } else { "Device name" }
+    }
+
+    fn key(self) -> &'static str {
+        if self == Self::User { "user" } else { "device" }
+    }
+}
+
+/// Empty if there is none.
+pub fn load_name(name: Name) -> String {
+    get(name.key()).unwrap_or_default()
+}
+
+pub fn save_name(name: Name, text: &str) -> Outcome {
+    let text: String = text.trim().chars().filter(|c| !c.is_control()).take(Name::MOST).collect();
+    set(name.key(), &text)
+}
+
+/// Whether the questions of the first start still have to be asked. Only an installed
+/// system does that.
+pub fn needs_setup() -> bool {
+    env::has_option("setup") && matches!(find("setup"), Ok(value) if value.as_deref() != Some("done"))
+}
+
+pub fn finish_setup() -> Outcome {
+    set("setup", "done")
+}
+
 /// Minutes from UTC: what was chosen, else what the machine was started with.
 pub fn load_zone() -> i32 {
     let chosen = get("utc_offset").or_else(|| env::option("tz").map(String::from));

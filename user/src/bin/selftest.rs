@@ -179,7 +179,10 @@ fn do_fault(which: u64) -> u32 {
         8 => {
             recurse(0);
         }
+        #[cfg(target_arch = "aarch64")]
         _ => unsafe { core::arch::asm!("mrs {}, sctlr_el1", out(reg) _) },
+        #[cfg(target_arch = "x86_64")]
+        _ => unsafe { core::arch::asm!("mov {}, cr0", out(reg) _) },
     }
     0
 }
@@ -191,7 +194,7 @@ fn recurse(n: u64) -> u64 {
     recurse(n + 1) + pad[(n % 32) as usize]
 }
 
-/// Burns CPU without ever yielding, checking that all 32 FP/SIMD registers
+/// Burns CPU without ever yielding, checking that all FP/SIMD registers
 /// survive preemption. Each process uses its own values.
 fn spin() -> u32 {
     let mut values = [0u128; 32];
@@ -201,6 +204,7 @@ fn spin() -> u32 {
     let end = time_ms() + 400;
     while time_ms() < end {
         let mut after = [0u128; 32];
+        #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!(
                 "ld1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{i}], #64",
@@ -232,6 +236,55 @@ fn spin() -> u32 {
                 out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                 out("v24") _, out("v25") _, out("v26") _, out("v27") _,
                 out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack)
+            );
+        }
+        // The 16 registers of a PC; the rest of the values is only copied.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            after[16..].copy_from_slice(&values[16..]);
+            core::arch::asm!(
+                "movups xmm0, [{i} + 0]",
+                "movups xmm1, [{i} + 16]",
+                "movups xmm2, [{i} + 32]",
+                "movups xmm3, [{i} + 48]",
+                "movups xmm4, [{i} + 64]",
+                "movups xmm5, [{i} + 80]",
+                "movups xmm6, [{i} + 96]",
+                "movups xmm7, [{i} + 112]",
+                "movups xmm8, [{i} + 128]",
+                "movups xmm9, [{i} + 144]",
+                "movups xmm10, [{i} + 160]",
+                "movups xmm11, [{i} + 176]",
+                "movups xmm12, [{i} + 192]",
+                "movups xmm13, [{i} + 208]",
+                "movups xmm14, [{i} + 224]",
+                "movups xmm15, [{i} + 240]",
+                "2: dec {n}",
+                "jnz 2b",
+                "movups [{o} + 0], xmm0",
+                "movups [{o} + 16], xmm1",
+                "movups [{o} + 32], xmm2",
+                "movups [{o} + 48], xmm3",
+                "movups [{o} + 64], xmm4",
+                "movups [{o} + 80], xmm5",
+                "movups [{o} + 96], xmm6",
+                "movups [{o} + 112], xmm7",
+                "movups [{o} + 128], xmm8",
+                "movups [{o} + 144], xmm9",
+                "movups [{o} + 160], xmm10",
+                "movups [{o} + 176], xmm11",
+                "movups [{o} + 192], xmm12",
+                "movups [{o} + 208], xmm13",
+                "movups [{o} + 224], xmm14",
+                "movups [{o} + 240], xmm15",
+                i = in(reg) values.as_ptr(),
+                o = in(reg) after.as_mut_ptr(),
+                n = inout(reg) 10_000_000u64 => _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+                out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
                 options(nostack)
             );
         }

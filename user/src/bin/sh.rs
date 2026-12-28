@@ -32,9 +32,9 @@ Tab      complete a name           Up, Down earlier commands
 Ctrl-C   stop a program            Ctrl-D   end of typed input";
 
 /// What this program does itself, apart from the words of the language.
-const OWN: [&str; 14] = [
+const OWN: [&str; 16] = [
     "cd", "pwd", "clear", "help", "history", "alias", "unalias", "export", "unset", "env", "read",
-    "service", "exit", "source",
+    "service", "exit", "source", "shutdown", "restart",
 ];
 /// For completing names.
 const PROGRAMS: &[&str] = &[
@@ -538,6 +538,8 @@ impl Machine {
             }
             ("read", _) if piped => Err("cannot be used with |".into()),
             ("read", _) => self.read(&args, input),
+            ("shutdown", []) => Err(services::power(false)),
+            ("restart", []) => Err(services::power(true)),
             ("service", []) => services::list().map(|l| (0, l)),
             ("service", ["restart", name]) => services::restart(name).map(|_| (0, String::new())),
             ("service", _) => Err("use: service, or service restart NAME".into()),

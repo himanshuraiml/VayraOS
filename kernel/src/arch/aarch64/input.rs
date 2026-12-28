@@ -4,7 +4,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use crate::virtqueue::SplitVirtqueue;
+use super::virtqueue::SplitVirtqueue;
 
 const REG_DEVICE_FEATURES: usize = 0x010;
 const REG_DEVICE_FEATURES_SEL: usize = 0x014;
@@ -146,4 +146,9 @@ pub unsafe fn poll_any_event() -> Option<VirtioInputEvent> {
         }
     }
     None
+}
+
+/// How long there will be no event without an interrupt.
+pub fn quiet_ns() -> u64 {
+    u64::MAX
 }

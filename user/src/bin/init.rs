@@ -21,6 +21,8 @@ entry!(main);
 /// Labels of messages to `ends`: from the servers by their place in the list, counted from
 /// 1, and from the shell that may restart them.
 const ADMIN: u32 = 100;
+/// From the desktop, which may only turn the computer off.
+const DESKTOP: u32 = 101;
 /// A server that ran for less than this had a quick end.
 const QUICK_MS: u64 = 20_000;
 /// Quick ends in a row until it is left alone.
@@ -71,6 +73,7 @@ struct Init {
     start_at: [u64; PROGRAMS.len()],
     sound: Option<Cap>,
     admin: Cap,
+    desktop: Cap,
     /// Until the desktop is started.
     splash: Option<Splash>,
 }
@@ -96,6 +99,7 @@ fn run() -> Result<u32, SysError> {
         start_at: [0; PROGRAMS.len()],
         sound: None,
         admin: ends.label(ADMIN)?,
+        desktop: ends.label(DESKTOP)?,
         splash,
     };
     init.progress(15);
@@ -296,6 +300,12 @@ impl Init {
             (Some(i), Some((&request::KEEP, message))) if !message.is_empty() => {
                 return self.keep(i, message, r.cap);
             }
+            (None, Some((&request::POWER, data))) if matches!(r.label, ADMIN | DESKTOP) => {
+                let answer = power_off(data == [1]);
+                if let Some(to) = r.cap {
+                    let _ = to.try_send(answer.as_bytes());
+                }
+            }
             (None, Some((&op, data))) if r.label == ADMIN => {
                 let list;
                 let answer = match op {
@@ -367,8 +377,9 @@ impl Init {
         let login = [String::from("login")];
         let command = Command {
             screen: env::screen().filter(|_| is_desktop),
+            installs: is_desktop,
             sound: if is_desktop { self.sound } else { env::sound() },
-            services: (!is_desktop).then_some(self.admin),
+            services: Some(if is_desktop { self.desktop } else { self.admin }),
             ..Command::new(PROGRAMS[i], if is_desktop { &[] } else { &login })
         };
         match command.start() {
@@ -379,6 +390,20 @@ impl Init {
             }
         }
     }
+}
+
+/// Returns only if the computer stays on.
+fn power_off(restart: bool) -> String {
+    let Some(right) = env::power() else { return "not possible here".into() };
+    match files::sync() {
+        // Before the password was typed, nothing is open.
+        Ok(()) | Err(files::FileError::Fs(files::FsError::Locked)) => {}
+        Err(e) => return alloc::format!("files cannot be saved: {e}"),
+    }
+    println!("{}", if restart { "Starting anew." } else { "Turning off." });
+    // Until it was written.
+    sleep_ms(100);
+    alloc::format!("this computer cannot do it ({:?})", power(right, restart))
 }
 
 /// Creates the usual folders and takes over what the first version of VayraOS saved on
