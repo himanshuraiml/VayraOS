@@ -3788,7 +3788,7 @@ def installing(tmp, start):
         blue = lambda p: pixel(p, 830, 683)
         s.see(lambda p: blue(p) == (0x25, 0x63, 0xEB), 120)
         s.settle("install-done")
-        yield "nothing is changed without the word", digest(disk) != before
+        yield "the drive was written", digest(disk) != before
         s.click(*NEXT)
         s.until("Starting anew.")
     # Without the stick, with another keyboard and a password that it types differently.
@@ -3915,6 +3915,11 @@ def install_trouble(tmp, start):
                 yield "after a power cut the drive starts nothing", first_sector() != b"EFI PART"
                 continue
             yield "is done the second time", s.see(lambda p: pixel(p, 830, 683) == (0x25, 0x63, 0xEB), 120)
+    with start(disk, tmp, kind=Desktop, stick=stick, memory="1G") as s:
+        s.prompt()
+        s.running("setup")
+        page = s.settle("install-again")
+        yield "a stick that was forgotten is noticed", pixel(page, 640, 320) != pixel(page, 5, 320)
     yield "the other drive is not touched", digest(small) == before
     yield "both copies are there", system_copy(disk, 1) == system_copy(disk, 2) == (1, 3, 1)
 
