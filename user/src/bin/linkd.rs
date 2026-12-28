@@ -173,11 +173,8 @@ fn main(_: u64) -> u32 {
 
 fn run() -> Result<u32, SysError> {
     let ready = env::ready().ok_or(SysError::Denied)?;
-    let (net, requests) = (endpoint()?, endpoint()?);
-    let theirs = requests.restrict(Rights::WRITE)?;
-    ready.send_with(&[], theirs)?;
-    theirs.close()?;
-    ready.close()?;
+    let (net, requests) = (endpoint()?, env::inbox().ok_or(SysError::Denied)?);
+    ready.send(&[])?;
     let mut s = Server {
         requests,
         net,
@@ -937,6 +934,7 @@ impl Server {
         let owner = system || r.label == role::OWNER;
         let result = match (op, r.cap) {
             (request::SUBSCRIBE, Some(events)) if system => {
+                services::keep(m, Some(events));
                 if let Some(old) = self.subscriber.replace(events) {
                     let _ = old.close();
                 }
@@ -1094,7 +1092,7 @@ impl Server {
         let Some(l) = self.linked() else {
             return Err(match &self.partner {
                 Some(p) => format!("{} is not connected", p.name),
-                None => "no device is paired; see Settings, Devices".into(),
+                None => "no device is paired; see Settings, Sutra Link".into(),
             });
         };
         if self.sending.as_ref().is_some_and(|s| s.failed.is_none()) {

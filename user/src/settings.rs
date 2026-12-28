@@ -58,6 +58,32 @@ pub fn save_theme(number: usize) -> Outcome {
     THEMES.get(number).map_or(Ok(()), |t| set("theme", t.name))
 }
 
+/// Wallpapers: their name in the kit and for the user. One comes with each theme.
+pub const WALLPAPERS: [(&str, &str); 6] = [
+    ("sutra-dark", "Orbit Dark"),
+    ("sutra-light", "Orbit Light"),
+    ("midnight", "Midnight"),
+    ("daylight", "Daylight"),
+    ("nord", "Nord"),
+    ("solar", "Solar"),
+];
+
+/// The number of the chosen wallpaper, or `None` for the one of the theme.
+pub fn load_wallpaper() -> Option<usize> {
+    let name = get("wallpaper")?;
+    WALLPAPERS.iter().position(|w| w.0 == name)
+}
+
+pub fn save_wallpaper(number: Option<usize>) -> Outcome {
+    set("wallpaper", number.and_then(|n| WALLPAPERS.get(n)).map_or("theme", |w| w.0))
+}
+
+/// The one that comes with a theme.
+pub fn wallpaper_of(theme: usize) -> usize {
+    let same = |w: &(&str, &str)| THEMES.get(theme).is_some_and(|t| t.name == w.1);
+    WALLPAPERS.iter().position(same).unwrap_or(0)
+}
+
 /// Minutes from UTC: what was chosen, else what the machine was started with.
 pub fn load_zone() -> i32 {
     let chosen = get("utc_offset").or_else(|| env::option("tz").map(String::from));

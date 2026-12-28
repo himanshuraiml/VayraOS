@@ -1147,12 +1147,13 @@ const documentUrl = () => here?.href ?? 'about:blank';
 const baseUrl = () => { const b = document.querySelector('base[href]'); try { return b ? new URL(b._$a.get('href'), here) : here; } catch { return here; } };
 const absolute = (a) => { try { return new URL(a, baseUrl()).href; } catch { return String(a); } };
 
+/** `replace`: true for the same entry of the history, 2 for a tab of its own. */
 const open = (address, replace) => {
   let to;
   try { to = new URL(address, baseUrl()); } catch { throw problem('SyntaxError', `'${address}' is not a valid address`); }
   if (to._$protocol === 'javascript:') return void runText(decodeURIComponent(to.href.slice(11)));
-  if (to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
-  ask(ASK.OPEN, join(to.href, replace ? 1 : 0));
+  if (replace !== 2 && to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
+  ask(ASK.OPEN, join(to.href, +replace));
 };
 const toHash = (to, replace) => {
   const oldURL = here.href;
@@ -1883,7 +1884,7 @@ hide(g, {
   XMLHttpRequest, fetch, TextEncoder, TextDecoder, btoa, atob, MessageChannel, MessagePort, BroadcastChannel, structuredClone: (v) => copy(v), matchMedia, getComputedStyle, getSelection: () => selection,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame: frame, cancelAnimationFrame: clearTimeout, requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 20 }), 50, [], false), cancelIdleCallback: clearTimeout,
   alert: say, confirm: (t) => { say(`${t} (the Browser answered no)`); return false; }, prompt: (t) => { say(t); return null; }, print() { }, stop() { }, focus() { }, blur() { }, close() { }, postMessage: (data) => { setTimeout(() => send(g, 'message', { data, origin: here.origin, source: g }, MessageEvent), 0); },
-  open: (a) => { if (a) open(a, false); return null; }, scrollTo: scrollWindow, scroll: scrollWindow, scrollBy: (x, y) => scrollWindow(0, scroll.y + (typeof x === 'object' ? x.top : y)),
+  open: (a, name) => { if (a) open(a, /^_(self|top|parent)$/.test(name) ? false : 2); return null; }, scrollTo: scrollWindow, scroll: scrollWindow, scrollBy: (x, y) => scrollWindow(0, scroll.y + (typeof x === 'object' ? x.top : y)),
   reportError: fault, Option: function (text = '', value, _, selected) { const o = make('option'); o.text = text; if (value !== undefined) o.value = value; if (selected) o.selected = true; return o; },
   Image: function (w, h) { const n = make('img'); if (w) n.width = w; if (h) n.height = h; return n; }, Audio: function (src) { const n = make('audio'); if (src) n.src = src; return n; },
   screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() { } } }, devicePixelRatio: 1, screenX: 0, screenY: 0, visualViewport: Object.assign(new EventTarget(), { scale: 1, offsetTop: 0, offsetLeft: 0 }),
@@ -1939,7 +1940,7 @@ const press = (n, at) => {
 /** What usually follows a click, if a script did it. */
 const follow = (n) => {
   const box = n.closest('input,button,a,summary');
-  if (box?._$tag === 'a' && box._$a.has('href')) open(box.href, false);
+  if (box?._$tag === 'a' && box._$a.has('href')) open(box.href, box._$a.get('target') === '_blank' ? 2 : false);
   else if (box?._$tag === 'summary') box._$p.toggleAttribute('open');
   else if (box?.form && /^(submit|image)$/.test(box.type)) { flush(); ask(ASK.SUBMIT, join(box.form._$k, box._$k)); }
 };

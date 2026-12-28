@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::gfx::theme::{theme, Theme};
+use crate::windows::{Cursor, MAX_CURSORS};
 use crate::gfx::{Canvas, Font, Rect, WHITE};
 use crate::windows::{self, decode, encode, event, request, CTRL, SHIFT};
 use crate::*;
@@ -72,11 +73,19 @@ pub enum Event {
     Tick,
 }
 
+/// What the user wants with a row of tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabAction {
+    Show(usize),
+    Close(usize),
+    New,
+}
+
 pub trait App {
     fn frame(&mut self, ui: &mut Ui);
 
     /// A message on the extra endpoint given to [`run`].
-    fn message(&mut self, _ui: &mut Ui, _data: &[u8], _cap: Option<Cap>, _sender: u64) {}
+    fn message(&mut self, _ui: &mut Ui, _data: &[u8], _cap: Option<Cap>, _sender: &Received) {}
 
     /// What the app is doing, so that it can go on with it on another device. It gets this
     /// there from `env::take_state`. Only asked if [`windows::AppInfo::continues`].
@@ -103,8 +112,15 @@ pub struct Ui {
     pub area: Rect,
     pub event: Event,
     pub quit: bool,
+    /// Keys such as Ctrl that were held at the last mouse event.
+    pub modifiers: i32,
+    /// After how long something that nobody sees should sleep.
+    pub sleep_after_ms: u64,
     title: String,
     wake_at: Option<u64>,
+    /// See [`Ui::cursor`]; and what the server knows.
+    cursors: Vec<i32>,
+    told: Vec<i32>,
 }
 
 /// Longest time events are handled without drawing.
@@ -149,8 +165,12 @@ fn open_and_run(
         area: Rect::default(),
         event: Event::None,
         quit: false,
+        modifiers: 0,
+        sleep_after_ms: 300_000,
         title: title.into(),
         wake_at: None,
+        cursors: Vec::new(),
+        told: Vec::new(),
     };
     // Drawn here first, so that nobody sees half a picture.
     let mut picture: Vec<u32> = Vec::new();
@@ -178,7 +198,7 @@ fn open_and_run(
             };
             let data = &buf[..r.len];
             if is_extra {
-                app.message(&mut ui, data, r.cap, r.sender);
+                app.message(&mut ui, data, r.cap, &r);
             } else {
                 resized |= ui.handle(app, data, server)?;
             }
@@ -231,7 +251,7 @@ fn copy_changed(picture: &[u32], shown: *mut u32, width: usize) -> Option<(i32, 
 impl Ui {
     /// Returns whether the size changed.
     fn handle(&mut self, app: &mut impl App, m: &[u8], server: Cap) -> Result<bool, SysError> {
-        let ([a, b, c, d], _) = decode::<4>(m);
+        let ([a, b, c, d, modifiers], _) = decode::<5>(m);
         match m.first().copied().unwrap_or(0) {
             event::RESIZE => {
                 self.theme = theme(c as usize);
@@ -248,6 +268,7 @@ impl Ui {
                 self.react(app, Event::Key(key));
             }
             event::MOUSE => {
+                self.modifiers = modifiers;
                 let event = match a {
                     event::MOUSE_DOWN => Event::Down {
                         x: b,
@@ -260,7 +281,12 @@ impl Ui {
                 };
                 self.react(app, event);
             }
-            event::FOCUS if a != 0 => self.react(app, Event::Focus),
+            event::FOCUS => {
+                self.sleep_after_ms = b.max(1) as u64 * 1000;
+                if a != 0 {
+                    self.react(app, Event::Focus);
+                }
+            }
             event::CONTINUE => {
                 if let Some(state) = app.state() {
                     let memory = share(&state)?;
@@ -299,7 +325,22 @@ impl Ui {
 
     fn draw(&mut self, app: &mut impl App) {
         self.canvas.fill(self.area, self.theme.window);
+        self.cursors.clear();
         app.frame(self);
+        if self.cursors != self.told {
+            if let Some(server) = env::windows() {
+                let _ = server.send(&encode(request::CURSORS, &self.cursors, &[]));
+            }
+            self.told.clone_from(&self.cursors);
+        }
+    }
+
+    /// The mouse looks like this over `r`, until the next frame.
+    pub fn cursor(&mut self, r: Rect, cursor: Cursor) {
+        let r = r.intersect(self.canvas.clip());
+        if !r.is_empty() && self.cursors.len() < 5 * MAX_CURSORS {
+            self.cursors.extend([r.x, r.y, r.w, r.h, cursor as i32]);
+        }
     }
 
     /// Delivers [`Event::Tick`] after `ms`, unless one is already due earlier.
@@ -383,6 +424,56 @@ impl Ui {
         pressed
     }
 
+    /// A row of tabs with a button for a new one. `area` loses the space.
+    pub fn tabs(&mut self, area: &mut Rect, titles: &[String], now: usize) -> Option<TabAction> {
+        const H: i32 = 32;
+        const NEW: i32 = 34;
+        let t = self.theme;
+        let row = area.cut_top(H);
+        self.canvas.fill(row, t.sidebar);
+        self.canvas.fill(Rect::new(row.x, row.bottom() - 1, row.w, 1), t.border);
+        let w = ((row.w - NEW - 6) / titles.len().max(1) as i32).min(190);
+        let mut action = None;
+        for (i, title) in titles.iter().enumerate() {
+            let r = Rect::new(row.x + 4 + i as i32 * w, row.y + 4, w - 3, H - 4);
+            if i == now {
+                self.canvas.round(Rect::new(r.x, r.y, r.w, r.h + 4), 7, t.window);
+                self.canvas.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), t.window);
+            }
+            let color = if i == now { t.text } else { t.muted };
+            // Its own cross would leave no room for the name.
+            let cross = Rect::new(r.right() - 22, r.y + 5, 18, 18);
+            let has_cross = titles.len() > 1 && (r.w > 70 || i == now);
+            let room = r.w - 10 - if has_cross { 24 } else { 8 };
+            self.canvas.label(Rect::new(r.x + 10, r.y, room, r.h), title, Font::Ui, color);
+            if has_cross {
+                for d in 0..8 {
+                    self.canvas.fill(Rect::new(cross.x + 5 + d, cross.y + 5 + d, 2, 1), t.muted);
+                    self.canvas.fill(Rect::new(cross.x + 5 + d, cross.y + 12 - d, 2, 1), t.muted);
+                }
+            }
+            if has_cross && self.pressed(cross).is_some() {
+                action = Some(TabAction::Close(i));
+            } else if self.pressed(r).is_some() {
+                action = Some(TabAction::Show(i));
+            }
+        }
+        let new = Rect::new(row.x + 6 + titles.len() as i32 * w, row.y + 4, NEW - 6, H - 8);
+        self.canvas.fill(Rect::new(new.x + 8, new.y + 11, 12, 2), t.muted);
+        self.canvas.fill(Rect::new(new.x + 13, new.y + 6, 2, 12), t.muted);
+        if self.pressed(new).is_some() {
+            action = Some(TabAction::New);
+        }
+        match self.key() {
+            Some(k) if k.code == key::TAB && k.ctrl() => {
+                let step = if k.shift() { titles.len() - 1 } else { 1 };
+                self.event = Event::None;
+                Some(TabAction::Show((now + step) % titles.len()))
+            }
+            _ => action,
+        }
+    }
+
     /// A field that gets the keyboard. Returns `true` on Enter.
     pub fn field(&mut self, r: Rect, field: &mut Field) -> bool {
         if let Some(k) = self.key() {
@@ -403,6 +494,7 @@ impl Ui {
     pub fn draw_field(&mut self, r: Rect, field: &Field, active: bool) {
         let t = self.theme;
         let text = field.shown();
+        self.cursor(r, Cursor::Text);
         self.canvas.round(r, 6, t.sidebar);
         self.canvas.outline(r, 6, if active { t.accent } else { t.border });
         let inner = r.inset(8);
@@ -424,6 +516,7 @@ impl Ui {
 
     /// Darkens the window and draws a box in the middle. Returns the space inside.
     pub fn dialog(&mut self, height: i32, title: &str) -> Rect {
+        self.cursors.clear(); // Those are behind it now.
         let w = (self.area.w - 24).min(440);
         let r = Rect::new((self.area.w - w) / 2, ((self.area.h - height) / 3).max(8), w, height);
         self.canvas.round_alpha(self.area, 0, 0, 120);

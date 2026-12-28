@@ -23,7 +23,7 @@ use new_os_hal::cookies::{self, From, Jar};
 use vayra_user::http::{Extras, Form, Url};
 use vayra_user::load::{self, Loaded};
 use vayra_user::ui::{self, key, App, Event, Field, Key, Ui};
-use vayra_user::windows::{ALT, SHIFT};
+use vayra_user::windows::{ALT, CTRL, SHIFT};
 use vayra_user::*;
 use vayra_script::codes::{ask, tell};
 use vayra_web::{Document, Item};
@@ -31,8 +31,19 @@ use vayra_web::{Document, Item};
 entry!(main);
 
 const BAR: i32 = 46;
-/// Programs that load at the same time.
+/// The row of tabs above it, if there is more than one.
+const TABS: i32 = 34;
+const MAX_TABS: usize = 20;
+/// Tabs that are awake. With more, the one that was not looked at for longest sleeps.
+const MAX_AWAKE: usize = 6;
+/// Without memory to spare, tabs sleep after this.
+const SHORT_SLEEP_MS: u64 = 10_000;
+const MAX_CLOSED: usize = 10;
+/// Pages can make addresses long.
+const MAX_STATE: usize = 1 << 20;
+/// Programs that load at the same time, for one tab and for all.
 const MAX_LOADING: usize = 4;
+const MAX_LOADING_ALL: usize = 8;
 const MAX_HISTORY: usize = 100;
 /// A page is shown without style sheets that take longer.
 const SHEETS_MS: u64 = 5000;
@@ -139,17 +150,30 @@ struct Visit {
     scroll: i32,
     /// If scripts made it: of which page ([`Live::serial`]), and their number for it.
     step: Option<(u64, u32)>,
+    /// The page that led to it. When it is loaded again, that still decides which cookies
+    /// the server gets.
+    from: Option<Url>,
 }
 
-struct Browser {
-    letters: Letters,
-    jar: Jar,
+impl Visit {
+    /// How far it is scrolled, what led to it, and its address.
+    fn write(&self, scroll: i32) -> String {
+        let from = self.from.as_ref().map_or("-".into(), Url::origin);
+        format!("{scroll} {from} {}", self.address.replace(|c: char| c.is_control(), ""))
+    }
+
+    fn read(line: &str) -> Option<Self> {
+        let mut parts = line.splitn(3, ' ');
+        let (scroll, from, address) = (parts.next()?, parts.next()?, parts.next()?);
+        Some(Self { address: address.into(), scroll: scroll.parse().ok()?, step: None, from: Url::parse(from).filter(|_| from != "-") })
+    }
+}
+
+/// A page with its history.
+struct Tab {
     view: View,
     /// The scripts of the page.
     live: Option<Live>,
-    pages: u64,
-    /// Whether pages may run scripts.
-    scripts: bool,
     /// Of the page that is shown, unless the user is typing.
     address: Field,
     /// What is being opened. Not in the address bar yet: until it is there, the page of
@@ -169,7 +193,7 @@ struct Browser {
     sheets: usize,
     /// Scroll to this part of the page once it is arranged.
     target: Option<String>,
-    /// How far down the next new page is shown, if it comes from another device.
+    /// How far down the next new page is shown, if it is known.
     resume: i32,
     status: String,
     /// Where the mouse went down in the page, the scroll position then, and whether it moved.
@@ -177,9 +201,103 @@ struct Browser {
     /// The page would be lost if it had to be loaded again: the user wrote something in it,
     /// or it is the answer to a form.
     unique: bool,
+    /// The page that led to the one that is being opened.
+    from: Option<Url>,
     /// The scroll position that the scripts know.
     told_scroll: i32,
+    title: String,
+    /// Only the history is left. The page is loaded when the user looks at it.
+    asleep: bool,
+    /// Since when another tab is shown, or when it last had a reason not to sleep.
+    hidden_at: u64,
+    /// The next link that is followed gets a tab of its own.
+    apart: bool,
+}
+
+impl Tab {
+    fn new(view: View) -> Self {
+        Self {
+            title: title_of(&view),
+            view,
+            live: None,
+            address: Field::new(""),
+            pending: String::new(),
+            focus: Focus::Address,
+            history: Vec::from([Visit::default()]),
+            at: 0,
+            how: How::New,
+            scroll: (0, 0),
+            waiting: VecDeque::new(),
+            loading: Vec::new(),
+            styles_until: None,
+            sheets: 0,
+            target: None,
+            resume: 0,
+            status: String::new(),
+            held: None,
+            unique: false,
+            from: None,
+            told_scroll: 0,
+            asleep: false,
+            hidden_at: time_ms(),
+            apart: false,
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new(View::new(None, b"", "text/html"))
+    }
+
+    fn sleeping(title: &str, history: Vec<Visit>, at: usize) -> Self {
+        Self { title: title.into(), address: Field::new(&history[at].address), at, history, asleep: true, ..Self::empty() }
+    }
+
+    fn is_busy(&self) -> bool {
+        !self.loading.is_empty() || !self.waiting.is_empty()
+    }
+
+    /// Whether nothing is lost if the page is loaded again later.
+    fn can_sleep(&self) -> bool {
+        self.asleep || !self.unique && !self.is_busy() && self.address.text == self.history[self.at].address
+    }
+
+    /// Its title and what [`Self::read`] needs: the place in the history, then for each page
+    /// on a line what [`Visit::write`] says.
+    fn write(&self) -> String {
+        let scroll = |i: usize, v: &Visit| if i == self.at && !self.asleep { self.scroll.1 } else { v.scroll };
+        let visits = self.history.iter().enumerate().map(|(i, v)| format!("\n{}", v.write(scroll(i, v))));
+        format!("{} {}{}", self.at, self.title, visits.collect::<String>())
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let (first, visits) = text.split_once('\n')?;
+        let (at, title) = first.split_once(' ')?;
+        let history: Vec<Visit> = visits.lines().filter_map(Visit::read).take(MAX_HISTORY).collect();
+        let last = history.len().checked_sub(1)?;
+        Some(Self::sleeping(title, history, at.parse().unwrap_or(0).min(last)))
+    }
+}
+
+fn title_of(view: &View) -> String {
+    let title: String = view.doc.title().chars().map(|c| if (' '..='~').contains(&c) { c } else { '-' }).take(60).collect();
+    if title.is_empty() { "Browser".into() } else { title }
+}
+
+struct Browser {
+    letters: Letters,
+    jar: Jar,
+    pages: u64,
+    /// Whether pages may run scripts.
+    scripts: bool,
     reports: Cap,
+    /// The tab at `now`. Its place in `tabs` holds an empty one meanwhile.
+    tab: Tab,
+    tabs: Vec<Tab>,
+    now: usize,
+    /// A tab that a page has opened and that is to be shown.
+    wanted: Option<usize>,
+    /// Tabs that were closed, as [`Tab::write`] describes them.
+    closed: Vec<String>,
 }
 
 fn main(_: u64) -> u32 {
@@ -190,45 +308,32 @@ fn main(_: u64) -> u32 {
     let scripts = files::stat(&own_file(NO_SCRIPTS)).is_err();
     let mut app = Browser {
         letters,
-        view: start_page(&jar, scripts),
+        tab: Tab::new(start_page(&jar, scripts)),
+        tabs: Vec::from([Tab::empty()]),
+        now: 0,
+        wanted: None,
+        closed: Vec::new(),
         jar,
-        live: None,
         pages: 0,
         scripts,
-        address: Field::new(""),
-        pending: String::new(),
-        focus: Focus::Address,
-        history: Vec::from([Visit::default()]),
-        at: 0,
-        how: How::New,
-        scroll: (0, 0),
-        waiting: VecDeque::new(),
-        loading: Vec::new(),
-        styles_until: None,
-        sheets: 0,
-        target: None,
-        resume: 0,
-        status: String::new(),
-        held: None,
-        unique: false,
-        told_scroll: 0,
         reports,
     };
-    // From another device: how far down, then the address.
     let state = env::take_state().and_then(|s| String::from_utf8(s).ok());
-    if let Some(visits) = state.as_deref().and_then(|s| s.strip_prefix(SLEPT)) {
-        app.wake(visits);
-    } else if let Some((scroll, address)) = state.as_deref().and_then(|s| s.split_once(' ')) {
-        app.open(address, How::New);
-        app.resume = scroll.parse().unwrap_or(0);
+    if let Some(tabs) = state.as_deref().and_then(|s| s.strip_prefix(SLEPT)) {
+        app.wake(tabs);
+    } else if let Some(Visit { scroll, address, from, .. }) = state.as_deref().and_then(Visit::read) {
+        // From another device.
+        app.open_for(from, &address, None, How::New);
+        app.tab.resume = scroll;
     } else if let Some(address) = env::args().get(1) {
         app.enter(address);
     }
     ui::run("browser", (900, 560), Some(reports), &mut app)
 }
 
-/// Begins what [`App::rest`] returns: the place in the history, then for each page on a line
-/// how far it was scrolled and its address.
+/// Begins what [`App::rest`] returns: the number of the tab that is shown, then the tabs (see
+/// [`Tab::write`]) with [`NEXT_TAB`] before each.
+const NEXT_TAB: char = '\u{c}';
 const SLEPT: &str = "slept ";
 
 /// The page on which the user can begin.
@@ -300,36 +405,170 @@ impl Browser {
     }
 
     fn stop(&mut self) {
-        for (pid, _) in self.loading.drain(..) {
+        for (pid, _) in self.tab.loading.drain(..) {
             let _ = kill(pid);
         }
-        self.waiting.clear();
-        (self.sheets, self.styles_until) = (0, None);
+        self.tab.waiting.clear();
+        (self.tab.sheets, self.tab.styles_until) = (0, None);
+    }
+
+    // Tabs.
+
+    /// Works on another tab. Only [`Self::look_at`] shows it to the user.
+    fn turn_to(&mut self, to: usize) {
+        if to != self.now {
+            core::mem::swap(&mut self.tab, &mut self.tabs[self.now]);
+            core::mem::swap(&mut self.tab, &mut self.tabs[to]);
+            self.now = to;
+        }
+    }
+
+    /// Shows a tab, and loads its page again if it slept.
+    fn look_at(&mut self, to: usize) {
+        if to >= self.tabs.len() {
+            return;
+        }
+        if to != self.now {
+            self.tab.hidden_at = time_ms();
+            self.tab.held = None;
+            self.turn_to(to);
+        }
+        if core::mem::take(&mut self.tab.asleep) {
+            self.tab.resume = self.tab.history[self.tab.at].scroll;
+            self.reload();
+        }
+        self.limit_awake();
+    }
+
+    /// Opens a tab after the others. `None`: with the page on which the user can begin.
+    /// Returns its number; the tab that is shown stays the same.
+    fn new_tab(&mut self, address: Option<(Option<Url>, &str)>) -> Option<usize> {
+        if self.tabs.len() >= MAX_TABS {
+            self.tab.status = "There are too many tabs. Close one first".into();
+            return None;
+        }
+        let here = self.now;
+        self.tabs.push(match address {
+            None => Tab::new(start_page(&self.jar, self.scripts)),
+            Some(_) => Tab::empty(),
+        });
+        let new = self.tabs.len() - 1;
+        if let Some((from, address)) = address {
+            self.turn_to(new);
+            self.open_for(from, address, None, How::To(0));
+            self.turn_to(here);
+        }
+        self.limit_awake();
+        Some(new)
+    }
+
+    fn close_tab(&mut self, i: usize, ui: &mut Ui) {
+        if self.tabs.len() == 1 {
+            self.stop();
+            self.end_scripts();
+            ui.quit = true;
+            return;
+        }
+        let here = self.now;
+        self.turn_to(i);
+        self.stop();
+        self.end_scripts();
+        if !self.tab.history[self.tab.at].address.is_empty() {
+            self.closed.push(self.tab.write());
+            if self.closed.len() > MAX_CLOSED {
+                self.closed.remove(0);
+            }
+        }
+        // Its neighbour takes its place, unless another one is shown.
+        let last = self.tabs.len() - 1;
+        let next = if here != i { here } else if i < last { i + 1 } else { i - 1 };
+        self.turn_to(next);
+        self.tabs.remove(i);
+        self.now -= (next > i) as usize;
+        self.look_at(self.now);
+    }
+
+    fn reopen(&mut self) {
+        if self.tabs.len() < MAX_TABS {
+            if let Some(tab) = self.closed.pop().and_then(|t| Tab::read(&t)) {
+                self.tabs.push(tab);
+                self.look_at(self.tabs.len() - 1);
+            }
+        }
+    }
+
+    /// Ends what a hidden tab does. Its place in the history stays.
+    fn put_to_sleep(&mut self, i: usize) {
+        let here = self.now;
+        self.turn_to(i);
+        self.end_scripts();
+        let scroll = self.tab.scroll.1;
+        let mut history = core::mem::take(&mut self.tab.history);
+        history[self.tab.at].scroll = scroll;
+        // What scripts made of the history ends with them.
+        history.iter_mut().for_each(|v| v.step = None);
+        self.tab = Tab::sleeping(&self.tab.title, history, self.tab.at);
+        self.turn_to(here);
+    }
+
+    fn hidden_awake(&self) -> impl Iterator<Item = (usize, &Tab)> {
+        let now = self.now;
+        self.tabs.iter().enumerate().filter(move |(i, t)| *i != now && !t.asleep)
+    }
+
+    /// Each tab that is awake may need programs, of which there can only be so many.
+    fn limit_awake(&mut self) {
+        while self.hidden_awake().count() >= MAX_AWAKE {
+            let oldest = self.hidden_awake().filter(|t| t.1.can_sleep()).min_by_key(|t| t.1.hidden_at).map(|t| t.0);
+            let Some(i) = oldest else { return };
+            self.put_to_sleep(i);
+        }
+    }
+
+    /// Lets tabs sleep that nobody looked at for long.
+    fn look_after_tabs(&mut self, ui: &mut Ui) {
+        if self.hidden_awake().next().is_none() {
+            return;
+        }
+        let (free, all) = memory();
+        let after = if free < all / 8 { ui.sleep_after_ms.min(SHORT_SLEEP_MS) } else { ui.sleep_after_ms };
+        let now = time_ms();
+        for i in 0..self.tabs.len() {
+            if i == self.now || self.tabs[i].asleep {
+                continue;
+            }
+            if self.tabs[i].hidden_at + after <= now {
+                if self.tabs[i].can_sleep() {
+                    self.put_to_sleep(i);
+                    continue;
+                }
+                self.tabs[i].hidden_at = now;
+            }
+            ui.wake_in(self.tabs[i].hidden_at + after - now);
+            if self.tabs[i].live.is_some() {
+                let here = self.now;
+                self.turn_to(i);
+                self.look_after_scripts(ui);
+                self.turn_to(here);
+            }
+        }
+    }
+
+    /// Goes on where [`App::rest`] ended. Only the tab that is shown is loaded.
+    fn wake(&mut self, tabs: &str) {
+        let mut parts = tabs.split(NEXT_TAB);
+        let now = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let tabs: Vec<Tab> = parts.filter_map(Tab::read).take(MAX_TABS).collect();
+        if tabs.is_empty() {
+            return;
+        }
+        self.tabs = tabs;
+        self.now = 0;
+        self.tab = core::mem::replace(&mut self.tabs[0], Tab::empty());
+        self.look_at(now.min(self.tabs.len() - 1));
     }
 
     /// Opens an address for the user.
-    /// Goes on where [`App::rest`] ended.
-    fn wake(&mut self, visits: &str) {
-        let (at, visits) = visits.split_once('\n').unwrap_or(("0", ""));
-        let read = |line: &str| {
-            let (scroll, address) = line.split_once(' ')?;
-            Some(Visit { address: address.into(), scroll: scroll.parse().ok()?, step: None })
-        };
-        let history: Vec<Visit> = visits.lines().filter_map(read).take(MAX_HISTORY).collect();
-        if history.is_empty() {
-            return;
-        }
-        self.at = at.parse().unwrap_or(0).min(history.len() - 1);
-        self.history = history;
-        let Visit { address, scroll, .. } = &self.history[self.at];
-        let address = address.clone();
-        self.resume = *scroll;
-        if !address.is_empty() {
-            self.view = View::new(None, b"", "text/html");
-        }
-        self.open(&address, How::To(self.at));
-    }
-
     fn open(&mut self, address: &str, how: How) {
         self.open_for(None, address, None, how);
     }
@@ -337,28 +576,30 @@ impl Browser {
     /// Opens an address, perhaps for a page. The old page stays until the new one is there.
     fn open_for(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How) {
         self.stop();
-        self.how = how;
-        self.focus = Focus::Page;
-        self.target = None;
+        self.tab.how = how;
+        self.tab.from = from.clone();
+        self.tab.focus = Focus::Page;
+        self.tab.target = None;
         if address.is_empty() {
             load_cookies(&mut self.jar);
             return self.show(start_page(&self.jar, self.scripts), String::new());
         }
-        self.address = Field::new(&self.history[self.at].address);
-        self.pending = address.into();
+        self.tab.address = Field::new(&self.tab.history[self.tab.at].address);
+        self.tab.pending = address.into();
         let (plain, part) = address.split_once('#').unwrap_or((address, ""));
         let Some(url) = Url::parse(&vayra_web::encode_address(plain)) else {
             return self.fail(None, address, "this is not an address that can be opened");
         };
-        self.status = format!("Loading {} ...", url.host);
+        self.tab.status = format!("Loading {} ...", url.host);
         load_cookies(&mut self.jar);
-        self.waiting.push_back(Fetch { form, ..Fetch::new(url, Job::Page(part.into()), from) });
+        self.tab.waiting.push_back(Fetch { form, ..Fetch::new(url, Job::Page(part.into()), from) });
         self.load_more();
     }
 
     fn load_more(&mut self) {
-        while self.loading.len() < MAX_LOADING {
-            let Some(fetch) = self.waiting.pop_front() else { break };
+        let others: usize = self.tabs.iter().map(|t| t.loading.len()).sum();
+        while self.tab.loading.is_empty() || self.tab.loading.len() < MAX_LOADING && self.tab.loading.len() + others < MAX_LOADING_ALL {
+            let Some(fetch) = self.tab.waiting.pop_front() else { break };
             let size = match &fetch.job {
                 Job::Part(Need::Picture(_, size)) => *size,
                 _ => (0, 0),
@@ -375,20 +616,20 @@ impl Browser {
                 ..fetch.extras.clone()
             };
             match load::start(&fetch.url.to_string(), size, &extras, self.reports) {
-                Ok(pid) => self.loading.push((pid, fetch)),
-                Err(_) if self.loading.is_empty() => {
-                    self.status = "Not enough memory to load this".into();
-                    self.waiting.clear();
+                Ok(pid) => self.tab.loading.push((pid, fetch)),
+                Err(_) if self.tab.loading.is_empty() && others == 0 => {
+                    self.tab.status = "Not enough memory to load this".into();
+                    self.tab.waiting.clear();
                 }
                 Err(_) => {
                     // Once one of the others has ended.
-                    self.waiting.push_front(fetch);
+                    self.tab.waiting.push_front(fetch);
                     break;
                 }
             }
         }
-        if self.loading.is_empty() && self.waiting.is_empty() && self.status.starts_with("Loading") {
-            self.status.clear();
+        if self.tab.loading.is_empty() && self.tab.waiting.is_empty() && self.tab.status.starts_with("Loading") {
+            self.tab.status.clear();
         }
     }
 
@@ -411,35 +652,37 @@ impl Browser {
 
     /// Replaces the page.
     fn show(&mut self, view: View, address: String) {
-        if let Some(old) = self.history.get_mut(self.at) {
-            old.scroll = self.scroll.1;
+        if let Some(old) = self.tab.history.get_mut(self.tab.at) {
+            old.scroll = self.tab.scroll.1;
         }
         self.end_scripts();
-        self.scroll = (0, core::mem::take(&mut self.resume));
-        match self.how {
-            How::To(at) if at < self.history.len() => {
-                self.at = at;
-                if self.scroll.1 == 0 {
-                    self.scroll.1 = self.history[at].scroll;
+        let from = self.tab.from.clone();
+        self.tab.scroll = (0, core::mem::take(&mut self.tab.resume));
+        match self.tab.how {
+            How::To(at) if at < self.tab.history.len() => {
+                self.tab.at = at;
+                if self.tab.scroll.1 == 0 {
+                    self.tab.scroll.1 = self.tab.history[at].scroll;
                 }
-                self.history[at] = Visit { address: address.clone(), scroll: self.scroll.1, step: None };
+                self.tab.history[at] = Visit { address: address.clone(), scroll: self.tab.scroll.1, step: None, from };
             }
             _ => {
-                self.history.truncate(self.at + 1);
-                self.history.push(Visit { address: address.clone(), ..Visit::default() });
-                if self.history.len() > MAX_HISTORY {
-                    self.history.remove(0);
+                self.tab.history.truncate(self.tab.at + 1);
+                self.tab.history.push(Visit { address: address.clone(), from, ..Visit::default() });
+                if self.tab.history.len() > MAX_HISTORY {
+                    self.tab.history.remove(0);
                 }
-                self.at = self.history.len() - 1;
+                self.tab.at = self.tab.history.len() - 1;
             }
         }
-        self.address = Field::new(&address);
-        self.view = view;
-        self.unique = false;
-        self.held = None;
-        self.focus = if address.is_empty() { Focus::Address } else { Focus::Page };
-        if !self.status.starts_with("Loading") {
-            self.status.clear();
+        self.tab.address = Field::new(&address);
+        self.tab.title = title_of(&view);
+        self.tab.view = view;
+        self.tab.unique = false;
+        self.tab.held = None;
+        self.tab.focus = if address.is_empty() { Focus::Address } else { Focus::Page };
+        if !self.tab.status.starts_with("Loading") {
+            self.tab.status.clear();
         }
     }
 
@@ -458,7 +701,7 @@ impl Browser {
                         if !again && extras.method != "GET" {
                             extras.method.clear();
                         }
-                        return self.waiting.push_front(Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed });
+                        return self.tab.waiting.push_front(Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed });
                     }
                     Err(why) => Some(Loaded::Failed(format!("{}: {why}", url.host))),
                 }
@@ -479,26 +722,26 @@ impl Browser {
                 let mut view = View::new(Some(url), &data, &kind);
                 if let Some(next) = refresh(&view, self.scripts) {
                     // The page only leads to another one.
-                    return self.open_for(view.url.clone(), &next, None, self.how);
+                    return self.open_for(view.url.clone(), &next, None, self.tab.how);
                 }
                 let scripts = self.scripts && view.url.is_some() && view.doc.has_scripts();
                 view.live = scripts;
                 view.doc.with_scripts(scripts);
-                if !part.is_empty() && self.how == How::New {
-                    self.target = Some(part);
+                if !part.is_empty() && self.tab.how == How::New {
+                    self.tab.target = Some(part);
                 }
                 let sheets = view.wanted_sheets();
-                self.sheets = sheets.len();
-                self.styles_until = Some(time_ms() + if sheets.is_empty() { 0 } else { SHEETS_MS });
+                self.tab.sheets = sheets.len();
+                self.tab.styles_until = Some(time_ms() + if sheets.is_empty() { 0 } else { SHEETS_MS });
                 ui.wake_in(SHEETS_MS);
-                self.waiting.extend(sheets.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), view.url.clone())));
+                self.tab.waiting.extend(sheets.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), view.url.clone())));
                 self.show(view, shown);
-                self.unique = is_answer;
+                self.tab.unique = is_answer;
                 if scripts {
                     self.start_scripts(ui);
                 }
-                if self.live.is_none() {
-                    self.view.html = String::new();
+                if self.tab.live.is_none() {
+                    self.tab.view.html = String::new();
                 }
             }
             (Job::Page(_), Some(Loaded::Picture(pixels, (w, h), natural))) => {
@@ -509,18 +752,18 @@ impl Browser {
                     Some(Loaded::Failed(why)) => why,
                     _ => "loading it failed".into(),
                 };
-                let address = self.pending.clone();
+                let address = self.tab.pending.clone();
                 self.fail(Url::parse(&vayra_web::encode_address(&address)), &address, &why);
             }
             (Job::Part(Need::Sheet(i)), what) => {
-                self.sheets = self.sheets.saturating_sub(1);
+                self.tab.sheets = self.tab.sheets.saturating_sub(1);
                 if let Some(Loaded::Content(data, kind, 200..=299, _)) = what {
-                    self.view.add_sheet(i, &data, &kind);
+                    self.tab.view.add_sheet(i, &data, &kind);
                 }
             }
-            (Job::Part(_), _) if free_memory() < LEAST_FREE => self.status = "Parts of this page are missing: there is not enough memory".into(),
+            (Job::Part(_), _) if free_memory() < LEAST_FREE => self.tab.status = "Parts of this page are missing: there is not enough memory".into(),
             (Job::Part(Need::Picture(nodes, _)), Some(Loaded::Picture(pixels, (w, h), natural))) => {
-                self.view.add_picture(&nodes, Picture { pixels, w, h }, natural);
+                self.tab.view.add_picture(&nodes, Picture { pixels, w, h }, natural);
             }
             (Job::Script, what) => {
                 // Else a page could look at something that is no script.
@@ -531,7 +774,7 @@ impl Browser {
                 };
                 // Under the address by which it was asked for.
                 let address = extras.origin;
-                if let Some(live) = &mut self.live {
+                if let Some(live) = &mut self.tab.live {
                     live.send(scripts::SCRIPT, format!("{address}\0{}\0{}", text.is_some() as u8, text.unwrap_or_default()));
                 }
             }
@@ -543,7 +786,7 @@ impl Browser {
                     }
                     _ => format!("{id}\0\0\0\0"),
                 };
-                if let Some(live) = &mut self.live {
+                if let Some(live) = &mut self.tab.live {
                     live.tell(tell::ANSWER, answer);
                 }
             }
@@ -554,50 +797,50 @@ impl Browser {
     // Moving around.
 
     fn go(&mut self, to: usize) {
-        let step = self.history.get(to).and_then(|v| v.step);
-        if let (Some((serial, step)), Some(live)) = (step, &mut self.live) {
+        let step = self.tab.history.get(to).and_then(|v| v.step);
+        if let (Some((serial, step)), Some(live)) = (step, &mut self.tab.live) {
             if live.serial == serial {
-                self.at = to;
-                self.address = Field::new(&self.history[to].address);
+                self.tab.at = to;
+                self.tab.address = Field::new(&self.tab.history[to].address);
                 return live.tell(tell::STEP, step.to_string());
             }
         }
-        if let Some(address) = self.history.get(to).map(|v| v.address.clone()) {
-            self.open(&address, How::To(to));
+        if let Some((address, from)) = self.tab.history.get(to).map(|v| (v.address.clone(), v.from.clone())) {
+            self.open_for(from, &address, None, How::To(to));
         }
     }
 
     fn back(&mut self) {
-        if self.at > 0 {
-            self.go(self.at - 1);
+        if self.tab.at > 0 {
+            self.go(self.tab.at - 1);
         }
     }
 
     fn follow(&mut self, node: usize) {
-        let doc = &self.view.doc;
+        let doc = &self.tab.view.doc;
         if doc.tag(node) != "a" {
-            if self.view.doc.press(node) {
-                self.view.changed();
+            if self.tab.view.doc.press(node) {
+                self.tab.view.changed();
                 // Scripts want to know what was chosen or opened.
-                let doc = &self.view.doc;
+                let doc = &self.tab.view.doc;
                 let (n, on) = match doc.tag(node) {
                     "select" => (doc.chosen(node), true),
                     "summary" => (Some(doc.nodes[node].parent), doc.attr(doc.nodes[node].parent, "open").is_some()),
                     _ => (None, false),
                 };
-                if let (Some(live), Some(n)) = (&mut self.live, n) {
-                    live.tell(tell::CHOICE, format!("{}\0{}", self.view.keys[n], on as u8));
+                if let (Some(live), Some(n)) = (&mut self.tab.live, n) {
+                    live.tell(tell::CHOICE, format!("{}\0{}", self.tab.view.keys[n], on as u8));
                 }
                 return;
             }
-            return match self.view.doc.tag(node) {
+            return match self.tab.view.doc.tag(node) {
                 "input" | "button" => self.submit(node),
                 _ => {}
             };
         }
         let address = doc.attr(node, "href").unwrap_or("").trim().to_string();
         // Only the page that the Browser made itself has neither of these addresses.
-        let own = self.view.url.is_none() && self.history[self.at].address.is_empty();
+        let own = self.tab.view.url.is_none() && self.tab.history[self.tab.at].address.is_empty();
         if own && (address == FORGET || address == SCRIPTS) {
             let result = if address == FORGET {
                 self.jar = Jar::default();
@@ -610,57 +853,65 @@ impl Browser {
                 if self.scripts { trees::remove(&file) } else { trees::save(&file, b"") }
             };
             if let Err(e) = result {
-                self.status = e;
+                self.tab.status = e;
             }
             return self.show(start_page(&self.jar, self.scripts), String::new());
         }
-        if let Some(part) = address.strip_prefix('#') {
-            self.target = Some(part.into());
+        if let Some(part) = address.strip_prefix('#').filter(|_| !self.tab.apart) {
+            self.tab.target = Some(part.into());
             return;
         }
-        match self.view.resolve(&address) {
+        match self.tab.view.resolve(&address) {
             Some(url) => {
                 let part = address.split_once('#').map_or(String::new(), |(_, p)| format!("#{p}"));
-                self.open_for(self.view.url.clone(), &format!("{url}{part}"), None, How::New);
+                let address = format!("{url}{part}");
+                let from = self.tab.view.url.clone();
+                if core::mem::take(&mut self.tab.apart) {
+                    let _ = self.new_tab(Some((from, &address)));
+                } else if self.tab.view.doc.attr(node, "target") == Some("_blank") {
+                    self.wanted = self.new_tab(Some((from, &address)));
+                } else {
+                    self.open_for(from, &address, None, How::New);
+                }
             }
-            None if address.starts_with("javascript:") => self.status = "This link needs scripts".into(),
-            None => self.status = format!("This link leads out of the web: {}", address.chars().take(60).collect::<String>()),
+            None if address.starts_with("javascript:") => self.tab.status = "This link needs scripts".into(),
+            None => self.tab.status = format!("This link leads out of the web: {}", address.chars().take(60).collect::<String>()),
         }
     }
 
     fn submit(&mut self, node: usize) {
-        let fields = &self.view.fields;
-        let result = self.view.doc.submit(node, &|n| fields.get(&n).map(|f| f.text.clone()));
-        match result.map(|s| (self.view.resolve(&s.address), s.post)) {
-            Ok((Some(url), Some(_))) if !url.secure && self.view.url.as_ref().is_some_and(|u| u.secure) => {
-                self.status = "Not sent: others could read it on the way".into();
+        let fields = &self.tab.view.fields;
+        let result = self.tab.view.doc.submit(node, &|n| fields.get(&n).map(|f| f.text.clone()));
+        match result.map(|s| (self.tab.view.resolve(&s.address), s.post)) {
+            Ok((Some(url), Some(_))) if !url.secure && self.tab.view.url.as_ref().is_some_and(|u| u.secure) => {
+                self.tab.status = "Not sent: others could read it on the way".into();
             }
             Ok((Some(url), post)) => {
                 let form = post.map(|(kind, data)| Form { kind, data: data.into_bytes() });
-                self.open_for(self.view.url.clone(), &url.to_string(), form, How::New);
+                self.open_for(self.tab.view.url.clone(), &url.to_string(), form, How::New);
             }
-            Ok((None, _)) => self.status = "This form leads nowhere".into(),
-            Err(why) => self.status = format!("Not sent: {why}"),
+            Ok((None, _)) => self.tab.status = "This form leads nowhere".into(),
+            Err(why) => self.tab.status = format!("Not sent: {why}"),
         }
     }
 
     fn scroll_by(&mut self, x: i32, y: i32) {
-        self.scroll = (self.scroll.0 + x, self.scroll.1 + y);
+        self.tab.scroll = (self.tab.scroll.0 + x, self.tab.scroll.1 + y);
     }
 
     fn page_key(&mut self, k: Key, view: Rect) {
         let page = view.h - 40;
         match k.code {
             key::LEFT if k.modifiers & ALT != 0 => self.back(),
-            key::RIGHT if k.modifiers & ALT != 0 => self.go(self.at + 1),
+            key::RIGHT if k.modifiers & ALT != 0 => self.go(self.tab.at + 1),
             key::UP => self.scroll_by(0, -50),
             key::DOWN => self.scroll_by(0, 50),
             key::LEFT => self.scroll_by(-50, 0),
             key::RIGHT => self.scroll_by(50, 0),
             key::PAGE_UP => self.scroll_by(0, -page),
             key::PAGE_DOWN => self.scroll_by(0, page),
-            key::HOME => self.scroll.1 = 0,
-            key::END => self.scroll.1 = i32::MAX / 2,
+            key::HOME => self.tab.scroll.1 = 0,
+            key::END => self.tab.scroll.1 = i32::MAX / 2,
             _ if k.char == b' ' => self.scroll_by(0, if k.modifiers & SHIFT != 0 { -page } else { page }),
             _ => {}
         }
@@ -671,27 +922,28 @@ impl Browser {
         match ui.event {
             Event::Wheel(steps) => self.scroll_by(0, steps * 60),
             Event::Down { x, y, .. } if view.contains(x, y) => {
-                self.focus = Focus::Page;
-                self.held = Some(((x, y), self.scroll, false));
+                self.tab.focus = Focus::Page;
+                self.tab.held = Some(((x, y), self.tab.scroll, false));
             }
             Event::Drag { x, y } => {
-                if let Some((from, scroll, moved)) = &mut self.held {
+                if let Some((from, scroll, moved)) = &mut self.tab.held {
                     *moved |= (x - from.0).abs() > SLOP || (y - from.1).abs() > SLOP;
                     if *moved {
-                        self.scroll = (scroll.0 + from.0 - x, scroll.1 + from.1 - y);
+                        self.tab.scroll = (scroll.0 + from.0 - x, scroll.1 + from.1 - y);
                     }
                 }
             }
             Event::Up => {
-                let Some(((x, y), _, false)) = self.held.take() else { return };
-                let (x, y) = (x - view.x + self.scroll.0, y - view.y + self.scroll.1);
-                let link = self.view.page.link_at(x, y);
-                if self.live.is_some() {
-                    let hit = self.view.page.node_at(x, y).or(link).or(self.view.doc.find("body")).or(self.view.doc.find("html"));
+                let Some(((x, y), _, false)) = self.tab.held.take() else { return };
+                let (x, y) = (x - view.x + self.tab.scroll.0, y - view.y + self.tab.scroll.1);
+                let link = self.tab.view.page.link_at(x, y);
+                self.tab.apart = ui.modifiers & CTRL != 0;
+                if self.tab.live.is_some() {
+                    let hit = self.tab.view.page.node_at(x, y).or(link).or(self.tab.view.doc.find("body")).or(self.tab.view.doc.find("html"));
                     let typing = link.is_some_and(|n| self.is_text_field(n));
-                    let after = link.filter(|_| !typing).map_or(After::Nothing, |n| After::Follow(self.view.keys[n]));
-                    if let (Some(hit), Some(live)) = (hit, &mut self.live) {
-                        live.ask(tell::CLICK, format!("{}\0{x}\0{y}", self.view.keys[hit]), after);
+                    let after = link.filter(|_| !typing).map_or(After::Nothing, |n| After::Follow(self.tab.view.keys[n]));
+                    if let (Some(hit), Some(live)) = (hit, &mut self.tab.live) {
+                        live.ask(tell::CLICK, format!("{}\0{x}\0{y}", self.tab.view.keys[hit]), after);
                     }
                     if !typing {
                         return;
@@ -699,7 +951,7 @@ impl Browser {
                 }
                 let Some(node) = link else { return };
                 if self.is_text_field(node) {
-                    self.focus = Focus::Field(node);
+                    self.tab.focus = Focus::Field(node);
                     self.entered(node);
                 } else {
                     self.follow(node);
@@ -710,7 +962,7 @@ impl Browser {
     }
 
     fn is_text_field(&self, n: usize) -> bool {
-        let doc = &self.view.doc;
+        let doc = &self.tab.view.doc;
         match doc.tag(n) {
             "textarea" => true,
             "input" => vayra_web::style::is_field(doc, n) && !matches!(doc.field_kind(n), "checkbox" | "radio"),
@@ -720,8 +972,8 @@ impl Browser {
 
     /// What is in a field of the page.
     fn entered(&mut self, n: usize) -> &mut Field {
-        let doc = &self.view.doc;
-        self.view.fields.entry(n).or_insert_with(|| {
+        let doc = &self.tab.view.doc;
+        self.tab.view.fields.entry(n).or_insert_with(|| {
             let text = match doc.tag(n) {
                 "textarea" => doc.text(n),
                 _ => doc.attr(n, "value").unwrap_or("").into(),
@@ -739,9 +991,9 @@ impl Browser {
         ui.canvas.fill(bar, t.window);
         ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.border);
         let narrow = bar.w < 560;
-        let busy = !self.loading.is_empty();
+        let busy = !self.tab.loading.is_empty();
         let labels = if narrow { ["<", ">", if busy { "x" } else { "R" }] } else { ["Back", "Forward", if busy { "Stop" } else { "Reload" }] };
-        let enabled = [self.at > 0, self.at + 1 < self.history.len(), true];
+        let enabled = [self.tab.at > 0, self.tab.at + 1 < self.tab.history.len(), true];
         let mut x = bar.x + 8;
         let mut pressed = None;
         for (i, label) in labels.into_iter().enumerate() {
@@ -755,15 +1007,15 @@ impl Browser {
         }
         match pressed {
             Some(0) => self.back(),
-            Some(1) => self.go(self.at + 1),
+            Some(1) => self.go(self.tab.at + 1),
             Some(_) if busy => {
                 self.stop();
-                self.status = "Stopped".into();
+                self.tab.status = "Stopped".into();
             }
             Some(_) => self.reload(),
             None => {}
         }
-        let insecure = self.view.url.as_ref().is_some_and(|u| !u.secure);
+        let insecure = self.tab.view.url.as_ref().is_some_and(|u| !u.secure);
         if insecure {
             let label = "Not secure";
             let w = Font::Ui.width(label) + 16;
@@ -772,35 +1024,84 @@ impl Browser {
             ui.canvas.centered(r, label, Font::Ui, WHITE);
             x += w + 6;
         }
-        let r = Rect::new(x, bar.y + 8, bar.right() - x - 8, 30);
-        if ui.pressed(r).is_some() {
-            self.focus = Focus::Address;
-            self.address = Field::new(&self.address.text);
+        if ui.button(Rect::new(bar.right() - 38, bar.y + 8, 30, 30), "+", self.tabs.len() < MAX_TABS) {
+            self.wanted = self.new_tab(None);
         }
-        if self.focus != Focus::Address {
+        let r = Rect::new(x, bar.y + 8, bar.right() - x - 44, 30);
+        if ui.pressed(r).is_some() {
+            self.tab.focus = Focus::Address;
+            self.tab.address = Field::new(&self.tab.address.text);
+        }
+        if self.tab.focus != Focus::Address {
             // The start of the address says most: whose page it is.
             ui.canvas.round(r, 6, t.sidebar);
             ui.canvas.outline(r, 6, t.border);
-            ui.canvas.label(r.inset(8), &self.address.text, Font::Ui, t.text);
+            ui.canvas.label(r.inset(8), &self.tab.address.text, Font::Ui, t.text);
         } else if ui.key().is_some_and(|k| k.code == key::ESC) {
-            self.address = Field::new(&self.history[self.at].address);
-            self.focus = Focus::Page;
-        } else if ui.field(r, &mut self.address) {
-            let text = self.address.text.clone();
+            self.tab.address = Field::new(&self.tab.history[self.tab.at].address);
+            self.tab.focus = Focus::Page;
+        } else if ui.field(r, &mut self.tab.address) {
+            let text = self.tab.address.text.clone();
             self.enter(&text);
         }
     }
 
+    /// The row of tabs.
+    fn tab_row(&mut self, ui: &mut Ui, row: Rect) {
+        let t = ui.theme;
+        ui.canvas.fill(row, t.sidebar);
+        ui.canvas.fill(Rect::new(row.x, row.bottom() - 1, row.w, 1), t.border);
+        let w = ((row.w - 8) / self.tabs.len() as i32).min(200);
+        let (mut shown, mut closed) = (None, None);
+        for i in 0..self.tabs.len() {
+            let tab = if i == self.now { &self.tab } else { &self.tabs[i] };
+            let r = Rect::new(row.x + 4 + i as i32 * w, row.y + 4, w - 4, row.h - 4);
+            if i == self.now {
+                ui.canvas.round(Rect::new(r.x, r.y, r.w, r.h + 6).intersect(row), 7, t.window);
+            }
+            // Without room for more, the button is only on the tab that is shown.
+            let has_button = w >= 90 || i == self.now && w >= 40;
+            let button = Rect::new(r.right() - 24, r.y + 4, 20, 20);
+            let color = if tab.asleep { t.muted } else { t.text };
+            let room = Rect::new(r.x + 8, r.y, r.w - if has_button { 34 } else { 10 }, r.h);
+            if room.w >= 14 {
+                let title = if tab.is_busy() && !tab.pending.is_empty() && tab.view.url.is_none() { "Loading ..." } else { &tab.title };
+                ui.canvas.label(room, title, Font::Ui, color);
+            }
+            if has_button {
+                ui.canvas.centered(button, "x", Font::Ui, t.muted);
+            }
+            if has_button && ui.pressed(button).is_some() {
+                closed = Some(i);
+            } else if ui.pressed(r).is_some() {
+                shown = Some(i);
+            }
+        }
+        if let Some(i) = closed {
+            self.close_tab(i, ui);
+            ui.hold_event();
+        } else if let Some(i) = shown {
+            self.look_at(i);
+            ui.hold_event();
+        }
+    }
+
+    /// The part of the window that is not for the page.
+    fn top(&self) -> i32 {
+        BAR + if self.tabs.len() > 1 { TABS } else { 0 }
+    }
+
     fn reload(&mut self) {
-        let address = self.history[self.at].address.clone();
-        self.open(&address, How::To(self.at));
+        let Visit { address, from, .. } = &self.tab.history[self.tab.at];
+        let (address, from) = (address.clone(), from.clone());
+        self.open_for(from, &address, None, How::To(self.tab.at));
     }
 
     fn draw_page(&mut self, ui: &mut Ui, view: Rect) {
-        let page = &self.view.page;
+        let page = &self.tab.view.page;
         let ground = if page.background >> 24 == 255 { page.background & 0xFF_FFFF } else { WHITE };
         ui.canvas.fill(view, ground);
-        let place = |r: &vayra_web::layout::Rect| Rect::new(r.x - self.scroll.0 + view.x, r.y - self.scroll.1 + view.y, r.w, r.h);
+        let place = |r: &vayra_web::layout::Rect| Rect::new(r.x - self.tab.scroll.0 + view.x, r.y - self.tab.scroll.1 + view.y, r.w, r.h);
         let clip = ui.canvas.set_clip(view);
         let seen = ui.canvas.clip();
         let mut fields = Vec::new();
@@ -821,7 +1122,7 @@ impl Browser {
                     }
                 }
                 Item::Text { x, y, w, text, font, color, underline, strike } => {
-                    let (x, y) = (x - self.scroll.0 + view.x, y - self.scroll.1 + view.y);
+                    let (x, y) = (x - self.tab.scroll.0 + view.x, y - self.tab.scroll.1 + view.y);
                     let size = font.size as i32;
                     if y + size < seen.y || y - size * 2 > seen.bottom() {
                         continue;
@@ -841,11 +1142,11 @@ impl Browser {
                     if r.intersect(seen).is_empty() {
                         continue;
                     }
-                    match self.view.picture(*node) {
+                    match self.tab.view.picture(*node) {
                         Some(p) => ui.canvas.picture(r, &p.pixels, p.w, p.h),
                         None if r.w > 12 && r.h > 12 => {
                             ui.canvas.outline(r, 0, 0xD0_D4DA);
-                            if let (Some(alt), true) = (self.view.doc.attr(*node, "alt"), r.w > 60 && r.h > 20) {
+                            if let (Some(alt), true) = (self.tab.view.doc.attr(*node, "alt"), r.w > 60 && r.h > 20) {
                                 ui.canvas.label(r.inset(6), alt, Font::Ui, 0x80_8890);
                             }
                         }
@@ -853,19 +1154,20 @@ impl Browser {
                     }
                 }
                 Item::Field { node, rect, .. } => fields.push((*node, place(rect))),
-                Item::Link { .. } | Item::Anchor { .. } | Item::Box { .. } => {}
+                Item::Link { rect, .. } => ui.cursor(place(rect), windows::Cursor::Pointer),
+                Item::Anchor { .. } | Item::Box { .. } => {}
             }
         }
         // Fields look the same on every page: light, as most pages are.
         let theme = core::mem::replace(&mut ui.theme, &THEMES[1]);
         let (mut enter, mut typed) = (None, None);
         for (node, r) in fields {
-            let active = self.focus == Focus::Field(node);
+            let active = self.tab.focus == Focus::Field(node);
             if r.intersect(seen).is_empty() && !active {
                 continue;
             }
             if self.is_text_field(node) {
-                let hint = self.view.doc.attr(node, "placeholder").map(String::from);
+                let hint = self.tab.view.doc.attr(node, "placeholder").map(String::from);
                 let field = self.entered(node);
                 if active {
                     let before = field.text.clone();
@@ -874,7 +1176,7 @@ impl Browser {
                     }
                     if field.text != before {
                         typed = Some((node, field.text.clone()));
-                        self.unique = true;
+                        self.tab.unique = true;
                     }
                 } else {
                     ui.draw_field(r, field, false);
@@ -884,7 +1186,7 @@ impl Browser {
                 }
                 continue;
             }
-            let doc = &self.view.doc;
+            let doc = &self.tab.view.doc;
             ui.canvas.round(r, 4, WHITE);
             ui.canvas.outline(r, 4, 0x80_8890);
             if doc.tag(node) == "select" {
@@ -899,12 +1201,12 @@ impl Browser {
         }
         ui.theme = theme;
         ui.canvas.set_clip(clip);
-        if let (Some(live), Some((node, text))) = (&mut self.live, typed) {
-            live.tell(tell::INPUT, format!("{}\0{}", self.view.keys[node], text.replace('\0', "")));
+        if let (Some(live), Some((node, text))) = (&mut self.tab.live, typed) {
+            live.tell(tell::INPUT, format!("{}\0{}", self.tab.view.keys[node], text.replace('\0', "")));
         }
-        match (enter, &mut self.live) {
+        match (enter, &mut self.tab.live) {
             (Some(node), Some(live)) => {
-                let key = self.view.keys[node];
+                let key = self.tab.view.keys[node];
                 live.ask(tell::ENTER, key.to_string(), After::Submit(key));
             }
             (Some(node), None) => self.submit(node),
@@ -913,40 +1215,40 @@ impl Browser {
     }
 
     fn frame_page(&mut self, ui: &mut Ui, view: Rect) {
-        if let Some(until) = self.styles_until {
-            if self.sheets > 0 && time_ms() < until {
+        if let Some(until) = self.tab.styles_until {
+            if self.tab.sheets > 0 && time_ms() < until {
                 ui.wake_in(until.saturating_sub(time_ms()));
                 ui.canvas.fill(view, WHITE);
                 return;
             }
             // Now it is known which pictures have a place, and how large they are.
-            self.styles_until = None;
-            self.view.arrange(&self.letters, (view.w, view.h));
+            self.tab.styles_until = None;
+            self.tab.view.arrange(&self.letters, (view.w, view.h));
             self.load_parts();
         }
-        self.view.arrange(&self.letters, (view.w, view.h));
+        self.tab.view.arrange(&self.letters, (view.w, view.h));
         self.mouse(ui, view);
-        match (self.focus, ui.key()) {
+        match (self.tab.focus, ui.key()) {
             (Focus::Page, Some(k)) => {
                 self.page_key(k, view);
                 self.tell_key(k);
             }
-            (Focus::Field(_), Some(k)) if k.code == key::ESC => self.focus = Focus::Page,
+            (Focus::Field(_), Some(k)) if k.code == key::ESC => self.tab.focus = Focus::Page,
             _ => {}
         }
-        self.view.arrange(&self.letters, (view.w, view.h));
-        if let Some(target) = self.target.take() {
-            self.scroll.1 = match target.as_str() {
+        self.tab.view.arrange(&self.letters, (view.w, view.h));
+        if let Some(target) = self.tab.target.take() {
+            self.tab.scroll.1 = match target.as_str() {
                 "" | "top" => 0,
-                _ => self.view.page.anchor(&self.view.doc, &target).unwrap_or(self.scroll.1),
+                _ => self.tab.view.page.anchor(&self.tab.view.doc, &target).unwrap_or(self.tab.scroll.1),
             };
         }
-        let page = &self.view.page;
-        self.scroll.0 = self.scroll.0.clamp(0, (page.width - view.w).max(0));
-        self.scroll.1 = self.scroll.1.clamp(0, (page.height - view.h).max(0));
+        let page = &self.tab.view.page;
+        self.tab.scroll.0 = self.tab.scroll.0.clamp(0, (page.width - view.w).max(0));
+        self.tab.scroll.1 = self.tab.scroll.1.clamp(0, (page.height - view.h).max(0));
         self.draw_page(ui, view);
         self.tell_boxes((view.w, view.h));
-        let (first, total) = (self.scroll.1 as usize, self.view.page.height as usize);
+        let (first, total) = (self.tab.scroll.1 as usize, self.tab.view.page.height as usize);
         let bar = core::mem::replace(&mut ui.theme, &THEMES[1]);
         ui.scrollbar(view, first, view.h as usize, total);
         ui.theme = bar;
@@ -981,31 +1283,31 @@ impl Browser {
     // Scripts.
 
     fn start_scripts(&mut self, ui: &mut Ui) {
-        let Some(url) = self.view.url.clone() else { return };
+        let Some(url) = self.tab.view.url.clone() else { return };
         let stored = files::read_all(&store_file(&url)).ok().and_then(|s| String::from_utf8(s).ok());
         let stored = stored.filter(|s| !s.is_empty() && s.split('\0').count() % 2 == 0);
         let count = stored.as_ref().map_or(0, |s| s.split('\0').count() / 2);
         let stored = stored.map_or(String::new(), |s| s + "\0");
-        let part = self.history[self.at].address.split_once('#').map_or(String::new(), |(_, p)| format!("#{}", p.replace('\0', "")));
+        let part = self.tab.history[self.tab.at].address.split_once('#').map_or(String::new(), |(_, p)| format!("#{}", p.replace('\0', "")));
         let cookies = self.jar.for_scripts(&url, unix_time());
-        let begin = format!("{url}{part}\0{}\0{}\0{cookies}\0{count}\0{stored}{}", ui.area.w, ui.area.h - BAR, self.view.html);
+        let begin = format!("{url}{part}\0{}\0{}\0{cookies}\0{count}\0{stored}{}", ui.area.w, ui.area.h - self.top(), self.tab.view.html);
         match scripts::start(&begin, settings::load_zone(), self.reports) {
             Ok(pid) => {
                 self.pages += 1;
-                self.history[self.at].step = Some((self.pages, 0));
-                self.live = Some(Live::new(pid, self.pages, url));
+                self.tab.history[self.tab.at].step = Some((self.pages, 0));
+                self.tab.live = Some(Live::new(pid, self.pages, url));
             }
             Err(_) => {
-                self.status = "Not enough memory for the scripts of this page".into();
-                self.view.live = false;
-                self.view.doc.with_scripts(false);
-                self.view.changed();
+                self.tab.status = "Not enough memory for the scripts of this page".into();
+                self.tab.view.live = false;
+                self.tab.view.doc.with_scripts(false);
+                self.tab.view.changed();
             }
         }
     }
 
     fn end_scripts(&mut self) {
-        if let Some(live) = self.live.take() {
+        if let Some(live) = self.tab.live.take() {
             save_store(&live);
             live.end();
         }
@@ -1013,7 +1315,7 @@ impl Browser {
 
     /// Messages that wait, answers that do not come, and what is to be saved.
     fn look_after_scripts(&mut self, ui: &mut Ui) {
-        let Some(live) = &mut self.live else { return };
+        let Some(live) = &mut self.tab.live else { return };
         if live.pump() {
             ui.wake_in(20);
         }
@@ -1036,12 +1338,12 @@ impl Browser {
     fn do_after(&mut self, after: After) {
         match after {
             After::Follow(key) => {
-                if let Some(n) = self.view.node(key) {
+                if let Some(n) = self.tab.view.node(key) {
                     self.follow(n);
                 }
             }
             After::Submit(key) => {
-                if let Some(n) = self.view.node(key) {
+                if let Some(n) = self.tab.view.node(key) {
                     self.submit(n);
                 }
             }
@@ -1051,28 +1353,28 @@ impl Browser {
 
     /// Loads what the page needs and has not asked for yet.
     fn load_parts(&mut self) {
-        let mut parts = self.view.wanted_sheets();
-        parts.extend(self.view.wanted_pictures());
-        self.waiting.extend(parts.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), self.view.url.clone())));
+        let mut parts = self.tab.view.wanted_sheets();
+        parts.extend(self.tab.view.wanted_pictures());
+        self.tab.waiting.extend(parts.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), self.tab.view.url.clone())));
         self.load_more();
     }
 
     fn tell_cookies(&mut self) {
-        if let Some(live) = &mut self.live {
+        if let Some(live) = &mut self.tab.live {
             let text = self.jar.for_scripts(&live.url, unix_time());
             live.send(scripts::COOKIES, text);
         }
     }
 
     fn tell_boxes(&mut self, size: (i32, i32)) {
-        let Some(live) = &mut self.live else { return };
-        let (x, y) = self.scroll;
-        if core::mem::take(&mut self.view.moved) {
-            let boxes = self.view.boxes();
-            live.tell(tell::BOXES, format!("{x}\0{y}\0{}\0{}\0{}\0{boxes}", size.0, size.1, self.view.page.height));
-            self.told_scroll = y;
-        } else if self.told_scroll != y {
-            self.told_scroll = y;
+        let Some(live) = &mut self.tab.live else { return };
+        let (x, y) = self.tab.scroll;
+        if core::mem::take(&mut self.tab.view.moved) {
+            let boxes = self.tab.view.boxes();
+            live.tell(tell::BOXES, format!("{x}\0{y}\0{}\0{}\0{}\0{boxes}", size.0, size.1, self.tab.view.page.height));
+            self.tab.told_scroll = y;
+        } else if self.tab.told_scroll != y {
+            self.tab.told_scroll = y;
             live.tell(tell::SCROLLED, y.to_string());
         }
     }
@@ -1099,14 +1401,14 @@ impl Browser {
             "ArrowDown" => 40,
             c => c.chars().next().map_or(0, |c| c.to_ascii_uppercase() as u32),
         };
-        if let Some(live) = &mut self.live {
+        if let Some(live) = &mut self.tab.live {
             live.tell(tell::KEY, format!("{name}\0{code}"));
         }
     }
 
     /// What a script asks for. It decides nothing here: each wish is checked.
     fn script_wants(&mut self, what: u8, text: &str, ui: &mut Ui) {
-        let Some(live) = &mut self.live else { return };
+        let Some(live) = &mut self.tab.live else { return };
         let (first, rest) = text.split_once('\0').unwrap_or((text, ""));
         let what = match what {
             scripts::DONE => {
@@ -1120,24 +1422,34 @@ impl Browser {
                 let Some((doc, keys)) = Document::from_records(rest) else { return };
                 let is_newest = first.parse() == Ok(live.events);
                 live.has_shown = true;
-                let active = if let Focus::Field(n) = self.focus { self.view.keys.get(n).copied() } else { None };
-                self.view.replace(doc, keys, is_newest, active);
+                let active = if let Focus::Field(n) = self.tab.focus { self.tab.view.keys.get(n).copied() } else { None };
+                self.tab.view.replace(doc, keys, is_newest, active);
                 if let Some(key) = active {
-                    self.focus = self.view.node(key).map_or(Focus::Page, Focus::Field);
+                    self.tab.focus = self.tab.view.node(key).map_or(Focus::Page, Focus::Field);
                 }
                 // Its places are wanted even if nothing moves.
-                self.view.changed();
-                if self.styles_until.is_none() {
-                    self.styles_until = Some(0);
+                self.tab.view.changed();
+                if self.tab.styles_until.is_none() {
+                    self.tab.styles_until = Some(0);
                 }
             }
             ask::OPEN => {
                 let (page, touched) = (live.url.clone(), live.touched);
+                if rest == "2" {
+                    // One for each thing that the user does, else a page could open many.
+                    live.touched = false;
+                    let url = Url::parse(&vayra_web::encode_address(first.split('#').next().unwrap_or("")));
+                    match url {
+                        Some(url) if touched && (url.secure || !page.secure) => self.wanted = self.new_tab(Some((Some(page), first))),
+                        _ => self.tab.status = "The page wanted to open another one".into(),
+                    }
+                    return;
+                }
                 // Without the user a page must not fill the history.
-                let how = if rest == "1" || !touched { How::To(self.at) } else { How::New };
+                let how = if rest == "1" || !touched { How::To(self.tab.at) } else { How::New };
                 match Url::parse(&vayra_web::encode_address(first.split('#').next().unwrap_or(""))) {
                     Some(url) if url.secure || !page.secure => self.open_for(Some(page), first, None, how),
-                    _ => self.status = "The page leads to an address that cannot be opened".into(),
+                    _ => self.tab.status = "The page leads to an address that cannot be opened".into(),
                 }
             }
             ask::SET_COOKIE => {
@@ -1148,30 +1460,30 @@ impl Browser {
                 self.tell_cookies();
             }
             ask::FETCH => match live::read_request(text, &live.url) {
-                Some(Ok(mut r)) if self.waiting.len() < MAX_WISHES => {
+                Some(Ok(mut r)) if self.tab.waiting.len() < MAX_WISHES => {
                     let fetch = Fetch::new(r.url, Job::Answer(r.id, r.no_cookies), Some(live.url.clone()));
                     let form = r.extras.form.take();
-                    self.waiting.push_back(Fetch { form, extras: r.extras, ..fetch });
+                    self.tab.waiting.push_back(Fetch { form, extras: r.extras, ..fetch });
                     self.load_more();
                 }
                 Some(Ok(live::Request { id, .. }) | Err(id)) => live.tell(tell::ANSWER, format!("{id}\0\0\0\0")),
                 None => {}
             },
             ask::WANT => {
-                let wish = self.view.resolve_part(text).filter(|_| self.waiting.len() < MAX_WISHES);
+                let wish = self.tab.view.resolve_part(text).filter(|_| self.tab.waiting.len() < MAX_WISHES);
                 let Some(url) = wish else {
                     return live.send(scripts::SCRIPT, format!("{text}\00\0"));
                 };
                 let mut fetch = Fetch::new(url, Job::Script, Some(live.url.clone()));
                 fetch.extras.origin = text.into();
                 // Scripts come before pictures.
-                let at = self.waiting.iter().position(|f| matches!(f.job, Job::Part(Need::Picture(..)))).unwrap_or(self.waiting.len());
-                self.waiting.insert(at, fetch);
+                let at = self.tab.waiting.iter().position(|f| matches!(f.job, Job::Part(Need::Picture(..)))).unwrap_or(self.tab.waiting.len());
+                self.tab.waiting.insert(at, fetch);
                 self.load_more();
             }
             ask::SUBMIT => {
                 let key = if rest.is_empty() { first } else { rest };
-                if let Some(n) = key.parse().ok().and_then(|k| self.view.node(k)) {
+                if let Some(n) = key.parse().ok().and_then(|k| self.tab.view.node(k)) {
                     self.submit(n);
                 }
             }
@@ -1185,36 +1497,38 @@ impl Browser {
                 }
                 let step = Some((live.serial, number));
                 if replace == "1" || !live.touched {
-                    (self.history[self.at].address, self.history[self.at].step) = (first.into(), step);
+                    let visit = &mut self.tab.history[self.tab.at];
+                    (visit.address, visit.step) = (first.into(), step);
                 } else {
-                    self.history[self.at].scroll = self.scroll.1;
-                    self.history.truncate(self.at + 1);
-                    self.history.push(Visit { address: first.into(), scroll: 0, step });
-                    if self.history.len() > MAX_HISTORY {
-                        self.history.remove(0);
+                    self.tab.history[self.tab.at].scroll = self.tab.scroll.1;
+                    self.tab.history.truncate(self.tab.at + 1);
+                    let from = self.tab.history[self.tab.at].from.clone();
+                    self.tab.history.push(Visit { address: first.into(), scroll: 0, step, from });
+                    if self.tab.history.len() > MAX_HISTORY {
+                        self.tab.history.remove(0);
                     }
-                    self.at = self.history.len() - 1;
+                    self.tab.at = self.tab.history.len() - 1;
                 }
                 live.url = url;
-                self.view.url = Some(live.url.clone());
-                if self.focus != Focus::Address {
-                    self.address = Field::new(first);
+                self.tab.view.url = Some(live.url.clone());
+                if self.tab.focus != Focus::Address {
+                    self.tab.address = Field::new(first);
                 }
             }
             ask::GO => {
-                let to = first.parse::<i32>().ok().and_then(|n| self.at.checked_add_signed(n as isize));
+                let to = first.parse::<i32>().ok().and_then(|n| self.tab.at.checked_add_signed(n as isize));
                 match to {
-                    Some(to) if to == self.at => self.reload(),
+                    Some(to) if to == self.tab.at => self.reload(),
                     Some(to) => self.go(to),
                     None => {}
                 }
             }
             ask::SCROLL => {
-                let page = &self.view.page;
-                let place = first.parse().ok().and_then(|k| self.view.node(k)).and_then(|n| page.boxes(&self.view.doc).get(&n).map(|r| r.y));
-                self.scroll.1 = place.or(rest.parse().ok()).unwrap_or(self.scroll.1);
+                let page = &self.tab.view.page;
+                let place = first.parse().ok().and_then(|k| self.tab.view.node(k)).and_then(|n| page.boxes(&self.tab.view.doc).get(&n).map(|r| r.y));
+                self.tab.scroll.1 = place.or(rest.parse().ok()).unwrap_or(self.tab.scroll.1);
             }
-            ask::SAY => self.status = format!("The page says: {}", text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>()),
+            ask::SAY => self.tab.status = format!("The page says: {}", text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect::<String>()),
             ask::LOG => println!("[page] {}", text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(1000).collect::<String>()),
             ask::STORE => live.store = (text.len() <= MAX_STORE).then(|| text.into()),
             _ => {}
@@ -1234,13 +1548,14 @@ fn save_store(live: &Live) {
     }
 }
 
-impl App for Browser {
-    fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, sender: u64) {
+impl Browser {
+    /// A message for the tab at `now`.
+    fn tab_message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, sender: u64) {
         let how = ended_child(sender, data);
         let ended = how.map(|(pid, _)| pid);
-        if let Some(live) = self.live.as_ref().filter(|l| l.pid == ended.unwrap_or(sender)) {
+        if let Some(live) = self.tab.live.as_ref().filter(|l| l.pid == ended.unwrap_or(sender)) {
             if data.first() == Some(&scripts::HELLO) && ended.is_none() {
-                if let (Some(cap), Some(live)) = (cap, &mut self.live) {
+                if let (Some(cap), Some(live)) = (cap, &mut self.tab.live) {
                     live.connect(cap);
                 }
                 return;
@@ -1248,16 +1563,16 @@ impl App for Browser {
             if ended.is_some() {
                 // Then the page goes on without them.
                 if how.is_some_and(|h| h.1 == scripts::NO_MEMORY as u64) {
-                    self.status = "Shown without its scripts: there is not enough memory for them".into();
-                    self.view.restore();
+                    self.tab.status = "Shown without its scripts: there is not enough memory for them".into();
+                    self.tab.view.restore();
                 } else if !live.has_shown {
-                    self.view.doc.with_scripts(false);
-                    self.view.changed();
+                    self.tab.view.doc.with_scripts(false);
+                    self.tab.view.changed();
                 }
                 self.end_scripts();
             } else if free_memory() < LEAST_FREE {
                 // Better than to end the whole Browser.
-                self.status = "The scripts of this page were stopped: there is not enough memory".into();
+                self.tab.status = "The scripts of this page were stopped: there is not enough memory".into();
                 let _ = kill(live.pid);
             } else if let Some((what, text)) = scripts::read(data, cap) {
                 self.script_wants(what, &text, ui);
@@ -1268,12 +1583,12 @@ impl App for Browser {
             return;
         }
         // Others, such as those that were stopped, do not count any more.
-        let from = self.loading.iter().position(|l| l.0 == ended.unwrap_or(sender));
+        let from = self.tab.loading.iter().position(|l| l.0 == ended.unwrap_or(sender));
         if let Some(i) = from {
             let what = if ended.is_some() { None } else { load::read(data, cap) };
             if let Some(Loaded::Cookie(line)) = &what {
                 // More follows from this program.
-                let fetch = &self.loading[i].1;
+                let fetch = &self.tab.loading[i].1;
                 if fetch.has_cookies() {
                     self.jar.set(&fetch.url, line, unix_time());
                 }
@@ -1282,7 +1597,7 @@ impl App for Browser {
                     save_cookies(&mut self.jar);
                     self.tell_cookies();
                 }
-                let (_, fetch) = self.loading.remove(i);
+                let (_, fetch) = self.tab.loading.remove(i);
                 self.arrived(fetch, what, ui);
                 self.load_more();
             }
@@ -1292,34 +1607,97 @@ impl App for Browser {
         }
     }
 
+}
+
+impl App for Browser {
+    fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, from: &Received) {
+        let sender = from.sender;
+        let from = ended_child(sender, data).map_or(sender, |(pid, _)| pid);
+        let is_for = |t: &Tab| t.live.as_ref().is_some_and(|l| l.pid == from) || t.loading.iter().any(|l| l.0 == from);
+        let here = self.now;
+        let to = if is_for(&self.tab) { here } else { self.tabs.iter().position(is_for).unwrap_or(here) };
+        self.turn_to(to);
+        self.tab_message(ui, data, cap, sender);
+        // Others may have waited for a program to end.
+        for i in 0..self.tabs.len() {
+            let waits = if i == self.now { !self.tab.waiting.is_empty() } else { !self.tabs[i].waiting.is_empty() };
+            if waits {
+                self.turn_to(i);
+                self.load_more();
+            }
+        }
+        self.turn_to(here);
+        if to != here {
+            // What the user looks at does not change because of a page that is hidden.
+            self.wanted = None;
+        }
+    }
+
     fn state(&self) -> Option<Vec<u8>> {
-        let address = &self.history[self.at].address;
-        (!address.is_empty()).then(|| format!("{} {address}", self.scroll.1).into_bytes())
+        let visit = &self.tab.history[self.tab.at];
+        (!visit.address.is_empty()).then(|| visit.write(self.tab.scroll.1).into_bytes())
     }
 
     fn rest(&mut self) -> Option<Vec<u8>> {
-        let is_writing = self.address.text != self.history[self.at].address;
-        if self.unique || is_writing || !self.loading.is_empty() || !self.waiting.is_empty() {
-            return None;
+        let here = self.now;
+        self.turn_to(0);
+        let mut state = format!("{SLEPT}{here}");
+        let mut can = true;
+        for i in 0..self.tabs.len() {
+            self.turn_to(i);
+            can &= self.tab.can_sleep();
+            state.push(NEXT_TAB);
+            state += &self.tab.write();
         }
-        self.history[self.at].scroll = self.scroll.1;
-        let visits = self.history.iter().map(|v| format!("\n{} {}", v.scroll, v.address.replace('\n', "")));
-        Some(format!("{SLEPT}{}{}", self.at, visits.collect::<String>()).into_bytes())
+        self.turn_to(here);
+        (can && state.len() <= MAX_STATE).then(|| state.into_bytes())
     }
 
     fn close(&mut self, _: &mut Ui) -> bool {
-        self.stop();
-        self.end_scripts();
+        for i in 0..self.tabs.len() {
+            self.turn_to(i);
+            self.stop();
+            self.end_scripts();
+        }
         true
     }
 
     fn frame(&mut self, ui: &mut Ui) {
+        if let Some(i) = self.wanted.take() {
+            self.look_at(i);
+        }
         self.look_after_scripts(ui);
+        self.look_after_tabs(ui);
         if let Some(k) = ui.key() {
             let taken = match k.shortcut() {
+                _ if k.ctrl() && matches!(k.code, key::TAB | key::PAGE_UP | key::PAGE_DOWN) => {
+                    let back = k.code == key::PAGE_UP || k.code == key::TAB && k.modifiers & SHIFT != 0;
+                    let count = self.tabs.len();
+                    self.look_at((self.now + if back { count - 1 } else { 1 }) % count);
+                    true
+                }
+                Some(b't') if k.modifiers & SHIFT != 0 => {
+                    self.reopen();
+                    true
+                }
+                Some(b't') => {
+                    if let Some(new) = self.new_tab(None) {
+                        self.look_at(new);
+                    }
+                    true
+                }
+                Some(b'w') => {
+                    self.close_tab(self.now, ui);
+                    true
+                }
+                Some(n @ b'1'..=b'9') => {
+                    // 9 is the last one.
+                    self.look_at(if n == b'9' { self.tabs.len() - 1 } else { (n - b'1') as usize });
+                    true
+                }
                 Some(b'l') => {
-                    self.focus = Focus::Address;
-                    self.address = Field::new(&self.address.text);
+                    self.tab.focus = Focus::Address;
+                    self.tab.address = Field::new(&self.tab.address.text);
                     true
                 }
                 Some(b'r') => {
@@ -1333,16 +1711,21 @@ impl App for Browser {
             }
         }
         let mut area = ui.area;
+        if self.tabs.len() > 1 {
+            let row = area.cut_top(TABS);
+            self.tab_row(ui, row);
+        }
         let bar = area.cut_top(BAR);
-        let status = (!self.status.is_empty()).then(|| area.cut_bottom(26));
+        let status = (!self.tab.status.is_empty()).then(|| area.cut_bottom(26));
         self.bar(ui, bar);
         self.frame_page(ui, area);
         if let Some(r) = status {
             ui.canvas.fill(r, ui.theme.sidebar);
-            ui.canvas.label(r.inset(4).moved(8, 0), &self.status, Font::Ui, ui.theme.muted);
+            ui.canvas.label(r.inset(4).moved(8, 0), &self.tab.status, Font::Ui, ui.theme.muted);
         }
-        let title = self.view.doc.title();
-        let title: String = title.chars().map(|c| if (' '..='~').contains(&c) { c } else { '-' }).take(60).collect();
-        ui.set_title(if title.is_empty() { "Browser" } else { &title });
+        if self.tab.view.live {
+            self.tab.title = title_of(&self.tab.view); // Scripts may change it.
+        }
+        ui.set_title(&self.tab.title);
     }
 }

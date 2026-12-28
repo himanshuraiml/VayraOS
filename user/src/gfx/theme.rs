@@ -2,10 +2,8 @@
 
 pub struct Theme {
     pub name: &'static str,
-    pub wall_top: u32,
-    pub wall_bottom: u32,
-    pub glow1: u32,
-    pub glow2: u32,
+    /// Behind the windows if there is no memory for a wallpaper.
+    pub ground: u32,
     pub bar: u32,
     pub window: u32,
     pub sidebar: u32,
@@ -22,10 +20,7 @@ pub struct Theme {
 pub static THEMES: [Theme; 4] = [
     Theme {
         name: "Midnight",
-        wall_top: 0x060B1A,
-        wall_bottom: 0x130E2E,
-        glow1: 0x1D4ED8,
-        glow2: 0x7C3AED,
+        ground: 0x060B1A,
         bar: 0x0A0E1C,
         window: 0x121624,
         sidebar: 0x0C101C,
@@ -40,10 +35,7 @@ pub static THEMES: [Theme; 4] = [
     },
     Theme {
         name: "Daylight",
-        wall_top: 0xDBEAFE,
-        wall_bottom: 0xE0E7FF,
-        glow1: 0x93C5FD,
-        glow2: 0xC4B5FD,
+        ground: 0xDBEAFE,
         bar: 0xFFFFFF,
         window: 0xFFFFFF,
         sidebar: 0xF3F6FA,
@@ -58,10 +50,7 @@ pub static THEMES: [Theme; 4] = [
     },
     Theme {
         name: "Nord",
-        wall_top: 0x1D2129,
-        wall_bottom: 0x3B4252,
-        glow1: 0x5E81AC,
-        glow2: 0x81A1C1,
+        ground: 0x1D2129,
         bar: 0x20252E,
         window: 0x2E3440,
         sidebar: 0x242933,
@@ -76,10 +65,7 @@ pub static THEMES: [Theme; 4] = [
     },
     Theme {
         name: "Solar",
-        wall_top: 0x120D0A,
-        wall_bottom: 0x241320,
-        glow1: 0xC2410C,
-        glow2: 0xB45309,
+        ground: 0x120D0A,
         bar: 0x140F0C,
         window: 0x1D1713,
         sidebar: 0x16110E,
@@ -93,6 +79,12 @@ pub static THEMES: [Theme; 4] = [
         amber: 0xFB923C,
     },
 ];
+
+impl Theme {
+    pub fn is_light(&self) -> bool {
+        self.window >> 8 & 0xFF > 0x80
+    }
+}
 
 pub fn theme(number: usize) -> &'static Theme {
     THEMES.get(number).unwrap_or(&THEMES[0])

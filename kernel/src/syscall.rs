@@ -74,10 +74,15 @@ impl Kernel {
             Some(SyscallNumber::SleepNs) => {
                 f.x[0] = 0;
                 let wake_at_ns = timer::now_ns().saturating_add(a0);
-                let pid = self.current_proc().pid;
+                let pid = self.current_task().pid;
                 self.sched.set_state(pid, TaskState::Sleeping { wake_at_ns });
                 return self.switch(f);
             }
+            Some(SyscallNumber::ThreadExit) => match self.end_thread(a0) {
+                Ok(()) => return self.switch(f),
+                Err(e) => Err(e.into()),
+            },
+            Some(SyscallNumber::FutexWait) => within(a2, self.wait_for_change(a0, a1)),
             Some(SyscallNumber::Wait) => match self.wait(a0) {
                 Ok(Some(status)) => Ok(one(status)),
                 Ok(None) => return self.switch(f), // `x0` is filled in when the child exits
@@ -95,9 +100,14 @@ impl Kernel {
             Some(SyscallNumber::DiskFlush) => self.disk_io(Op::Flush, a0, 0, 0, 0),
             other => match other {
                 Some(SyscallNumber::Write) => self.write(a0, a1).map(one),
-                Some(SyscallNumber::Spawn) => self.spawn_from_user(a0, a1, a2, a3).map(one),
+                Some(SyscallNumber::Spawn) => self.spawn_from_user([a0, a1, a2, a3, a4]).map(one),
                 Some(SyscallNumber::GetPid) => Ok(one(self.current_proc().pid as u64)),
-                Some(SyscallNumber::MapMem) => self.map_memory(a0).map(one),
+                Some(SyscallNumber::MapMem) => self.map_memory(a0, a1).map(one),
+                Some(SyscallNumber::UnmapMem) => self.unmap_memory(a0, a1).map(|_| one(0)),
+                Some(SyscallNumber::ThreadSpawn) => {
+                    self.spawn_thread(a0, a1, a2, a3).map(|id| one(id as u64))
+                }
+                Some(SyscallNumber::FutexWake) => Ok(one(self.wake_futex(a0, a1))),
                 Some(SyscallNumber::TimeNs) => Ok([timer::now_ns(), timer::unix_seconds(), 0]),
                 Some(SyscallNumber::MemFree) => {
                     let (free, total) = proc::memory();
@@ -154,7 +164,7 @@ impl Kernel {
             Err(Stop::RetryOn(object)) => Some(object),
             Err(Stop::RetryWithin(object, ns)) => {
                 let now = timer::now_ns();
-                let end = self.current_proc().deadline.unwrap_or(now.saturating_add(ns));
+                let end = self.current_task().deadline.unwrap_or(now.saturating_add(ns));
                 deadline = Some(end);
                 if now < end && ns >= 1000 {
                     Some(object)
@@ -165,7 +175,7 @@ impl Kernel {
                 }
             }
         };
-        let p = self.current_proc();
+        let p = self.current_task();
         p.deadline = deadline;
         if object.is_none() {
             self.dispatch();
@@ -186,18 +196,21 @@ impl Kernel {
         const SIZE: usize = core::mem::size_of::<ProcInfo>();
         let mut count = 0;
         for i in 0..self.procs.len() {
-            let Some(p) = self.procs[i].as_ref().filter(|p| p.exit_status.is_none()) else {
+            let Some(p) = self.procs[i].as_ref().filter(|p| p.exit_status.is_none() && p.leader.is_none()) else {
                 continue;
             };
             if (count + 1) * SIZE as u64 > len {
                 break;
             }
-            let state = self.sched.task_state(p.pid);
+            let active = (0..MAX_PROCS).filter(|s| self.belongs_to(*s, i)).any(|s| {
+                let state = self.procs[s].as_ref().and_then(|t| self.sched.task_state(t.pid));
+                matches!(state, Some(TaskState::Running | TaskState::Ready))
+            });
             let mut info = ProcInfo {
                 pid: p.pid,
                 parent: p.parent,
                 memory_kib: p.space.as_ref().map_or(0, |s| s.pages * PAGE_SIZE / 1024) as u32,
-                active: matches!(state, Some(TaskState::Running | TaskState::Ready)) as u32,
+                active: active as u32,
                 name: [0; NAME_LEN],
             };
             info.name[..p.name.len()].copy_from_slice(p.name.as_bytes());
@@ -344,9 +357,9 @@ impl Kernel {
         let needed = if op == Op::Read { Rights::READ } else { Rights::WRITE };
         let id = self.cap(handle, needed)?.object;
         let blocks = self.disk_size(handle)?;
-        let me = self.current_proc().pid;
+        let (me, program) = (self.current_task().pid, self.current_proc().pid);
         self.collect_abandoned_request();
-        let slot = self.slot_of(me).expect("current task");
+        let slot = self.slot_of(program).expect("current program");
         let space = self.procs[slot].as_ref().and_then(|p| p.space.as_ref());
         let (Some(disk), Some(space)) = (self.disk.as_mut(), space) else {
             return Err(SysError::Unsupported.into());
@@ -420,25 +433,35 @@ impl Kernel {
         Ok(n as u64)
     }
 
-    fn spawn_from_user(
-        &mut self,
-        ptr: u64,
-        len: u64,
-        arg: u64,
-        grant: u64,
-    ) -> Result<u64, SysError> {
+    /// `Err(RetryOn)` while the number at `address` is the expected one.
+    fn wait_for_change(&mut self, address: u64, expected: u64) -> Result<[u64; 3], Stop> {
+        let mut value = [0; 4];
+        if address % 4 != 0 {
+            return Err(SysError::Invalid.into());
+        }
+        self.copy_in(address, &mut value)?;
+        if u32::from_le_bytes(value) as u64 != expected {
+            return Ok([0; 3]);
+        }
+        self.current_task().futex = Some(address);
+        Err(Stop::RetryOn([None; 2]))
+    }
+
+    fn spawn_from_user(&mut self, [ptr, len, arg, first, second]: [u64; 5]) -> Result<u64, SysError> {
         let mut buf = [0u8; NAME_LEN];
         let name = buf
             .get_mut(..usize::try_from(len).map_err(|_| SysError::Invalid)?)
             .ok_or(SysError::NotFound)?;
         self.copy_in(ptr, name)?;
         let name = core::str::from_utf8(name).map_err(|_| SysError::NotFound)?;
-        let grant = match grant {
-            0 => None,
-            handle => Some(self.cap(handle, Rights::NONE)?),
-        };
+        let mut grants = [None; 2];
+        for (grant, handle) in grants.iter_mut().zip([first, second]) {
+            if handle != 0 {
+                *grant = Some(self.cap(handle, Rights::NONE)?);
+            }
+        }
         let parent = self.current_proc().pid;
-        self.spawn(name, arg, parent, grant).map(u64::from)
+        self.spawn(name, arg, parent, grants).map(u64::from)
     }
 
     /// `Ok(None)` means the caller is now blocked.
@@ -453,36 +476,46 @@ impl Kernel {
             self.procs[child] = None;
             return Ok(Some(status));
         }
-        self.current_proc().waiting_for = Some(pid as u32);
-        self.sched.set_state(me, TaskState::Blocked);
+        // The status goes to one thread.
+        if self.procs.iter().flatten().any(|p| p.waiting_for == Some(pid as u32)) {
+            return Err(SysError::NotFound);
+        }
+        let task = self.current_task();
+        task.waiting_for = Some(pid as u32);
+        let id = task.pid;
+        self.sched.set_state(id, TaskState::Blocked);
         Ok(None)
     }
 
-    /// Reserves address space for `bytes` and checks that `extra + page tables` frames
-    /// are available. Nothing is changed yet.
-    fn plan_mapping(&mut self, bytes: u64, extra: u64) -> Result<(u64, u64), SysError> {
-        let page = PAGE_SIZE as u64;
-        let start = self.current_proc().heap_next;
-        let pages = bytes.div_ceil(page);
-        let tables = pages / 512 + 3;
-        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE) as u64;
-        if pages > (layout::HEAP_END - start) / page || extra + tables > free {
-            return Err(SysError::NoMemory);
-        }
-        Ok((start, pages))
-    }
-
-    fn map_memory(&mut self, bytes: u64) -> Result<u64, SysError> {
+    /// `at`: 0, or where memory was given back.
+    fn map_memory(&mut self, bytes: u64, at: u64) -> Result<u64, SysError> {
         let page = PAGE_SIZE as u64;
         if bytes == 0 {
             return Err(SysError::Invalid);
         }
-        let (start, pages) = self.plan_mapping(bytes, bytes.div_ceil(page))?;
+        let pages = bytes.div_ceil(page);
+        let tables = pages / 512 + 3;
+        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE) as u64;
+        if pages > (layout::HEAP_END - layout::HEAP_BASE) / page || pages + tables > free {
+            return Err(SysError::NoMemory);
+        }
         if bytes > MAX_MAP {
             return Err(SysError::Invalid);
         }
         let p = self.current_proc();
         let space = p.space.as_mut().ok_or(SysError::Unsupported)?;
+        let start = if at == 0 { p.heap_next } else { at };
+        let end = start.checked_add(pages * page).ok_or(SysError::Invalid)?;
+        if at == 0 {
+            if end > layout::HEAP_END {
+                return Err(SysError::NoMemory);
+            }
+        } else {
+            let given_back = at % page == 0 && at >= layout::HEAP_BASE && end <= p.heap_next;
+            if !given_back || !space.is_unmapped(at, pages as usize) {
+                return Err(SysError::Invalid);
+            }
+        }
         let mut frames = FRAMES.lock();
         for i in 0..pages {
             // Cannot run out: the frames were counted above, under the kernel lock.
@@ -491,8 +524,21 @@ impl Kernel {
                 .map_new(&mut frames, start + i * page, Access::ReadWrite)
                 .ok_or(SysError::NoMemory)?;
         }
-        p.heap_next = start + pages * page;
+        p.heap_next = p.heap_next.max(end);
         Ok(start)
+    }
+
+    fn unmap_memory(&mut self, start: u64, bytes: u64) -> Result<(), SysError> {
+        let page = PAGE_SIZE as u64;
+        let p = self.current_proc();
+        let end = start.checked_add(bytes).ok_or(SysError::Invalid)?;
+        let whole = start % page == 0 && bytes % page == 0 && (1..=MAX_MAP).contains(&bytes);
+        if !whole || start < layout::HEAP_BASE || end > p.heap_next {
+            return Err(SysError::Invalid);
+        }
+        let space = p.space.as_mut().ok_or(SysError::Unsupported)?;
+        let done = space.unmap_private(&mut FRAMES.lock(), start, (bytes / page) as usize);
+        done.then_some(()).ok_or(SysError::Invalid)
     }
 
     fn add_cap(&mut self, cap: Cap) -> Result<u64, SysError> {

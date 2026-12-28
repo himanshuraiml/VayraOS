@@ -23,14 +23,15 @@ pub enum SyscallNumber {
     RecvIpc = 6,
     /// `(shared_memory, writable)` -> `(address, bytes)`.
     MapShmem = 7,
-    /// `(name_ptr, name_len, arg, cap_or_0)` -> pid. The new task starts with `arg` in `x0`
-    /// and its own copy of the capability in `x1`.
+    /// `(name_ptr, name_len, arg, cap_or_0, cap_or_0)` -> pid. The new task starts with `arg`
+    /// in `x0` and its own copies of the capabilities in `x1` and `x2`.
     Spawn = 8,
     /// `(pid)` -> exit status of a direct child (see [`fault_class`]).
     Wait = 9,
     GetPid = 10,
-    /// `(bytes)` -> address of new zeroed read/write memory, at most [`MAX_MAP`] per call.
-    /// Consecutive calls return adjacent memory.
+    /// `(bytes, address_or_0)` -> address of new zeroed read/write memory, at most [`MAX_MAP`]
+    /// per call. Consecutive calls without an address return adjacent memory; an address must
+    /// be one that was given back with [`Self::UnmapMem`].
     MapMem = 11,
     /// -> `(nanoseconds since boot, seconds since 1970)`.
     TimeNs = 12,
@@ -92,6 +93,21 @@ pub enum SyscallNumber {
     /// while the device has enough. A length of 0 turns it off, or fails with `WouldBlock`
     /// while it still plays.
     SoundPlay = 36,
+    /// `(address, bytes)`: gives back whole pages from [`Self::MapMem`], at most [`MAX_MAP`]
+    /// per call.
+    UnmapMem = 37,
+    /// `(entry, stack_top, arg, thread_register)` -> number of a new thread, which shares
+    /// everything with the program and starts at `entry` with `arg` in `x0`. The program ends
+    /// with its first thread, or when any thread calls [`Self::Exit`] or crashes.
+    ThreadSpawn = 38,
+    /// `(address_or_0)`: ends this thread, but not the first one. Once its stack is not used
+    /// any more, sets the `u32` at the address to 1 and wakes who waits for it.
+    ThreadExit = 39,
+    /// `(address, expected, timeout_ns)`: waits for [`Self::FutexWake`] if the `u32` there has
+    /// the expected value. Returns once it has another one; a timeout of 0 means forever.
+    FutexWait = 40,
+    /// `(address, count)`: lets at most `count` waiting threads of this program look again.
+    FutexWake = 41,
 }
 
 impl SyscallNumber {
@@ -133,6 +149,11 @@ impl SyscallNumber {
             34 => Some(Self::NetSend),
             35 => Some(Self::NetListen),
             36 => Some(Self::SoundPlay),
+            37 => Some(Self::UnmapMem),
+            38 => Some(Self::ThreadSpawn),
+            39 => Some(Self::ThreadExit),
+            40 => Some(Self::FutexWait),
+            41 => Some(Self::FutexWake),
             _ => None,
         }
     }
@@ -147,6 +168,8 @@ pub const MAX_FRAME: usize = 1514;
 /// 20 ms of sound: 48 kHz, left and right, 16 bits each.
 pub const SOUND_PART: usize = 960 * 4;
 pub const DISK_BLOCK: usize = 4096;
+/// Threads of one program, with the first.
+pub const MAX_THREADS: usize = 16;
 pub const MAX_DISK_RUN: usize = 16;
 /// Largest single memory request, so one call never holds up other CPUs for long.
 pub const MAX_MAP: u64 = 4 << 20;
@@ -234,8 +257,20 @@ pub mod console {
     pub const READ: u8 = 2;
     /// Like `READ`, but what is typed is not shown or remembered.
     pub const READ_SECRET: u8 = 4;
-    /// Followed by a pid (`u32`, little endian): started by the sender, to end on Ctrl-C.
+    /// Followed by pids (`u32`, little endian): started by the sender, to end on Ctrl-C.
+    /// Those that others have named before are ended if none of these runs any more.
     pub const FOREGROUND: u8 = 3;
+    /// Attached: where to send an empty message, once, when Ctrl-C finds nothing to end.
+    pub const INTERRUPT: u8 = 5;
+    /// Like `READ`, with Tab for completions: then the answer is the text before the cursor,
+    /// a tab, and the text after it. Followed by one of these, and text to insert.
+    pub const EDIT: u8 = 6;
+    /// Start with an empty line.
+    pub const EDIT_NEW: u8 = 0;
+    /// Go on with the line from before.
+    pub const EDIT_INSERT: u8 = 1;
+    /// Go on with it, but show it again: something else was printed.
+    pub const EDIT_REDRAW: u8 = 2;
 }
 
 /// Messages found in a program's startup endpoint. The first byte says what it is.
@@ -278,6 +313,29 @@ pub mod startup {
     pub const SOUND_DEVICE: u8 = 16;
     /// Attached: the sound server.
     pub const SOUND: u8 = 17;
+    /// Attached: memory with the fonts (see [`super::fonts`]).
+    pub const FONTS: u8 = 18;
+    /// Followed by `NAME=value`, each with a zero byte at the end.
+    pub const VARIABLES: u8 = 19;
+    /// Followed by a path: read input from this file.
+    pub const INPUT: u8 = 20;
+    /// Attached: output goes there in messages, to the program on the other side of a pipe.
+    pub const PIPE: u8 = 21;
+    /// Attached: who looks after the servers.
+    pub const SERVICES: u8 = 22;
+}
+
+/// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.
+pub mod fonts {
+    pub const SANS: usize = 0;
+    pub const SANS_BOLD: usize = 1;
+    pub const MONO: usize = 2;
+    /// Has most letters that the others lack.
+    pub const FALLBACK: usize = 3;
+    pub const DEVANAGARI: usize = 4;
+    pub const COUNT: usize = 5;
+    /// After the fonts: icons, cursors and wallpapers, made by `scripts/bake_kit`.
+    pub const KIT: usize = 5;
 }
 
 /// The ARM exception class that killed the task, or `None` for a normal exit.

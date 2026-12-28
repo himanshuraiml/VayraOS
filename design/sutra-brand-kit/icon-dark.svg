@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sutra OS Dark Icon">
+  <defs>
+    <linearGradient id="dark-primary" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="48%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="dark-accent" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="52%" stop-color="#F472B6"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <radialGradient id="dark-halo" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#1D4ED8" stop-opacity="0.28"/>
+      <stop offset="65%" stop-color="#0B0F1A" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="44" y="44" width="424" height="424" rx="102" ry="102"
+        fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
+  <circle cx="256" cy="256" r="180" fill="url(#dark-halo)"/>
+
+  <g transform="translate(256, 256) scale(1.52)">
+    <ellipse cx="0" cy="0" rx="78" ry="38" transform="rotate(-32)"
+             fill="none" stroke="url(#dark-accent)" stroke-width="16" stroke-linecap="round"/>
+    <circle cx="0" cy="0" r="64"
+            fill="none" stroke="url(#dark-primary)" stroke-width="18"/>
+    <path d="M -66.15,41.33 A 78 38 -32 0 1 66.15,-41.33"
+          fill="none" stroke="url(#dark-accent)" stroke-width="16" stroke-linecap="round"/>
+    <circle cx="0" cy="0" r="10" fill="#F8FAFC"/>
+    <circle cx="0" cy="0" r="4" fill="#06B6D4"/>
+  </g>
+</svg>

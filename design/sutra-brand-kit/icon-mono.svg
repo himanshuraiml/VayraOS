@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Sutra OS Monochrome Mark">
+  <g transform="translate(128, 128) scale(1.18)">
+    <!-- Back orbital ring -->
+    <ellipse cx="0" cy="0" rx="78" ry="38" transform="rotate(-32)"
+             fill="none" stroke="#0F172A" stroke-width="14" stroke-linecap="round"/>
+    <!-- Knock-out gap for clean monochrome weave -->
+    <circle cx="0" cy="0" r="64"
+            fill="none" stroke="#FFFFFF" stroke-width="26" opacity="0"/>
+    <!-- Primary ring -->
+    <circle cx="0" cy="0" r="64"
+            fill="none" stroke="#0F172A" stroke-width="18"/>
+    <!-- Overpass arc with white halo mask effect via split opacity-free path -->
+    <path d="M -66.15,41.33 A 78 38 -32 0 1 66.15,-41.33"
+          fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round"/>
+    <path d="M -66.15,41.33 A 78 38 -32 0 1 66.15,-41.33"
+          fill="none" stroke="#0F172A" stroke-width="14" stroke-linecap="round"/>
+    <circle cx="0" cy="0" r="10" fill="#0F172A"/>
+  </g>
+</svg>

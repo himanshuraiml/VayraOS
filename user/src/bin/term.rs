@@ -1,26 +1,57 @@
-//! The Terminal: a console in a window, with a shell running in it.
+//! The Terminal: consoles in a window, each in a tab with a shell running in it.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use new_os_abi::syscall::console;
 use new_os_hal::console::{
-    Backend, Input, Screen, BACKSPACE, CTRL_C, CTRL_D, NEXT_LINE, PREVIOUS_LINE,
+    Backend, Input, Place, Reading, Screen, BACKSPACE, CTRL_C, END, HOME, LEFT, NEXT_LINE,
+    PREVIOUS_LINE, RIGHT, TAB,
 };
+use new_os_hal::text::text_width;
 use vayra_user::env::Command;
 use vayra_user::gfx::{Font, Rect, MONO_H, MONO_W};
-use vayra_user::ui::{self, key, App, Event, Ui};
+use vayra_user::ui::{self, key, App, Event, Key, TabAction, Ui};
 use vayra_user::*;
 
 entry!(main);
 
-struct Terminal {
+const MAX_TABS: usize = 8;
+/// How often a selection grows while the mouse is held above or below the text.
+const DRAG_MS: u64 = 60;
+
+const GROUND: u32 = 0x0B_1020;
+const TEXT: u32 = 0xE2_E8F0;
+const SELECTED: u32 = 0x33_4E7A;
+const GREEN: u32 = 0x34_D399;
+
+struct Tab {
+    /// Label of the messages from the programs in it.
+    label: u32,
     shell: u64,
     input: Input<Cap>,
     shown: Shown,
     /// Rows hidden below the window.
     scroll: usize,
+    /// Where the mouse was pressed, and where it is or was released.
+    selection: Option<(Place, Place)>,
+    /// What stays selected while the mouse moves: a word or a line.
+    anchor: (Place, Place),
+}
+
+struct Terminal {
+    tabs: Vec<Tab>,
+    now: usize,
+    last_label: u32,
+    /// Receives everything. Both ends.
+    messages: Cap,
+    /// Last place of the mouse while it is held.
+    held: Option<(i32, i32)>,
+    status: Option<String>,
 }
 
 struct Shown(Screen);
@@ -51,108 +82,296 @@ impl Backend for Shown {
 fn main(_: u64) -> u32 {
     let start = || {
         let both = endpoint()?;
-        let to_us = both.restrict(Rights::WRITE)?;
-        let messages = both.restrict(Rights::READ)?;
         watch_children(both)?;
-        both.close()?;
         if files::stat("/Documents").is_ok() {
             env::set_folder("/Documents".into());
         }
-        let shell = Command {
-            console: Some(to_us),
-            ..Command::new("sh", &[])
+        let mut app = Terminal {
+            tabs: Vec::new(),
+            now: 0,
+            last_label: 0,
+            messages: both,
+            held: None,
+            status: None,
         };
-        let shell = shell.start()?;
-        to_us.close()?;
-        Ok((messages, shell))
+        app.open()?;
+        Ok(app)
     };
-    let (messages, shell) = match start() {
-        Ok(m) => m,
+    match start() {
+        Ok(mut app) => ui::run("term", (720, 460), Some(app.messages), &mut app),
         Err(e) => {
             let e: SysError = e;
             eprintln!("term: {e:?}");
-            return 1;
+            1
         }
-    };
-    let mut app = Terminal {
-        shell,
-        input: Input::new(),
-        shown: Shown(Screen::new()),
-        scroll: 0,
-    };
-    ui::run("term", (680, 420), Some(messages), &mut app)
+    }
 }
 
-impl App for Terminal {
-    fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, sender: u64) {
-        if let Some((pid, _)) = ended_child(sender, data) {
-            ui.quit |= pid == self.shell; // It was left with `exit`.
-            return;
+impl Terminal {
+    /// Opens a tab with a new shell, and shows it.
+    fn open(&mut self) -> Result<(), SysError> {
+        self.last_label += 1;
+        let to_us = self.messages.label(self.last_label)?;
+        let shell = Command {
+            console: Some(to_us),
+            ..Command::new("sh", &[])
         }
+        .start();
+        let _ = to_us.close();
+        self.tabs.push(Tab {
+            label: self.last_label,
+            shell: shell?,
+            input: Input::new(),
+            shown: Shown(Screen::new()),
+            scroll: 0,
+            selection: None,
+            anchor: Default::default(),
+        });
+        self.now = self.tabs.len() - 1;
+        Ok(())
+    }
+
+    fn act(&mut self, action: TabAction) {
+        self.status = None;
+        match action {
+            TabAction::Show(i) => self.now = i.min(self.tabs.len() - 1),
+            // Its programs end with the shell, and then the tab goes.
+            TabAction::Close(i) => {
+                if let Some(tab) = self.tabs.get(i) {
+                    let _ = kill(tab.shell);
+                }
+            }
+            TabAction::New if self.tabs.len() >= MAX_TABS => {
+                self.status = Some("There are too many tabs. Close one first".into());
+            }
+            TabAction::New => {
+                if let Err(e) = self.open() {
+                    self.status = Some(alloc::format!("Cannot open a tab: {e:?}"));
+                }
+            }
+        }
+    }
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        self.input.last_line().unwrap_or_else(|| "Shell".into())
+    }
+
+    fn message(&mut self, data: &[u8], cap: Option<Cap>, sender: u64) {
         match (data.split_first(), cap) {
             (Some((&console::WRITE, text)), cap) => {
+                let before = self.shown.0.len();
                 self.shown.echo(text);
+                if self.scroll > 0 {
+                    // What the user reads stays where it is.
+                    self.scroll += self.shown.0.len() - before;
+                }
                 cap.map(Cap::close);
             }
             (Some((&(console::READ | console::READ_SECRET), _)), Some(reader)) => {
-                self.input.read(reader, data[0] == console::READ_SECRET, &mut self.shown)
+                let secret = data[0] == console::READ_SECRET;
+                let what = if secret { Reading::Secret } else { Reading::Line };
+                self.input.read(reader, what, &mut self.shown)
             }
-            (Some((&console::FOREGROUND, pid)), _) => {
-                if let Ok(pid) = pid.try_into() {
-                    self.input.set_foreground(sender as u32, u32::from_le_bytes(pid));
+            (Some((&console::EDIT, [how, insert @ ..])), Some(reader)) => match *how {
+                console::EDIT_NEW => self.input.read(reader, Reading::Edit, &mut self.shown),
+                how => {
+                    let redraw = how == console::EDIT_REDRAW;
+                    self.input.read_on(reader, insert, redraw, &mut self.shown)
                 }
+            },
+            (Some((&console::INTERRUPT, _)), Some(watcher)) => {
+                self.input.watch(watcher, &mut self.shown)
+            }
+            (Some((&console::FOREGROUND, pids)), _) => {
+                self.input.set_foreground(sender as u32, pids)
             }
             (_, cap) => drop(cap.map(Cap::close)),
         }
     }
 
-    fn frame(&mut self, ui: &mut Ui) {
-        const GREEN: u32 = 0x34_D399;
-        ui.canvas.fill(ui.area, 0x0B_1020);
-        let area = ui.area.inset(8);
-        let columns = (area.w / MONO_W).max(1) as usize;
-        let rows = (area.h / MONO_H).max(1) as usize;
-        match ui.event {
-            Event::Wheel(steps) => {
-                self.scroll = self.scroll.saturating_add_signed(-3 * steps as isize)
+    fn selected_text(&self) -> Option<String> {
+        let (from, to) = self.selection?;
+        Some(self.shown.0.text(from, to)).filter(|t| !t.is_empty())
+    }
+
+    /// The place in the text under the mouse.
+    fn place_at(&self, area: Rect, x: i32, y: i32) -> Place {
+        let (columns, rows) = size(area);
+        let wanted = ((y - area.y).div_euclid(MONO_H)).clamp(0, rows as i32 - 1) as usize;
+        let column = ((x - area.x + MONO_W / 2) / MONO_W).clamp(0, columns as i32) as usize;
+        let mut place = (0, 0);
+        self.shown.0.rows(columns, rows, self.scroll, |r| {
+            // Below the last row counts as that row.
+            if r.row <= wanted {
+                place = (r.place.0, r.place.1 + column.min(text_width(r.text)));
             }
-            Event::Key(k) => {
-                let byte = match (k.code, k.shortcut()) {
-                    (key::PAGE_UP, _) => return self.scroll += rows - 1,
-                    (key::PAGE_DOWN, _) => {
-                        self.scroll = self.scroll.saturating_sub(rows - 1);
-                        return;
-                    }
-                    (key::ENTER, _) => b'\n',
-                    (key::BACKSPACE, _) => BACKSPACE,
-                    (key::UP, _) => PREVIOUS_LINE,
-                    (key::DOWN, _) => NEXT_LINE,
-                    (_, Some(b'c')) => CTRL_C,
-                    (_, Some(b'd')) => CTRL_D,
-                    (_, Some(b'v')) => {
-                        // Pasting must not run anything: only Enter does.
-                        for b in windows::paste().unwrap_or_default().bytes() {
-                            let b = if b.is_ascii_control() { b' ' } else { b };
-                            self.input.key(b, &mut self.shown);
-                        }
-                        0
-                    }
-                    _ => k.typed().map_or(0, |c| c as u8),
-                };
-                if byte != 0 {
-                    self.input.key(byte, &mut self.shown);
+        });
+        place
+    }
+
+    fn drag(&mut self, area: Rect, x: i32, y: i32) {
+        let to = self.place_at(area, x, y);
+        let (from, until) = self.anchor;
+        let selected = if to < from { (to, until) } else { (from, to.max(until)) };
+        self.selection = Some(selected);
+    }
+
+    fn key(&mut self, k: Key, rows: usize) {
+        let mut send = |bytes: &[u8]| bytes.iter().for_each(|b| self.input.key(*b, &mut self.shown));
+        match (k.code, k.shortcut()) {
+            (key::PAGE_UP, _) => return self.scroll += rows - 1,
+            (key::PAGE_DOWN, _) => return self.scroll = self.scroll.saturating_sub(rows - 1),
+            (key::HOME, _) if k.ctrl() => return self.scroll = usize::MAX,
+            (key::ENTER, _) => send(b"\n"),
+            (key::BACKSPACE, _) => send(&[BACKSPACE]),
+            (key::DELETE, _) => send(b"\x1b[3~"),
+            (key::TAB, _) => send(&[TAB]),
+            (key::UP, _) => send(&[PREVIOUS_LINE]),
+            (key::DOWN, _) => send(&[NEXT_LINE]),
+            (key::LEFT, _) => send(&[LEFT]),
+            (key::RIGHT, _) => send(&[RIGHT]),
+            (key::HOME, _) => send(&[HOME]),
+            (key::END, _) if k.ctrl() => {}
+            (key::END, _) => send(&[END]),
+            (_, Some(b'c')) if k.shift() || self.selection.is_some() => {
+                if let Some(text) = self.selected_text() {
+                    windows::copy(&text);
                 }
-                self.scroll = 0;
+            }
+            (_, Some(b'c')) => send(&[CTRL_C]),
+            (_, Some(b'v')) => {
+                // Pasting must not run anything: only Enter does.
+                let text = windows::paste().unwrap_or_default();
+                let text = text.trim_end_matches(['\n', '\r']);
+                send(text.replace(|c: char| c.is_control(), " ").as_bytes());
+            }
+            // Ctrl-A, Ctrl-U and so on, as on the serial port.
+            (_, Some(c @ (b'a' | b'b' | b'd' | b'e' | b'f' | b'k' | b'n' | b'p' | b'u' | b'w'))) => {
+                send(&[c & 0x1F])
+            }
+            _ => match k.typed() {
+                Some(c) => send(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                None => return,
+            },
+        }
+        self.selection = None;
+        self.scroll = 0;
+    }
+}
+
+fn size(area: Rect) -> (usize, usize) {
+    ((area.w / MONO_W).max(1) as usize, (area.h / MONO_H).max(1) as usize)
+}
+
+impl App for Terminal {
+    fn message(&mut self, ui: &mut Ui, data: &[u8], cap: Option<Cap>, from: &Received) {
+        if let Some((pid, _)) = ended_child(from.sender, data) {
+            // It was closed, or left with `exit`.
+            if let Some(i) = self.tabs.iter().position(|t| t.shell == pid) {
+                let mut tab = self.tabs.remove(i);
+                tab.input.close(&mut tab.shown);
+                self.now -= (self.now > i || self.now == self.tabs.len() && i > 0) as usize;
+                ui.quit |= self.tabs.is_empty();
+            }
+            return;
+        }
+        match self.tabs.iter_mut().find(|t| t.label == from.label) {
+            Some(tab) => tab.message(data, cap, from.sender),
+            None => drop(cap.map(Cap::close)),
+        }
+    }
+
+    fn frame(&mut self, ui: &mut Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let mut area = ui.area;
+        let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
+        let key = ui.key().filter(|k| k.ctrl() && k.shift());
+        let action = match key.and_then(Key::shortcut) {
+            Some(b't') => Some(TabAction::New),
+            Some(b'w') => Some(TabAction::Close(self.now)),
+            _ => None,
+        };
+        let has_shortcut = action.is_some();
+        if let Some(action) = ui.tabs(&mut area, &titles, self.now).or(action) {
+            self.act(action);
+        }
+        ui.canvas.fill(area, GROUND);
+        ui.cursor(area, windows::Cursor::Text);
+        if let Some(status) = &self.status {
+            let line = area.cut_bottom(26);
+            ui.canvas.label(line.inset(4), status, Font::Ui, ui.theme.amber);
+        }
+        let whole = area;
+        let area = area.inset(8);
+        let (columns, rows) = size(area);
+        let Some(tab) = self.tabs.get_mut(self.now) else { return };
+        match ui.event {
+            Event::Wheel(steps) => tab.scroll = tab.scroll.saturating_add_signed(-3 * steps as isize),
+            Event::Key(k) if !has_shortcut => {
+                self.status = None;
+                tab.key(k, rows);
+            }
+            Event::Down { x, y, clicks } if whole.contains(x, y) => {
+                let at = tab.place_at(area, x, y);
+                tab.anchor = match clicks {
+                    1 => (at, at),
+                    2 => tab.shown.0.word((at.0, at.1.saturating_sub((x < area.x + at.1 as i32 * MONO_W) as usize))),
+                    _ => ((at.0, 0), (at.0, usize::MAX)),
+                };
+                tab.selection = (clicks > 1).then_some(tab.anchor);
+                self.held = Some((x, y));
+            }
+            Event::Drag { x, y } if self.held.is_some() => {
+                tab.drag(area, x, y);
+                self.held = Some((x, y));
+            }
+            Event::Up => {
+                self.held = None;
+                tab.selection = tab.selection.filter(|(a, b)| a != b);
             }
             _ => {}
         }
-        self.scroll = self.shown.0.rows(columns, rows, self.scroll, |row, text, last| {
-            let y = area.y + row as i32 * MONO_H;
-            let text = core::str::from_utf8(text).unwrap_or("?");
-            let x = ui.canvas.text(area.x, y, text, Font::Mono, 0xE2_E8F0);
-            if last {
-                ui.canvas.fill(Rect::new(x, y, MONO_W, MONO_H), GREEN);
+        // The text moves along while the mouse is held outside of it.
+        if let Some((x, y)) = self.held.filter(|(_, y)| *y < area.y || *y >= area.bottom()) {
+            if ui.event == Event::Tick && tab.selection.is_some() {
+                tab.scroll = tab.scroll.saturating_add_signed(if y < area.y { 1 } else { -1 });
+                tab.drag(area, x, y);
             }
+            ui.wake_in(DRAG_MS);
+        }
+
+        let selection = tab.selection;
+        let mut first = 0;
+        tab.scroll = tab.shown.0.rows(columns, rows, tab.scroll, |r| {
+            let y = area.y + r.row as i32 * MONO_H;
+            let x_of = |column: usize| area.x + column as i32 * MONO_W;
+            if let Some((from, to)) = selection {
+                let width = text_width(r.text);
+                let in_row = |p: Place| match p.0.cmp(&r.place.0) {
+                    core::cmp::Ordering::Less => 0,
+                    core::cmp::Ordering::Equal => p.1.saturating_sub(r.place.1).min(width),
+                    core::cmp::Ordering::Greater => width,
+                };
+                let (start, end) = (in_row(from), in_row(to));
+                if end > start {
+                    let r = Rect::new(x_of(start), y, x_of(end) - x_of(start), MONO_H);
+                    ui.canvas.fill(r, SELECTED);
+                }
+            }
+            if let Some(column) = r.cursor {
+                ui.canvas.fill(Rect::new(x_of(column), y, MONO_W, MONO_H), GREEN);
+            }
+            ui.canvas.text(area.x, y, r.text, Font::Mono, TEXT);
+            first = first.max(r.row + 1);
         });
+        if tab.scroll > 0 {
+            // Roughly: long lines take several rows.
+            let total = tab.shown.0.len().max(tab.scroll + rows);
+            ui.scrollbar(whole, total - rows - tab.scroll, rows, total);
+        }
     }
 }

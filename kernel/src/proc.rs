@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use new_os_abi::caps::CapabilityTable;
 use new_os_abi::syscall::{
-    layout, notice, startup, SysError, SyscallNumber, STATUS_FAULT, STATUS_KILLED,
+    layout, notice, startup, SysError, SyscallNumber, MAX_THREADS, STATUS_FAULT, STATUS_KILLED,
 };
 use new_os_abi::{CapabilityHandle, PowerProfile, Rights};
 use new_os_hal::elf::Elf;
@@ -32,8 +32,15 @@ use crate::gic;
 
 include!(concat!(env!("OUT_DIR"), "/apps.rs"));
 
-pub const MAX_PROCS: usize = 32;
-pub const MAX_CAPS: usize = 32;
+/// Whole pages, because programs map them.
+#[repr(C, align(4096))]
+struct Pages<T: ?Sized>(T);
+/// Made by `build.rs`; see `new_os_abi::syscall::fonts`.
+static FONTS: &Pages<[u8]> = &Pages(*include_bytes!(concat!(env!("OUT_DIR"), "/fonts.bin")));
+
+/// Programs and their threads.
+pub const MAX_PROCS: usize = 64;
+pub const MAX_CAPS: usize = 64;
 const KSTACK_SIZE: usize = 16 * 1024;
 const TIME_SLICE_NS: u64 = 10_000_000;
 /// The boot context, which becomes the desktop.
@@ -52,14 +59,22 @@ struct KernelStacks(UnsafeCell<[[u8; KSTACK_SIZE]; MAX_PROCS]>);
 unsafe impl Sync for KernelStacks {}
 static KSTACKS: KernelStacks = KernelStacks(UnsafeCell::new([[0; KSTACK_SIZE]; MAX_PROCS]));
 
+/// A program, or one more thread of it.
 pub(crate) struct Proc {
     pub pid: u32,
+    /// For a thread: the slot of its program, which has what all threads share: memory,
+    /// capabilities and children.
+    pub leader: Option<usize>,
+    /// The program is ending with this status, as soon as no thread runs any more.
+    ending: Option<u64>,
+    /// The address this thread waits for (see `FutexWait`).
+    pub futex: Option<u64>,
     /// 0 when nobody will collect the exit status.
     pub parent: u32,
     /// Its own parent ended first. `parent` can end it but does not wait for it.
     adopted: bool,
     pub name: &'static str,
-    /// `None` for kernel tasks and for exited processes awaiting `Wait`.
+    /// `None` for kernel tasks, threads and for exited processes awaiting `Wait`.
     pub space: Option<AddressSpace>,
     pub frame: *mut TrapFrame,
     pub waiting_for: Option<u32>,
@@ -264,7 +279,7 @@ pub fn halt_other_cpus() {
 pub fn spawn_selftest(disk: Option<Disk>) -> Result<u32, SysError> {
     with_kernel(|k| {
         let cap = k.attach_disk(disk)?;
-        k.spawn("selftest", 0, 0, cap)
+        k.spawn("selftest", 0, 0, [cap, None])
     })
 }
 
@@ -298,7 +313,7 @@ pub fn spawn_init(
             true => Some(k.objects.create_device(Device::Sound).ok_or(SysError::NoMemory)?),
             false => None,
         };
-        // No more than fit into the queue: nobody receives them yet.
+        let fonts = k.attach_fonts()?;
         for (tag, cap, data) in [
             (startup::CONSOLE, Some(write_only), &[][..]),
             (startup::DISK, disk, &[]),
@@ -307,6 +322,7 @@ pub fn spawn_init(
             (startup::OLD_STATE, None, old_state.unwrap_or(&[])),
             (startup::NETWORK_DEVICE, network, &[]),
             (startup::SOUND_DEVICE, sound, &[]),
+            (startup::FONTS, Some(fonts), &[]),
             (startup::OPTIONS, None, options.as_bytes()),
         ] {
             if cap.is_none() && data.is_empty() {
@@ -324,7 +340,7 @@ pub fn spawn_init(
             rights: Rights::READ,
             ..start
         };
-        let pid = k.spawn("init", startup::ARG, 0, Some(read_only));
+        let pid = k.spawn("init", startup::ARG, 0, [Some(read_only), None]);
         k.release(start);
         pid
     })
@@ -460,6 +476,9 @@ impl Proc {
     fn new(pid: u32, parent: u32, name: &'static str) -> Self {
         Self {
             pid,
+            leader: None,
+            ending: None,
+            futex: None,
             parent,
             name,
             space: None,
@@ -481,9 +500,25 @@ impl Proc {
 }
 
 impl Kernel {
+    /// The program that is running.
     pub fn current_proc(&mut self) -> &mut Proc {
+        let slot = self.leader_of(self.current_slot());
+        self.procs[slot].as_mut().expect("current program")
+    }
+
+    /// The thread that is running.
+    pub fn current_task(&mut self) -> &mut Proc {
         let slot = self.current_slot();
         self.procs[slot].as_mut().expect("current task")
+    }
+
+    fn leader_of(&self, slot: usize) -> usize {
+        self.procs[slot].as_ref().and_then(|p| p.leader).unwrap_or(slot)
+    }
+
+    /// Whether the task in `slot` is the program in `leader` or one of its threads.
+    pub fn belongs_to(&self, slot: usize, leader: usize) -> bool {
+        self.procs[slot].is_some() && self.leader_of(slot) == leader
     }
 
     fn current_slot(&self) -> usize {
@@ -527,11 +562,13 @@ impl Kernel {
         let (ttbr0, resume) = match self.cpus[me].current {
             None => (mmu::kernel_ttbr0(), self.cpus[me].idle_frame),
             Some(slot) => {
+                let program = self.procs[self.leader_of(slot)].as_ref();
+                let ttbr0 = program.and_then(|p| p.space.as_ref()).map(|s| s.ttbr0());
                 let p = self.procs[slot].as_mut().expect("scheduled task");
                 p.wait_mask = 0;
                 p.blocked_on = [None; 2]; // Its timeout may have expired.
+                p.futex = None;
                 self.sched.set_state(p.pid, TaskState::Running);
-                let ttbr0 = p.space.as_ref().map(|s| s.ttbr0());
                 (ttbr0.unwrap_or_else(mmu::kernel_ttbr0), p.frame)
             }
         };
@@ -590,7 +627,7 @@ impl Kernel {
             self.device_events &= !mask;
             return f;
         }
-        let p = self.current_proc();
+        let p = self.current_task();
         p.wait_mask = mask;
         let pid = p.pid;
         let state = match timeout {
@@ -603,13 +640,13 @@ impl Kernel {
         self.switch(f)
     }
 
-    /// Starts a program. `grant` is copied into it as its first capability.
+    /// Starts a program. `grants` are copied into it as its first capabilities.
     pub fn spawn(
         &mut self,
         name: &str,
         arg: u64,
         parent: u32,
-        grant: Option<Cap>,
+        grants: [Option<Cap>; 2],
     ) -> Result<u32, SysError> {
         let &(name, image) = APPS
             .iter()
@@ -651,14 +688,96 @@ impl Kernel {
             (*frame).elr = elf.entry;
             (*frame).sp_el0 = layout::STACK_TOP;
         }
-        if let Some(cap) = grant {
+        for (i, cap) in grants.into_iter().enumerate() {
+            let Some(cap) = cap else { continue };
             let handle = p.caps.insert(cap.object as u64, cap.rights);
             self.objects.retain(cap);
-            unsafe { (*frame).x[1] = handle.expect("empty table").0 };
+            unsafe { (*frame).x[1 + i] = handle.expect("empty table").0 };
         }
         p.frame = frame;
         self.procs[slot] = Some(p);
         Ok(pid)
+    }
+
+    /// Starts one more thread of the current program.
+    pub fn spawn_thread(&mut self, entry: u64, stack: u64, arg: u64, tls: u64) -> Result<u32, SysError> {
+        let leader = self.leader_of(self.current_slot());
+        if stack % 16 != 0 {
+            return Err(SysError::Invalid);
+        }
+        let threads = (0..MAX_PROCS).filter(|s| self.belongs_to(*s, leader)).count();
+        let slot = self.procs.iter().position(Option::is_none).filter(|_| threads < MAX_THREADS);
+        let slot = slot.ok_or(SysError::NoMemory)?;
+        let pid = self.next_pid;
+        if !self.sched.spawn(pid, TaskClass::Foreground) {
+            return Err(SysError::NoMemory);
+        }
+        self.next_pid += 1;
+        let mut p = Proc::new(pid, NOBODY, self.current_proc().name);
+        p.leader = Some(leader);
+        p.frame = frame_below(KSTACKS.0.get() as usize + (slot + 1) * KSTACK_SIZE);
+        unsafe {
+            // As in `spawn`. Addresses that are not the program's own only make it crash.
+            p.frame.write(core::mem::zeroed());
+            (*p.frame).x[0] = arg;
+            (*p.frame).elr = entry;
+            (*p.frame).sp_el0 = stack;
+            (*p.frame).tpidr_el0 = tls;
+        }
+        self.procs[slot] = Some(p);
+        Ok(pid)
+    }
+
+    /// Ends the current thread; the caller must then switch. Not for the first one.
+    pub fn end_thread(&mut self, done: u64) -> Result<(), SysError> {
+        let slot = self.current_slot();
+        if self.leader_of(slot) == slot {
+            return Err(SysError::Invalid);
+        }
+        if done != 0 {
+            let space = self.current_proc().space.as_ref();
+            if done % 4 != 0 || !space.is_some_and(|s| s.copy_out(done, &1u32.to_le_bytes())) {
+                return Err(SysError::Fault);
+            }
+            self.wake_futex(done, u64::MAX);
+        }
+        self.remove_thread(slot);
+        Ok(())
+    }
+
+    /// Forgets a thread that is not running on another CPU.
+    fn remove_thread(&mut self, slot: usize) {
+        if let Some(p) = self.procs[slot].take() {
+            self.sched.remove(p.pid);
+            self.abandon_disk(p.pid);
+        }
+    }
+
+    /// Lets waiting threads of the current program look at `address` again.
+    pub fn wake_futex(&mut self, address: u64, count: u64) -> u64 {
+        let leader = self.leader_of(self.current_slot());
+        let mut woken = 0;
+        for slot in 0..MAX_PROCS {
+            if woken == count {
+                break;
+            }
+            if !self.belongs_to(slot, leader) {
+                continue;
+            }
+            if let Some(p) = self.procs[slot].as_mut().filter(|p| p.futex == Some(address)) {
+                p.futex = None;
+                self.sched.set_state(p.pid, TaskState::Ready);
+                woken += 1;
+            }
+        }
+        woken
+    }
+
+    fn abandon_disk(&mut self, pid: u32) {
+        if self.disk_owner == Some(pid) {
+            self.disk_owner = Some(NOBODY);
+            self.settle_disk();
+        }
     }
 
     /// Looks up one of the current process's capabilities.
@@ -701,6 +820,19 @@ impl Kernel {
             self.disk = disk;
         }
         Ok(self.disk_cap)
+    }
+
+    /// The fonts, which are part of the kernel image, as memory that programs can only read.
+    fn attach_fonts(&mut self) -> Result<Cap, SysError> {
+        let start = FONTS.0.as_ptr() as usize;
+        let pages = (start..start + FONTS.0.len()).step_by(PAGE_SIZE).collect();
+        let fonts = self.objects.create_shared(pages).map_err(|_| SysError::NoMemory)?;
+        // One reference is never given away, so these pages are never freed.
+        self.objects.retain(fonts);
+        Ok(Cap {
+            rights: Rights::READ,
+            ..fonts
+        })
     }
 
     /// Creates the capabilities for the screen device and its framebuffer.
@@ -816,18 +948,46 @@ impl Kernel {
             return Err(SysError::NotFound);
         }
         let slot = self.slot_of(pid).ok_or(SysError::NotFound)?;
-        let p = self.procs[slot].as_mut().expect("found");
-        if p.space.is_none() {
+        if self.procs[slot].as_ref().expect("found").space.is_none() {
             return Ok(()); // Already ended.
         }
-        match self.cpus.iter().position(|c| c.current == Some(slot)) {
-            None => self.terminate(slot, STATUS_KILLED),
-            Some(cpu) => {
-                p.killed = true;
-                gic::send_sgi(gic::SGI_RESCHEDULE, AFFINITY[cpu].load(Ordering::Relaxed));
+        self.end_program(slot, STATUS_KILLED);
+        Ok(())
+    }
+
+    /// Ends a program with all its threads. Those that run on other CPUs end at their next
+    /// trap, which is requested here; the last one then frees what the program had.
+    fn end_program(&mut self, leader: usize, status: u64) {
+        let p = self.procs[leader].as_mut().expect("live program");
+        let status = *p.ending.get_or_insert(status);
+        let me = cpu_id();
+        let mut still_running = false;
+        for slot in 0..MAX_PROCS {
+            if !self.belongs_to(slot, leader) {
+                continue;
+            }
+            let elsewhere = (0..MAX_CPUS).find(|c| *c != me && self.cpus[*c].current == Some(slot));
+            let p = self.procs[slot].as_mut().expect("belongs to it");
+            match elsewhere {
+                Some(cpu) => {
+                    p.killed = true;
+                    still_running = true;
+                    gic::send_sgi(gic::SGI_RESCHEDULE, AFFINITY[cpu].load(Ordering::Relaxed));
+                }
+                None if slot != leader => self.remove_thread(slot),
+                None => {
+                    // Nothing wakes it any more.
+                    p.killed = false;
+                    p.blocked_on = [None; 2];
+                    p.futex = None;
+                    p.waiting_for = None;
+                    self.sched.set_state(p.pid, TaskState::Blocked);
+                }
             }
         }
-        Ok(())
+        if !still_running {
+            self.terminate(leader, status);
+        }
     }
 
     /// Returns `true` if the current task ended; the caller must then switch.
@@ -836,7 +996,7 @@ impl Kernel {
         match slot.filter(|s| self.procs[*s].as_ref().is_some_and(|p| p.killed)) {
             None => false,
             Some(slot) => {
-                self.terminate(slot, STATUS_KILLED);
+                self.end_program(self.leader_of(slot), STATUS_KILLED);
                 true
             }
         }
@@ -844,13 +1004,14 @@ impl Kernel {
 
     /// Ends the current process. The caller must follow with [`Self::switch`].
     pub fn terminate_current(&mut self, status: u64) {
-        self.terminate(self.current_slot(), status);
+        self.end_program(self.leader_of(self.current_slot()), status);
     }
 
     /// Frees everything a process owns and reports `status` to its parent. The process
-    /// must not be running on another CPU.
+    /// must not be running on another CPU, and its threads must be gone.
     fn terminate(&mut self, slot: usize, status: u64) {
-        let is_current = self.cpus[cpu_id()].current == Some(slot);
+        // The slot of a thread that has just ended is empty already.
+        let is_current = self.cpus[cpu_id()].current.is_some_and(|s| s == slot || self.procs[s].is_none());
         let p = self.procs[slot].as_mut().expect("live task");
         let (pid, parent, adopted) = (p.pid, p.parent, p.adopted);
         p.killed = false;
@@ -861,10 +1022,7 @@ impl Kernel {
             }
             space.destroy(&mut FRAMES.lock());
         }
-        if self.disk_owner == Some(pid) {
-            self.disk_owner = Some(NOBODY);
-            self.settle_disk();
-        }
+        self.abandon_disk(pid);
         let p = self.procs[slot].as_mut().expect("live task");
         p.exit_status = Some(status);
         let caps = core::mem::take(&mut p.caps);
@@ -897,15 +1055,17 @@ impl Kernel {
             }
         }
 
+        // Only a thread of the parent can be waiting for this program.
+        if let Some(waiter) = self.procs.iter_mut().flatten().find(|p| p.waiting_for == Some(pid)) {
+            waiter.waiting_for = None;
+            unsafe { (*waiter.frame).x[0] = status };
+            self.sched.set_state(waiter.pid, TaskState::Ready);
+            self.procs[slot] = None;
+            return;
+        }
         let parent_slot = if parent == 0 { None } else { self.slot_of(parent) };
         match parent_slot.and_then(|s| self.procs[s].as_mut()) {
             None => self.procs[slot] = None,
-            Some(pp) if pp.waiting_for == Some(pid) => {
-                pp.waiting_for = None;
-                unsafe { (*pp.frame).x[0] = status };
-                self.sched.set_state(parent, TaskState::Ready);
-                self.procs[slot] = None;
-            }
             Some(pp) => {
                 let mut keep = !adopted;
                 // Without a watcher, keep the status until the parent asks for it.

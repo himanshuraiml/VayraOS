@@ -4,8 +4,12 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU64, Ordering};
+use vayra_user::sync::{Condvar, Mutex};
 use vayra_user::*;
 
 entry!(main);
@@ -30,6 +34,10 @@ const DISK_HAMMER: u64 = 17;
 const PARENT: u64 = 18;
 const USE_UNMAPPED: u64 = 19;
 const LINGERER: u64 = 20;
+const TWO_ENDS: u64 = 21;
+const THREAD_CRASH: u64 = 22;
+const THREADS_LEFT: u64 = 23;
+const USE_RETURNED: u64 = 24;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -99,6 +107,28 @@ fn main(arg: u64) -> u32 {
             sent
         }
         DISK_HAMMER => disk_hammer().is_err() as u32,
+        TWO_ENDS => two_ends().is_err() as u32,
+        THREAD_CRASH => {
+            let crash = thread::spawn(|| unsafe { (0 as *mut u32).write_volatile(black_box(1)) });
+            let _ = crash.map(|t| t.join());
+            0
+        }
+        THREADS_LEFT => {
+            for _ in 0..3 {
+                core::mem::forget(thread::spawn(|| spin()));
+            }
+            sleep_ms(20);
+            5
+        }
+        USE_RETURNED => {
+            let Ok(memory) = map_mem(1 << 20) else { return 1 };
+            let at = memory.as_mut_ptr();
+            unsafe {
+                at.write_volatile(7);
+                unmap_mem(at, 1 << 20);
+                at.read_volatile() as u32
+            }
+        }
         BUSY => loop {
             core::hint::spin_loop();
         },
@@ -111,7 +141,7 @@ fn main(arg: u64) -> u32 {
 type Group = fn() -> Result<bool, SysError>;
 
 /// Each runs in its own process, so whatever it leaves behind must be cleaned up.
-const GROUPS: [(&str, Group); 12] = [
+const GROUPS: [(&str, Group); 16] = [
     ("receive with a time limit; send without waiting", time_limits),
     ("a parent can end its children, nobody else", killing),
     ("messages and replies between programs", || echo_rounds(200)),
@@ -123,6 +153,10 @@ const GROUPS: [(&str, Group); 12] = [
     ("listening to two endpoints", two_endpoints),
     ("the end of children is announced", watching),
     ("only the desktop may use the screen", screen_rules),
+    ("memory is returned while a program runs", returning),
+    ("threads share memory, wait for each other and end", threads),
+    ("threads end with their program", threads_end),
+    ("a program can both send and receive from its start", pipe_through),
     // Last, because it is left out on a single CPU.
     ("programs run on several CPUs at once", parallel),
 ];
@@ -355,6 +389,137 @@ fn parallel() -> Result<bool, SysError> {
     let took = time_ms() - start;
     println!("[selftest]      {} hand-overs between CPUs took {} ms", TURNS, took);
     Ok(mine == 0 && wait(partner)? == 0 && took < 2000)
+}
+
+/// Freed memory goes back at once, and cannot be used any more.
+fn returning() -> Result<bool, SysError> {
+    const SIZE: usize = 32 << 20;
+    let before = free_memory();
+    let mut large = Vec::<u8>::with_capacity(SIZE);
+    large.resize(SIZE, 1);
+    let used = before.saturating_sub(free_memory());
+    drop(large);
+    let kept = before.saturating_sub(free_memory());
+    // Many small ones, too.
+    let small: Vec<Vec<u8>> = (0..4096).map(|_| alloc::vec![2; 4000]).collect();
+    drop(small);
+    let kept_small = before.saturating_sub(free_memory());
+    let crashed = fault_class(wait(spawn("selftest", USE_RETURNED)?)?) == Some(DATA_ABORT);
+    // Addresses are used again, so this does not run out of them.
+    for _ in 0..200 {
+        let again = alloc::vec![0u8; SIZE];
+        if again[SIZE / 2] != 0 {
+            return Ok(false);
+        }
+    }
+    let ok = used >= SIZE as u64 && kept < 2 << 20 && kept_small < 3 << 20 && crashed;
+    if !ok {
+        println!("[selftest]      used {used}, kept {kept} and {kept_small}, crashed {crashed}");
+    }
+    Ok(ok)
+}
+
+fn threads() -> Result<bool, SysError> {
+    static COUNT: Mutex<u64> = Mutex::new(0);
+    static QUEUE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static ADDED: Condvar = Condvar::new();
+    let before = free_memory();
+    let own = pid();
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        all.push(thread::spawn(move || {
+            for i in 0..20_000 {
+                *COUNT.lock() += 1;
+                if i % 100 == 0 {
+                    drop(black_box(alloc::vec![1u8; 100 + i]));
+                }
+            }
+            pid() == own
+        })?);
+    }
+    let same = all.into_iter().map(|t| t.join()).fold(true, |a, b| a & b);
+    let reader = thread::spawn(|| {
+        let (mut sum, mut got) = (0, 0);
+        while got < 1000 {
+            let mut queue = QUEUE.lock();
+            while queue.is_empty() {
+                queue = ADDED.wait(queue);
+            }
+            got += queue.len();
+            sum += queue.drain(..).sum::<u64>();
+        }
+        sum
+    })?;
+    for i in 0..1000 {
+        QUEUE.lock().push(i);
+        ADDED.notify_one();
+    }
+    let sum = reader.join();
+    // Many, one after the other: their stacks and slots are used again.
+    let mut last = 0;
+    for i in 0..200u64 {
+        last = thread::spawn(move || i)?.join();
+    }
+    let kept = before.saturating_sub(free_memory());
+    let crash = wait(spawn("selftest", THREAD_CRASH)?)?;
+    let count = *COUNT.lock();
+    let ok = same && count == 80_000 && sum == 499_500 && last == 199 && kept < 2 << 20;
+    if !ok {
+        println!("[selftest]      same {same}, count {count}, sum {sum}, last {last}, kept {kept}");
+    }
+    Ok(ok && fault_class(crash) == Some(DATA_ABORT))
+}
+
+fn threads_end() -> Result<bool, SysError> {
+    let before = free_memory();
+    for _ in 0..5 {
+        let start = time_ms();
+        if wait(spawn("selftest", THREADS_LEFT)?)? != 5 || time_ms() - start > 300 {
+            return Ok(false);
+        }
+    }
+    let busy = spawn("selftest", THREADS_LEFT)?;
+    sleep_ms(5);
+    kill(busy)?;
+    Ok(wait(busy)? == STATUS_KILLED && free_memory() + (1 << 20) > before)
+}
+
+/// Passes on what arrives in the inbox.
+fn two_ends() -> Result<(), SysError> {
+    let to = startup_cap().ok_or(SysError::Invalid)?;
+    let from = env::inbox().ok_or(SysError::Invalid)?;
+    let mut buf = [0; 8];
+    while let Ok(r) = from.receive(&mut buf) {
+        to.send(&buf[..r.len])?;
+    }
+    Ok(())
+}
+
+/// Two programs in a row, connected like in `a | b`.
+fn pipe_through() -> Result<bool, SysError> {
+    let ends = [endpoint()?, endpoint()?, endpoint()?];
+    let mut pids = [0; 2];
+    for i in 0..2 {
+        let (to, from) = (ends[i + 1].restrict(Rights::WRITE)?, ends[i].restrict(Rights::READ)?);
+        pids[i] = spawn_with_both("selftest", TWO_ENDS, to, Some(from))?;
+        to.close()?;
+        from.close()?;
+    }
+    let (first, last) = (ends[0].restrict(Rights::WRITE)?, ends[2].restrict(Rights::READ)?);
+    ends.iter().try_for_each(|e| e.close())?;
+    let sender = thread::spawn(move || {
+        let sent = (0..100u64).all(|i| first.send(&i.to_ne_bytes()).is_ok());
+        sent && first.close().is_ok()
+    })?;
+    let mut buf = [0; 8];
+    for i in 0..100u64 {
+        last.receive(&mut buf)?;
+        if u64::from_ne_bytes(buf) != i {
+            return Ok(false);
+        }
+    }
+    let closed = last.receive(&mut buf).err() == Some(SysError::Closed);
+    Ok(sender.join() && closed && wait(pids[0])? == 0 && wait(pids[1])? == 0)
 }
 
 /// A parent that never yields must still let its new child run.
@@ -773,7 +938,7 @@ fn cap_rules() -> Result<bool, SysError> {
     tx.close()?;
     ok &= tx.send(b"x").err() == denied && tx.close().err() == denied;
     // The table is limited but recovers.
-    let mut extra = [Cap(0); 40];
+    let mut extra = [Cap(0); 64];
     let mut n = 0;
     while let Ok(c) = e.restrict(Rights::NONE) {
         extra[n] = c;
@@ -886,7 +1051,7 @@ fn run_all() -> u32 {
     r.check("100 programs start and stop, no memory leak", churn && free_memory() == free);
     r.check("using up all memory is survivable", run(HOG) == Ok(0) && free_memory() == free);
 
-    let mut pids = [0; 32];
+    let mut pids = [0; 64];
     let mut n = 0;
     while let Ok(pid) = spawn("selftest", SLEEPER) {
         pids[n] = pid;

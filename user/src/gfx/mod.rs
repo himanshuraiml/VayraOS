@@ -1,9 +1,14 @@
 //! Drawing into memory: shapes with smooth edges, text and icons.
 
 mod aa_font;
+mod fonts;
+pub mod kit;
 pub mod theme;
 
+use new_os_hal::text::is_mark;
+
 use aa_font::{AaGlyph, HD_ATLAS, HD_GLYPHS, UI_ATLAS, UI_GLYPHS};
+use theme::Theme;
 
 pub const WHITE: u32 = 0xFF_FFFF;
 
@@ -105,24 +110,78 @@ impl Font {
         }
     }
 
-    /// Coverage, width, height and advance of a character. Unknown ones show as `?`.
-    fn glyph(self, c: char) -> (&'static [u8], i32, i32, i32) {
+    /// ASCII letters, which are ready to be drawn. Others show as `?`.
+    fn glyph(self, c: char) -> Glyph<'static> {
         let index = if (' '..='~').contains(&c) { c } else { '?' } as usize - 32;
         let (glyphs, atlas): (&[AaGlyph; 95], &'static [u8]) = match self {
             Font::Ui => (&UI_GLYPHS, &UI_ATLAS),
             Font::Title => (&HD_GLYPHS, &HD_ATLAS),
             Font::Mono => {
                 let size = (MONO_W * MONO_H) as usize;
-                return (&MONO_FONT[index * size..][..size], MONO_W, MONO_H, MONO_W);
+                let coverage = &MONO_FONT[index * size..][..size];
+                return Glyph { coverage, x: 0, y: 0, w: MONO_W, h: MONO_H, advance: MONO_W };
             }
         };
         let g = glyphs[index];
-        (&atlas[g.offset..][..(g.w * g.h) as usize], g.w as i32, g.h as i32, g.adv as i32)
+        let coverage = &atlas[g.offset..][..(g.w * g.h) as usize];
+        Glyph { coverage, x: 0, y: 0, w: g.w as i32, h: g.h as i32, advance: g.adv as i32 }
+    }
+
+    /// Calls `f` with the parts of a text that can be drawn one after the other, until it
+    /// returns `false`.
+    fn each(self, text: &str, mut f: impl FnMut(&str, Glyph) -> bool) {
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let plain = c.is_ascii() && !rest[1..].starts_with(|c: char| !c.is_ascii());
+            let go_on = if plain {
+                let (part, after) = rest.split_at(1);
+                rest = after;
+                f(part, self.glyph(c))
+            } else {
+                let (part, after) = rest.split_at(fonts::part(self, rest));
+                rest = after;
+                match fonts::draw(self, part) {
+                    Some(g) => f(part, g.as_glyph()),
+                    // A sign that no font has is left out.
+                    None => is_mark(c) || f(part, self.glyph(c)),
+                }
+            };
+            if !go_on {
+                return;
+            }
+        }
     }
 
     pub fn width(self, text: &str) -> i32 {
-        text.chars().map(|c| self.glyph(c).3).sum()
+        let mut width = 0;
+        self.each(text, |_, g| {
+            width += g.advance;
+            true
+        });
+        width
     }
+
+    /// How much of a text fits into `room`.
+    pub fn fitting(self, text: &str, mut room: i32) -> usize {
+        let mut end = 0;
+        self.each(text, |part, g| {
+            room -= g.advance;
+            end += if room >= 0 { part.len() } else { 0 };
+            room >= 0
+        });
+        end
+    }
+}
+
+/// One byte of coverage per pixel of a rectangle at `(x, y)` from the top left corner of
+/// the letter.
+struct Glyph<'a> {
+    coverage: &'a [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    advance: i32,
 }
 
 /// A view of pixels (`0xRRGGBB`), possibly showing only a part of a larger picture.
@@ -333,12 +392,13 @@ impl Canvas {
 
     /// Draws text with its top left corner at `(x, y)` and returns where it ends.
     pub fn text(&mut self, mut x: i32, y: i32, text: &str, font: Font, color: u32) -> i32 {
-        for c in text.chars() {
-            let (coverage, w, h, advance) = font.glyph(c);
-            if x < self.clip.right() && x + w > self.clip.x {
-                for (row, line) in (y..y + h).zip(coverage.chunks_exact(w as usize)) {
-                    let (start, pixels) = self.row(x, x + w, row);
-                    let skipped = (start - x) as usize;
+        font.each(text, |_, g| {
+            let left = x + g.x;
+            if left < self.clip.right() && left + g.w > self.clip.x && g.w > 0 {
+                let top = y + g.y;
+                for (row, line) in (top..top + g.h).zip(g.coverage.chunks_exact(g.w as usize)) {
+                    let (start, pixels) = self.row(left, left + g.w, row);
+                    let skipped = (start - left) as usize;
                     for (p, a) in pixels.iter_mut().zip(line.iter().skip(skipped)) {
                         if *a > 0 {
                             *p = mix(color, *p, *a as u32);
@@ -346,8 +406,9 @@ impl Canvas {
                     }
                 }
             }
-            x += advance;
-        }
+            x += g.advance;
+            true
+        });
         x
     }
 
@@ -358,15 +419,7 @@ impl Canvas {
             self.text(r.x, y, text, font, color);
             return;
         }
-        let mut room = r.w - font.width("...");
-        let mut end = 0;
-        for (i, c) in text.char_indices() {
-            room -= font.glyph(c).3;
-            if room < 0 {
-                break;
-            }
-            end = i + c.len_utf8();
-        }
+        let end = font.fitting(text, r.w - font.width("..."));
         let x = self.text(r.x, y, &text[..end], font, color);
         self.text(x, y, "...", font, color);
     }
@@ -376,69 +429,94 @@ impl Canvas {
         self.label(Rect::new(r.x + left, r.y, r.w - left, r.h), text, font, color);
     }
 
-    /// An app icon filling the square `r`.
-    pub fn icon(&mut self, r: Rect, icon: Icon) {
-        let (top, bottom) = icon.colors();
-        self.round_gradient(r, r.w * 14 / 52, top, bottom);
-        // Drawn on a 52 x 52 grid.
-        let at = |x: i32, y: i32, w: i32, h: i32| {
-            let s = |v: i32| v * r.w / 52;
-            Rect::new(r.x + s(x), r.y + s(y), (s(x + w) - s(x)).max(1), (s(y + h) - s(y)).max(1))
+    /// Fades from `left` to `right`.
+    pub fn round_across(&mut self, r: Rect, radius: i32, left: u32, right: u32) {
+        self.rounded(r, radius, |c, x0, x1, y, coverage| {
+            let (start, line) = c.row(x0, x1, y);
+            for (x, p) in (start..).zip(line) {
+                let color = mix(right, left, ((x - r.x) * 255 / r.w.max(1)) as u32);
+                *p = mix(color, *p, coverage);
+            }
+        });
+    }
+
+    /// Calls `f` for each pixel in the square `r` with the part of a picture of `size` x
+    /// `size` pixels that it covers, as the numbers of these pixels.
+    fn shrink(&mut self, r: Rect, size: usize, f: impl Fn(&mut dyn Iterator<Item = usize>, u32) -> u32) {
+        let part = |i: i32, all: i32| {
+            let (i, all) = (i as usize, all as usize);
+            i * size / all..((i + 1) * size).div_ceil(all)
         };
-        match icon {
-            Icon::Launcher => {
-                for (x, y) in [(14, 14), (28, 14), (14, 28), (28, 28)] {
-                    self.round(at(x, y, 10, 10), 2, WHITE);
-                }
-            }
-            Icon::Editor => {
-                self.round(at(15, 13, 22, 26), 3, WHITE);
-                for (y, w) in [(20, 14), (25, 14), (30, 9)] {
-                    self.fill(at(19, y, w, 2), bottom);
-                }
-            }
-            Icon::Files => {
-                self.round(at(13, 16, 12, 8), 2, WHITE);
-                self.round(at(13, 20, 26, 17), 3, WHITE);
-            }
-            Icon::Browser => {
-                self.round(at(13, 13, 26, 26), 13 * r.w / 52, WHITE);
-                self.round(at(16, 16, 20, 20), 10 * r.w / 52, bottom);
-                self.round(at(21, 13, 10, 26), 5 * r.w / 52, WHITE);
-                self.round(at(23, 16, 6, 20), 3 * r.w / 52, bottom);
-                self.fill(at(15, 25, 22, 2), WHITE);
-            }
-            Icon::Music => {
-                self.fill(at(20, 14, 16, 5), WHITE);
-                self.fill(at(20, 14, 3, 20), WHITE);
-                self.fill(at(33, 14, 3, 17), WHITE);
-                self.round(at(14, 30, 9, 8), 4 * r.w / 52, WHITE);
-                self.round(at(27, 27, 9, 8), 4 * r.w / 52, WHITE);
-            }
-            Icon::Terminal => {
-                for i in 0..6 {
-                    self.fill(at(14 + i, 18 + i, 3, 2), 0x34_D399);
-                    self.fill(at(14 + i, 29 - i, 3, 2), 0x34_D399);
-                }
-                self.fill(at(26, 32, 12, 3), 0x34_D399);
-            }
-            Icon::Activity => {
-                self.fill(at(15, 28, 5, 9), WHITE);
-                self.fill(at(24, 15, 5, 22), WHITE);
-                self.fill(at(33, 22, 5, 15), WHITE);
-            }
-            Icon::Settings => {
-                self.round(at(15, 15, 22, 22), 11 * r.w / 52, WHITE);
-                self.round(at(22, 22, 8, 8), 4 * r.w / 52, bottom);
-            }
-            Icon::Calculator => {
-                self.round(at(15, 13, 22, 26), 3, WHITE);
-                self.fill(at(19, 17, 14, 5), bottom);
-                for (x, y) in [(19, 25), (28, 25), (19, 32), (28, 32)] {
-                    self.fill(at(x, y, 5, 4), bottom);
-                }
+        for y in r.y.max(self.clip.y)..r.bottom().min(self.clip.bottom()) {
+            let rows = part(y - r.y, r.h);
+            let (start, line) = self.row(r.x, r.right(), y);
+            for (x, p) in (start - r.x..).zip(line) {
+                let columns = part(x, r.w);
+                *p = f(&mut rows.clone().flat_map(|y| columns.clone().map(move |x| y * size + x)), *p);
             }
         }
+    }
+
+    /// An icon of lines in the square `r`, in two colors.
+    pub fn symbol(&mut self, r: Rect, name: &str, main: u32, accent: u32) {
+        let Some(icon) = kit::icon(name) else { return };
+        self.shrink(r, kit::ICON, |part, under| {
+            let (mut sum, mut count) = ([0; 2], 0);
+            for i in part {
+                sum = [sum[0] + icon[2 * i] as u32, sum[1] + icon[2 * i + 1] as u32];
+                count += 1;
+            }
+            mix(accent, mix(main, under, sum[0] / count), sum[1] / count)
+        });
+    }
+
+    /// A picture of the kit with colors of its own, such as the logo.
+    pub fn emblem(&mut self, r: Rect, name: &str, size: usize) {
+        let Some(picture) = kit::find(name).filter(|p| p.len() == size * size * 4) else { return };
+        self.shrink(r, size, |part, under| {
+            let (mut sum, mut alpha, mut count) = ([0; 3], 0, 0);
+            for i in part {
+                let [b, g, r, a] = [0, 1, 2, 3].map(|k| picture[4 * i + k] as u32);
+                sum = [sum[0] + r * a, sum[1] + g * a, sum[2] + b * a];
+                alpha += a;
+                count += 1;
+            }
+            let [r, g, b] = sum.map(|s| s / alpha.max(1));
+            mix(r << 16 | g << 8 | b, under, alpha / count)
+        });
+    }
+
+    /// The rings of the logo.
+    pub fn mark(&mut self, r: Rect, theme: &Theme) {
+        self.emblem(r, if theme.is_light() { "mark/light" } else { "mark/dark" }, kit::LOGO);
+    }
+
+    /// An app icon filling the square `r`.
+    pub fn icon(&mut self, r: Rect, icon: Icon, theme: &Theme) {
+        let radius = r.w * 14 / 52;
+        if icon == Icon::Launcher {
+            let logo = if theme.is_light() { "logo/light" } else { "logo/dark" };
+            self.emblem(r, logo, kit::LOGO);
+            return self.outline(r, radius, theme.border);
+        }
+        // The colors of the kit.
+        let (top, bottom, main, accent) = match theme.is_light() {
+            true => (WHITE, 0xF1_F5F9, 0x0F_172A, 0x1D_4ED8),
+            false => (0x24_3047, 0x0F_172A, 0xF1_F5F9, 0x38_BDF8),
+        };
+        self.round_gradient(r, radius, top, bottom);
+        self.outline(r, radius, theme.border);
+        let side = r.w * 30 / 52;
+        let inner = Rect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
+        self.symbol(inner, icon.symbol(), main, accent);
+    }
+
+    /// A small colored tile with a white symbol, for lists.
+    pub fn tile(&mut self, r: Rect, name: &str, (top, bottom): (u32, u32)) {
+        self.round_gradient(r, r.w * 14 / 52, top, bottom);
+        let side = r.w * 34 / 52;
+        let inner = Rect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
+        self.symbol(inner, name, WHITE, WHITE);
     }
 }
 
@@ -453,20 +531,24 @@ pub enum Icon {
     Settings,
     Browser,
     Music,
+    Pictures,
+    Archive,
 }
 
 impl Icon {
-    const fn colors(self) -> (u32, u32) {
+    const fn symbol(self) -> &'static str {
         match self {
-            Icon::Launcher => (0x0E_A5E9, 0x63_66F1),
-            Icon::Files => (0x38_BDF8, 0x02_84C7),
-            Icon::Editor => (0xFB_BF24, 0xD9_7706),
-            Icon::Terminal => (0x33_4155, 0x0F_172A),
-            Icon::Calculator => (0xFB_923C, 0xEA_580C),
-            Icon::Activity => (0x34_D399, 0x05_9669),
-            Icon::Browser => (0x2D_D4BF, 0x0D_9488),
-            Icon::Music => (0xF4_72B6, 0xDB_2777),
-            Icon::Settings => (0x64_748B, 0x47_5569),
+            Icon::Launcher => "app-grid",
+            Icon::Files => "files",
+            Icon::Editor => "editor",
+            Icon::Terminal => "terminal",
+            Icon::Calculator => "calculator",
+            Icon::Activity => "activity",
+            Icon::Browser => "browser",
+            Icon::Music => "music",
+            Icon::Settings => "settings",
+            Icon::Pictures => "pictures",
+            Icon::Archive => "archive",
         }
     }
 }

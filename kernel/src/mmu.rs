@@ -268,6 +268,41 @@ impl AddressSpace {
         self.forget_translations();
     }
 
+    /// The last-level entry for `va`, if there is a table for it.
+    fn entry(&self, va: u64) -> Option<&'static mut u64> {
+        let mut current = self.l1;
+        for index in [USER_L1, (va >> 21) as usize & 511] {
+            let entry = unsafe { table(current)[index] };
+            if entry & VALID == 0 {
+                return None;
+            }
+            current = (entry & ADDR_MASK) as usize;
+        }
+        Some(unsafe { &mut table(current)[(va >> 12) as usize & 511] })
+    }
+
+    /// Whether nothing is mapped in these pages. They must be in user space.
+    pub fn is_unmapped(&self, va: u64, pages: usize) -> bool {
+        (0..pages).all(|i| self.entry(va + (i * PAGE_SIZE) as u64).map_or(true, |e| *e & VALID == 0))
+    }
+
+    /// Removes and frees private pages. `false`, and nothing changes, if one is not there.
+    pub fn unmap_private(&mut self, frames: &mut Frames, va: u64, pages: usize) -> bool {
+        let entry = |i: usize| self.entry(va + (i * PAGE_SIZE) as u64);
+        if !(0..pages).all(|i| entry(i).is_some_and(|e| *e & (VALID | SHARED) == VALID)) {
+            return false;
+        }
+        // The address stays in the entry until no CPU can use the page any more.
+        (0..pages).filter_map(entry).for_each(|e| *e &= !VALID);
+        self.forget_translations();
+        for e in (0..pages).filter_map(entry) {
+            frames.free((*e & ADDR_MASK) as usize);
+            *e = 0;
+        }
+        self.pages -= pages;
+        true
+    }
+
     /// Makes every CPU drop what it remembers about this address space.
     fn forget_translations(&self) {
         unsafe {

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080" role="img" aria-label="Sutra OS Wallpaper — Nord">
+  <defs>
+    <linearGradient id="base" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#1d2129"/>
+      <stop offset="52%" stop-color="#2e3440"/>
+      <stop offset="100%" stop-color="#3b4252"/>
+    </linearGradient>
+    <radialGradient id="g1" cx="16%" cy="20%" r="58%">
+      <stop offset="0%" stop-color="#5e81ac" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#5e81ac" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2" cx="84%" cy="72%" r="56%">
+      <stop offset="0%" stop-color="#81a1c1" stop-opacity="0.82"/>
+      <stop offset="54%" stop-color="#81a1c1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#base)"/>
+  <rect width="1920" height="1080" fill="url(#g1)"/>
+  <rect width="1920" height="1080" fill="url(#g2)"/>
+
+  <!-- Subtle Sutra orbital watermark -->
+  <g transform="translate(960, 480)" fill="none" opacity="0.14">
+    <circle r="390" stroke="#88c0d0" stroke-width="1.5"/>
+    <ellipse rx="640" ry="230" transform="rotate(-24)" stroke="#eceff4" stroke-width="1.5"/>
+  </g>
+
+  <!-- Layered aurora wave silhouettes from vayraos-desktop.html -->
+  <g opacity="0.28">
+    <path d="M0,744 C347,612 693,840 1093,672 C1467,516 1707,696 1920,612 L1920,1080 L0,1080 Z" fill="rgba(236,239,244,0.12)"/>
+    <path d="M0,852 C400,720 827,924 1253,780 C1573,672 1760,792 1920,744 L1920,1080 L0,1080 Z" fill="rgba(15,18,24,0.28)"/>
+  </g>
+</svg>

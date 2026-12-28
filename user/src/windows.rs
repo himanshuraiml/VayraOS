@@ -44,6 +44,13 @@ pub mod request {
     /// Answer to `SLEEP`: the program ends now. Length in bytes; attached: shared memory with
     /// what it needs to go on later.
     pub const SLEEPING: u8 = 15;
+    /// Text to show to the user, also later. Attached: closed once this was handled. Not shown if the user looks at the app.
+    pub const NOTIFY: u8 = 16;
+    /// Which cursor to show where: for each part of the window x, y, width, height and a
+    /// number of `Cursor::ALL`. The last one that fits counts.
+    pub const CURSORS: u8 = 17;
+    /// The wallpaper was changed. From Settings.
+    pub const WALLPAPER: u8 = 18;
 }
 
 /// From the server to an app.
@@ -52,11 +59,12 @@ pub mod event {
     pub const RESIZE: u8 = 1;
     /// evdev code, character or 0, modifiers.
     pub const KEY: u8 = 2;
-    /// Kind (see below), x, y, number of quick clicks at this place.
+    /// Kind (see below), x, y, number of quick clicks at this place, modifiers.
     pub const MOUSE: u8 = 3;
     /// The user wants to close the window.
     pub const CLOSE: u8 = 4;
-    /// 1 if the window now gets the keyboard, 0 if not any more.
+    /// 1 if the window now gets the keyboard, 0 if not any more; after how many seconds
+    /// something that nobody sees should sleep.
     pub const FOCUS: u8 = 5;
     /// Number of the theme.
     pub const THEME: u8 = 6;
@@ -99,8 +107,61 @@ const fn access(files: FileAccess, internet: bool) -> Access {
     Access { files, internet }
 }
 
+/// How many of [`APPS`] are in the dock. The others open files, from Files.
+pub const DOCK_APPS: usize = 8;
+
+/// What the mouse can look like. The names are those of the brand kit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cursor {
+    Default,
+    Text,
+    Pointer,
+    Grab,
+    Move,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    Wait,
+    Crosshair,
+    NotAllowed,
+}
+
+impl Cursor {
+    pub const ALL: [(Self, &'static str); 12] = [
+        (Self::Default, "default"),
+        (Self::Text, "text"),
+        (Self::Pointer, "pointer"),
+        (Self::Grab, "grab"),
+        (Self::Move, "move"),
+        (Self::EwResize, "ew-resize"),
+        (Self::NsResize, "ns-resize"),
+        (Self::NeswResize, "nesw-resize"),
+        (Self::NwseResize, "nwse-resize"),
+        (Self::Wait, "wait"),
+        (Self::Crosshair, "crosshair"),
+        (Self::NotAllowed, "not-allowed"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+
+    /// The pixel that points.
+    pub fn tip(self) -> (i32, i32) {
+        match self {
+            Self::Default => (4, 4),
+            Self::Pointer => (10, 4),
+            _ => (16, 16),
+        }
+    }
+}
+
+/// Most parts of a window with a cursor of their own.
+pub const MAX_CURSORS: usize = 100;
+
 /// Programs with windows.
-pub const APPS: [AppInfo; 8] = [
+pub const APPS: [AppInfo; 10] = [
     AppInfo {
         name: "files",
         title: "Files",
@@ -165,6 +226,22 @@ pub const APPS: [AppInfo; 8] = [
         keeps_data: false,
         access: access(FileAccess::Documents, false),
     },
+    AppInfo {
+        name: "view",
+        title: "Pictures",
+        icon: Icon::Pictures,
+        continues: false,
+        keeps_data: false,
+        access: access(FileAccess::Documents, false),
+    },
+    AppInfo {
+        name: "archive",
+        title: "Archive",
+        icon: Icon::Archive,
+        continues: false,
+        keeps_data: false,
+        access: access(FileAccess::Documents, false),
+    },
 ];
 
 pub fn app(name: &str) -> Option<&'static AppInfo> {
@@ -200,6 +277,17 @@ pub fn launch(name: &str, args: &[&str]) -> Result<(), SysError> {
         text.extend_from_slice(a.as_bytes());
     }
     to.send(&encode(request::LAUNCH, &[], &text))
+}
+
+/// Tells the user something, unless they are looking at this app.
+pub fn notify(text: &str) -> Result<(), SysError> {
+    let to = env::windows().ok_or(SysError::Closed)?;
+    // The server closes the capability. Until then this program must not end, or nobody
+    // would know who said it.
+    match env::request_cap(to, &encode(request::NOTIFY, &[], text.as_bytes()), &mut [0]) {
+        Ok(_) | Err(SysError::Closed) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Puts text on the clipboard. `false` if it is too long or memory is short.

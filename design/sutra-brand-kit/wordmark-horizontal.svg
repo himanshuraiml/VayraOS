@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 200" width="760" height="200" role="img" aria-label="Sutra OS Horizontal Lockup">
+  <defs>
+    <linearGradient id="h-primary" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="52%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="h-accent" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="55%" stop-color="#EC4899"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <filter id="h-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle badge -->
+  <g transform="translate(100, 100)">
+    <rect x="-72" y="-72" width="144" height="144" rx="34" ry="34"
+          fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" filter="url(#h-shadow)"/>
+    <g transform="scale(0.56)">
+      <ellipse cx="0" cy="0" rx="78" ry="38" transform="rotate(-32)"
+               fill="none" stroke="url(#h-accent)" stroke-width="16" stroke-linecap="round"/>
+      <circle cx="0" cy="0" r="64"
+              fill="none" stroke="url(#h-primary)" stroke-width="18"/>
+      <path d="M -66.15,41.33 A 78 38 -32 0 1 66.15,-41.33"
+            fill="none" stroke="url(#h-accent)" stroke-width="16" stroke-linecap="round"/>
+      <circle cx="0" cy="0" r="10" fill="#0F172A"/>
+      <circle cx="0" cy="0" r="4" fill="#38BDF8"/>
+    </g>
+  </g>
+
+  <!-- Wordmark -->
+  <g transform="translate(212, 118)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="0" y="0" font-size="82" letter-spacing="-2.5">
+      <tspan fill="#0F172A" font-weight="700">Sutra</tspan>
+      <tspan fill="#64748B" font-weight="300" dx="14">OS</tspan>
+    </text>
+    <text x="4" y="34" font-size="16" letter-spacing="4.4" fill="#64748B" font-weight="600">
+      ONE CORE &#xB7; EVERY DEVICE
+    </text>
+  </g>
+</svg>

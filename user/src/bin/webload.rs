@@ -11,10 +11,8 @@ use alloc::vec::Vec;
 
 use vayra_user::http::{self, Extras, Url};
 use vayra_user::load::{answer, Loaded, MAX_BYTES, MAX_PIXELS};
+use vayra_user::pictures::Picture;
 use vayra_user::*;
-use zune_core::bytestream::ZCursor;
-use zune_core::colorspace::ColorSpace;
-use zune_core::options::DecoderOptions;
 
 entry!(main);
 
@@ -62,15 +60,11 @@ fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Resu
     if download.head.gzip {
         data = unpack(&data).ok_or("it is damaged or too large to show")?;
     }
-    let picture = match data.get(..4).filter(|_| !extras.raw) {
-        Some(b"\x89PNG") => Some(png(&data)),
-        Some([0xFF, 0xD8, 0xFF, _]) => Some(jpeg(&data)),
-        _ => None,
-    };
-    if let Some(picture) = picture {
-        let (pixels, w, h) = picture.ok_or("this picture is damaged or too large")?;
-        let (pixels, size) = fit(pixels, (w, h), wanted);
-        return Ok(Loaded::Picture(pixels, size, (w as i32, h as i32)));
+    if let Some(picture) = Some(&data).filter(|_| !extras.raw).and_then(|d| pictures::decode(d, MAX_UNPACKED)) {
+        let picture = picture.ok_or("this picture is damaged or too large")?;
+        let whole = (picture.w as i32, picture.h as i32);
+        let (pixels, size) = fit(picture, wanted);
+        return Ok(Loaded::Picture(pixels, size, whole));
     }
     if data.len() > MAX_BYTES {
         return Err("it is too large to show".into());
@@ -95,47 +89,8 @@ fn unpack(data: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_with_limit(data.get(at..)?, MAX_BYTES).ok()
 }
 
-type Picture = (Vec<u32>, usize, usize);
-
-fn options() -> DecoderOptions {
-    DecoderOptions::default().set_max_width(16_000).set_max_height(16_000)
-}
-
-fn png(data: &[u8]) -> Option<Picture> {
-    let options = options().png_set_strip_to_8bit(true).png_set_add_alpha_channel(true);
-    let mut decoder = zune_png::PngDecoder::new_with_options(ZCursor::new(data), options);
-    decoder.decode_headers().ok()?;
-    let (w, h) = decoder.dimensions()?;
-    if w * h > MAX_UNPACKED {
-        return None;
-    }
-    let bytes = decoder.decode_raw().ok()?;
-    let pixel = |r: u8, g: u8, b: u8, a: u8| u32::from_be_bytes([a, r, g, b]);
-    let pixels: Vec<u32> = match decoder.colorspace()? {
-        ColorSpace::RGBA => bytes.chunks_exact(4).map(|p| pixel(p[0], p[1], p[2], p[3])).collect(),
-        ColorSpace::RGB => bytes.chunks_exact(3).map(|p| pixel(p[0], p[1], p[2], 255)).collect(),
-        ColorSpace::LumaA => bytes.chunks_exact(2).map(|p| pixel(p[0], p[0], p[0], p[1])).collect(),
-        ColorSpace::Luma => bytes.iter().map(|p| pixel(*p, *p, *p, 255)).collect(),
-        _ => return None,
-    };
-    (pixels.len() == w * h).then_some((pixels, w, h))
-}
-
-fn jpeg(data: &[u8]) -> Option<Picture> {
-    let options = options().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
-    decoder.decode_headers().ok()?;
-    let (w, h) = decoder.dimensions()?;
-    if w * h > MAX_UNPACKED {
-        return None;
-    }
-    let bytes = decoder.decode().ok()?;
-    let pixels: Vec<u32> = bytes.chunks_exact(3).map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]])).collect();
-    (pixels.len() == w * h).then_some((pixels, w, h))
-}
-
-/// Makes a picture smaller, never larger: each new pixel is the average of what it covers.
-fn fit(pixels: Vec<u32>, (w, h): (usize, usize), wanted: (usize, usize)) -> (Vec<u32>, (i32, i32)) {
+/// Makes a picture smaller, never larger.
+fn fit(Picture { pixels, w, h }: Picture, wanted: (usize, usize)) -> (Vec<u32>, (i32, i32)) {
     // Of the two sizes wanted, the one that needs more pixels; 0 is no wish.
     let scale = |want: usize, have: usize| if want == 0 { 0 } else { (want << 16).div_ceil(have) };
     let mut by = match scale(wanted.0, w).max(scale(wanted.1, h)) {
@@ -150,24 +105,6 @@ fn fit(pixels: Vec<u32>, (w, h): (usize, usize), wanted: (usize, usize)) -> (Vec
     if (nw, nh) == (w, h) {
         return (pixels, (w as i32, h as i32));
     }
-    let mut out = Vec::with_capacity(nw * nh);
-    for y in 0..nh {
-        let rows = y * h / nh..((y + 1) * h).div_ceil(nh);
-        for x in 0..nw {
-            let columns = x * w / nw..((x + 1) * w).div_ceil(nw);
-            // Transparent pixels must not add their colour.
-            let (mut sum, mut alpha, mut count) = ([0u64; 3], 0u64, 0u64);
-            for row in rows.clone() {
-                for p in &pixels[row * w + columns.start..row * w + columns.end] {
-                    let [a, r, g, b] = p.to_be_bytes().map(u64::from);
-                    sum = [sum[0] + r * a, sum[1] + g * a, sum[2] + b * a];
-                    alpha += a;
-                    count += 1;
-                }
-            }
-            let [r, g, b] = sum.map(|s| (s / alpha.max(1)) as u8);
-            out.push(u32::from_be_bytes([(alpha / count) as u8, r, g, b]));
-        }
-    }
-    (out, (nw as i32, nh as i32))
+    let small = Picture { pixels, w, h }.shrunk(nw, nh);
+    (small.pixels, (nw as i32, nh as i32))
 }

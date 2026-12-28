@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080" role="img" aria-label="Sutra OS Dark Wallpaper">
+  <defs>
+    <linearGradient id="wd-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050814"/>
+      <stop offset="50%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#081420"/>
+    </linearGradient>
+    <radialGradient id="wd-orb-1" cx="70%" cy="30%" r="48%">
+      <stop offset="0%" stop-color="#1D4ED8" stop-opacity="0.46"/>
+      <stop offset="55%" stop-color="#06B6D4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#050814" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="wd-orb-2" cx="28%" cy="72%" r="46%">
+      <stop offset="0%" stop-color="#EC4899" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#F97316" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#050814" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wd-ring-a" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="wd-ring-b" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FB923C" stop-opacity="0.30"/>
+      <stop offset="50%" stop-color="#F472B6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.18"/>
+    </linearGradient>
+    <filter id="wd-soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+  </defs>
+
+  <rect width="1920" height="1080" fill="url(#wd-bg)"/>
+  <rect width="1920" height="1080" fill="url(#wd-orb-1)"/>
+  <rect width="1920" height="1080" fill="url(#wd-orb-2)"/>
+
+  <g transform="translate(1020, 560)" filter="url(#wd-soft)">
+    <ellipse cx="0" cy="0" rx="760" ry="300" transform="rotate(-24)"
+             fill="none" stroke="url(#wd-ring-b)" stroke-width="105"/>
+    <circle cx="-120" cy="20" r="480"
+            fill="none" stroke="url(#wd-ring-a)" stroke-width="125"/>
+  </g>
+
+  <g transform="translate(1020, 560)" fill="none" opacity="0.22">
+    <ellipse cx="0" cy="0" rx="760" ry="300" transform="rotate(-24)"
+             stroke="#E2E8F0" stroke-width="1.5"/>
+    <circle cx="-120" cy="20" r="480"
+            stroke="#38BDF8" stroke-width="1.5"/>
+  </g>
+</svg>
