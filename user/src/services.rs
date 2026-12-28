@@ -19,11 +19,23 @@ pub mod request {
     pub const POWER: u8 = 4;
 }
 
-/// For a server: `message` will be sent to it again whenever it has to start anew.
-pub fn keep(message: &[u8], cap: Option<Cap>) {
-    if let Some(to) = env::ready() {
-        let _ = to.try_send_with(&[&[request::KEEP], message].concat(), cap.unwrap_or(Cap(0)));
-    }
+/// How many labels each server may give out that is started again with the number of those
+/// before it as its argument. The next one begins after them, whether or not it knows them, so
+/// an old capability never gets what a new label allows.
+pub const LABELS_EACH: u64 = 1 << 18;
+
+/// The labels that this server may give out, without the first.
+pub fn labels() -> core::ops::Range<u64> {
+    let before: u64 = env::args().get(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+    before * LABELS_EACH..((before + 1) * LABELS_EACH).min(MAX_LABEL)
+}
+
+/// For a server: `message` will be sent to it again whenever it has to start anew. `false` if
+/// `init` is too busy to take it.
+pub fn keep(message: &[u8], cap: Option<Cap>) -> bool {
+    env::ready().is_some_and(|to| {
+        to.try_send_with(&[&[request::KEEP], message].concat(), cap.unwrap_or(Cap(0))).is_ok()
+    })
 }
 
 fn ask(message: &[u8]) -> Result<String, String> {

@@ -74,6 +74,37 @@ fn grants() -> Result<bool, FileError> {
     ok &= files::remove("/System/settings") == DENIED && files::set_password("", "x") == DENIED;
     ok &= files::rename("/System", "/old") == DENIED && files::rename("/secret", "/System/x") == DENIED;
 
+    // What one app has can change, and all of them can be ended.
+    env::set_files(full);
+    let (app, label) = files::grant_for_app(&[grant("/mine", true)])?;
+    let as_app = |path: &str| {
+        env::set_files(Some(app));
+        let result = files::stat(path).map(drop);
+        let refused = files::change_grant(label, &[grant("/", true)]) == DENIED && files::end_app_grants() == DENIED;
+        env::set_files(full);
+        // It must not be able to change this itself.
+        if refused { result } else { Err(FileError::NoFiles) }
+    };
+    ok &= [as_app("/mine/a"), as_app("/secret")] == [Ok(()), DENIED];
+    files::change_grant(label, &[grant("/secret", false)])?;
+    ok &= [as_app("/mine/a"), as_app("/secret")] == [DENIED, Ok(())];
+    files::end_app_grants()?;
+    ok &= as_app("/secret") == DENIED;
+    if let Some((app, label)) = net::for_app(true) {
+        let all = env::network();
+        let as_app = || {
+            env::set_network(Some(app));
+            let refused = !net::allow(label, true) && net::for_app(true).is_none() && !net::end_apps();
+            let may = net::status().is_ok();
+            env::set_network(all);
+            (refused, may)
+        };
+        ok &= as_app() == (true, true);
+        ok &= net::allow(label, false) && as_app() == (true, false);
+        ok &= net::allow(label, true) && as_app() == (true, true);
+        ok &= net::end_apps() && as_app() == (true, false);
+    }
+
     use_grants(&[])?;
     ok &= files::stat("/mine/a").map(drop) == DENIED;
     let first = env::files();

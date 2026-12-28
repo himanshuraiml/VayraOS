@@ -31,7 +31,8 @@ pub mod request {
     /// and a capability for one app. Apps themselves cannot ask for this.
     pub const APP: u8 = 8;
     /// Label (`u32`), and 1 or 0: whether that app may use the network from now on. If not,
-    /// its connections end. Apps themselves cannot ask for this.
+    /// its connections end. Label 0 with 0: no app may. Attached: where to answer (empty) once
+    /// this holds even if the server starts anew. Apps themselves cannot ask for this.
     pub const ALLOW: u8 = 9;
     /// From the server before: the last label, and those that may use the network. Whoever is
     /// not in it may not.
@@ -180,11 +181,15 @@ pub fn for_app(allowed: bool) -> Option<(Cap, u32)> {
     r.cap.map(|cap| (cap, u32::from_le_bytes(label)))
 }
 
-/// Changes at once whether an app may use the network.
-pub fn allow(label: u32, allowed: bool) {
-    if let Some(server) = env::network() {
-        let _ = server.send(&[&[request::ALLOW], &label.to_le_bytes()[..], &[allowed as u8]].concat());
-    }
+/// Changes at once whether an app may use the network. `false` if that is not certain.
+pub fn allow(label: u32, allowed: bool) -> bool {
+    let m = [&[request::ALLOW], &label.to_le_bytes()[..], &[allowed as u8]].concat();
+    env::network().is_some_and(|to| env::request_within(to, &m, &mut [0; 1], PATIENCE_MS).is_ok())
+}
+
+/// No app that runs may use the network any more, for a desktop that does not know them.
+pub fn end_apps() -> bool {
+    allow(0, false)
 }
 
 /// Address, gateway and name server, one per line.

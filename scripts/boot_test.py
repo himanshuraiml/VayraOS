@@ -558,6 +558,20 @@ def files_go_on(tmp, start):
         restart(s)
         yield "the password is not needed again", s.content("/Documents/old.txt") == "kept from before\n"
 
+    for i in range(4):
+        with start(new_disk(tmp, 32, f"again{i}.img"), tmp, kind=Desktop) as s:
+            s.prompt()
+            s.open("term")
+            s.keyboard("fstest write 900\n")
+            for _ in range(4):
+                time.sleep(random.uniform(0, 0.25))
+                before = s.text.count("fsd has stopped")
+                while s.text.count("fsd has stopped") == before:  # As soon as it runs.
+                    s.run("service restart fsd")
+            s.running("fstest", 0, 60)
+            yield "nothing is lost when it is stopped as soon as it runs", (
+                "fstest: OK" in s.run("fstest verify 900") and "are lost" not in s.text)
+
     with start(disk, tmp, kind=Desktop) as s:
         s.prompt()
         s.open("edit")
@@ -576,6 +590,7 @@ def files_go_on(tmp, start):
         for wait in (0.2, 0.5, 0.8):  # It is started again later each time.
             yield "it still writes", " fstest" in s.run("ps")
             restart(s)
+            # The next one may be stopped at any moment, also while it repeats changes.
             time.sleep(wait)
         s.running("fstest", 0)
         s.screenshot("files-go-on")

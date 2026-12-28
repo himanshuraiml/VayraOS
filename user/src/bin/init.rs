@@ -206,9 +206,9 @@ impl Init {
             link: None,
             ..Command::new(s.name, &[])
         };
-        // The filesystem server has to know how many there were before it.
+        // Those that give out labels have to know how many there were before them.
         let before = [alloc::format!("{}", s.restarts)];
-        let started = Command { args: if i == FSD { &before } else { &[] }, ..command }.start();
+        let started = Command { args: if matches!(i, FSD | NETD) { &before } else { &[] }, ..command }.start();
         let _ = ready.close();
         s.started_at = time_ms();
         s.start_at = None;

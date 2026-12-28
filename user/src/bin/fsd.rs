@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use new_os_hal::access::{self, allowed, Grant};
 use new_os_hal::fs::{BlockDevice, Fs, FsError, Tag, Tagged};
 use new_os_hal::crc::crc32;
-use new_os_hal::journal::Kept;
+use new_os_hal::journal::{Kept, Left};
 use vayra_user::env::Command;
 use vayra_user::files::{
     encode_entry, encode_stat, encode_usage, DiskState, Op, Request, CHUNK, SYSTEM,
@@ -30,9 +30,6 @@ const COMMIT_AFTER_MS: u64 = 500;
 const WORKING_MEMORY: usize = 5 << 20;
 /// Different sets of grants in use at a time. The one not used for longest is forgotten.
 const MAX_GRANTS: usize = 128;
-/// How many labels each server may give out. The next one begins after them, whether or not it
-/// knows them, so an old capability never gets what a new label allows.
-const LABELS_EACH: u64 = 1 << 18;
 
 #[derive(Clone, Copy)]
 struct Disk {
@@ -152,10 +149,9 @@ fn mount(disk: Disk, header: &Header, key: &Key, may_change: bool) -> Result<Fs<
     Ok(fs)
 }
 
-/// `before`: how many servers there were since the start.
-fn open(cap: Cap, kept: Option<Kept<'static>>, before: u64) -> Result<Server, FsError> {
+fn open(cap: Cap, kept: Option<Kept<'static>>) -> Result<Server, FsError> {
     let (known, grants, last_label) = kept.as_ref().and_then(|k| decode_state(k.state()?)).unwrap_or_default();
-    let last_label = (last_label as u64).max(before * LABELS_EACH) as u32;
+    let last_label = (last_label as u64).max(services::labels().start) as u32;
     let mut key = None;
     let mut disk = Disk {
         cap,
@@ -196,7 +192,7 @@ fn open(cap: Cap, kept: Option<Kept<'static>>, before: u64) -> Result<Server, Fs
         },
     };
     let mut server = Server { disk, header, fs, wrong_passwords: 0, grants, last_label, key, kept, repeated: Vec::new(), max_label: 0 };
-    server.max_label = ((before + 1) * LABELS_EACH).min(MAX_LABEL);
+    server.max_label = services::labels().end;
     server.save_state();
     server.repeat_changes()?;
     Ok(server)
@@ -261,8 +257,7 @@ fn main(_: u64) -> u32 {
     let kept = env::kept().and_then(|cap| cap.map_raw(true).ok());
     // Only this program uses it now, and it is never unmapped.
     let kept = kept.and_then(|(at, len)| Kept::open(unsafe { core::slice::from_raw_parts_mut(at, len) }));
-    let before = env::args().get(1).and_then(|n| n.parse().ok()).unwrap_or(0);
-    let mut server = match open(disk, kept, before) {
+    let mut server = match open(disk, kept) {
         Ok(s) => s,
         Err(FsError::Foreign) => {
             eprintln!("The disk holds data VayraOS does not know. It was not changed.");
@@ -356,22 +351,27 @@ impl Server {
     /// Does again what the last one had confirmed, but not yet written to the disk.
     fn repeat_changes(&mut self) -> Result<(), FsError> {
         let (Some(fs), Some(kept)) = (&mut self.fs, &mut self.kept) else { return Ok(()) };
-        match kept.start_repeating(fs.generation()) {
-            Err(n) => eprintln!("[fsd] the last {n} changes are lost: they made the file storage stop"),
-            Ok(changes) => {
-                for entry in &changes {
-                    let Some((from, message)) = entry.split_first_chunk::<8>() else { continue };
-                    let Some(r) = Request::decode(message) else { continue };
-                    let number = |at: usize| u32::from_le_bytes(from[at..at + 4].try_into().expect("4 bytes"));
-                    match change(fs, &r) {
-                        Ok(()) => self.repeated.push((number(0), number(4), r.id, crc32(message))),
-                        Err(e) => eprintln!("[fsd] a change could not be repeated: {e:?}"),
-                    }
-                }
-                fs.commit()?;
+        let (entries, missing) = match kept.start_repeating(fs.generation()) {
+            Left::Missing(all) => (all, true),
+            Left::Written(all) => (all, false),
+            Left::GivenUp(n) => {
+                eprintln!("[fsd] the last {n} changes are lost: they made the file storage stop");
+                return Ok(());
+            }
+        };
+        for entry in &entries {
+            let Some((from, message)) = entry.split_first_chunk::<8>() else { continue };
+            let Some(r) = Request::decode(message) else { continue };
+            let number = |at: usize| u32::from_le_bytes(from[at..at + 4].try_into().expect("4 bytes"));
+            match if missing { change(fs, &r) } else { Ok(()) } {
+                Ok(()) => self.repeated.push((number(0), number(4), r.id, crc32(message))),
+                Err(e) => eprintln!("[fsd] a change could not be repeated: {e:?}"),
             }
         }
-        kept.clear();
+        if missing {
+            fs.commit()?;
+            kept.repeated(fs.generation());
+        }
         Ok(())
     }
 
@@ -427,6 +427,11 @@ impl Server {
 
     fn change_grant(&mut self, label: u64, data: &[u8]) -> Result<(), FsError> {
         let grants = access::decode(data).ok_or(FsError::InvalidName)?;
+        if label == 0 {
+            self.grants.retain(|l| !l.of_app);
+            self.save_state();
+            return Ok(());
+        }
         let known = self.grants.iter_mut().find(|l| l.of_app && l.number as u64 == label);
         known.ok_or(FsError::NotFound)?.allows = grants;
         self.save_state();

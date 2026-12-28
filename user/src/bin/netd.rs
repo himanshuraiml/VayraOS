@@ -128,6 +128,12 @@ struct Server<'a> {
     last_label: u32,
     /// Labels of the apps that may use the network.
     allowed: Vec<u32>,
+    /// Labels that were changed since the start. What the server before had left, which may
+    /// come later, does not count for them; nor for any if all were ended.
+    changed: Vec<u32>,
+    all_ended: bool,
+    /// `init` has not taken the newest list yet.
+    unsaved: bool,
 }
 
 fn now() -> Instant {
@@ -177,8 +183,11 @@ fn run() -> Result<u32, SysError> {
         next_id: 1,
         datagrams: None,
         clients,
-        last_label: BEFORE_APPS,
+        last_label: BEFORE_APPS.max(services::labels().start as u32),
         allowed: Vec::new(),
+        changed: Vec::new(),
+        all_ended: false,
+        unsaved: false,
     };
     ready.send(&[])?;
 
@@ -203,7 +212,10 @@ fn run() -> Result<u32, SysError> {
         }
 
         let mut ms = s.interface.poll_delay(now(), &s.sockets).map_or(u64::MAX, |d| d.total_millis());
-        if busy {
+        if s.unsaved {
+            s.save();
+        }
+        if busy || s.unsaved {
             ms = ms.min(RETRY_MS);
         }
         if active {
@@ -308,12 +320,22 @@ impl Server<'_> {
                 if let Some((label, allowed)) = number {
                     self.allow(label, allowed == [1]);
                 }
+                // Else closing it says that this is not certain.
+                if let Some(answer) = cap.filter(|_| number.is_some() && !self.unsaved) {
+                    let _ = answer.try_send(&[]);
+                }
                 cap
             }
             (request::ALLOWED, cap) if label == 0 => {
                 let mut numbers = rest.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
                 self.last_label = self.last_label.max(numbers.next().unwrap_or(0));
-                self.allowed.extend(numbers);
+                if !self.all_ended {
+                    let changed = &self.changed;
+                    self.allowed.extend(numbers.filter(|l| !changed.contains(l)));
+                }
+                if self.all_ended || !self.changed.is_empty() {
+                    self.save();
+                }
                 cap
             }
             (request::SEND, Some(answer)) => {
@@ -358,6 +380,9 @@ impl Server<'_> {
     }
 
     fn add_app(&mut self, allowed: bool, answer: Cap) {
+        if self.last_label as u64 >= services::labels().end {
+            return;
+        }
         self.last_label += 1;
         let label = self.last_label;
         if let Ok(cap) = self.clients.label(label) {
@@ -367,24 +392,41 @@ impl Server<'_> {
         }
     }
 
+    /// Label 0: all apps.
     fn allow(&mut self, label: u32, allowed: bool) {
-        self.allowed.retain(|l| *l != label);
-        if allowed {
+        let is_meant = |l: u32| if label == 0 { l > BEFORE_APPS } else { l == label };
+        if label == 0 {
+            self.all_ended = true;
+        } else if !self.changed.contains(&label) {
+            self.changed.push(label);
+        }
+        self.allowed.retain(|l| !is_meant(*l));
+        if allowed && label != 0 {
             self.allowed.push(label);
         } else {
-            for (_, events, ..) in self.early.extract_if(.., |e| e.3 == label) {
+            for (_, events, ..) in self.early.extract_if(.., |e| is_meant(e.3)) {
                 refuse(events, NetError::Unavailable);
             }
             for i in (0..self.connections.len()).rev() {
-                if self.connections[i].label == label {
+                if is_meant(self.connections[i].label) {
                     self.break_off(i);
                 }
             }
         }
+        self.save();
+    }
+
+    /// Leaves the list for the next server.
+    fn save(&mut self) {
         let mut m = Vec::from([request::ALLOWED]);
         m.extend_from_slice(&self.last_label.to_le_bytes());
         self.allowed.iter().for_each(|l| m.extend_from_slice(&l.to_le_bytes()));
-        services::keep(&m, None);
+        self.unsaved = !(0..20).any(|i| {
+            if i > 0 {
+                sleep_ms(RETRY_MS);
+            }
+            services::keep(&m, None)
+        });
     }
 
     fn connect(&mut self, m: &[u8], events: Cap, owner: u64, label: u32) {

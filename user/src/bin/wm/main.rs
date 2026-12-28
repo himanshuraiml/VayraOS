@@ -330,6 +330,11 @@ fn run() -> Result<u32, String> {
     }
     env::set_windows(clients.restrict(Rights::WRITE).map_err(fail)?);
 
+    // If there was a desktop before, what its apps started may still run. Nobody could take
+    // back what they may use, so that ends. Later requests wait behind these.
+    let _ = files::end_app_grants();
+    net::end_apps();
+
     let phone = screen.area.w < PHONE_WIDTH;
     let mut d = Desktop {
         mouse: (screen.area.w / 2, screen.area.h / 2),
@@ -910,8 +915,8 @@ impl Desktop {
                     let _ = kill(p.pid);
                 }
             }
-            if let Some(label) = p.network {
-                net::allow(label, access.internet);
+            if p.network.is_some_and(|label| !net::allow(label, access.internet)) && !access.internet {
+                let _ = kill(p.pid);
             }
             if let Some(c) = self.children.iter_mut().find(|c| c.pid == p.pid) {
                 c.grants = grants;

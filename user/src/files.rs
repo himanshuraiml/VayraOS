@@ -48,8 +48,8 @@ pub enum Op {
     /// Data: length of the old password (`u16`), old password, new password; nothing at
     /// all if there is or should be none. For programs that may change the settings.
     SetPassword = 15,
-    /// Number: the label from [`grant_for_app`]. Data: what it allows from now on. For programs
-    /// with full access.
+    /// Number: the label from [`grant_for_app`]. Data: what it allows from now on. Label 0
+    /// ends those of all apps. For programs with full access.
     ChangeGrant = 16,
 }
 
@@ -437,6 +437,11 @@ pub fn grant_for_app(grants: &[Grant]) -> Result<(Cap, u32)> {
 /// Changes at once what an app may use.
 pub fn change_grant(label: u32, grants: &[Grant]) -> Result<()> {
     call(Op::ChangeGrant, "/", label as u64, 0, &new_os_hal::access::encode(grants)).map(drop)
+}
+
+/// Ends what every app may use, for a desktop that does not know them.
+pub fn end_app_grants() -> Result<()> {
+    change_grant(0, &[])
 }
 
 fn ask_grant(grants: &[Grant], kept: bool) -> Result<Cap> {

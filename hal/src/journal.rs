@@ -5,7 +5,7 @@
 //! It may stop at any point. What counts is always written last, and everything has a
 //! checksum, because a program that crashes may have written anywhere.
 //!
-//! Layout: mark, generation, length of the journal and whether it is being repeated; two
+//! Layout: mark, generation, length of the journal and how often repeating it was begun; two
 //! places for the state, used in turns; the journal.
 
 use alloc::vec::Vec;
@@ -23,7 +23,21 @@ const STATE: usize = 64;
 const JOURNAL: usize = STATE + 2 * PLACE;
 const GENERATION: usize = 8;
 const LENGTH: usize = 16;
-const REPEATING: usize = 24;
+const TRIES: usize = 24;
+/// Being stopped while repeating says little, for it may have been from outside. So often, it is
+/// the changes.
+const MAX_TRIES: u64 = 3;
+
+/// What the last server had done since a commit.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Left {
+    /// The disk does not have these.
+    Missing(Vec<Vec<u8>>),
+    /// The disk has them, but perhaps nobody was told.
+    Written(Vec<Vec<u8>>),
+    /// So many are given up, because they make the server stop.
+    GivenUp(usize),
+}
 
 pub struct Kept<'a> {
     memory: &'a mut [u8],
@@ -92,7 +106,7 @@ impl<'a> Kept<'a> {
     /// `false`: there is no room, so all has to be written to the disk.
     pub fn add(&mut self, generation: u64, change: &[u8]) -> bool {
         if self.number(GENERATION) != generation {
-            self.set(LENGTH, 0);
+            self.clear();
             self.set(GENERATION, generation);
         }
         let used = self.number(LENGTH) as usize;
@@ -110,32 +124,43 @@ impl<'a> Kept<'a> {
 
     pub fn clear(&mut self) {
         self.set(LENGTH, 0);
-        self.set(REPEATING, 0);
+        self.set(TRIES, 0);
     }
 
-    /// The changes that a disk with this generation does not have. If they made the last
-    /// server stop that repeated them, they are given up: `Err` with how many.
-    pub fn start_repeating(&mut self, generation: u64) -> Result<Vec<Vec<u8>>, usize> {
+    /// What is left for a disk with this generation. Call [`Self::repeated`] when the missing
+    /// ones are on the disk.
+    pub fn start_repeating(&mut self, generation: u64) -> Left {
         let mut changes = Vec::new();
-        if self.number(GENERATION) == generation {
-            let used = self.number(LENGTH) as usize;
-            let mut rest = self.memory[JOURNAL..].get(..used).unwrap_or(&[]);
-            while let Some((head, after)) = rest.split_first_chunk::<8>() {
-                let number = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
-                let Some((change, after)) = after.split_at_checked(number(0) as usize) else { break };
-                if crc32(change) != number(4) {
-                    break;
-                }
-                changes.push(change.to_vec());
-                rest = after;
+        let used = self.number(LENGTH) as usize;
+        let mut rest = self.memory[JOURNAL..].get(..used).unwrap_or(&[]);
+        while let Some((head, after)) = rest.split_first_chunk::<8>() {
+            let number = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
+            let Some((change, after)) = after.split_at_checked(number(0) as usize) else { break };
+            if crc32(change) != number(4) {
+                break;
             }
+            changes.push(change.to_vec());
+            rest = after;
         }
-        if self.number(REPEATING) != 0 && !changes.is_empty() {
+        if self.number(GENERATION) != generation {
+            return Left::Written(changes);
+        }
+        let tries = self.number(TRIES);
+        if tries >= MAX_TRIES && !changes.is_empty() {
             self.clear();
-            return Err(changes.len());
+            return Left::GivenUp(changes.len());
         }
-        self.set(REPEATING, !changes.is_empty() as u64);
-        Ok(changes)
+        self.set(TRIES, tries + 1);
+        Left::Missing(changes)
+    }
+
+    /// They are on the disk, which has this generation now. They stay here until the next
+    /// change, for a server that is stopped before it could tell who had asked.
+    pub fn repeated(&mut self, generation: u64) {
+        self.set(TRIES, 0);
+        if self.number(GENERATION) == generation {
+            self.clear(); // There was nothing to write.
+        }
     }
 }
 
@@ -175,23 +200,31 @@ mod tests {
     fn only_changes_the_disk_does_not_have_are_repeated() {
         let mut m = vec![0; BYTES];
         let mut k = Kept::open(&mut m).unwrap();
-        assert_eq!(k.start_repeating(3), Ok(vec![]));
+        assert_eq!(k.start_repeating(3), Left::Written(vec![]));
         assert!(k.add(3, b"one") && k.add(3, b"") && k.add(3, b"three"));
         let mut k = Kept::open(&mut m).unwrap();
-        assert_eq!(k.start_repeating(4), Ok(vec![]));
-        assert_eq!(k.start_repeating(3), Ok(vec![b"one".to_vec(), vec![], b"three".to_vec()]));
-        // It stopped again while it repeated them.
-        assert_eq!(k.start_repeating(3), Err(3));
-        assert_eq!(k.start_repeating(3), Ok(vec![]));
+        let all = || vec![b"one".to_vec(), vec![], b"three".to_vec()];
+        assert_eq!(k.start_repeating(4), Left::Written(all()));
+        // It is stopped while it repeats them, but not always at the same place.
+        for _ in 0..MAX_TRIES {
+            assert_eq!(k.start_repeating(3), Left::Missing(all()));
+        }
+        assert_eq!(k.start_repeating(3), Left::GivenUp(3));
+        assert_eq!(k.start_repeating(3), Left::Missing(vec![]));
+        k.repeated(3);
+
+        // They were written, but it is stopped again before it could answer.
         assert!(k.add(4, b"new"));
-        k.clear();
-        assert!(k.add(4, b"x") && k.add(5, b"later"));
-        assert_eq!(k.start_repeating(5), Ok(vec![b"later".to_vec()]));
-        k.clear();
+        assert_eq!(k.start_repeating(4), Left::Missing(vec![b"new".to_vec()]));
+        k.repeated(5);
+        assert_eq!(k.start_repeating(5), Left::Written(vec![b"new".to_vec()]));
+        assert!(k.add(5, b"later"));
+        assert_eq!(k.start_repeating(5), Left::Missing(vec![b"later".to_vec()]));
+        k.repeated(5);
         // Damage ends the list.
         assert!(k.add(5, b"good") && k.add(5, b"bad"));
         m[JOURNAL + 12 + 8] ^= 1;
-        assert_eq!(Kept::open(&mut m).unwrap().start_repeating(5), Ok(vec![b"good".to_vec()]));
+        assert_eq!(Kept::open(&mut m).unwrap().start_repeating(5), Left::Missing(vec![b"good".to_vec()]));
     }
 
     #[test]
@@ -201,6 +234,6 @@ mod tests {
         let n = (0..1000).take_while(|_| k.add(1, &[1; 4096])).count();
         assert_eq!(n, (BYTES - JOURNAL) / 4104);
         assert!(k.add(2, &[2; 4096]));
-        assert_eq!(k.start_repeating(2).unwrap().len(), 1);
+        assert_eq!(k.start_repeating(2), Left::Missing(vec![vec![2; 4096]]));
     }
 }
