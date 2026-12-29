@@ -8,7 +8,8 @@ use core::cell::UnsafeCell;
 
 use super::{apic, cpu, input, mmu, net, random, timer, uart, xhci};
 use super::blk;
-use crate::{proc, serial};
+use crate::proc::{self, Resume};
+use crate::serial;
 
 #[repr(C, align(16))]
 pub struct TrapFrame {
@@ -180,11 +181,11 @@ fn class_of(vector: u64, error: u64) -> u64 {
     }
 }
 
-/// Returns with the kernel lock held on every path; see the module docs.
+/// See the module docs for what happens after this.
 #[no_mangle]
-unsafe extern "C" fn rust_trap(frame: *mut TrapFrame) -> *mut TrapFrame {
+unsafe extern "C" fn rust_trap(frame: *mut TrapFrame) -> Resume {
     let f = &mut *frame;
-    let next = match f.vector as u8 {
+    let resume = match f.vector as u8 {
         SYSTEM_CALL => proc::syscall(frame),
         0..=31 => {
             let address: u64;
@@ -215,10 +216,11 @@ unsafe extern "C" fn rust_trap(frame: *mut TrapFrame) -> *mut TrapFrame {
             proc::on_interrupt(frame, event)
         }
     };
+    let next = resume.frame;
     if (*next).is_program() {
         cpu::before_program(next as u64 + size_of::<TrapFrame>() as u64, (*next).thread_data);
     }
-    next
+    resume
 }
 
 /// Quiets a device, and returns the event for those who wait for it.
@@ -316,7 +318,10 @@ __trap_common:
     mov  rdi, rsp
     call rust_trap
     mov  rsp, rax                   /* resume whichever task the kernel chose */
-    inc  dword ptr [rip + {lock} + 4]   /* now off the old stack: release the kernel lock */
+    test rdx, rdx                   /* now off the old stack: release the lock, if there is one */
+    jz   __trap_no_lock
+    inc  dword ptr [rdx + 4]
+__trap_no_lock:
 
     fxrstor64 [rsp]
     add  rsp, 528
@@ -337,6 +342,5 @@ __trap_common:
     pop  rax
     add  rsp, 16
     iretq
-"#,
-    lock = sym proc::KERNEL_LOCK,
+"#
 );

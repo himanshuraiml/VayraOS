@@ -1,6 +1,7 @@
 //! Fair spinlocks that mask interrupts while held.
 //!
-//! Lock order: kernel lock (`proc.rs`) → heap → frames → serial.
+//! Lock order: kernel lock (`proc.rs`) → heap → frames → serial. Long work that needs nothing
+//! of the kernel's lists is done without the kernel lock (see `Kernel::unlocked`).
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};

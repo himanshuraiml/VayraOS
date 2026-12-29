@@ -4,14 +4,15 @@
 //! return state) into a [`TrapFrame`] on the current kernel stack. The handler
 //! returns the frame to resume, which is how the kernel switches tasks.
 //!
-//! The handler takes the kernel lock and the assembly releases it only after moving
-//! to the resumed task's stack. Otherwise another CPU could start running the old
+//! The handler takes the kernel lock, except for the simplest calls, and the assembly
+//! releases it only after moving to the resumed task's stack. Otherwise another CPU could start running the old
 //! task while this CPU is still using its stack.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{gic, timer, uart, virtio};
-use crate::{proc, serial};
+use crate::proc::{self, Resume};
+use crate::serial;
 
 #[repr(C, align(16))]
 pub struct TrapFrame {
@@ -102,9 +103,9 @@ pub unsafe fn init_vectors() {
     );
 }
 
-/// Returns with the kernel lock held on every path; see the module docs.
+/// See the module docs for what happens after this.
 #[no_mangle]
-unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
+unsafe extern "C" fn rust_trap(frame: *mut TrapFrame, kind: u64) -> Resume {
     let (esr, far): (u64, u64);
     core::arch::asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) esr, out(reg) far, options(nomem, nostack));
     let class = (esr >> 26) & 0x3F;
@@ -221,11 +222,11 @@ __trap_common:
     mov x0, sp
     bl  rust_trap
     mov sp, x0          /* resume whichever task the kernel chose */
-    adrp x9, {lock}     /* now off the old stack: release the kernel lock */
-    add  x9, x9, :lo12:{lock}
-    ldr  w10, [x9, #4]!
+    cbz  x1, 1f         /* now off the old stack: release the lock, if there is one */
+    ldr  w10, [x1, #4]!
     add  w10, w10, #1
-    stlr w10, [x9]
+    stlr w10, [x1]
+1:
 
     ldp q0,  q1,  [sp, #304]
     ldp q2,  q3,  [sp, #336]
@@ -270,6 +271,5 @@ __trap_common:
     ldp x0,  x1,  [sp]
     add sp, sp, #816
     eret
-"#,
-    lock = sym proc::KERNEL_LOCK,
+"#
 );

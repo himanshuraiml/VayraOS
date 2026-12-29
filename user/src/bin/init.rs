@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use new_os_hal::access::PRIVATE;
-use new_os_hal::legacy;
+use new_os_hal::{journal, legacy};
 use vayra_user::env::Command;
 use vayra_user::services::request;
 use vayra_user::splash::Splash;
@@ -33,9 +33,12 @@ const RETRY_MS: u64 = 20;
 /// How often the boot splash moves.
 const SPLASH_MS: u64 = 16;
 
-const NETD: usize = 0;
-const SOUNDD: usize = 1;
-const LINKD: usize = 2;
+const FSD: usize = 0;
+const NETD: usize = 1;
+const SOUNDD: usize = 2;
+const LINKD: usize = 3;
+/// How long saving may take before the computer is turned off all the same.
+const SAVE_MS: u64 = 20_000;
 
 /// Programs that have to run all the time.
 const PROGRAMS: [&str; 2] = ["sh", "wm"];
@@ -74,6 +77,8 @@ struct Init {
     sound: Option<Cap>,
     admin: Cap,
     desktop: Cap,
+    /// What the filesystem server leaves for the next one.
+    kept: Option<Cap>,
     /// Until the desktop is started.
     splash: Option<Splash>,
 }
@@ -100,11 +105,12 @@ fn run() -> Result<u32, SysError> {
         sound: None,
         admin: ends.label(ADMIN)?,
         desktop: ends.label(DESKTOP)?,
+        kept: shared_memory(journal::BYTES).ok(),
         splash,
     };
     init.progress(15);
     // Each server gets only what it is given here, not what other programs may use.
-    env::set_files(start_files());
+    env::set_files(init.start_files());
     init.progress(50);
     let network = init.add("netd", env::network_device(), None, None);
     env::set_network(init.only(NETD, net::OUTGOING));
@@ -131,7 +137,22 @@ impl Init {
         }
     }
 
-    /// Starts a server and returns where it takes all kinds of requests. For `netd` and `soundd` there is
+    /// Runs the filesystem server and returns where it takes requests, once it can.
+    fn start_files(&mut self) -> Option<Cap> {
+        let disk = env::disk();
+        if disk.is_none() {
+            eprintln!("No disk for files: nothing you save will be kept.");
+        }
+        let files = self.add("fsd", disk, None, None);
+        let mut buf = alloc::vec![0; MAX_MESSAGE];
+        while self.services[FSD].clients.is_some() && !self.services[FSD].worked {
+            let r = self.ends.receive(&mut buf).ok()?;
+            self.message(&buf[..r.len], r);
+        }
+        files.filter(|_| self.services[FSD].worked)
+    }
+
+    /// Starts a server and returns where it takes all kinds of requests. For all but `linkd` there is
     /// none without a device.
     fn add(
         &mut self,
@@ -175,6 +196,8 @@ impl Init {
         let command = Command {
             inbox: Some(clients),
             ready: Some(ready),
+            disk: s.device.filter(|_| i == FSD),
+            kept: self.kept.filter(|_| i == FSD),
             network_device: s.device.filter(|_| i == NETD),
             sound_device: s.device.filter(|_| i == SOUNDD),
             files: s.files,
@@ -183,7 +206,9 @@ impl Init {
             link: None,
             ..Command::new(s.name, &[])
         };
-        let started = command.start();
+        // Those that give out labels have to know how many there were before them.
+        let before = [alloc::format!("{}", s.restarts)];
+        let started = Command { args: if matches!(i, FSD | NETD) { &before } else { &[] }, ..command }.start();
         let _ = ready.close();
         s.started_at = time_ms();
         s.start_at = None;
@@ -273,6 +298,10 @@ impl Init {
     }
 
     fn restart(&mut self, name: &[u8]) -> &'static str {
+        if name == b"desktop" {
+            let pid = PROGRAMS.iter().position(|p| *p == "wm").and_then(|i| self.pids[i]);
+            return pid.map_or("not running", |pid| kill(pid).map_or("cannot be ended", |_| ""));
+        }
         let Some(i) = self.services.iter().position(|s| s.name.as_bytes() == name) else {
             return "no such service";
         };
@@ -301,7 +330,11 @@ impl Init {
                 return self.keep(i, message, r.cap);
             }
             (None, Some((&request::POWER, data))) if matches!(r.label, ADMIN | DESKTOP) => {
-                let answer = power_off(data == [1]);
+                // Its last changes are written when it starts again.
+                if self.services[FSD].start_at.is_some() {
+                    let _ = self.start_service(FSD);
+                }
+                let answer = power_off(data == [1], self.services[FSD].clients.is_some());
                 if let Some(to) = r.cap {
                     let _ = to.try_send(answer.as_bytes());
                 }
@@ -392,12 +425,13 @@ impl Init {
     }
 }
 
-/// Returns only if the computer stays on.
-fn power_off(restart: bool) -> String {
+/// Returns only if the computer stays on. `has_files`: there are changes that may be lost.
+fn power_off(restart: bool, has_files: bool) -> String {
     let Some(right) = env::power() else { return "not possible here".into() };
-    match files::sync() {
+    match files::sync_within(SAVE_MS) {
         // Before the password was typed, nothing is open.
         Ok(()) | Err(files::FileError::Fs(files::FsError::Locked)) => {}
+        Err(_) if !has_files => {}
         Err(e) => return alloc::format!("files cannot be saved: {e}"),
     }
     println!("{}", if restart { "Starting anew." } else { "Turning off." });
@@ -422,42 +456,4 @@ fn prepare_disk() -> Outcome {
         }
     }
     settings::save_theme(if theme < gfx::theme::THEMES.len() { theme } else { 0 })
-}
-
-/// Runs the filesystem server and returns the endpoint it answers on.
-fn start_files() -> Option<Cap> {
-    let Some(disk) = env::disk() else {
-        eprintln!("No disk for files: nothing you save will be kept.");
-        return None;
-    };
-    let server = start_server(Command {
-        disk: Some(disk),
-        files: None,
-        network: None,
-        ..Command::new("fsd", &[])
-    });
-    let _ = disk.close();
-    server.ok().flatten()
-}
-
-/// Starts a server and waits until it says where it takes requests.
-fn start_server(command: Command) -> Result<Option<Cap>, SysError> {
-    let ready = endpoint()?;
-    let theirs = ready.restrict(Rights::WRITE)?;
-    let started = Command {
-        ready: Some(theirs),
-        ..command
-    }
-    .start();
-    let listen = ready.restrict(Rights::READ)?;
-    // Only the server can answer now, so its end is noticed.
-    for cap in [theirs, ready] {
-        let _ = cap.close();
-    }
-    if let Err(e) = started {
-        eprintln!("init: cannot start a server: {e:?}");
-    }
-    let server = listen.receive(&mut [0; 8]).ok().and_then(|r| r.cap);
-    let _ = listen.close();
-    Ok(server)
 }

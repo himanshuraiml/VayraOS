@@ -1,9 +1,9 @@
 //! Memory protection of a PC: the kernel's own map plus one private address space per process.
 //!
 //! Four levels of tables, 4 KiB pages for programs and 2 MiB ones for the kernel. All of
-//! the memory is mapped at its own address, **for the kernel only**; the GiB at
-//! `abi::syscall::layout::USER_BASE` is left out of that, because programs have their pages
-//! there. The kernel entries are copied into every address space and
+//! the memory is mapped at its own address, **for the kernel only**; the 16 GiB
+//! from `abi::syscall::layout::USER_BASE` on are left out of that, because programs have their
+//! pages there. The kernel entries are copied into every address space and
 //! never change once processes exist. No page is ever both writable and executable.
 
 use core::arch::asm;
@@ -16,7 +16,7 @@ use new_os_hal::frames::{FrameAllocator, PAGE_SIZE};
 
 use super::cpu;
 use super::smp::MAX_CPUS;
-use crate::kalloc::FRAMES;
+use crate::kalloc::{EmptyPages, FRAMES};
 
 type Frames = FrameAllocator<'static>;
 
@@ -44,7 +44,9 @@ const DEVICE: u64 = KERNEL_RW | NO_CACHE | WRITE_THROUGH;
 /// Map granularity for the kernel.
 pub const BLOCK: usize = 0x20_0000;
 const GIB: usize = 1 << 30;
+/// The first entry for programs, and the one after the last.
 const USER_L3: usize = (USER_BASE >> 30) as usize;
+const USER_L3_END: usize = (USER_END >> 30) as usize;
 /// More memory than this is not used.
 const MAX_RAM_GIB: usize = 64;
 pub const RAM_LIMIT: usize = MAX_RAM_GIB * GIB;
@@ -102,7 +104,7 @@ fn kernel_entry(addr: usize) -> Option<&'static mut u64> {
 /// Maps the blocks that `[start, end)` touches, unless something is there already. `false`
 /// if that is impossible. Must run before any process or other CPU starts.
 fn map(start: usize, end: usize, attrs: u64) -> bool {
-    let user = USER_BASE as usize..USER_BASE as usize + GIB;
+    let user = USER_BASE as usize..USER_END as usize;
     if end <= start || end > 1 << 47 || start < user.end && end > user.start {
         return false;
     }
@@ -203,8 +205,10 @@ pub enum Access {
 /// A process's private page tables. Frames are reached through the identity map.
 pub struct AddressSpace {
     root: usize,
-    /// The table with the kernel's low memory and the one entry for programs.
+    /// The table with the kernel's low memory and the entries for programs.
     l3: usize,
+    /// Only for ARM: here CPUs forget the addresses of one program before the next.
+    pub asid: u16,
     /// Private pages mapped.
     pub pages: usize,
 }
@@ -226,10 +230,10 @@ pub fn alloc_zeroed(frames: &mut Frames) -> Option<usize> {
 }
 
 impl AddressSpace {
-    pub fn new(frames: &mut Frames, _number: u16) -> Option<Self> {
-        let root = alloc_zeroed(frames)?;
-        let Some(l3) = alloc_zeroed(frames) else {
-            frames.free(root);
+    pub fn new(pages: &mut EmptyPages) -> Option<Self> {
+        let root = pages.next()?;
+        let Some(l3) = pages.next() else {
+            FRAMES.lock().free(root);
             return None;
         };
         unsafe {
@@ -238,7 +242,7 @@ impl AddressSpace {
             table(l3).copy_from_slice(table((kernel[0] & ADDR_MASK) as usize));
             table(root)[0] = l3 as u64 | TABLE | USER;
         }
-        Some(Self { root, l3, pages: 0 })
+        Some(Self { root, l3, asid: 0, pages: 0 })
     }
 
     pub fn root(&self) -> u64 {
@@ -246,18 +250,18 @@ impl AddressSpace {
     }
 
     /// Maps a new zeroed page at `va` and returns its physical address.
-    /// `None` if out of memory, outside user space, or already mapped.
-    pub fn map_new(&mut self, frames: &mut Frames, va: u64, access: Access) -> Option<usize> {
-        let entry = self.empty_entry(frames, va)?;
-        let page = alloc_zeroed(frames)?;
+    /// `None` if there are too few `pages`, outside user space, or already mapped.
+    pub fn map_new(&mut self, pages: &mut EmptyPages, va: u64, access: Access) -> Option<usize> {
+        let entry = self.empty_entry(pages, va)?;
+        let page = pages.next()?;
         *entry = page as u64 | user_page(access);
         self.pages += 1;
         Some(page)
     }
 
     /// Maps a page owned by a shared-memory object; [`Self::destroy`] leaves it alone.
-    pub fn map_shared(&mut self, frames: &mut Frames, va: u64, page: usize, access: Access) -> bool {
-        let Some(entry) = self.empty_entry(frames, va) else {
+    pub fn map_shared(&mut self, pages: &mut EmptyPages, va: u64, page: usize, access: Access) -> bool {
+        let Some(entry) = self.empty_entry(pages, va) else {
             return false;
         };
         *entry = page as u64 | user_page(access) | SHARED;
@@ -278,7 +282,7 @@ impl AddressSpace {
     /// The last-level entry for `va`, if there is a table for it.
     fn entry(&self, va: u64) -> Option<&'static mut u64> {
         let mut current = self.l3;
-        for index in [USER_L3, (va >> 21) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
             let entry = unsafe { table(current)[index] };
             if entry & VALID == 0 {
                 return None;
@@ -294,7 +298,7 @@ impl AddressSpace {
     }
 
     /// Removes and frees private pages. `false`, and nothing changes, if one is not there.
-    pub fn unmap_private(&mut self, frames: &mut Frames, va: u64, pages: usize) -> bool {
+    pub fn unmap_private(&mut self, va: u64, pages: usize) -> bool {
         let entry = |i: usize| self.entry(va + (i * PAGE_SIZE) as u64);
         if !(0..pages).all(|i| entry(i).is_some_and(|e| *e & (VALID | SHARED) == VALID)) {
             return false;
@@ -302,6 +306,7 @@ impl AddressSpace {
         // The address stays in the entry until no CPU can use the page any more.
         (0..pages).filter_map(entry).for_each(|e| *e &= !VALID);
         self.forget_translations();
+        let mut frames = FRAMES.lock();
         for e in (0..pages).filter_map(entry) {
             frames.free((*e & ADDR_MASK) as usize);
             *e = 0;
@@ -323,15 +328,15 @@ impl AddressSpace {
     }
 
     /// The unused last-level entry for `va`, creating tables on the way.
-    fn empty_entry(&mut self, frames: &mut Frames, va: u64) -> Option<&'static mut u64> {
+    fn empty_entry(&mut self, pages: &mut EmptyPages, va: u64) -> Option<&'static mut u64> {
         if !(USER_BASE..USER_END).contains(&va) || va % PAGE_SIZE as u64 != 0 {
             return None;
         }
         let mut current = self.l3;
-        for index in [USER_L3, (va >> 21) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
             let entry = unsafe { &mut table(current)[index] };
             if *entry & VALID == 0 {
-                *entry = alloc_zeroed(frames)? as u64 | TABLE | USER;
+                *entry = pages.next()? as u64 | TABLE | USER;
             }
             current = (*entry & ADDR_MASK) as usize;
         }
@@ -351,23 +356,27 @@ impl AddressSpace {
         Some((entry & ADDR_MASK) as usize + (va as usize & (PAGE_SIZE - 1)))
     }
 
-    /// Frees all user pages and tables. The space must not be active.
-    pub fn destroy(self, frames: &mut Frames) {
+    /// Frees all user pages and tables. The space must not be active. Takes long if there
+    /// are many, but needs no kernel lock.
+    pub fn destroy(self) {
         debug_assert!(ACTIVE.iter().all(|a| a.load(Ordering::SeqCst) != self.root()));
         unsafe {
-            let l2_entry = table(self.l3)[USER_L3];
-            if l2_entry & VALID != 0 {
+            for l2_entry in table(self.l3)[USER_L3..USER_L3_END].iter().filter(|e| **e & VALID != 0) {
                 let l2 = (l2_entry & ADDR_MASK) as usize;
                 for l1_entry in table(l2).iter().filter(|e| **e & VALID != 0) {
                     let l1 = (*l1_entry & ADDR_MASK) as usize;
+                    // Others may wait for an answer from this CPU.
+                    super::while_working();
+                    let mut frames = FRAMES.lock();
                     for page in table(l1).iter().filter(|e| **e & (VALID | SHARED) == VALID) {
                         frames.free((*page & ADDR_MASK) as usize);
                     }
                     frames.free(l1);
                 }
-                frames.free(l2);
+                FRAMES.lock().free(l2);
             }
         }
+        let mut frames = FRAMES.lock();
         frames.free(self.l3);
         frames.free(self.root);
     }

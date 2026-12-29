@@ -1094,7 +1094,7 @@ class URL {
   set href(v) { const u = new URL(v); for (const k of ['_$protocol', '_$user', '_$pass', '_$host', '_$port', '_$path', '_$search', '_$hash']) this[k] = u[k]; this._$params?._$read(this._$search); }
   get origin() { return this._$protocol in special && this._$protocol !== 'file:' ? `${this._$protocol}//${this.host}` : 'null'; }
   get protocol() { return this._$protocol; } set protocol(v) { this._$protocol = String(v).replace(/:.*/, '').toLowerCase() + ':'; }
-  get host() { return this._$host + (this._$port ? ':' + this._$port : ''); } set host(v) { [, this._$host, this._$port = ''] = /^([^:/]*)(?::(\d+))?/.exec(v); }
+  get host() { return this._$host + (this._$port ? ':' + this._$port : ''); } set host(v) { [, this._$host, this._$port = ''] = /^(\[[^\]]*\]|[^:/]*)(?::(\d+))?/.exec(v); }
   get hostname() { return this._$host; } set hostname(v) { this._$host = String(v).toLowerCase(); }
   get port() { return this._$port; } set port(v) { this._$port = String(v) === special[this._$protocol] ? '' : String(v); }
   get pathname() { return this._$path; } set pathname(v) { v = String(v); this._$path = encode(tidy(v[0] === '/' ? v : '/' + v), /[^\x21\x24-\x3B\x3D\x40-\x5F\x61-\x7A\x7C\x7E]/gu); }

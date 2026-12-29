@@ -71,7 +71,7 @@ impl Backend for Shown {
 
     fn interrupt(&mut self, sender: u32, pid: u32) -> bool {
         // A program may only name one that it started itself.
-        descends(pid as u64, sender as u64) && kill(pid as u64).is_ok()
+        descends(pid as u64, sender as u64) && kill_all(pid as u64).is_ok()
     }
 
     fn echo(&mut self, text: &[u8]) {
@@ -301,6 +301,7 @@ impl App for Terminal {
         }
         ui.canvas.fill(area, GROUND);
         ui.cursor(area, windows::Cursor::Text);
+        ui.takes_text();
         if let Some(status) = &self.status {
             let line = area.cut_bottom(26);
             ui.canvas.label(line.inset(4), status, Font::Ui, ui.theme.amber);

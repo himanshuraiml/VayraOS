@@ -720,6 +720,7 @@ impl App for Editor {
             self.key(k);
         }
         ui.cursor(area, windows::Cursor::Text);
+        ui.takes_text();
         self.page(area, ui);
 
         let doc = &self.docs[self.now];

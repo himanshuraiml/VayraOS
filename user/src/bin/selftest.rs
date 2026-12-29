@@ -38,6 +38,10 @@ const TWO_ENDS: u64 = 21;
 const THREAD_CRASH: u64 = 22;
 const THREADS_LEFT: u64 = 23;
 const USE_RETURNED: u64 = 24;
+const LARGE: u64 = 25;
+const CHURN: u64 = 26;
+const REGROW: u64 = 27;
+const HEAVY: u64 = 28;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -92,6 +96,15 @@ fn main(arg: u64) -> u32 {
         PING => ping(1),
         STRESS => stress().is_err() as u32,
         BIG => big().is_err() as u32,
+        CHURN => churn_until_ended(),
+        // Clearing it away takes a while.
+        HEAVY => {
+            let _memory = map_mem(8 << 20);
+            sleep_ms(10_000);
+            0
+        }
+        REGROW => regrow(),
+        LARGE => (large() != Ok(true)) as u32,
         DISK_USER => disk_user().is_err() as u32,
         BLOCKED => endpoint().and_then(|e| e.receive(&mut [])).is_err() as u32,
         LATE_SENDER => {
@@ -141,7 +154,7 @@ fn main(arg: u64) -> u32 {
 type Group = fn() -> Result<bool, SysError>;
 
 /// Each runs in its own process, so whatever it leaves behind must be cleaned up.
-const GROUPS: [(&str, Group); 16] = [
+const GROUPS: [(&str, Group); 18] = [
     ("receive with a time limit; send without waiting", time_limits),
     ("a parent can end its children, nobody else", killing),
     ("messages and replies between programs", || echo_rounds(200)),
@@ -156,6 +169,8 @@ const GROUPS: [(&str, Group); 16] = [
     ("memory is returned while a program runs", returning),
     ("threads share memory, wait for each other and end", threads),
     ("threads end with their program", threads_end),
+    ("threads change memory at once, and are ended meanwhile", ended_in_the_middle),
+    ("nothing escapes when a program is ended with all it started", none_escapes),
     ("a program can both send and receive from its start", pipe_through),
     // Last, because it is left out on a single CPU.
     ("programs run on several CPUs at once", parallel),
@@ -538,6 +553,108 @@ fn threads_end() -> Result<bool, SysError> {
 }
 
 /// Passes on what arrives in the inbox.
+/// Threads that do at the same time what the kernel does partly without its lock. Returns
+/// only if something is wrong.
+fn churn_until_ended() -> u32 {
+    const SIZE: u64 = 64 * 1024;
+    const MAP: u64 = 11;
+    const UNMAP: u64 = 37;
+    static USERS: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    let Ok([place, ..]) = syscall(MAP, [SIZE, 0, 0, 0]) else { return 1 };
+    let _ = syscall(UNMAP, [place, SIZE, 0, 0]);
+    // Two want the same addresses: only one may get them, and always empty.
+    let same_place = move || loop {
+        if syscall(MAP, [SIZE, place, 0, 0]).is_ok() {
+            let first = USERS.fetch_add(1, Ordering::SeqCst) == 0;
+            let empty = (0..SIZE).step_by(4096).all(|i| unsafe {
+                let at = (place + i) as *mut u64;
+                at.read_volatile() == 0 && { at.write_volatile(1); true }
+            });
+            USERS.fetch_sub(1, Ordering::SeqCst);
+            if !first || !empty || syscall(UNMAP, [place, SIZE, 0, 0]).is_err() {
+                WRONG.store(1, Ordering::SeqCst);
+            }
+        }
+    };
+    let threads = [
+        thread::spawn(same_place),
+        thread::spawn(same_place),
+        thread::spawn(|| loop {
+            let Ok(memory) = shared_memory(SIZE as usize) else { continue };
+            if let Ok((at, _)) = memory.map_raw(true) {
+                let _ = unsafe { unmap(at) };
+            }
+            let _ = memory.close();
+        }),
+        thread::spawn(|| loop {
+            let _ = run(EXIT_7);
+        }),
+    ];
+    if threads.iter().any(|t| t.is_err()) {
+        return 1;
+    }
+    while WRONG.load(Ordering::SeqCst) == 0 {
+        sleep_ms(1);
+    }
+    2
+}
+
+/// Starts a new program as soon as one of its own is ended.
+fn regrow() -> u32 {
+    for _ in 0..6 {
+        core::mem::forget(thread::spawn(|| loop {
+            let _ = run(HEAVY);
+        }));
+    }
+    loop {
+        sleep_ms(1000);
+    }
+}
+
+/// What this program was left with after it ended others. Those that ran on another CPU may
+/// need a moment to end; one that escaped stays for 10 seconds.
+fn left_after_ending() -> Result<Vec<u32>, SysError> {
+    let me = pid() as u32;
+    let start = time_ms();
+    loop {
+        let left: Vec<u32> = processes()?.iter().filter(|p| p.parent == me).map(|p| p.pid).collect();
+        if left.is_empty() || time_ms() - start > 3000 {
+            return Ok(left);
+        }
+        sleep_ms(1);
+    }
+}
+
+fn none_escapes() -> Result<bool, SysError> {
+    let mut escaped = 0;
+    for round in 0..30 {
+        let child = spawn("selftest", REGROW)?;
+        sleep_ms(10 + round % 7);
+        kill_all(child)?;
+        wait(child)?;
+        for p in left_after_ending()? {
+            escaped += 1;
+            let _ = kill_all(p as u64);
+        }
+    }
+    if escaped > 0 {
+        println!("[selftest]      {escaped} escaped");
+    }
+    Ok(escaped == 0)
+}
+
+fn ended_in_the_middle() -> Result<bool, SysError> {
+    let mut ok = true;
+    for round in 0..40 {
+        let child = spawn("selftest", CHURN)?;
+        sleep_ms(round % 13);
+        kill_all(child)?;
+        ok &= wait(child)? & STATUS_KILLED != 0;
+    }
+    Ok(ok && left_after_ending()?.is_empty())
+}
+
 fn two_ends() -> Result<(), SysError> {
     let to = startup_cap().ok_or(SysError::Invalid)?;
     let from = env::inbox().ok_or(SysError::Invalid)?;
@@ -682,6 +799,20 @@ fn watching() -> Result<bool, SysError> {
     let grandchild = u64::from_le_bytes(grandchild);
     kill(grandchild)?;
     ok &= next()? == Some((grandchild, STATUS_KILLED));
+
+    // Both at once. The grandchild may still be running on another processor when the child ends.
+    let child = give("selftest", PARENT, from.restrict(Rights::WRITE)?)?;
+    let mut grandchild = [0; 8];
+    from.receive_within(&mut grandchild, 2000)?;
+    kill_all(child)?;
+    let grandchild = u64::from_le_bytes(grandchild);
+    let first = next()?;
+    ok &= first == Some((child, STATUS_KILLED)) || first == Some((grandchild, STATUS_KILLED)) && next()? == Some((child, STATUS_KILLED));
+    let end = time_ms() + 2000;
+    while kill(grandchild).is_ok() && time_ms() < end {
+        sleep_ms(1);
+    }
+    ok &= kill(grandchild).err() == Some(SysError::NotFound);
     // Nobody has to wait for them, so nothing is left of them.
     let me = pid() as u32;
     Ok(ok && !processes()?.iter().any(|p| p.parent == me))
@@ -906,6 +1037,7 @@ fn stress() -> Result<(), SysError> {
 }
 
 const BIG_BYTES: usize = 480 << 20;
+const LARGE_BYTES: usize = 1200 << 20;
 
 /// Fills 480 MiB, waits until all partners have done the same, then checks it.
 fn big() -> Result<(), SysError> {
@@ -924,6 +1056,23 @@ fn big() -> Result<(), SysError> {
     }
     let ok = mem.chunks_exact(4096).enumerate().all(|(p, b)| b[4088..] == tag(p).to_ne_bytes());
     if ok { Ok(()) } else { Err(SysError::Invalid) }
+}
+
+/// One program with much more than 512 MiB; it leaves something to the others all the same.
+fn large() -> Result<bool, SysError> {
+    let mem = map_mem(LARGE_BYTES)?;
+    let mut ok = mem.chunks_exact(4096).all(|b| b[0] == 0);
+    for (page, bytes) in mem.chunks_exact_mut(4096).enumerate() {
+        bytes[..8].copy_from_slice(&page.to_ne_bytes());
+    }
+    ok &= mem.chunks_exact(4096).enumerate().all(|(page, b)| b[..8] == page.to_ne_bytes());
+    // Given back and used again, across the borders of tables.
+    ok &= unsafe { unmap_mem(mem.as_mut_ptr(), LARGE_BYTES) };
+    ok &= map_mem(LARGE_BYTES)?.chunks_exact(4096).all(|b| b[0] == 0);
+    while map_mem(1 << 20).is_ok() {}
+    let left = free_memory();
+    println!("[selftest]      {} MiB are left to the others", left >> 20);
+    Ok(ok && left > 128 << 20 && run(EXIT_7)? == 7)
 }
 
 fn lots_of_ram(copies: u64) -> Result<bool, SysError> {
@@ -1097,6 +1246,10 @@ fn run_all() -> u32 {
     if copies >= 3 {
         println!("[selftest]      filling {} x 480 MiB", copies);
         r.check("more than 1 GiB of RAM in use at once", lots_of_ram(copies) == Ok(true));
+    }
+
+    if free_memory() >= 3 << 29 {
+        r.check("one program with 1200 MiB", no_leak(|| run(LARGE) == Ok(0)));
     }
 
     let free = free_memory();

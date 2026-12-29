@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::dtb::parse_memory_region;
+    use crate::dtb::{parse_memory, MemoryRegion};
     use crate::net::EthHeader;
     use crate::zram::decompress_rle;
 
@@ -36,7 +36,7 @@ mod tests {
             let len = (rng.next_byte() as usize) % buf.len();
             let slice = &buf[..len];
 
-            let _ = parse_memory_region(slice);
+            let _ = parse_memory(slice, &mut [MemoryRegion { base: 0, size: 0 }; 4]);
             let _ = decompress_rle(slice, &mut out);
             let _ = EthHeader::decode(slice);
             let _ = crate::http::parse_head(slice);

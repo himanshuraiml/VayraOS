@@ -1,11 +1,12 @@
 //! Files: the client side of the filesystem server, and the message format both share.
 //!
-//! Request: operation, 7 zero bytes, two `u64` numbers, path length (`u16`), path, data.
+//! Request: operation, 7 bytes to know it again if it is sent twice, two `u64` numbers, path length (`u16`), path, data.
 //! Reply: 0 followed by the result, or an error code. Numbers are little endian.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use new_os_hal::fs::{Entry, FsError, Kind, Stat, Usage};
 
@@ -26,7 +27,7 @@ pub enum Op {
     Create = 3,
     /// Numbers: offset, length.
     Read = 4,
-    /// Numbers: offset.
+    /// Numbers: offset, or [`AT_END`].
     Write = 5,
     Remove = 6,
     /// Data: the new path.
@@ -36,7 +37,8 @@ pub enum Op {
     Usage = 9,
     Sync = 10,
     Check = 11,
-    /// Data: grants (see `new_os_hal::access`). The answer carries a capability that
+    /// Data: grants (see `new_os_hal::access`). Number: 1 if it must never end, 2 if it is for
+    /// one app and may change; then the label (`u32`) is in the answer. The answer carries a capability that
     /// reaches only these. For programs with full access.
     Grant = 12,
     /// Answer: see [`DiskState`].
@@ -46,7 +48,13 @@ pub enum Op {
     /// Data: length of the old password (`u16`), old password, new password; nothing at
     /// all if there is or should be none. For programs that may change the settings.
     SetPassword = 15,
+    /// Number: the label from [`grant_for_app`]. Data: what it allows from now on. Label 0
+    /// ends all but the lasting ones. For programs with full access.
+    ChangeGrant = 16,
 }
+
+/// As an offset: wherever the file ends by then.
+pub const AT_END: u64 = u64::MAX;
 
 /// Holds the settings. Only the system changes what is in it.
 pub const SYSTEM: &str = "/System";
@@ -57,11 +65,14 @@ pub struct DiskState {
     pub has_password: bool,
     /// The password was not entered since the start.
     pub locked: bool,
+    /// It is encrypted, but changes that others make to it are not noticed yet: there was too
+    /// little space for that.
+    pub open_to_changes: bool,
 }
 
 impl DiskState {
     pub fn encode(self) -> u8 {
-        self.encrypted as u8 | (self.has_password as u8) << 1 | (self.locked as u8) << 2
+        self.encrypted as u8 | (self.has_password as u8) << 1 | (self.locked as u8) << 2 | (self.open_to_changes as u8) << 3
     }
 }
 
@@ -70,7 +81,7 @@ impl Op {
         use Op::*;
         [
             Stat, MakeFolder, Create, Read, Write, Remove, Rename, List, Usage, Sync, Check,
-            Grant, State, Unlock, SetPassword,
+            Grant, State, Unlock, SetPassword, ChangeGrant,
         ]
         .into_iter()
         .find(|op| *op as u8 == code)
@@ -79,6 +90,8 @@ impl Op {
 
 pub struct Request<'a> {
     pub op: Op,
+    /// The same only if it is the same request; 56 bits.
+    pub id: u64,
     pub a: u64,
     pub b: u64,
     pub path: &'a str,
@@ -88,7 +101,7 @@ pub struct Request<'a> {
 impl<'a> Request<'a> {
     fn encode(&self) -> Vec<u8> {
         let mut m = Vec::with_capacity(HEADER + self.path.len() + self.data.len());
-        m.extend_from_slice(&[self.op as u8, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&(self.id << 8 | self.op as u64).to_le_bytes());
         m.extend_from_slice(&self.a.to_le_bytes());
         m.extend_from_slice(&self.b.to_le_bytes());
         m.extend_from_slice(&(self.path.len() as u16).to_le_bytes());
@@ -103,6 +116,7 @@ impl<'a> Request<'a> {
         let (path, data) = m[HEADER..].split_at_checked(path_len)?;
         Some(Self {
             op: Op::from_code(m[0])?,
+            id: number(0)? >> 8,
             a: number(8)?,
             b: number(16)?,
             path: core::str::from_utf8(path).ok()?,
@@ -142,7 +156,7 @@ impl fmt::Display for FileError {
                 FsError::NoSpace => "disk is full",
                 FsError::TooBig => "file too big",
                 FsError::Io => "disk error",
-                FsError::Corrupt => "data on disk is damaged",
+                FsError::Corrupt => "data on disk is damaged or was changed",
                 FsError::Denied => "not allowed (see Settings, Apps)",
                 FsError::Locked => "the disk is locked",
                 FsError::NoMemory => "not enough memory",
@@ -156,6 +170,11 @@ impl fmt::Display for FileError {
 }
 
 type Result<T> = core::result::Result<T, FileError>;
+
+fn new_id() -> u64 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    (crate::pid() & 0xFF_FFFF) << 32 | LAST.fetch_add(1, Ordering::Relaxed) as u64
+}
 
 fn call(op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result<Vec<u8>> {
     let (answer, cap) = call_cap(op, path, a, b, data)?;
@@ -171,9 +190,16 @@ fn call_with(to: Cap, op: Op, path: &str, a: u64, b: u64, data: &[u8]) -> Result
     if path.len() > MAX_PATH || data.len() > CHUNK {
         return Err(FileError::PathTooLong);
     }
-    let message = Request { op, a, b, path, data }.encode();
+    let message = Request { op, id: new_id(), a, b, path, data }.encode();
     let mut answer = [0; MAX_MESSAGE];
-    let r = env::request_cap(to, &message, &mut answer)?;
+    let r = match env::request_cap(to, &message, &mut answer) {
+        // The server stopped while it was at this. Another one takes its place, and knows
+        // whether this was done. If there is none, this fails again.
+        Err(SysError::Closed) if op != Op::SetPassword => {
+            env::request_cap(to, &message, &mut answer)?
+        }
+        r => r?,
+    };
     match answer[..r.len].split_first() {
         Some((0, result)) => Ok((result.to_vec(), r.cap)),
         Some((code, _)) => Err(FileError::Fs(FsError::from_code(*code))),
@@ -301,6 +327,11 @@ pub fn write(path: &str, offset: u64, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Adds to an existing file. If others do the same at that time, nobody's part is lost.
+pub fn append(path: &str, data: &[u8]) -> Result<()> {
+    data.chunks(CHUNK).try_for_each(|part| call(Op::Write, path, AT_END, 0, part).map(drop))
+}
+
 pub fn remove(path: &str) -> Result<()> {
     call(Op::Remove, path, 0, 0, &[]).map(drop)
 }
@@ -343,6 +374,17 @@ pub fn usage() -> Result<Usage> {
 /// Returns once every change so far would survive a power cut.
 pub fn sync() -> Result<()> {
     call(Op::Sync, "/", 0, 0, &[]).map(drop)
+}
+
+/// The same for `init`, which must not wait for a server that it has to start itself.
+pub fn sync_within(timeout_ms: u64) -> Result<()> {
+    let message = Request { op: Op::Sync, id: 0, path: "/", a: 0, b: 0, data: &[] }.encode();
+    let mut answer = [0; 8];
+    env::request_within(env::files().ok_or(FileError::NoFiles)?, &message, &mut answer, timeout_ms)?;
+    match answer[0] {
+        0 => Ok(()),
+        code => Err(FileError::Fs(FsError::from_code(code))),
+    }
 }
 
 /// Re-reads the whole disk and verifies it.
@@ -392,6 +434,39 @@ pub fn lasting_grant(grants: &[Grant]) -> Result<Cap> {
     ask_grant(grants, true)
 }
 
+/// A capability of its own for one app, and the label for [`change_grant`].
+pub fn grant_for_app(grants: &[Grant]) -> Result<(Cap, u32)> {
+    let data = new_os_hal::access::encode(grants);
+    let (label, cap) = call_cap(Op::Grant, "/", 2, 0, &data)?;
+    let label = label.first_chunk().map(|l| u32::from_le_bytes(*l));
+    cap.zip(label).ok_or(FileError::NoFiles)
+}
+
+/// Changes at once what an app may use.
+pub fn change_grant(label: u32, grants: &[Grant]) -> Result<()> {
+    call(Op::ChangeGrant, "/", label as u64, 0, &new_os_hal::access::encode(grants)).map(drop)
+}
+
+/// The same, telling whether it is certain; if not, it has to be tried again. What was not used
+/// for long has ended, and without a server nobody can use anything. If these are too many to be
+/// told, which trying again would not change, it may use none.
+#[must_use]
+pub fn grant_changed(label: u32, grants: &[Grant]) -> bool {
+    match change_grant(label, grants) {
+        Ok(()) | Err(FileError::Fs(FsError::NotFound)) => true,
+        Err(FileError::PathTooLong | FileError::Fs(FsError::InvalidName)) if !grants.is_empty() => {
+            grant_changed(label, &[])
+        }
+        Err(_) => env::files().is_none_or(env::is_gone),
+    }
+}
+
+/// Ends what every app may use, and the files that were chosen for them, for a desktop that
+/// does not know them. What servers have stays.
+pub fn end_app_grants() -> Result<()> {
+    change_grant(0, &[])
+}
+
 fn ask_grant(grants: &[Grant], kept: bool) -> Result<Cap> {
     let data = new_os_hal::access::encode(grants);
     call_cap(Op::Grant, "/", kept as u64, 0, &data)?.1.ok_or(FileError::NoFiles)
@@ -404,6 +479,7 @@ pub fn disk_state() -> Result<DiskState> {
         encrypted: bits & 1 != 0,
         has_password: bits & 2 != 0,
         locked: bits & 4 != 0,
+        open_to_changes: bits & 8 != 0,
     })
 }
 

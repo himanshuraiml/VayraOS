@@ -107,6 +107,8 @@ impl Receiver {
         const LINK_UP: u32 = 1 << 6;
         const ON: u32 = 1 << 1;
         const EVERYBODY: u32 = 1 << 15;
+        // IPv6 does not work without: routers and neighbours speak to groups.
+        const GROUPS: u32 = 1 << 4;
         const WITHOUT_SUM: u32 = 1 << 26;
         const SHORT_ONES: u32 = 1 << 3;
         device.enable();
@@ -142,7 +144,7 @@ impl Receiver {
         fence(Ordering::SeqCst);
         set(base + SEND, ON | SHORT_ONES | 15 << 4 | 64 << 12);
         set(base + GAP, 0x0060_200A);
-        set(base + RECEIVE, ON | EVERYBODY | WITHOUT_SUM);
+        set(base + RECEIVE, ON | EVERYBODY | GROUPS | WITHOUT_SUM);
         // The last one stays empty, or the ring would look empty when it is full.
         set(base + RX + TAIL, QUEUE as u32 - 1);
         BASE.store(base, Ordering::Release);

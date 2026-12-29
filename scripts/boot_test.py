@@ -12,7 +12,9 @@ import base64, codecs, hashlib, io
 import cmath, gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
 import shutil, tarfile, tempfile, threading, time, uuid, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
+from ipaddress import ip_address
 
+from internet import GUEST4, Internet
 from switch import Switch, cables
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -140,6 +142,52 @@ def boot(kernel, until, cpus=1, **options):
         budget.give(cpus)
 
 
+def patch_memory(path, change):
+    """Rewrites the start of RAM, with the device tree, of a machine that waits for a debugger
+    at the socket `path`, and lets it run."""
+    base, step = 0x40000000, 1024
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(20)
+        s.connect(path)
+
+        def ask(text):
+            s.sendall(f"${text}#{sum(text.encode()) % 256:02x}".encode())
+            answer = b""
+            while not re.search(rb"#..$", answer):
+                answer += s.recv(8192)
+            s.sendall(b"+")
+            return answer.lstrip(b"+")[1:-3].decode()
+
+        ask("?")
+        size = int(ask(f"m{base + 4:x},4"), 16)
+        old = b"".join(bytes.fromhex(ask(f"m{base + at:x},{min(step, size - at):x}")) for at in range(0, size, step))
+        new = change(old)
+        assert len(new) == len(old)
+        for at in (at for at in range(0, size, step) if old[at:at + step] != new[at:at + step]):
+            part = new[at:at + step]
+            assert ask(f"M{base + at:x},{len(part):x}:{part.hex()}") == "OK"
+        s.sendall(b"$D#44")
+        s.recv(100)
+
+
+def separate_memory():
+    """The machine tells of two blocks of memory that touch. Half of the first one is hidden
+    from the system, so there is a gap."""
+    mib = 1 << 20
+    entry = lambda start, size: struct.pack(">4I", 0, start, 0, size)
+    whole, half = entry(0x40000000, 1024 * mib), entry(0x40000000, 512 * mib)
+
+    def hide(tree):
+        assert tree.count(whole) == 1
+        return tree.replace(whole, half)
+
+    nodes = ["-object", "memory-backend-ram,id=a,size=1G", "-object", "memory-backend-ram,id=b,size=1538M",
+             "-numa", "node,memdev=a", "-numa", "node,memdev=b"]
+    wanted = ["DTB memory: base=0x40000000 size=0x20000000", "DTB memory: base=0x80000000 size=0x60200000",
+              "KiB of 2099200 KiB", "ok   more than 1 GiB of RAM in use at once", "ok   one program with 1200 MiB"]
+    selftest(2, expect=wanted, memory="2562M", timeout=120, extra=nodes, change=hide)
+
+
 def cpu_seconds(pid):
     text = subprocess.run(["ps", "-o", "cputime=", "-p", str(pid)],
                           capture_output=True, text=True).stdout.strip()
@@ -176,11 +224,14 @@ def file_disk_args(path, log=None):
 
 
 def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), settle=0.0,
-           kind=None, idle=None, files=None):
+           kind=None, idle=None, files=None, extra=(), change=None):
     """Boots, waits for `until` in the serial log, types `keys`, returns the log."""
     with tempfile.TemporaryDirectory() as tmp:
         log_path = os.path.join(tmp, "serial.log")
-        cmd = [*machine(kernel, cpus, memory, tmp, kind), "-monitor", "stdio", "-serial", "file:" + log_path]
+        cmd = [*machine(kernel, cpus, memory, tmp, kind), "-monitor", "stdio", "-serial", "file:" + log_path, *extra]
+        if change:
+            # Short, because the names of sockets must be.
+            cmd += ["-S", "-gdb", f"unix:{tmp}/g,server=on,wait=off"]
         if disk:
             cmd += ["-drive", f"file={disk},if=none,format=raw,id=h",
                     "-device", FILE_DISK.replace("=f", "=h"), *screen(1280, 800), *devices(NETWORK), *RANDOM]
@@ -189,6 +240,9 @@ def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), s
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         read = lambda: open(log_path, errors="replace").read() if os.path.exists(log_path) else ""
         try:
+            if change:
+                eventually(lambda: os.path.exists(f"{tmp}/g"))
+                patch_memory(f"{tmp}/g", change)
             end = time.time() + timeout
             while time.time() < end and p.poll() is None and not re.search(until, read()):
                 time.sleep(0.1)
@@ -212,6 +266,8 @@ DONE = r"selftest\] (ALL PASSED|FAILED)|PANIC"
 
 
 def selftest(cpus, verbose=False, expect=(), **options):
+    # One processor of an emulated PC needs 50 seconds, if nothing else runs.
+    options.setdefault("timeout", 180 if PC else 60)
     with tempfile.TemporaryDirectory() as tmp:
         log = boot(test_kernel, DONE, cpus=cpus, files=new_disk(tmp, 16), **options)
     if verbose:
@@ -373,7 +429,7 @@ def files_and_folders(tmp, start):
                          ("ls new/x", "no such file"), ("nope", "no such command"),
                          ("cp a b", "is a folder"), ("cp -r a a/b", "into itself"),
                          ("mv a a/b", "invalid name"), ("mkdir a", "already exists"),
-                         ("ls -z", "unknown option"), ("echo x &", "background"),
+                         ("ls -z", "unknown option"), ("& echo x", "a command is missing"),
                          ("echo x > a", "is a folder"), ("cat " + "y" * 200, "invalid name")]:
             yield c, error in s.run(c)
         yield "sync", s.run("sync") == ""
@@ -427,7 +483,7 @@ def shell_language(tmp, start):
         yield gives("ls | grep -v Notes | wc -l", "3\n")
         yield gives("cat < b.txt > copy; cat copy a.txt >> both; cat both", "b\na\n")
         yield gives("echo *.txt no*", "a.txt b.txt c d.txt no*\n")
-        yield gives("for f in *.txt; do cat \"$f\"; done | cat", "if, while and for cannot be used with |\n")
+        yield gives("for f in *.txt; do cat \"$f\"; done | cat", "a\nb\nx y\n")
         yield gives("NAME='two words'; echo $NAME \"$NAME\" '$NAME'", "two words two words $NAME\n")
         yield gives("env", "")
         yield gives("export NAME; sh -c 'echo $NAME'; X=5 sh -c 'echo $X'; echo [$X]", "two words\n5\n[]\n")
@@ -490,6 +546,78 @@ def shell_language(tmp, start):
         yield "what .profile sets", s.run("hi $PLACE") == "hello here\n"
 
 
+def shell_jobs(tmp, start):
+    """Loops with pipes and files, and what runs in the background."""
+    with start(new_disk(tmp, 16)) as s:
+        s.prompt()
+
+        def gives(command, expected):
+            got = s.run(command)
+            return f"{command!r} gives {expected!r}: {got!r}", got == expected
+
+        s.run("cd /Documents")
+        s.run("for i in 1 2 3 4 5 6 7 8 9; do echo $i $((i * i)); done > n")
+        yield gives("cat n | head -n 3; wc -l n", "1 1\n2 4\n3 9\n9 n\n")
+        yield gives("cat n | while read a b; do if [ $b -gt 60 ]; then echo $a; fi; done | sort -r", "9\n8\n")
+        yield gives("n=0; while read a b; do n=$((n + b)); done < n; echo $n", "285\n")
+        yield gives("x=2; alias two='echo two'; cat n | if two; then x=3; grep \"$x 9\"; fi; echo $x", "two\n3 9\n2\n")
+        # Programs in it go on with the input where the shell is, and the other way round.
+        yield gives("cat n | while read a b; do echo $a; head -n 1; done", "1\n2 4\n3\n4 16\n5\n6 36\n7\n8 64\n9\n")
+        yield gives("while read a; do echo $a; sh -c 'read b; read c'; done < n", "1 1\n4 16\n7 49\n")
+        yield gives("if read a; then cat | wc -l; fi < n", "8\n")
+        yield gives("cat n | while read a b; do echo $a; done | while read a; do echo \"<$a>\"; done | tail -n 1", "<9>\n")
+        yield gives("cat n | while read a; do cat nope; exit 7; done; echo $?",
+                    "cat: /Documents/nope: no such file or folder\n7\n")
+        yield gives("if true; then echo a; ls nope; echo b | cat; fi > out; cat out", "ls: /Documents/nope: no such file or folder\na\nb\n")
+        yield gives("x=$(for i in 1 2; do cat n | head -n $i; done | wc -l); echo $x", "3\n")
+        yield gives("for i in 1; do echo no; done < nope; echo $?", "/Documents/nope: no such file or folder\n1\n")
+        s.run("for i in 1 2 3 4 5 6 7 8 9; do cat n n n n n n n n n; done > big; for i in 1 2 3 4 5 6 7 8 9; do cat big; done > large")
+        yield gives("wc -l large; while read a; do cat | wc -l; done < large; while read a; do head -n 1; break; done < large",
+                    "6561 large\n6560\n2 4\n")
+        yield gives("while true; do cat large; done | head -n 1", "1 1\n")
+        # So much that it does not fit into the pipes.
+        s.run("for i in 1 2 3 4; do cat large; done > huge")
+        yield gives("while read a; do sh -c true; while read b; do sh -c true; break; done < huge; echo $a; break; done < huge", "1 1\n")
+        yield gives("while read a b; do head -n 1; while read c; do sh -c true; done < n; done < n | tail -n 1", "8 64\n")
+        yield gives("sh -c 'while read a b; do echo $b; cat; done' < n | head -n 2; echo 'echo $((6 * 7))' | sh", "1\n2 4\n42\n")
+
+        yield gives("sleep 1000 &", "[1] sleep 1000\n")
+        yield gives("(", "(: no such command (try help)\n")
+        yield gives("while true; do sleep 0.1; done | cat &", "[2] while true ; do sleep 0.1 ; done | cat\n")
+        yield gives("jobs", "[1] running: sleep 1000\n[2] running: while true ; do sleep 0.1 ; done | cat\n")
+        yield gives("kill %2; sleep 0.3", "[2] stopped: while true ; do sleep 0.1 ; done | cat\n")
+        yield gives("echo nothing for the job | cat", "nothing for the job\n")
+        yield gives("kill 1; wait %1; echo $?", "130\n")
+        listing = s.run("ps")
+        yield f"nothing left running: {listing}", not any(n in listing for n in ("cat", "sleep"))
+        yield gives("sh -c 'exit 3' & wait $!; echo $?", "[1] sh -c 'exit 3'\n3\n")
+        yield gives("cat & wait; echo $?", "[1] cat\n0\n")
+        yield gives("x=5; for i in 3 1; do sleep 0.$i && echo $x$i & done; wait", "[1] sleep 0.${i} && echo ${x}${i}\n[2] sleep 0.${i} && echo ${x}${i}\n51\n53\n")
+        # Many write to one file at the same time.
+        s.run("for i in 1 2 3 4 5 6; do while read a; do echo $i; done < big & done > all; wait", 60)
+        yield gives("wc -l all; grep -c 3 all", "4374 all\n729\n")
+        yield gives("x=$(sleep 0.2 && echo late & echo soon); echo $x", "late soon\n")
+        s.type("sleep 0.1 &\n")
+        s.prompt()
+        time.sleep(0.5)
+        yield "tells when a job is done", "[1] done: sleep 0.1" in s.run("echo")
+        # Ctrl-C ends what is in front, with all of it.
+        s.run("sleep 1000 &")
+        for busy in ["while true; do sleep 0.5; done | cat", "sleep 500 | while true; do true; done", "wait", "fg 1",
+                     "while read a; do sleep 100; done < n", "sh -c 'while true; do sleep 0.5; done | sleep 400'"]:
+            if busy != "wait" and "[1]" not in s.run("jobs"):
+                s.run("sleep 1000 &")
+            s.type(busy + "\n")
+            s.until(busy + "\n")
+            time.sleep(0.5)
+            s.type("\x03")
+            s.prompt(10)
+            s.run("sync")  # The keys may come out as another prompt.
+            listing = s.run("ps")
+            left = listing.count("sleep") - s.run("jobs").count("running")
+            yield f"nothing left of {busy!r}: {listing}", left == 0 and "cat" not in listing
+
+
 def restarts(tmp, start):
     """Servers that end are started again, and what uses them goes on."""
     with Site(tmp) as site, start(new_disk(tmp, 16), extra=NETWORK) as s:
@@ -521,6 +649,82 @@ def restarts(tmp, start):
         yield "is left alone in the end", "left alone" in s.text
         yield "and that is an error", "no network" in get()
         yield "the rest works", s.run("echo ok") == "ok\n"
+
+
+def files_go_on(tmp, start):
+    """The file storage stops and another one takes over: nothing that was saved is lost."""
+    def restart(s):
+        before = s.text.count("fsd has stopped")
+        s.run("service restart fsd")
+        if s.text.count("fsd has stopped") == before:
+            s.until("fsd has stopped\n")
+
+    disk = new_disk(tmp, 32)
+    with start(disk) as s:
+        s.prompt()
+        # Not on the disk yet: that takes half a second, and this no time.
+        s.run("mkdir a; echo one > a/x; echo two > a/y; mv a/x a/z; rm a/y; service restart fsd")
+        yield "changes are there", s.run("ls a; cat a/z").split() == ["z", "one"]
+        yield "it was another one", "fsd      running, started again 1 times" in s.run("service")
+        s.run("fstest write 30")
+        restart(s)
+        yield "many files", "fstest: OK" in s.run("fstest verify 30")
+        yield "no damage", "No errors" in s.run("check")
+        s.run("echo end > a/end; service restart fsd")
+        yield "writing works", s.run("cat a/end") == "end\n"
+        s.run("sync")
+    with start(disk) as s:
+        s.prompt()
+        yield "all of it is on the disk", s.run("cat a/z a/end") == "one\nend\n"
+
+    with gzip.open(os.path.join(ROOT, "scripts", "samples", "before_tags.img.gz")) as f:
+        locked = new_disk(tmp, 8, "locked.img", f.read())
+    with start(locked) as s:
+        s.until("Password: ")
+        s.type("before\n")
+        s.prompt()
+        restart(s)
+        yield "the password is not needed again", s.content("/Documents/old.txt") == "kept from before\n"
+
+    for i in range(4):
+        with start(new_disk(tmp, 32, f"again{i}.img"), tmp, kind=Desktop) as s:
+            s.prompt()
+            s.open("term")
+            s.keyboard("fstest write 900\n")
+            for _ in range(4):
+                time.sleep(random.uniform(0, 0.25))
+                before = s.text.count("fsd has stopped")
+                while s.text.count("fsd has stopped") == before:  # As soon as it runs.
+                    # Not `run`: what init says may come in the middle of what is typed.
+                    s.type("service restart fsd\n")
+                    s.prompt()
+            s.running("fstest", 0, 60)
+            yield "nothing is lost when it is stopped as soon as it runs", (
+                "fstest: OK" in s.run("fstest verify 900") and "are lost" not in s.text)
+
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.open("edit")
+        s.keyboard("typed ")
+        restart(s)
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard("/Documents/typed.txt\n")
+        s.settle()
+        yield "apps may still do what they could", s.content("/Documents/typed.txt") == "typed "
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        # While a program writes.
+        s.open("term")
+        s.keyboard("fstest write 900\n")
+        for wait in (0.2, 0.5, 0.8):  # It is started again later each time.
+            yield "it still writes", " fstest" in s.run("ps")
+            restart(s)
+            # The next one may be stopped at any moment, also while it repeats changes.
+            time.sleep(wait)
+        s.running("fstest", 0)
+        s.screenshot("files-go-on")
+        yield "a program that writes does not notice", "fstest: OK" in s.run("cd /Documents; fstest verify 900")
 
 
 def full_disk(tmp, start):
@@ -822,7 +1026,7 @@ class Site:
         self.servers.append(server)
         return server.server_address[1]
 
-    def serve(self, certificate=None):
+    def serve(self, certificate=None, six=False):
         site = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -922,7 +1126,9 @@ class Site:
             def handle_error(self, *_):
                 pass  # Guests that hang up are part of the test.
 
-        server = Server(("127.0.0.1", 0), Handler)
+        if six:
+            Server.address_family = socket.AF_INET6
+        server = Server(("::1" if six else "127.0.0.1", 0), Handler)
         if certificate:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(f"{self.tmp}/{certificate}.pem", f"{self.tmp}/{certificate}.key")
@@ -1017,6 +1223,93 @@ def downloads(tmp, start):
     with start(disk) as s:
         s.prompt()
         yield "no network card", "no network" in s.run("get example.com -")
+
+
+def six(tmp, start):
+    """The same downloads over IPv6, also where there is nothing else."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site:
+        site.certificate("six", "subjectAltName=IP:fec0::2", ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"])
+        plain = f"http://[fec0::2]:{site.serve(six=True)}"
+        url = f"https://[fec0::2]:{site.serve('six', six=True)}"
+        wrong = f"https://[fec0::2]:{site.serve('good', six=True)}"
+        text = site.TEXT.decode()
+        for only in False, True:
+            network = [NETWORK[0], NETWORK[1] + ",ipv4=off" * only, *NETWORK[2:]]
+            with start(disk, extra=network) as s:
+                s.prompt()
+                status = eventually(lambda: "fec0::" in (said := s.run("net")) and said)
+                own = re.findall(r"^Address  (\S+)/", status, re.M)
+                yield f"addresses {own}, not made from the number of the card", (
+                    own[:-1] == ["10.0.2.15"] * (not only) and own[-1].startswith("fec0::") and "ff:fe" not in own[-1])
+                yield "a page", text in s.run(f"get {plain}/text -")
+                if only:
+                    yield "IPv4 is not there", "not connected" in s.run(f"get {site.plain}/text -")
+                    continue
+                s.run(f"get {plain}/ca /ca")
+                yield "encrypted, for this address", s.run(f"get -c /ca {url}/moved -") == text
+                yield "the certificate is for another one", "belongs to another" in s.run(f"get -c /ca {wrong}/text -")
+                yield "large", "6 MiB" in s.run(f"get -c /ca {url}/large /large", 60)
+                yield "nobody listens", "[fec0::2]: " in s.run("get http://[fec0::2]:1/ -")
+                yield "not an address", "get: " in s.run("get http://[fec0::2/ -")
+                s.run("sync")
+
+
+def six_or_four(tmp, start):
+    """Computers with both kinds of addresses, of which one may not work."""
+    with Internet(f"{tmp}/internet") as net:
+        dead, no, fine = "2001:db8:7::dead", "2001:db8:7::9", "2001:db8:7::1"
+        net.names = {
+            "both.test": (["192.0.2.1"], [fine]), "four.test": (["192.0.2.1"], []), "six.test": ([], [fine]),
+            "dead.test": (["192.0.2.2"], [dead]), "no.test": (["192.0.2.3"], [no]), "quiet.test": (["192.0.2.4"], None),
+            "bad.test": ([], ["::1"]), "refused.test": (["192.0.2.9"], [no]),
+        }
+        net.silent, net.closed = {dead}, {no, "192.0.2.9"}
+        with start(new_disk(tmp, 16), extra=net.cable()) as s:
+            s.prompt()
+            eventually(lambda: "2001:db8:5:" in s.run("net") and GUEST4.compressed in s.run("net"))
+            asked = lambda name: s.run(f"get http://{name}/ -")
+            # First those with one kind: until both routers are known, either may be faster.
+            for name, reached, why in [
+                    ("four.test", "192.0.2.1", "only IPv4"), ("six.test", fine, "only IPv6"), ("both.test", fine, "IPv6 first"),
+                    ("dead.test", "192.0.2.2", "IPv6 does not answer"), ("no.test", "192.0.2.3", "IPv6 says no"),
+                    ("quiet.test", "192.0.2.4", "the name server is silent about IPv6")]:
+                began = time.time()
+                said = asked(name)
+                yield f"{why}: {said[-60:]!r} after {time.time() - began:.1f} s", f"reached {reached}\n" in said and time.time() - began < 4
+            wait = net.when("connect", "192.0.2.2") - net.when("connect", dead)
+            yield f"the next one is tried after {wait:.2f} s", 0.1 < wait < 2
+            yield "if the first one answers, the other is left alone", [a for _, k, a in net.seen if k == "connect"].count("192.0.2.1") == 1
+            yield "an address that leads nowhere", "no computer with this name" in asked("bad.test")
+            yield "unknown", "no computer with this name" in asked("nothing.test")
+            yield "both say no", "refused" in asked("refused.test")
+
+            own = net.guest6
+            group = (4, str(ip_address(f"ff02::1:ff{own.exploded[-7:]}")))
+            groups = lambda: [a for _, k, a in net.seen if k == "group"]
+            yield f"says that it listens to its group: {groups()}", groups() and set(groups()) == {group}
+            before = len(groups())
+            net.ask_for_groups()
+            yield "and again if asked", eventually(lambda: len(groups()) > before, 5)
+            # The link listens for the other device of the user.
+            net.visit(5390, GUEST4)
+            answered = lambda: [k for _, k, a in net.seen if a == 5390 or a == 40000]
+            yield "a visitor over IPv4 gets an answer", eventually(answered, 5)
+            count = len(answered())
+            net.visit(5390, own)
+            net.visit(80, own)
+            time.sleep(2)
+            yield "over IPv6 nobody can come in", len(answered()) == count
+            net.advise(lifetime=0)
+            time.sleep(1)
+            yield "without the router IPv4 goes on", "reached 192.0.2.1\n" in asked("both.test")
+
+    with Internet(f"{tmp}/six", four=False) as net:
+        net.names = {"both.test": (["192.0.2.1"], ["2001:db8:7::1"])}
+        with start(new_disk(tmp, 16), extra=net.cable()) as s:
+            s.prompt()
+            yield "without IPv4, names are found as well", "reached 2001:db8:7::1\n" in s.run("get http://both.test/ -")
+            yield "and only IPv6 is asked for", net.when("name", ("both.test", 1)) is None
 
 
 class Network(Switch):
@@ -1638,6 +1931,63 @@ def old_disk(tmp, start):
         yield "no password was set", s.content("/Documents/new.txt") == "new\n"
 
 
+def changed_disk(tmp, start):
+    """Changes that others make to a disk are noticed. Older disks get that protection."""
+    path = os.path.join(ROOT, "scripts", "samples", "before_tags.img.gz")
+    with gzip.open(path) as f:
+        disk = new_disk(tmp, 8, "before_tags.img", f.read())
+    header = lambda: open(disk, "rb").read()[FILES_AT:FILES_AT + 12]
+    yield "the sample is an old one", header() == b"VAYRAVLT\1\0\0\0"
+    for again in (False, True):
+        with start(disk) as s:
+            s.until("Password: ")
+            s.type("before\n")
+            s.prompt()
+            yield "its files are there", s.content("/Documents/old.txt") == "kept from before\n"
+            yield "it is changed only once", ("protecting an older disk" in s.text) != again
+            s.run("echo more > /Documents/new.txt")
+            s.run("sync")
+        yield "it has tags now", header() == b"VAYRAVLT\2\0\0\0"
+    # The old filesystem under a header of the old kind must not come back.
+    image = open(disk, "rb").read()
+    with open(disk, "r+b") as f:
+        f.seek(FILES_AT)
+        for at in (0, 4096):
+            head = bytearray(image[FILES_AT + at:][:148])
+            head[8] = 1
+            head[144:148] = struct.pack("<I", zlib.crc32(head[:144]))
+            f.seek(FILES_AT + at)
+            f.write(head)
+    with start(disk) as s:
+        s.until("Password: ")
+        s.type("before\n")
+        s.until("Wrong password.")
+        yield "tags cannot be turned off", True
+
+    disk = new_disk(tmp, 8, "changed.img")
+    with start(disk) as s:
+        s.prompt()
+        s.run("echo first > /Documents/note.txt")
+        s.run("sync")
+        before = open(disk, "rb").read()
+        s.run("echo other > /Documents/other.txt")
+        s.run("sync")
+    after = bytearray(open(disk, "rb").read())
+    # One bit in everything that was written last, but not in the headers.
+    blocks = [at for at in range(FILES_AT + 4 * 4096, len(after), 4096) if after[at:at + 4096] != before[at:at + 4096]]
+    yield "something was written", len(blocks) > 1
+    noticed = 0
+    for at in blocks:
+        with open(disk, "wb") as f:
+            f.write(after[:at + 9] + bytes([after[at + 9] ^ 1]) + after[at + 10:])
+        with start(disk) as s:
+            s.prompt()
+            text = s.run("cat /Documents/other.txt")
+            noticed += "Cannot open the disk" in s.text or "was changed" in text
+            yield "nothing wrong is shown", text == "other\n" or "Cannot open the disk" in s.text or "was changed" in text
+    yield f"changes are noticed ({noticed} of {len(blocks)})", noticed >= 1
+
+
 def permissions(tmp, start):
     """Apps reach only the files and the network that Settings allows."""
     disk = new_disk(tmp, 32)
@@ -1731,6 +2081,87 @@ def permissions(tmp, start):
         s.running("badapp", 0)
         s.settle("open-refused")
         yield "but no other", not re.search(r" edit$", s.run("ps"), re.M)
+
+
+def permissions_at_once(tmp, start):
+    """What Settings takes away or gives counts for apps that run already."""
+    disk = new_disk(tmp, 32)
+    # Never answers, and tells whether somebody is connected.
+    waits = socket.create_server(("127.0.0.1", 0))
+    waits.settimeout(20)
+    with Site(tmp) as site, start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        address = f"{site.plain}/text"
+
+        def type_in_terminal(command):
+            s.press("alt", "tab")
+            s.settle()
+            for c in command.split("; "):
+                s.keyboard(c + "\n")
+                time.sleep(0.6)
+            s.settle("at-once")
+            s.press("alt", "tab")
+            s.settle()
+
+        s.open("term")
+        for c in (f"get {address} /one", "echo x > /two"):
+            s.keyboard(c + "\n")
+            time.sleep(0.6)
+        s.open("settings")
+        page(s, "apps")
+        s.click(700, 256)  # Terminal
+        s.settle()
+        listing = s.run("ls /")
+        yield "at first it may", "one" in listing and "two" in listing
+        type_in_terminal(f"get http://10.0.2.2:{waits.getsockname()[1]}/ /never")
+        connection, _ = waits.accept()
+        connection.settimeout(10)
+        yield "it is connected", b"GET" in connection.recv(1000)
+        s.click(995, 369)  # Internet: No
+        s.settle("at-once-no-internet")
+        try:
+            ended = connection.recv(1000) == b""
+        except ConnectionResetError:
+            ended = True
+        yield "its connection ends at once", ended
+        type_in_terminal(f"get {address} /three; echo x > /four")
+        listing = s.run("ls /")
+        yield "no internet, but files", "three" not in listing and "four" in listing
+        s.run("service restart netd")
+        time.sleep(1)
+        type_in_terminal(f"get {address} /five")
+        yield "still none after netd was started again", "five" not in s.run("ls /")
+        s.click(995, 369)  # Internet: Yes
+        s.click(600, 239)  # Files: Documents
+        s.settle("at-once-documents")
+        yield "kept", "access.term=Documents,Internet\n" in s.content("/System/settings")
+        type_in_terminal(f"echo x > /six; get {address} /Documents/seven")
+        yield "internet again, but only Documents", (
+            "six" not in s.run("ls /") and "seven" in s.run("ls /Documents"))
+        s.run("service restart fsd")
+        time.sleep(1)
+        type_in_terminal("echo x > /eight; echo x > /Documents/nine")
+        yield "the same after fsd was started again", (
+            "eight" not in s.run("ls /") and "nine" in s.run("ls /Documents"))
+
+        # The desktop stops, but not what its apps have started.
+        s.click(600, 283)  # Files: All
+        s.settle()
+        type_in_terminal("fstest write 1000000 > /Documents/log")
+        s.running("fstest")
+        s.run("service restart desktop")
+        s.until("Desktop ready.")
+        s.running("fstest", 0, 20)
+        yield "a new desktop ends what apps of the one before could use", True
+        s.pointer = None  # It is in the middle again.
+        s.settle()
+        s.open("term")
+        for c in (f"get {address} /ten", "echo x > /eleven"):
+            s.keyboard(c + "\n")
+            time.sleep(0.6)
+        s.settle("at-once-new-desktop")
+        listing = s.run("ls /")
+        yield "its own apps may do what Settings says", "ten" in listing and "eleven" in listing
 
 
 def app_files(tmp, start):
@@ -3373,6 +3804,123 @@ def phone_layout(tmp, start):
         yield "home again after the last app", s.see(lambda p: p[300:700] == home[300:700])
 
 
+def keys_on_screen(tmp, start):
+    """Typing on a phone without any other keyboard."""
+    rows = [["`", *"1234567890-="], [*"qwertyuiop[]", "back"], [*"asdfghjkl;'\\", "enter"], ["shift", "<", *"zxcvbnm,./", "hide"]]
+    places = {key: (3 + (2 * x + 1) * 394 // 26, 536 + 46 * y) for y, row in enumerate(rows) for x, key in enumerate(row)}
+    places.update({"ctrl": (25, 720), "alt": (70, 720), " ": (130, 720), "left": (290, 720), "right": (380, 720)})
+
+    with start(new_disk(tmp, 32), tmp, size=(400, 800), kind=Desktop) as s:
+        def tap(*keys):
+            for k in keys:
+                if k.isupper():
+                    s.click(*places["shift"])
+                s.click(*places[k.lower()])
+
+        s.until("Desktop ready.")
+        s.move(5, 5)
+        home = s.settle()
+        s.click(200, 100)
+        s.running("edit")
+        s.move(5, 5)
+        shown = s.settle("keys-phone")
+        is_shown = lambda p: p[515:735] == shown[515:735]
+        tap(*"Hellp", "back", "o")
+        tap(*" you", "left", "left", "x", "right", "right", "enter")
+        tap("shift", *"1a")  # Only the first one is with Shift.
+        s.click(*places["shift"], times=2)
+        s.settle("keys-shift")
+        tap(*"bc", "shift", "d")
+        tap("ctrl", "s")
+        s.settle("keys-dialog")
+        tap(*"/Documents/typed", "enter")
+        s.settle()
+        text = s.content("/Documents/typed")
+        yield f"typed on the screen: {text!r}", text == "Hello yxou\n!aBCd"
+        # A key that is held.
+        s.move(*places["back"])
+        s.button(True)
+        time.sleep(3 if PC else 2)
+        s.button(False)
+        tap("ctrl", "s")
+        s.settle()
+        text = s.content("/Documents/typed")
+        yield f"a key does it again while it is held: {text!r}", len(text) < 8 and "Hello yxou".startswith(text)
+        tap("hide")
+        s.move(5, 5)
+        yield "hidden", s.see(lambda p: not is_shown(p))
+        s.click(200, 300)
+        s.move(5, 5)
+        yield "back after a touch", s.see(is_shown)
+        s.press("z")
+        yield "not needed with a real keyboard", s.see(lambda p: not is_shown(p))
+        s.click(66, 774)
+        s.move(5, 5)
+        yield "not on the home screen", s.see(lambda p: p[300:700] == home[300:700])
+
+
+def keyboards(tmp, start):
+    """Those for Hindi and other languages."""
+    disk = new_disk(tmp, 32)
+
+    def press(s, keys):
+        for k in keys.split():
+            s.press(*k.split("+"))
+
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.run("mkdir /System; echo keyboard=hi > /System/settings; sync")
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.open("edit")
+        s.settle("keyboard-hindi")
+        # The last one but one makes more than one letter.
+        press(s, "v c m d l s spc shift+7 meta_l+spc spc o k spc meta_l+spc u alt_r+a")
+        s.settle("keyboard-hindi-typed")
+        press(s, "ctrl+s")
+        s.settle()
+        press(s, "meta_l+spc")
+        s.keyboard("/Documents/hindi\n")
+        s.settle()
+        text = s.content("/Documents/hindi")
+        yield f"Hindi and English: {text!r}", text == "\u0928\u092e\u0938\u094d\u0924\u0947 \u0915\u094d\u0937 ok \u0939a"
+        press(s, "meta_l+spc meta_l+k")
+        s.settle("keyboard-hindi-screen")
+        s.run("echo keyboard=fr > /System/settings; echo keyboard2=de >> /System/settings; sync")
+    password = "q z bracket_left e shift+2"  # On this keyboard: aw, e with ^, 2
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        s.open("edit")
+        s.settle()
+        press(s, "bracket_left e shift+bracket_left shift+e q bracket_left spc alt_r+0 shift+1")
+        press(s, "meta_l+spc equal e y alt_r+q minus ctrl+s")
+        s.settle()
+        # A / is Shift and 7 here.
+        press(s, "shift+7 shift+d o c u m e n t s shift+7 a c c e n t s ret")
+        s.settle()
+        text = s.content("/Documents/accents")
+        yield f"French and German: {text!r}", text == "\u00ea\u00cba^@1\u00e9z@\u00df"
+        press(s, "meta_l+spc")
+        s.open("settings")
+        page(s, "pqsszord")  # "password" on this keyboard
+        press(s, f"{password} tab {password} ret")
+        s.settle("keyboard-password")
+        s.run("sync")
+    with start(disk, tmp, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        s.at = 0
+        s.until("Password: ")
+        locked = s.settle()
+        begin = time.time()
+        press(s, "a b c ret")
+        s.see(lambda p: pixel(p, 475, 681) != pixel(locked, 475, 681), 3)
+        refused = s.settle("keyboard-refused")
+        yield "a wrong one is refused", pixel(refused, 475, 681) == pixel(locked, 475, 681)
+        press(s, password + " ret")
+        # Nothing says yet which keyboard it is, so all are tried.
+        yield "the password is known on any keyboard", s.see(lambda p: pixel(p, 475, 681) != pixel(locked, 475, 681), 30)
+
+
 def old_state(tmp, start):
     files, state = new_disk(tmp, 16), f"{tmp}/state.img"
     state_disk(state, 2, [(8, b"newest note"), (7, b"older note")])
@@ -3772,7 +4320,7 @@ if __name__ == "__main__":
                               lambda tmp, start, s=seed + i: power_cuts(tmp, start, s))
            for i in range(3)},
         "selftest-8": (selftest, 8),
-        "selftest-3G": (lambda: selftest(4, memory="3G", timeout=180 if PC else 60, expect=["ok   more than 1 GiB"]),),
+        "selftest-3G": (lambda: selftest(4, memory="3G", expect=["ok   more than 1 GiB", "ok   one program with 1200 MiB"]),),
         "selftest-el2": (lambda: selftest(2, kind="virt,gic-version=3,virtualization=on"),),
         "selftest-1": (selftest, 1),
         "selftest-2": (selftest, 2),
@@ -3791,7 +4339,11 @@ if __name__ == "__main__":
         "editor": (storage, "tabs, finding and colors in Editor", editor_tabs),
         "terminal": (storage, "Terminal window", terminal_window),
         "mobile": (storage, "phone layout", phone_layout),
+        "keys-on-screen": (storage, "the keyboard on the screen of a phone", keys_on_screen),
+        "keyboards": (storage, "Hindi, French and German keyboards", keyboards),
         "downloads": (storage, "downloads from good and bad servers", downloads),
+        "ipv6": (storage, "downloads over IPv6", six),
+        "ipv6-names": (storage, "computers with both kinds of addresses", six_or_four),
         "splash": (storage, "the picture while starting", boot_splash),
         "login": (storage, "password, lock screen and encrypted disk", login),
         "power-off": (storage, "shutting down and restarting", turning_off),
@@ -3814,15 +4366,20 @@ if __name__ == "__main__":
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
         "transfers": (storage, "large files between two devices", link_transfers, 2),
         "old-disk": (storage, "a disk without encryption", old_disk),
+        "changed-disk": (storage, "disks that others changed", changed_disk),
         "permissions": (storage, "what apps may use", permissions),
+        "at-once": (storage, "changed permissions count at once", permissions_at_once),
         "files": (storage, "files, folders and errors; kept after restart", files_and_folders),
         "console": (storage, "typing, Ctrl-C and Ctrl-D", console_keys),
+        "shell-jobs": (storage, "loops in pipes, and the background", shell_jobs),
         "shell": (storage, "pipes, scripts and editing in the shell", shell_language),
         "restarts": (storage, "servers are started again", restarts),
+        "files-go-on": (storage, "the file storage stops and goes on", files_go_on),
         "full-disk": (storage, "full disk", full_disk),
         "other-disks": (storage, "unknown and damaged disks are left alone", other_disks),
         "memory-512M": (memory_size, "512M", "size=0x20000000"),
         "memory-6G": (memory_size, "6G", "size=0x180000000"),
+        "memory-gap": (separate_memory,),
     }
     if PC:
         # Without old state, a phone, sound, and more than one level of the processor.
@@ -3830,7 +4387,7 @@ if __name__ == "__main__":
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
-        for name in ["selftest-el2", "old-state", "mobile", "sound", "splash", "link-desktops", "old-disk"]:
+        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "splash", "link-desktops", "old-disk"]:
             del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:

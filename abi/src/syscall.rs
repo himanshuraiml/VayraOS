@@ -50,7 +50,8 @@ pub enum SyscallNumber {
     /// Like [`Self::SendIpc`], but fails with [`SysError::WouldBlock`] when the queue is
     /// full, so a server cannot be held up by its clients.
     TrySend = 19,
-    /// `(pid)`: ends a child, or a child's child and so on. It reports [`STATUS_KILLED`].
+    /// `(pid, all)`: ends a child, or a child's child and so on. It reports [`STATUS_KILLED`].
+    /// If `all` is not 0, what it has started ends, too.
     Kill = 20,
     /// `(ptr, len)` -> number of [`ProcInfo`] records written.
     ProcList = 21,
@@ -336,6 +337,11 @@ pub mod startup {
     pub const DRIVE: u8 = 24;
     /// Attached: memory with what an installation needs.
     pub const PACKAGE: u8 = 25;
+    /// Attached: memory that the filesystem server leaves to the next one.
+    pub const KEPT: u8 = 26;
+    /// Followed by the beginning of the input, which another program has read but not used.
+    /// Attached: where to send what is left of the input that was read, at the end.
+    pub const INPUT_REST: u8 = 27;
 }
 
 /// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.
@@ -360,18 +366,18 @@ pub const fn fault_class(status: u64) -> Option<u64> {
     }
 }
 
-/// User address-space layout (one 1 GiB region, identical for every process).
+/// User address-space layout (one region of 16 GiB, identical for every process).
 pub mod layout {
     pub const USER_BASE: u64 = 0x40_0000_0000;
-    pub const USER_END: u64 = USER_BASE + 0x4000_0000;
+    pub const USER_END: u64 = USER_BASE + 0x4_0000_0000;
     /// Programs are linked and loaded in `[IMAGE_BASE, HEAP_BASE)`.
     pub const IMAGE_BASE: u64 = USER_BASE + 0x1_0000;
     pub const HEAP_BASE: u64 = USER_BASE + 0x1000_0000;
-    pub const HEAP_END: u64 = USER_BASE + 0x3000_0000;
+    pub const HEAP_END: u64 = USER_BASE + 0x3_8000_0000;
     /// Shared memory is mapped in `[HEAP_END, SHARED_END)`.
-    pub const SHARED_END: u64 = USER_BASE + 0x37F0_0000;
+    pub const SHARED_END: u64 = USER_BASE + 0x3_F7F0_0000;
     /// Grows down; the page below it is never mapped.
-    pub const STACK_TOP: u64 = USER_BASE + 0x3800_0000;
+    pub const STACK_TOP: u64 = USER_BASE + 0x3_F800_0000;
     /// Unless the program file asks for more, up to the most.
     pub const STACK_SIZE: u64 = 64 * 1024;
     pub const MAX_STACK_SIZE: u64 = 512 * 1024;

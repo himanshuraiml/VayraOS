@@ -12,7 +12,7 @@ pub const OUTGOING: u32 = 1;
 
 /// From a program to the server. The first byte is the operation.
 pub mod request {
-    /// Port (`u16`), then host name or address. Attached: where to send events.
+    /// Port (`u16`), then host name or address (of IPv6 without brackets). Attached: where to send events.
     pub const CONNECT: u8 = 1;
     /// Connection (`u32`), then data. Attached: where to answer (empty) once it was taken.
     pub const SEND: u8 = 2;
@@ -21,17 +21,28 @@ pub mod request {
     /// Attached: where to send the status as text.
     pub const STATUS: u8 = 4;
     // The rest is refused to `OUTGOING`.
-    /// Port (`u16`). Attached: where to send events. Takes one connection.
+    /// Port (`u16`). Attached: where to send events. Takes one connection, which cannot come
+    /// over IPv6: there the whole world could reach it.
     pub const LISTEN: u8 = 5;
     /// Port (`u16`). Attached: where to send `DATAGRAM` events. Replaces the one before.
     pub const DATAGRAMS: u8 = 6;
     /// Address (4 bytes), port (`u16`), then data.
     pub const SEND_DATAGRAM: u8 = 7;
+    /// Whether it may use the network (1 or 0). Attached: where to answer with a label (`u32`)
+    /// and a capability for one app. Apps themselves cannot ask for this.
+    pub const APP: u8 = 8;
+    /// Label (`u32`), and 1 or 0: whether that app may use the network from now on. If not,
+    /// its connections end. Label 0 with 0: no app may. Attached: where to answer (empty) once
+    /// this holds even if the server starts anew. Apps themselves cannot ask for this.
+    pub const ALLOW: u8 = 9;
+    /// From the server before: the last label, and those that may use the network. Whoever is
+    /// not in it may not.
+    pub const ALLOWED: u8 = 10;
 }
 
 /// From the server to a program, about one connection.
 pub mod event {
-    /// Connection number (`u32`), then the address of the other side (4 bytes).
+    /// Connection number (`u32`), then the address of the other side (4 bytes, or 16 for IPv6).
     pub const OPENED: u8 = 1;
     /// Followed by the data.
     pub const DATA: u8 = 2;
@@ -109,7 +120,7 @@ impl Stream {
             id: 0,
             ended: false,
         };
-        let mut buf = [0; 16];
+        let mut buf = [0; 32];
         let n = stream.event(&mut buf, timeout_ms)?;
         match (buf[0], buf[1..n].first_chunk()) {
             (event::OPENED, Some(id)) => stream.id = u32::from_le_bytes(*id),
@@ -161,7 +172,33 @@ impl Drop for Stream {
     }
 }
 
-/// Address, gateway and name server, one per line.
+/// How long the desktop waits for the server, which may be starting.
+const PATIENCE_MS: u64 = 1000;
+
+/// A way to the network for one app, and its label for [`allow`].
+pub fn for_app(allowed: bool) -> Option<(Cap, u32)> {
+    let mut label = [0; 4];
+    let r = env::request_within(env::network()?, &[request::APP, allowed as u8], &mut label, PATIENCE_MS).ok()?;
+    r.cap.map(|cap| (cap, u32::from_le_bytes(label)))
+}
+
+/// Changes at once whether an app may use the network. `false` if that is not certain: then it
+/// has to be tried again. If nobody can use the network any more, there is nothing to change.
+#[must_use]
+pub fn allow(label: u32, allowed: bool) -> bool {
+    let m = [&[request::ALLOW], &label.to_le_bytes()[..], &[allowed as u8]].concat();
+    env::network().is_none_or(|to| {
+        env::request_within(to, &m, &mut [0; 1], PATIENCE_MS).is_ok() || env::is_gone(to)
+    })
+}
+
+/// No app that runs may use the network any more, for a desktop that does not know them.
+#[must_use]
+pub fn end_apps() -> bool {
+    allow(0, false)
+}
+
+/// Addresses, routers and name servers, one per line.
 pub fn status() -> Result<String, NetError> {
     let server = env::network().ok_or(NetError::Unavailable)?;
     let mut buf = [0; 512];

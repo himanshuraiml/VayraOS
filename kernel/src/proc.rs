@@ -2,7 +2,8 @@
 //!
 //! The desktop runs as a kernel task alongside user processes. `EnergyScheduler`
 //! decides who runs; a switch simply resumes a different saved [`TrapFrame`].
-//! All of this state is guarded by one lock, held only for short, bounded work.
+//! All of this state is guarded by one lock, held only for short, bounded work: what takes
+//! long is done without it (see [`Kernel::unlocked`]).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -26,7 +27,7 @@ use crate::arch::mmu::{self, Access, AddressSpace};
 use crate::arch::smp::{self, cpu_id, MAX_CPUS};
 use crate::arch::{irq_restore, irq_save, kernel_call, timer, Signal};
 use crate::arch;
-use crate::kalloc::{self, FRAMES};
+use crate::kalloc::{self, EmptyPages, FRAMES};
 use crate::lock::TicketLock;
 use crate::serial::kprintln;
 
@@ -41,6 +42,8 @@ static FONTS: &Pages<[u8]> = &Pages(*include_bytes!(concat!(env!("OUT_DIR"), "/f
 /// Programs and their threads.
 pub const MAX_PROCS: usize = 64;
 pub const MAX_CAPS: usize = 64;
+/// Starting a program leaves these to the kernel itself.
+const LAST_FRAMES: usize = 64;
 const KSTACK_SIZE: usize = 16 * 1024;
 const TIME_SLICE_NS: u64 = 10_000_000;
 /// The boot context, which becomes the desktop.
@@ -65,7 +68,8 @@ pub(crate) struct Proc {
     /// For a thread: the slot of its program, which has what all threads share: memory,
     /// capabilities and children.
     pub leader: Option<usize>,
-    /// The program is ending with this status, as soon as no thread runs any more.
+    /// The program is ending with this status, as soon as no thread runs any more. It cannot
+    /// start programs or threads.
     ending: Option<u64>,
     /// The address this thread waits for (see `FutexWait`).
     pub futex: Option<u64>,
@@ -143,8 +147,8 @@ pub(crate) struct Kernel {
 
 pub const NOBODY: u32 = 0;
 
-/// Guards `KERNEL`. Released from assembly at the end of every trap.
-pub static KERNEL_LOCK: TicketLock = TicketLock::new();
+/// Guards `KERNEL`. Released from assembly at the end of a trap (see [`Resume`]).
+static KERNEL_LOCK: TicketLock = TicketLock::new();
 struct KernelCell(UnsafeCell<Kernel>);
 unsafe impl Sync for KernelCell {}
 static KERNEL: KernelCell = KernelCell(UnsafeCell::new(Kernel {
@@ -173,6 +177,20 @@ static KERNEL: KernelCell = KernelCell(UnsafeCell::new(Kernel {
 static RAM_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Hardware numbers of online CPUs, readable without the lock (for panics).
 static HARDWARE_ID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+
+/// How a trap ends. The assembly takes the two values from registers.
+#[repr(C)]
+pub struct Resume {
+    pub frame: *mut TrapFrame,
+    /// To release once the old stack is not used any more; null if none was taken.
+    lock: *const TicketLock,
+}
+
+impl Resume {
+    fn locked(frame: *mut TrapFrame) -> Self {
+        Self { frame, lock: &KERNEL_LOCK }
+    }
+}
 
 /// Takes the kernel lock for the rest of this trap.
 fn lock_for_trap() -> &'static mut Kernel {
@@ -272,7 +290,7 @@ pub fn halt_other_cpus() {
 pub fn spawn_selftest(disk: Option<Disk>) -> Result<u32, SysError> {
     with_kernel(|k| {
         let cap = k.attach_disk(disk)?;
-        k.spawn("selftest", 0, 0, [cap, None])
+        k.spawn(Loaded::new("selftest")?, 0, 0, [cap, None])
     })
 }
 
@@ -349,7 +367,7 @@ pub fn spawn_init(
             let cap = Some(Cap { rights: Rights::READ, ..cap });
             k.objects.send(start.object, Message { sender: SERVICE_PID, label: 0, data: Vec::from([startup::PACKAGE]), cap });
         }
-        let pid = k.spawn("init", startup::ARG, 0, [Some(read_only), None]);
+        let pid = k.spawn(Loaded::new("init")?, startup::ARG, 0, [Some(read_only), None]);
         k.release(start);
         pid
     })
@@ -389,9 +407,9 @@ pub fn drop_cap(cap: Cap) {
     with_kernel(|k| k.release(cap));
 }
 
-/// Ends `pid`, provided `ancestor` started it, directly or not.
-pub fn kill(ancestor: u32, pid: u32) -> Result<(), SysError> {
-    with_kernel(|k| k.kill(ancestor, pid))
+/// Ends `pid` and all that it has started, provided `ancestor` started it, directly or not.
+pub fn kill_all(ancestor: u32, pid: u32) -> Result<(), SysError> {
+    with_kernel(|k| k.kill(ancestor, pid, true))
 }
 
 /// The part of the framebuffer changed since the last call, as `(x, y, width, height)`.
@@ -424,23 +442,22 @@ fn frame_below(stack_top: usize) -> *mut TrapFrame {
 }
 
 /// Timer, device or reschedule interrupt: wakes tasks and resumes the next one.
-/// Returns with the kernel lock held, like every trap entry below.
-pub fn on_interrupt(frame: *mut TrapFrame, device: Option<u64>) -> *mut TrapFrame {
+pub fn on_interrupt(frame: *mut TrapFrame, device: Option<u64>) -> Resume {
     let k = lock_for_trap();
     k.device_events |= device.unwrap_or(0);
     if !k.running {
-        return frame;
+        return Resume::locked(frame);
     }
     if device.is_some() {
         k.deliver_device_events();
         k.settle_disk();
     }
     k.end_if_killed();
-    k.switch(frame)
+    Resume::locked(k.switch(frame))
 }
 
 /// Kills the current user process after a CPU fault and carries on.
-pub fn fault(frame: *mut TrapFrame, class: u64, far: u64) -> *mut TrapFrame {
+pub fn fault(frame: *mut TrapFrame, class: u64, far: u64) -> Resume {
     let k = lock_for_trap();
     let p = k.current_proc();
     kprintln!(
@@ -452,12 +469,20 @@ pub fn fault(frame: *mut TrapFrame, class: u64, far: u64) -> *mut TrapFrame {
         far
     );
     k.terminate_current(STATUS_FAULT | class);
-    k.switch(frame)
+    Resume::locked(k.switch(frame))
 }
 
-pub fn syscall(frame: *mut TrapFrame) -> *mut TrapFrame {
-    let k = lock_for_trap();
+pub fn syscall(frame: *mut TrapFrame) -> Resume {
     let f = unsafe { &mut *frame };
+    if let Some(values) = crate::syscall::without_lock(f.number()) {
+        f.set_results(values);
+        return Resume { frame, lock: core::ptr::null() };
+    }
+    Resume::locked(locked_syscall(frame, f))
+}
+
+fn locked_syscall(frame: *mut TrapFrame, f: &mut TrapFrame) -> *mut TrapFrame {
+    let k = lock_for_trap();
     if k.cpus[cpu_id()].current.is_none() {
         return k.switch(frame); // An idle CPU asking for work.
     }
@@ -497,7 +522,58 @@ impl Proc {
     }
 }
 
+/// A program in memory that nobody runs yet.
+pub struct Loaded {
+    name: &'static str,
+    entry: u64,
+    space: AddressSpace,
+}
+
+impl Loaded {
+    /// Takes long, and needs no kernel lock.
+    pub fn new(name: &str) -> Result<Self, SysError> {
+        let &(name, image) = APPS.iter().find(|(n, _)| *n == name).ok_or(SysError::NotFound)?;
+        let elf = Elf::parse(image, layout::IMAGE_BASE, layout::HEAP_BASE).map_err(|_| SysError::Invalid)?;
+        // For each part its pages and the tables for them, and four tables above those.
+        let with_tables = |bytes: u64| (bytes as usize).div_ceil(PAGE_SIZE) * 513 / 512 + 3;
+        let mut count = with_tables(stack_size(&elf)) + 4;
+        for part in elf.segments() {
+            count += with_tables(part.map_err(|_| SysError::Invalid)?.mem_size);
+        }
+        let mut pages = EmptyPages::take(count, LAST_FRAMES).ok_or(SysError::NoMemory)?;
+        let mut space = AddressSpace::new(&mut pages).ok_or(SysError::NoMemory)?;
+        if !load(&mut space, &mut pages, &elf) {
+            space.destroy();
+            return Err(SysError::NoMemory);
+        }
+        Ok(Self { name, entry: elf.entry, space })
+    }
+
+    /// For one that is not started after all.
+    pub fn forget(self) {
+        self.space.destroy();
+    }
+}
+
 impl Kernel {
+    /// Does work that takes long and needs nothing of the kernel, while other CPUs may use it.
+    /// After that anything may have changed, except that the current task still runs here:
+    /// others can only mark it as `killed`, so its memory and its stack stay.
+    ///
+    /// Not after the current task has been taken from this CPU or has ended: then its stack,
+    /// which is in use here, could go to somebody else.
+    pub fn unlocked<R>(&mut self, work: impl FnOnce() -> R) -> R {
+        // Others write to what `self` points to meanwhile. The compiler does not know that, so
+        // it is told that this assembly does.
+        let changed = |k: *mut Self| unsafe { core::arch::asm!("/* {} */", in(reg) k, options(nostack, preserves_flags)) };
+        changed(self);
+        unsafe { KERNEL_LOCK.release() };
+        let result = work();
+        KERNEL_LOCK.acquire();
+        changed(self);
+        result
+    }
+
     /// The program that is running.
     pub fn current_proc(&mut self) -> &mut Proc {
         let slot = self.leader_of(self.current_slot());
@@ -641,41 +717,21 @@ impl Kernel {
     /// Starts a program. `grants` are copied into it as its first capabilities.
     pub fn spawn(
         &mut self,
-        name: &str,
+        Loaded { name, entry, mut space }: Loaded,
         arg: u64,
         parent: u32,
         grants: [Option<Cap>; 2],
     ) -> Result<u32, SysError> {
-        let &(name, image) = APPS
-            .iter()
-            .find(|(n, _)| *n == name)
-            .ok_or(SysError::NotFound)?;
-        let slot = self
-            .procs
-            .iter()
-            .position(Option::is_none)
-            .ok_or(SysError::NoMemory)?;
-        let elf = Elf::parse(image, layout::IMAGE_BASE, layout::HEAP_BASE)
-            .map_err(|_| SysError::Invalid)?;
         let pid = self.next_pid;
         let mut p = Proc::new(pid, parent, name);
-        p.last_words.try_reserve_exact(16).map_err(|_| SysError::NoMemory)?;
-        {
-            let mut frames = FRAMES.lock();
-            let mut space =
-                AddressSpace::new(&mut frames, slot as u16 + 1).ok_or(SysError::NoMemory)?;
-            if !load(&mut space, &mut frames, &elf) {
-                space.destroy(&mut frames);
-                return Err(SysError::NoMemory);
-            }
-            p.space = Some(space);
-        }
-        if !self.sched.spawn(pid, TaskClass::Foreground) {
-            if let Some(space) = p.space.take() {
-                space.destroy(&mut FRAMES.lock());
-            }
+        let slot = self.procs.iter().position(Option::is_none);
+        let slot = slot.filter(|_| p.last_words.try_reserve_exact(16).is_ok());
+        let Some(slot) = slot.filter(|_| self.sched.spawn(pid, TaskClass::Foreground)) else {
+            space.destroy();
             return Err(SysError::NoMemory);
-        }
+        };
+        space.asid = slot as u16 + 1;
+        p.space = Some(space);
         self.next_pid += 1;
 
         let frame = frame_below(KSTACKS.0.get() as usize + (slot + 1) * KSTACK_SIZE);
@@ -686,7 +742,7 @@ impl Kernel {
             self.objects.retain(cap);
             args[1 + i] = handle.expect("empty table").0;
         }
-        unsafe { frame.write(TrapFrame::program(elf.entry, layout::STACK_TOP, args, 0)) };
+        unsafe { frame.write(TrapFrame::program(entry, layout::STACK_TOP, args, 0)) };
         p.frame = frame;
         self.procs[slot] = Some(p);
         Ok(pid)
@@ -697,6 +753,9 @@ impl Kernel {
         let leader = self.leader_of(self.current_slot());
         if stack % 16 != 0 {
             return Err(SysError::Invalid);
+        }
+        if self.is_ending() {
+            return Err(SysError::Denied);
         }
         let threads = (0..MAX_PROCS).filter(|s| self.belongs_to(*s, leader)).count();
         let slot = self.procs.iter().position(Option::is_none).filter(|_| threads < MAX_THREADS);
@@ -932,9 +991,9 @@ impl Kernel {
         false
     }
 
-    /// Ends `pid` if `ancestor` started it. If it is running on another CPU, it ends as
-    /// soon as that CPU has taken the signal.
-    pub fn kill(&mut self, ancestor: u32, pid: u32) -> Result<(), SysError> {
+    /// Ends `pid` if `ancestor` started it, with `all` that it has started itself. If it is
+    /// running on another CPU, it ends as soon as that CPU has taken the signal.
+    pub fn kill(&mut self, ancestor: u32, pid: u32, all: bool) -> Result<(), SysError> {
         if !self.descends(pid, ancestor) {
             return Err(SysError::NotFound);
         }
@@ -942,7 +1001,24 @@ impl Kernel {
         if self.procs[slot].as_ref().expect("found").space.is_none() {
             return Ok(()); // Already ended.
         }
-        self.end_program(slot, STATUS_KILLED);
+        // All of them are marked before the first one ends: that takes a while, others use the
+        // kernel meanwhile, and a program that is ending cannot start another one. They are
+        // remembered by number, because once their parent is gone they belong to somebody else.
+        let mut doomed = [None; MAX_PROCS];
+        for (other, number) in doomed.iter_mut().enumerate() {
+            let runs = self.procs[other].as_ref().filter(|p| p.space.is_some()).map(|p| p.pid);
+            *number = runs.filter(|p| *p == pid || all && self.descends(*p, pid));
+            if number.is_some() {
+                self.procs[other].as_mut().expect("runs").ending.get_or_insert(STATUS_KILLED);
+            }
+        }
+        for pid in doomed.into_iter().flatten() {
+            // It may have ended by itself meanwhile.
+            let slot = self.slot_of(pid);
+            if let Some(slot) = slot.filter(|s| self.procs[*s].as_ref().is_some_and(|p| p.space.is_some())) {
+                self.end_program(slot, STATUS_KILLED);
+            }
+        }
         Ok(())
     }
 
@@ -952,7 +1028,10 @@ impl Kernel {
         let p = self.procs[leader].as_mut().expect("live program");
         let status = *p.ending.get_or_insert(status);
         let me = cpu_id();
+        let current = self.cpus[me].current;
         let mut still_running = false;
+        // The thread that this CPU runs, if it is one of them and not the first.
+        let mut own_thread = None;
         for slot in 0..MAX_PROCS {
             if !self.belongs_to(slot, leader) {
                 continue;
@@ -965,6 +1044,7 @@ impl Kernel {
                     still_running = true;
                     arch::signal(HARDWARE_ID[cpu].load(Ordering::Relaxed), Signal::Reschedule);
                 }
+                None if slot != leader && current == Some(slot) => own_thread = Some(slot),
                 None if slot != leader => self.remove_thread(slot),
                 None => {
                     // Nothing wakes it any more.
@@ -977,11 +1057,30 @@ impl Kernel {
             }
         }
         if !still_running {
+            // Only once its memory is free does anybody hear of the end. Nothing runs or
+            // changes the program meanwhile: nobody ends one that has no memory.
+            let space = self.procs[leader].as_mut().and_then(|p| p.space.take());
+            if let Some(space) = space {
+                if own_thread.is_some() || current == Some(leader) {
+                    unsafe { mmu::activate(mmu::kernel_root()) };
+                }
+                self.unlocked(|| space.destroy());
+            }
+        }
+        // Last, because its stack is in use until the switch.
+        own_thread.into_iter().for_each(|slot| self.remove_thread(slot));
+        if !still_running {
             self.terminate(leader, status);
         }
     }
 
     /// Returns `true` if the current task ended; the caller must then switch.
+    /// Whether the current program is about to be ended, which others can decide while the
+    /// kernel is unlocked. It must not start anything any more.
+    pub fn is_ending(&mut self) -> bool {
+        self.current_proc().ending.is_some()
+    }
+
     fn end_if_killed(&mut self) -> bool {
         let slot = self.cpus[cpu_id()].current;
         match slot.filter(|s| self.procs[*s].as_ref().is_some_and(|p| p.killed)) {
@@ -998,21 +1097,14 @@ impl Kernel {
         self.end_program(self.leader_of(self.current_slot()), status);
     }
 
-    /// Frees everything a process owns and reports `status` to its parent. The process
-    /// must not be running on another CPU, and its threads must be gone.
+    /// Frees everything a process owns besides its memory, which is gone, and reports `status`
+    /// to its parent. The process must not be running on another CPU, and its threads must
+    /// be gone.
     fn terminate(&mut self, slot: usize, status: u64) {
-        // The slot of a thread that has just ended is empty already.
-        let is_current = self.cpus[cpu_id()].current.is_some_and(|s| s == slot || self.procs[s].is_none());
         let p = self.procs[slot].as_mut().expect("live task");
         let (pid, parent, adopted) = (p.pid, p.parent, p.adopted);
         p.killed = false;
         p.blocked_on = [None; 2];
-        if let Some(space) = p.space.take() {
-            if is_current {
-                unsafe { mmu::activate(mmu::kernel_root()) };
-            }
-            space.destroy(&mut FRAMES.lock());
-        }
         self.abandon_disk(pid);
         let p = self.procs[slot].as_mut().expect("live task");
         p.exit_status = Some(status);
@@ -1093,11 +1185,11 @@ pub struct SharedDisk {
     pub owner: Option<u32>,
 }
 
-fn load(
-    space: &mut AddressSpace,
-    frames: &mut new_os_hal::frames::FrameAllocator<'static>,
-    elf: &Elf,
-) -> bool {
+fn stack_size(elf: &Elf) -> u64 {
+    elf.stack_size().unwrap_or(0).clamp(layout::STACK_SIZE, layout::MAX_STACK_SIZE)
+}
+
+fn load(space: &mut AddressSpace, pages: &mut EmptyPages, elf: &Elf) -> bool {
     for seg in elf.segments() {
         let Ok(seg) = seg else { return false };
         let access = match (seg.exec, seg.write) {
@@ -1107,7 +1199,7 @@ fn load(
         };
         for page in 0..(seg.mem_size as usize).div_ceil(PAGE_SIZE) {
             let offset = page * PAGE_SIZE;
-            let Some(phys) = space.map_new(frames, seg.vaddr + offset as u64, access) else {
+            let Some(phys) = space.map_new(pages, seg.vaddr + offset as u64, access) else {
                 return false;
             };
             if let Some(rest) = seg.data.get(offset..) {
@@ -1119,9 +1211,8 @@ fn load(
             }
         }
     }
-    let stack = elf.stack_size().unwrap_or(0).clamp(layout::STACK_SIZE, layout::MAX_STACK_SIZE);
-    (1..=stack.div_ceil(PAGE_SIZE as u64)).all(|i| {
+    (1..=stack_size(elf).div_ceil(PAGE_SIZE as u64)).all(|i| {
         let va = layout::STACK_TOP - i * PAGE_SIZE as u64;
-        space.map_new(frames, va, Access::ReadWrite).is_some()
+        space.map_new(pages, va, Access::ReadWrite).is_some()
     })
 }

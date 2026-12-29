@@ -51,6 +51,13 @@ impl<'a> FrameAllocator<'a> {
         let mut addr = start.max(self.base) & !(PAGE_SIZE - 1);
         while addr < end.min(limit) {
             let idx = (addr - self.base) / PAGE_SIZE;
+            // Large gaps between blocks of memory go faster.
+            if idx % 64 == 0 && addr + 64 * PAGE_SIZE <= end.min(limit) {
+                self.used += self.bitmap[idx / 64].count_zeros() as usize;
+                self.bitmap[idx / 64] = u64::MAX;
+                addr += 64 * PAGE_SIZE;
+                continue;
+            }
             if self.bitmap[idx / 64] & (1 << (idx % 64)) == 0 {
                 self.bitmap[idx / 64] |= 1 << (idx % 64);
                 self.used += 1;
@@ -150,6 +157,14 @@ mod tests {
         assert_eq!(f.alloc(), Some(0x4000));
         assert_eq!(f.alloc(), None);
         assert!(!f.free(0x9000));
+
+        let mut bits = [0; 5];
+        f.init(0, 300 * PAGE_SIZE, &mut bits);
+        f.reserve(70 * PAGE_SIZE, 71 * PAGE_SIZE);
+        f.reserve(3 * PAGE_SIZE, 290 * PAGE_SIZE);
+        assert_eq!(f.free_frames(), 13);
+        f.reserve(0, 300 * PAGE_SIZE);
+        assert_eq!((f.free_frames(), f.alloc()), (0, None));
     }
 
     #[test]

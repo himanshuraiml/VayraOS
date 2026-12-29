@@ -14,7 +14,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use keys::{Keyboard, LAYOUTS};
+use keys::{Keyboard, ScreenKeyboard};
+use new_os_hal::keyboard::{read_strokes, Stroke};
+use new_os_hal::objects::QUEUE_LEN;
 use paint::Screen;
 use panel::{Panel, Tab};
 use vayra_user::env::Command;
@@ -95,6 +97,8 @@ pub struct Window {
     hidden_at: Option<u64>,
     /// It covers the whole screen, with nothing in front of it: Setup.
     full: bool,
+    /// Whether what is typed goes into a text.
+    typing: bool,
 }
 
 /// A window that nobody sees needs no program: it ends, and is started again when needed.
@@ -196,6 +200,14 @@ pub struct Desktop {
     focused: Option<u64>,
     /// Programs started from here.
     children: Vec<Child>,
+    /// The newest last.
+    permits: VecDeque<Permit>,
+    /// Not confirmed yet, and when to try again.
+    unconfirmed: Vec<Change>,
+    try_again_at: u64,
+    /// Whether what the apps of an earlier desktop could use has ended: files, network.
+    /// Until then new ones get nothing.
+    earlier_ended: (bool, bool),
     /// The selected app while the launcher is open.
     launcher: Option<usize>,
     notice: Option<(String, u64)>,
@@ -205,6 +217,8 @@ pub struct Desktop {
     grab: Option<Grab>,
     last_click: (u64, i32, i32, i32),
     keyboard: Keyboard,
+    /// The one on the screen.
+    keys: ScreenKeyboard,
     clipboard: Option<(Cap, i32)>,
     opened: i32,
     super_held: bool,
@@ -259,11 +273,64 @@ struct Child {
     grants: Vec<Grant>,
 }
 
+/// What a started app was allowed, to change it later. Kept after its end, because programs that
+/// it has started may go on.
+struct Permit {
+    pid: u64,
+    app: &'static AppInfo,
+    /// Files it was opened with.
+    opened: Vec<Grant>,
+    files: Option<u32>,
+    network: Option<u32>,
+}
+
+/// What an app may use from now on, by its label.
+enum Change {
+    Files(u32, Vec<Grant>),
+    Network(u32, bool),
+}
+
+impl Change {
+    /// `false`: not certain.
+    fn make(&self) -> bool {
+        match self {
+            Self::Files(label, grants) => files::grant_changed(*label, grants),
+            Self::Network(label, allowed) => net::allow(*label, *allowed),
+        }
+    }
+
+    fn replaces(&self, old: &Self) -> bool {
+        match (self, old) {
+            (Self::Files(a, _), Self::Files(b, _)) | (Self::Network(a, _), Self::Network(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// How soon to try again what a server did not confirm.
+const TRY_AGAIN_MS: u64 = 500;
+
+/// More than run at a time. What the oldest allowed ends.
+const MAX_PERMITS: usize = 64;
+
+/// What an app may use of the files: with what it may pass on, and in all.
+fn file_grants(info: &AppInfo, access: settings::Access, opened: &[Grant]) -> (Vec<Grant>, Vec<Grant>) {
+    let mut grants = access.files.grants(opened);
+    if info.name == "browser" {
+        grants.push(Grant { path: DOWNLOADS.into(), write: true });
+    }
+    let mut all = grants.clone();
+    if info.keeps_data {
+        all.push(Grant { path: info.own_folder(), write: true });
+    }
+    (grants, all)
+}
+
 /// The screen is locked: nothing but this is shown or can be used.
 #[derive(Default)]
 pub struct Lock {
-    /// Each character on every keyboard.
-    typed: Vec<[char; LAYOUTS]>,
+    /// The keys, because it is not certain which keyboard this is.
+    typed: Vec<Stroke>,
     /// The password is about to be checked, which takes a moment.
     checking: bool,
     message: &'static str,
@@ -302,12 +369,17 @@ fn run() -> Result<u32, String> {
         windows: Vec::new(),
         focused: None,
         children: Vec::new(),
+        permits: VecDeque::new(),
+        unconfirmed: Vec::new(),
+        try_again_at: 0,
+        earlier_ended: (false, false),
         launcher: phone.then_some(0),
         notice: None,
         panel: Panel::default(),
         grab: None,
         last_click: (0, 0, 0, 0),
         keyboard: Keyboard::default(),
+        keys: ScreenKeyboard::new(),
         clipboard: None,
         opened: 0,
         super_held: false,
@@ -323,6 +395,7 @@ fn run() -> Result<u32, String> {
         user: String::new(),
         live: env::has_option("live"),
     };
+    d.end_earlier();
     d.lock();
     d.load_settings();
     if d.live {
@@ -335,13 +408,30 @@ fn run() -> Result<u32, String> {
     let mut minute = unix_time() / 60;
     let mut look_at = 0;
     loop {
+        d.try_again();
         let mut wait = d.next_wait(look_at);
+        if !d.unconfirmed.is_empty() {
+            let ms = d.try_again_at.saturating_sub(time_ms());
+            wait = Wait::Ms(match wait {
+                Wait::Ms(other) => other.min(ms),
+                _ => ms,
+            });
+        }
         // Everything that is waiting is handled before the screen is drawn once.
         for _ in 0..64 {
             match receive_any(system, clients, &mut buf, wait) {
-                Ok((r, false)) => d.system_message(&buf[..r.len], r.sender),
-                Ok((r, true)) if r.label == LINK => d.link_event(&buf[..r.len], r.cap),
-                Ok((r, true)) => d.request(&buf[..r.len], r.cap, r.sender),
+                Ok((r, false)) => {
+                    // What an app said just before it ended comes first: the file chosen in Files, for example.
+                    if ended_child(r.sender, &buf[..r.len]).is_some() {
+                        let mut said = [0; MAX_MESSAGE];
+                        for _ in 0..QUEUE_LEN {
+                            let Ok((r, _)) = receive_any(clients, clients, &mut said, Wait::Never) else { break };
+                            d.client_message(&said[..r.len], r);
+                        }
+                    }
+                    d.system_message(&buf[..r.len], r.sender)
+                }
+                Ok((r, true)) => d.client_message(&buf[..r.len], r),
                 Err(SysError::TimedOut) => break,
                 Err(e) => return Err(format!("{e:?}")),
             }
@@ -373,7 +463,9 @@ fn run() -> Result<u32, String> {
         }
         d.keep_full_in_front();
         d.look_after_sleep(now);
+        d.repeat_key(now);
         d.update_focus();
+        d.update_keys();
         d.update_cursor();
         paint::paint(&mut d);
         if d.lock.as_ref().is_some_and(|l| l.checking) {
@@ -399,6 +491,7 @@ impl Desktop {
         if self.has_strangers() {
             until(look_at);
         }
+        self.keys_repeat_at().into_iter().for_each(&mut until);
         let unshared = self.link.as_ref().is_some_and(|l| l.unshared);
         if unshared || self.windows.iter().any(|w| !w.backlog.is_empty()) {
             until(now + RETRY_MS);
@@ -412,7 +505,7 @@ impl Desktop {
         self.volume = settings::load_volume();
         self.sleep_after = settings::load_sleep_after() * 1000;
         sound::set_volume(self.volume);
-        self.keyboard.layout = settings::load_keyboard();
+        self.keyboard.load();
         self.user = settings::load_name(Name::User);
         self.tell_device_name();
         if settings::needs_setup() {
@@ -458,11 +551,10 @@ impl Desktop {
         let Some(lock) = &mut self.lock else { return };
         // The chosen keyboard is in the settings, which are locked as well: at the start any of
         // them may be the right one. Most passwords are the same on all.
-        let now = self.keyboard.layout;
         let mut tried: Vec<String> = Vec::new();
         let mut result = Err(FileError::Fs(FsError::Denied));
-        for layout in (now..LAYOUTS).chain(0..now) {
-            let password: String = lock.typed.iter().map(|c| c[layout]).filter(|c| *c != '\0').collect();
+        for layout in self.keyboard.all() {
+            let password = read_strokes(&lock.typed, layout);
             if result != Err(FileError::Fs(FsError::Denied)) || tried.contains(&password) {
                 continue;
             }
@@ -500,7 +592,8 @@ impl Desktop {
     fn work_area(&self) -> Rect {
         let bottom = if self.phone { NAVIGATION } else { DOCK };
         let s = self.screen.area;
-        Rect::new(0, BAR, s.w, s.h - BAR - bottom)
+        let keys = if self.keys.shown { self.keys_area().h } else { 0 };
+        Rect::new(0, BAR, s.w, s.h - BAR - bottom - keys)
     }
 
     fn dock_area(&self) -> Rect {
@@ -807,23 +900,20 @@ impl Desktop {
         let is_setup = info.name == SETUP.name;
         let access = settings::load_access(info);
         // Without files if there is no disk, or it is locked.
-        let mut grants = access.files.grants(opened);
-        if info.name == "browser" {
-            grants.push(Grant { path: DOWNLOADS.into(), write: true });
-        }
-        let mut all = grants.clone();
-        if info.keeps_data && trees::make_folders(&info.own_folder()).is_ok() {
-            // Not in `grants`: it cannot let others in.
-            all.push(Grant { path: info.own_folder(), write: true });
+        let (grants, mut all) = file_grants(info, access, opened);
+        if info.keeps_data {
+            let _ = trees::make_folders(&info.own_folder());
         }
         // It may say whether pages can have scripts, which the Browser keeps there.
         for browser in app("browser").filter(|b| is_setup && trees::make_folders(&b.own_folder()).is_ok()) {
             all.push(Grant { path: browser.own_folder(), write: true });
         }
-        let files = files::grant(&all).ok();
+        self.end_earlier();
+        let files = self.earlier_ended.0.then(|| files::grant_for_app(&all).ok()).flatten();
+        let network = self.earlier_ended.1.then(|| net::for_app(access.internet || is_setup)).flatten();
         let started = Command {
-            files,
-            network: env::network().filter(|_| access.internet || is_setup),
+            files: files.map(|f| f.0),
+            network: network.map(|n| n.0),
             installs: is_setup,
             link: self.link.as_ref().and_then(|l| match info.name {
                 "files" => l.sender,
@@ -835,8 +925,23 @@ impl Desktop {
             ..Command::new(info.name, args)
         }
         .start();
-        if let Some(cap) = files {
+        for (cap, _) in files.into_iter().chain(network) {
             let _ = cap.close();
+        }
+        self.permits.push_back(Permit {
+            pid: started.unwrap_or(0),
+            app: info,
+            opened: opened.to_vec(),
+            files: files.map(|f| f.1),
+            network: network.map(|n| n.1),
+        });
+        if let Some(old) = (self.permits.len() > MAX_PERMITS || started.is_err()).then(|| {
+            if started.is_err() { self.permits.pop_back() } else { self.permits.pop_front() }
+        }) {
+            for p in old {
+                self.change(p.files.map(|label| Change::Files(label, Vec::new())));
+                self.change(p.network.map(|label| Change::Network(label, false)));
+            }
         }
         match started {
             Ok(pid) => self.children.push(Child {
@@ -847,6 +952,51 @@ impl Desktop {
             Err(_) => self.show_notice(format!("Not enough memory to start {}", info.title)),
         }
         started.ok()
+    }
+
+    /// Settings has changed what an app may use: that counts for those that run, too.
+    fn change_access(&mut self, info: &'static AppInfo) {
+        let access = settings::load_access(info);
+        let mut changes = Vec::new();
+        for p in self.permits.iter().filter(|p| p.app.name == info.name) {
+            let (grants, all) = file_grants(info, access, &p.opened);
+            changes.push(p.files.map(|label| Change::Files(label, all)));
+            changes.push(p.network.map(|label| Change::Network(label, access.internet)));
+            if let Some(c) = self.children.iter_mut().find(|c| c.pid == p.pid) {
+                c.grants = grants;
+            }
+        }
+        changes.into_iter().for_each(|c| self.change(c));
+    }
+
+    /// Makes a change, again and again until it is certain.
+    fn change(&mut self, change: Option<Change>) {
+        let Some(change) = change else { return };
+        self.unconfirmed.retain(|old| !change.replaces(old));
+        if !change.make() {
+            self.unconfirmed.push(change);
+            self.try_again_at = time_ms() + TRY_AGAIN_MS;
+        }
+    }
+
+    fn try_again(&mut self) {
+        if !self.unconfirmed.is_empty() && time_ms() >= self.try_again_at {
+            // If the first does not work, the others can wait, so that the desktop does not.
+            while self.unconfirmed.first().is_some_and(Change::make) {
+                self.unconfirmed.remove(0);
+            }
+            if self.unconfirmed.len() > 1 {
+                self.unconfirmed.rotate_left(1);
+            }
+            self.try_again_at = time_ms() + TRY_AGAIN_MS;
+        }
+    }
+
+    /// If there was a desktop before this one, what its apps started may still run. Nobody could
+    /// take back what they may use, so that ends before any app starts here.
+    fn end_earlier(&mut self) {
+        let (files, network) = self.earlier_ended;
+        self.earlier_ended = (files || files::grant_changed(0, &[]), network || net::end_apps());
     }
 
     // --- Sleep ---
@@ -953,7 +1103,7 @@ impl Desktop {
         if !self.live || self.is_full() {
             return None;
         }
-        let right = self.link_chip().map_or(self.bell().x, |c| c.0.x) - 8;
+        let right = self.link_chip().map_or(self.keyboard_chip().unwrap_or(self.bell()).x, |c| c.0.x) - 8;
         let w = Font::Ui.width(INSTALL) + 24;
         Some(Rect::new(right - w, 4, w, BAR - 8))
     }
@@ -1054,8 +1204,19 @@ impl Desktop {
                 (self.volume, self.muted) = (a.clamp(0, 100), false);
                 sound::set_volume(self.volume);
             }
-            (request::KEYBOARD, ..) if self.is_system_app(sender) && (0..LAYOUTS as i32).contains(&a) => {
-                self.keyboard.layout = a as usize;
+            (request::KEYBOARD, ..) if self.is_system_app(sender) => {
+                self.keyboard.load();
+                self.damage_bar();
+                self.screen.add_damage(self.keys_area());
+            }
+            (request::TYPING, Some(i), _) => {
+                self.windows[i].typing = a != 0;
+                self.keys.hidden &= a == 0;
+            }
+            (request::ACCESS, ..) if self.is_app(sender, "Settings") => {
+                if let Some(info) = usize::try_from(a).ok().and_then(|i| APPS.get(i)) {
+                    self.change_access(info);
+                }
             }
             (request::DEVICE, ..) if self.is_system_app(sender) => self.tell_device_name(),
             (request::RESTART, ..) if self.is_app(sender, SETUP.title) => self.close_all(true),
@@ -1139,7 +1300,7 @@ impl Desktop {
         let name = title(parts.next().unwrap_or(&[]));
         let full = self.is_app(pid, SETUP.title);
         let frame = if full {
-            self.screen.area
+            self.full_area()
         } else if self.phone {
             work
         } else {
@@ -1170,6 +1331,7 @@ impl Desktop {
             asked_to_sleep: false,
             cursors: Vec::new(),
             hidden_at: None,
+            typing: false,
             full,
         });
         if full {
@@ -1196,6 +1358,13 @@ impl Desktop {
         w.resizing = false;
         self.ask_size(i);
         self.damage_window(i);
+    }
+
+    fn client_message(&mut self, m: &[u8], from: Received) {
+        match from.label {
+            LINK => self.link_event(m, from.cap),
+            _ => self.request(m, from.cap, from.sender),
+        }
     }
 
     // --- Mouse and keyboard ---
@@ -1242,11 +1411,20 @@ impl Desktop {
                     // Moves before the click belong to it.
                     self.move_mouse(to);
                     match value {
-                        0 => self.release(),
-                        _ => self.press(),
+                        0 => {
+                            self.keys_release();
+                            self.release()
+                        }
+                        _ => {
+                            self.keys.by_touch = true;
+                            self.press()
+                        }
                     }
                 }
-                (KEY, code) => self.key(code as i32, value != 0),
+                (KEY, code) => {
+                    self.keys.by_touch = false;
+                    self.key(code as i32, value != 0)
+                }
                 _ => {}
             }
         }
@@ -1401,10 +1579,14 @@ impl Desktop {
     }
 
     fn press(&mut self) {
+        let (x, y) = self.mouse;
+        if self.keys_press(x, y) {
+            return;
+        }
+        self.keys.hidden = false; // Until it is hidden again.
         if self.lock.is_some() {
             return;
         }
-        let (x, y) = self.mouse;
         let clicks = self.count_click();
         if self.is_full() {
             let pid = self.windows[self.windows.len() - 1].pid;
@@ -1435,6 +1617,9 @@ impl Desktop {
                 self.press_dock(APPS[i].name);
             }
             return;
+        }
+        if self.keyboard_chip().is_some_and(|r| r.contains(x, y)) {
+            return self.change_keyboard();
         }
         if self.install_chip().is_some_and(|r| r.contains(x, y)) {
             self.start(&SETUP, &[], &[], None);
@@ -1507,9 +1692,13 @@ impl Desktop {
         if code == keys::SUPER {
             self.super_held = down;
         }
-        if self.keyboard.track(code, down) || !down {
+        if self.keyboard.held.track(code, down) || !down {
             return;
         }
+        self.key_down(code);
+    }
+
+    fn key_down(&mut self, code: i32) {
         if let keys::MUTE | keys::QUIETER | keys::LOUDER = code {
             return self.volume_key(code);
         }
@@ -1518,6 +1707,16 @@ impl Desktop {
         }
         let modifiers = self.keyboard.modifiers();
         match code {
+            keys::SPACE if self.super_held => {
+                self.set_launcher(None);
+                return self.change_keyboard();
+            }
+            keys::K if self.super_held => {
+                self.set_launcher(None);
+                self.keys.always = !self.keys.shown;
+                self.keys.hidden = self.keys.shown;
+                return;
+            }
             _ if self.is_full() => {}
             keys::SUPER => return self.toggle_launcher(),
             keys::L if self.super_held => {
@@ -1561,11 +1760,15 @@ impl Desktop {
             };
             return self.set_launcher(to);
         }
-        let char = self.keyboard.character(code);
-        let modifiers = self.keyboard.modifiers_with(char);
+        let (text, modifiers) = self.keyboard.types(code);
         while self.top().is_some() {
             let last = self.windows.len() - 1;
-            self.windows[last].send(encode(event::KEY, &[code, char as i32, modifiers], &[]));
+            if text.is_empty() {
+                self.windows[last].send(encode(event::KEY, &[code, 0, modifiers], &[]));
+            }
+            for char in text.chars() {
+                self.windows[last].send(encode(event::KEY, &[code, char as i32, modifiers], &[]));
+            }
             if !self.windows[last].gone {
                 break;
             }
@@ -1653,7 +1856,7 @@ impl Desktop {
             (true, true) => "Continue".into(),
             (true, false) => format!("Continue on {name}"),
         };
-        let right = self.bell().x - 8;
+        let right = self.keyboard_chip().unwrap_or(self.bell()).x - 8;
         let w = Font::Ui.width(&text) + 34;
         Some((Rect::new(right - w, 4, w, BAR - 8), text))
     }
@@ -1705,14 +1908,15 @@ impl Link {
 
 impl Desktop {
     fn lock_key(&mut self, code: i32) {
-        let typed: [char; LAYOUTS] = core::array::from_fn(|i| self.keyboard.character_on(i, code));
+        let stroke = self.keyboard.stroke(code);
+        let types = !stroke.ctrl() && self.keyboard.all().any(|l| !l.shown(stroke).is_empty());
         let Some(lock) = self.lock.as_mut().filter(|l| !l.checking) else { return };
         lock.message = "";
         match code {
             key::ENTER => lock.checking = !lock.typed.is_empty(),
             key::BACKSPACE => drop(lock.typed.pop()),
             key::ESC => lock.typed.clear(),
-            _ if typed.iter().any(|c| *c >= ' ') && lock.typed.len() < 256 => lock.typed.push(typed),
+            _ if types && lock.typed.len() < 256 => lock.typed.push(stroke),
             _ => {}
         }
         let card = self.lock_card();
@@ -1722,7 +1926,8 @@ impl Desktop {
     fn lock_card(&self) -> Rect {
         let s = self.screen.area;
         let w = 360.min(s.w - 32);
-        Rect::new((s.w - w) / 2, s.h / 2 - 130, w, 220)
+        let bottom = if self.keys.shown { self.keys_area().y } else { s.h };
+        Rect::new((s.w - w) / 2, (bottom / 2 - 130).max(4), w, 220)
     }
 }
 

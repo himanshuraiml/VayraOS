@@ -4,7 +4,10 @@
 //! - Blocks 0 and 1 hold two superblocks, written alternately.
 //! - The superblock points to the inode table; an inode points to its file's blocks.
 //!   Both use the same tree: `height` levels of index blocks with 256 pointers each.
-//! - Every pointer carries the CRC-32 of the block it points to.
+//! - Every pointer carries a tag of the block it points to, and the superblock one of itself.
+//!   If the device has a secret key ([`BlockDevice::tag`]), nobody without it can make these
+//!   tags: whatever is changed on the disk is noticed. Else they are a CRC-32, which only
+//!   finds damage. Only putting back an *older* state of the whole disk is never noticed.
 //!
 //! # Crash safety
 //! A block in use on disk is never overwritten. Changes go to free blocks and stay in
@@ -27,7 +30,9 @@ pub const MAX_NAME: usize = 123;
 /// Largest single device write the filesystem issues, in blocks.
 pub const MAX_RUN: usize = 16;
 
+/// With checksums, and with tags that need the key.
 const MAGIC: [u8; 8] = *b"VAYRAFS1";
+const MAGIC_TAGS: [u8; 8] = *b"VAYRAFS2";
 const PTR_LEN: usize = 16;
 const PTRS: usize = BLOCK / PTR_LEN;
 const NODE_LEN: usize = 64;
@@ -85,6 +90,18 @@ impl FsError {
 
 type Result<T> = core::result::Result<T, FsError>;
 
+/// Length of a [`Tag`]: 80 bits, and only the running system can try whether one is right.
+pub const TAG: usize = 10;
+pub type Tag = [u8; TAG];
+
+/// What a tag is for, so that one kind of block never passes for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tagged {
+    Block = 0,
+    Super = 1,
+}
+
 /// A disk addressed in [`BLOCK`]-sized units. Slices are whole multiples of a block.
 pub trait BlockDevice {
     fn blocks(&self) -> u64;
@@ -92,6 +109,17 @@ pub trait BlockDevice {
     fn write(&mut self, block: u64, data: &[u8]) -> Result<()>;
     /// Returns once every earlier write is on stable storage.
     fn flush(&mut self) -> Result<()>;
+    /// A tag that only who has the key of this device can make. `None`: there is no key.
+    fn tag(&self, _what: Tagged, _data: &[u8]) -> Option<Tag> {
+        None
+    }
+}
+
+/// The tag of filesystems without a key. In a pointer it looks as it always did.
+fn checksum(data: &[u8]) -> Tag {
+    let mut tag = [0; TAG];
+    tag[2..6].copy_from_slice(&crc32(data).to_le_bytes());
+    tag
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,22 +153,22 @@ pub struct Usage {
 /// `block == 0` means a hole: reads as zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Ptr {
+    /// 48 bits on the disk.
     block: u64,
-    crc: u32,
+    tag: Tag,
 }
 
 impl Ptr {
     fn decode(b: &[u8]) -> Self {
         Self {
-            block: u64::from_le_bytes(b[..8].try_into().unwrap()),
-            crc: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            block: u64::from_le_bytes(b[..8].try_into().unwrap()) & ((1 << 48) - 1),
+            tag: b[6..PTR_LEN].try_into().unwrap(),
         }
     }
 
     fn encode(self, b: &mut [u8]) {
         b[..8].copy_from_slice(&self.block.to_le_bytes());
-        b[8..12].copy_from_slice(&self.crc.to_le_bytes());
-        b[12..16].fill(0);
+        b[6..PTR_LEN].copy_from_slice(&self.tag);
     }
 }
 
@@ -198,22 +226,36 @@ struct Super {
 }
 
 impl Super {
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self, device: &impl BlockDevice, tags: bool) -> Vec<u8> {
         let mut b = vec![0; BLOCK];
-        b[..8].copy_from_slice(&MAGIC);
+        b[..8].copy_from_slice(if tags { &MAGIC_TAGS } else { &MAGIC });
         b[8..16].copy_from_slice(&self.generation.to_le_bytes());
         b[16..24].copy_from_slice(&self.total.to_le_bytes());
         b[64..64 + NODE_LEN].copy_from_slice(&self.table.encode());
-        let crc = crc32(&b[..BLOCK - 4]);
-        b[BLOCK - 4..].copy_from_slice(&crc.to_le_bytes());
+        if tags {
+            let tag = device.tag(Tagged::Super, &b[..BLOCK - TAG]).expect("has a key");
+            b[BLOCK - TAG..].copy_from_slice(&tag);
+        } else {
+            let crc = crc32(&b[..BLOCK - 4]);
+            b[BLOCK - 4..].copy_from_slice(&crc.to_le_bytes());
+        }
         b
     }
 
-    fn decode(b: &[u8]) -> Option<Self> {
-        (b[..8] == MAGIC && b[BLOCK - 4..] == crc32(&b[..BLOCK - 4]).to_le_bytes()).then(|| Self {
-            generation: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-            total: u64::from_le_bytes(b[16..24].try_into().unwrap()),
-            table: Node::decode(&b[64..64 + NODE_LEN]),
+    /// Also tells whether this filesystem has tags that need the key.
+    fn decode(b: &[u8], device: &impl BlockDevice) -> Option<(Self, bool)> {
+        let tags = b[..8] == MAGIC_TAGS;
+        let right = match tags {
+            true => device.tag(Tagged::Super, &b[..BLOCK - TAG]).is_some_and(|t| b[BLOCK - TAG..] == t),
+            false => b[..8] == MAGIC && b[BLOCK - 4..] == crc32(&b[..BLOCK - 4]).to_le_bytes(),
+        };
+        right.then(|| {
+            let found = Self {
+                generation: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+                total: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+                table: Node::decode(&b[64..64 + NODE_LEN]),
+            };
+            (found, tags)
         })
     }
 }
@@ -276,6 +318,8 @@ impl Bitmap {
 
 pub struct Fs<D> {
     device: D,
+    /// Tags need the key of the device; else they are checksums.
+    tags: bool,
     /// State being built; becomes durable with the next commit.
     working: Super,
     committed: Super,
@@ -317,7 +361,8 @@ impl<D: BlockDevice> Fs<D> {
                 ..Node::default()
             },
         };
-        let mut fs = Self::with(device, empty);
+        let tags = device.tag(Tagged::Block, &[]).is_some();
+        let mut fs = Self::with(device, empty, tags);
         fs.map.take(0);
         fs.map.take(1);
         fs.put_node(
@@ -340,12 +385,12 @@ impl<D: BlockDevice> Fs<D> {
         device.read(0, &mut head)?;
         let best = head
             .chunks(BLOCK)
-            .filter_map(Super::decode)
-            .max_by_key(|s| s.generation);
-        let Some(sb) = best else {
+            .filter_map(|b| Super::decode(b, &device))
+            .max_by_key(|s| s.0.generation);
+        let Some((sb, tags)) = best else {
             return Err(if head.iter().all(|b| *b == 0) {
                 FsError::Blank
-            } else if head.chunks(BLOCK).any(|b| b[..8] == MAGIC) {
+            } else if head.chunks(BLOCK).any(|b| b[..8] == MAGIC || b[..8] == MAGIC_TAGS) {
                 FsError::Corrupt
             } else {
                 FsError::Foreign
@@ -354,14 +399,15 @@ impl<D: BlockDevice> Fs<D> {
         if sb.total < MIN_BLOCKS || sb.total > device.blocks() {
             return Err(FsError::Corrupt);
         }
-        let mut fs = Self::with(device, sb);
+        let mut fs = Self::with(device, sb, tags);
         fs.scan(false)?;
         Ok(fs)
     }
 
-    fn with(device: D, sb: Super) -> Self {
+    fn with(device: D, sb: Super, tags: bool) -> Self {
         Self {
             device,
+            tags,
             working: sb,
             committed: sb,
             map: Bitmap::new(sb.total),
@@ -377,13 +423,109 @@ impl<D: BlockDevice> Fs<D> {
         self.device
     }
 
+    /// Whether changes on the disk by others are noticed.
+    pub fn is_protected(&self) -> bool {
+        self.tags
+    }
+
+    /// Gives a filesystem from before there were tags its tags, all at once: a power cut
+    /// leaves the old state or the new one. Reads the whole disk, so it takes a while.
+    /// What is damaged in files stays unreadable, and does not keep the rest from getting
+    /// tags. If there is too little space, the filesystem can be used as before.
+    pub fn protect(&mut self) -> Result<()> {
+        if self.tags || self.device.tag(Tagged::Block, &[]).is_none() {
+            return Ok(());
+        }
+        self.commit()?;
+        let mut taken = Vec::new();
+        let table = self.committed.table;
+        let root = match self.with_tags(table.root, table.height, true, &mut taken) {
+            Ok(root) => root,
+            Err(e) => {
+                taken.into_iter().for_each(|block| self.map.give(block));
+                return Err(e);
+            }
+        };
+        self.device.flush()?;
+        self.tags = true;
+        self.working.table.root = root;
+        // Both, so that no superblock leads to the old blocks when they are used again.
+        for _ in 0..2 {
+            self.working.generation += 1;
+            self.store_super()?;
+        }
+        self.cache.clear();
+        self.map = Bitmap::new(self.working.total);
+        self.scan(false)
+    }
+
+    /// Writes new index blocks with tags for everything below `ptr`. Files stay in place.
+    /// `nodes`: the lowest blocks are those of the inode table, which has pointers too.
+    fn with_tags(&mut self, ptr: Ptr, height: u8, nodes: bool, taken: &mut Vec<u64>) -> Result<Ptr> {
+        if ptr.block == 0 {
+            return Ok(ptr);
+        }
+        let mut data: Data = match self.block(ptr) {
+            Err(FsError::Corrupt) if height == 0 && !nodes => {
+                // A tag that is not the right one.
+                let mut data = vec![0; BLOCK];
+                self.device.read(ptr.block, &mut data)?;
+                let tag = self.device.tag(Tagged::Block, &data).ok_or(FsError::Corrupt)?;
+                return Ok(Ptr { tag: tag.map(|b| !b), ..ptr });
+            }
+            data => data?.into(),
+        };
+        let mut block = ptr.block;
+        if height > 0 || nodes {
+            if height > 0 {
+                for b in data.chunks_mut(PTR_LEN) {
+                    self.with_tags(Ptr::decode(b), height - 1, nodes, taken)?.encode(b);
+                }
+            } else {
+                for b in data.chunks_mut(NODE_LEN) {
+                    let node = Node::decode(b);
+                    self.with_tags(node.root, node.height, false, taken)?.encode(&mut b[16..32]);
+                }
+            }
+            block = self.map.alloc().ok_or(FsError::NoSpace)?;
+            taken.push(block);
+            // It may have held something else.
+            self.cache.remove(&block);
+            self.device.write(block, &data)?;
+        }
+        let tag = self.device.tag(Tagged::Block, &data).ok_or(FsError::Corrupt)?;
+        Ok(Ptr { block, tag })
+    }
+
+    fn tag(&self, data: &[u8]) -> Tag {
+        match self.tags {
+            true => self.device.tag(Tagged::Block, data).expect("has a key"),
+            false => checksum(data),
+        }
+    }
+
+    /// Makes `working` what counts on the disk.
+    fn store_super(&mut self) -> Result<()> {
+        let slot = self.working.generation % 2;
+        let data = self.working.encode(&self.device, self.tags);
+        self.device.write(slot, &data)?;
+        self.device.flush()?;
+        self.committed = self.working;
+        Ok(())
+    }
+
+    /// Counts the commits.
+    pub fn generation(&self) -> u64 {
+        self.committed.generation
+    }
+
     pub fn has_changes(&self) -> bool {
         !self.dirty.is_empty() || !self.freed.is_empty()
     }
 
     // ---- blocks ----------------------------------------------------------------
 
-    /// The contents of a block, verified against `ptr.crc` if it came from disk.
+    /// The contents of a block, verified against `ptr.tag` if it came from disk.
     fn block(&mut self, ptr: Ptr) -> Result<&[u8]> {
         if self.dirty.contains_key(&ptr.block) {
             return Ok(&self.dirty[&ptr.block]);
@@ -395,7 +537,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             let mut data = vec![0; BLOCK].into_boxed_slice();
             self.device.read(ptr.block, &mut data)?;
-            if crc32(&data) != ptr.crc {
+            if self.tag(&data) != ptr.tag {
                 return Err(FsError::Corrupt);
             }
             self.remember(ptr.block, data);
@@ -420,8 +562,8 @@ impl<D: BlockDevice> Fs<D> {
         let block = self.map.alloc().ok_or(FsError::NoSpace)?;
         self.cache.remove(&block);
         self.dirty.insert(block, data);
-        // The checksum is filled in by `seal` when the block is final.
-        Ok(Ptr { block, crc: 0 })
+        // The tag is filled in by `seal` when the block is final.
+        Ok(Ptr { block, tag: [0; TAG] })
     }
 
     fn free(&mut self, block: u64) {
@@ -517,7 +659,7 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
-    /// Fills in checksums below `ptr`, children first.
+    /// Fills in the tags below `ptr`, children first.
     fn seal(&mut self, ptr: Ptr, height: u8) -> Result<Ptr> {
         if !self.dirty.contains_key(&ptr.block) {
             return Ok(ptr);
@@ -533,7 +675,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         Ok(Ptr {
             block: ptr.block,
-            crc: crc32(&self.dirty[&ptr.block]),
+            tag: self.tag(&self.dirty[&ptr.block]),
         })
     }
 
@@ -777,11 +919,8 @@ impl<D: BlockDevice> Fs<D> {
             self.device.write(start, &run)?;
         }
         self.device.flush()?;
-        let slot = self.working.generation % 2;
-        self.device.write(slot, &self.working.encode())?;
-        self.device.flush()?;
+        self.store_super()?;
 
-        self.committed = self.working;
         for block in core::mem::take(&mut self.freed) {
             self.map.give(block);
         }
@@ -1065,6 +1204,7 @@ mod tests {
         data: Vec<u8>,
         log: Vec<Op>,
         fail_after: Option<usize>,
+        key: Option<u8>,
     }
 
     impl Disk {
@@ -1073,6 +1213,7 @@ mod tests {
                 data: vec![0; blocks * BLOCK],
                 log: Vec::new(),
                 fail_after: None,
+                key: None,
             }
         }
     }
@@ -1102,6 +1243,12 @@ mod tests {
         fn flush(&mut self) -> Result<()> {
             self.log.push(Op::Flush);
             Ok(())
+        }
+        /// Not secure; the real one is in `vayra_vault`.
+        fn tag(&self, what: Tagged, data: &[u8]) -> Option<Tag> {
+            let mut all = vec![self.key?, what as u8];
+            all.extend_from_slice(data);
+            Some([crc32(&all).to_le_bytes().as_slice(), &[self.key?; 6]].concat().try_into().unwrap())
         }
     }
 
@@ -1275,6 +1422,7 @@ mod tests {
                     data: base.clone(),
                     log: Vec::new(),
                     fail_after: None,
+                    key: None,
                 };
                 for (block, data) in &pending {
                     let sectors = data.len() / 512;
@@ -1422,6 +1570,116 @@ mod tests {
         assert_eq!(fs.write("/a/b/c", u64::MAX, b"x"), Err(FsError::TooBig));
         fs.rename("/a/b", "/moved").unwrap();
         assert_eq!(fs.stat("/moved/c").unwrap().size, far + 3);
+        fs.check().unwrap();
+    }
+
+    #[test]
+    fn an_old_filesystem_gets_tags_all_at_once() {
+        let mut fs = Fs::format(Disk::new(400)).unwrap();
+        fs.mkdir("/d").unwrap();
+        let mut model = Model::new();
+        model.insert("/d".into(), None);
+        // More nodes than fit in one block, one file with holes and one that is large.
+        for i in 0..70u32 {
+            let path = format!("/d/{i}");
+            fs.create(&path).unwrap();
+            let data = vec![i as u8; i as usize * 30];
+            fs.write(&path, 0, &data).unwrap();
+            model.insert(path, Some(data));
+        }
+        fs.create("/holes").unwrap();
+        fs.write("/holes", 2_000_000, b"end").unwrap();
+        let mut holes = vec![0; 2_000_003];
+        holes[2_000_000..].copy_from_slice(b"end");
+        model.insert("/holes".into(), Some(holes));
+        fs.commit().unwrap();
+        let mut old = fs.into_device();
+        old.log.clear();
+        old.key = Some(7);
+
+        let mut fs = Fs::mount(old.clone()).unwrap();
+        assert!(!fs.is_protected());
+        let used = fs.map.used;
+        fs.protect().unwrap();
+        assert!(fs.is_protected() && fs.map.used == used);
+        assert!(dump(&mut fs).unwrap() == model);
+        // It can be changed afterwards.
+        fs.write("/d/5", 0, b"new").unwrap();
+        fs.remove("/d/6").unwrap();
+        fs.commit().unwrap();
+        let new = fs.into_device();
+        let mut again = Fs::mount(new.clone()).unwrap();
+        assert!(again.is_protected() && again.check().is_ok() && again.stat("/d/6").is_err());
+        // Without the key it cannot be opened.
+        for key in [None, Some(8)] {
+            assert_eq!(Fs::mount(Disk { key, ..new.clone() }).err(), Some(FsError::Corrupt));
+        }
+
+        // The power is cut at every write.
+        let mut seen = [0, 0];
+        for writes in 0.. {
+            let mut fs = Fs::mount(Disk { fail_after: Some(writes), ..old.clone() }).unwrap();
+            let done = fs.protect().is_ok();
+            let mut after = Fs::mount(Disk { fail_after: None, ..fs.into_device() }).unwrap();
+            after.check().unwrap();
+            assert!(dump(&mut after).unwrap() == model);
+            seen[after.is_protected() as usize] += 1;
+            if done {
+                break;
+            }
+        }
+        assert!(seen[0] > 3 && seen[1] == 2, "{seen:?}");
+    }
+
+    #[test]
+    fn damage_in_a_file_does_not_keep_the_rest_without_tags() {
+        let mut fs = Fs::format(Disk::new(200)).unwrap();
+        for (path, with) in [("/good", 1), ("/bad", 2)] {
+            fs.create(path).unwrap();
+            fs.write(path, 0, &[with; 2 * BLOCK]).unwrap();
+        }
+        fs.commit().unwrap();
+        let mut disk = fs.into_device();
+        disk.key = Some(3);
+        let at = disk.data.windows(BLOCK).position(|w| w == [2; BLOCK]).unwrap();
+        disk.data[at + 9] = 77;
+        let mut fs = Fs::mount(disk).unwrap();
+        fs.protect().unwrap();
+        let mut fs = Fs::mount(fs.into_device()).unwrap();
+        let mut out = [0; 2 * BLOCK];
+        assert!(fs.is_protected() && fs.read("/good", 0, &mut out).is_ok() && out == [1; 2 * BLOCK]);
+        assert_eq!(fs.read("/bad", 0, &mut out), Err(FsError::Corrupt));
+        // It can still be deleted.
+        fs.remove("/bad").unwrap();
+        fs.commit().unwrap();
+        fs.check().unwrap();
+    }
+
+    #[test]
+    fn a_full_old_filesystem_stays_usable() {
+        let mut fs = Fs::format(Disk::new(200)).unwrap();
+        fs.create("/a").unwrap();
+        for at in 0.. {
+            if fs.write("/a", at * BLOCK as u64, &[1; BLOCK]).is_err() {
+                break;
+            }
+        }
+        fs.commit().unwrap();
+        fs.device.key = Some(1);
+        let size = fs.stat("/a").unwrap().size;
+        // There is just enough room for the new index; so take the rest.
+        let mut rest = Vec::new();
+        while let Some(b) = fs.map.alloc() {
+            rest.push(b);
+        }
+        let used = fs.map.used;
+        assert_eq!(fs.protect(), Err(FsError::NoSpace));
+        assert!(!fs.is_protected() && fs.map.used == used);
+        rest.into_iter().for_each(|b| fs.map.give(b));
+        assert_eq!(fs.stat("/a").unwrap().size, size);
+        fs.remove("/a").unwrap();
+        fs.commit().unwrap();
+        fs.protect().unwrap();
         fs.check().unwrap();
     }
 }

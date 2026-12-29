@@ -22,7 +22,7 @@ only passes unit tests does not count.
 - [x] Preemptive multitasking with full register save
 - [x] A crashing program is killed and cleaned up; the rest keeps running
 - [x] System calls: write, exit, yield, sleep, spawn, wait, getpid, map memory, time, free memory
-- [x] RAM size read from the device tree, up to 255 GiB (tested with 6 GiB)
+- [x] RAM size read from the device tree, up to 255 GiB (tested with 6 GiB), also in up to 16 separate blocks
 - [x] Panic messages; checksummed desktop state with fallback
 - [x] Message passing and shared memory, checked by capabilities
 - [x] Kernel heap, grown on demand
@@ -77,7 +77,7 @@ only passes unit tests does not count.
 
 ## Stage 4 checklist
 
-- [x] Network server (`netd`): address by DHCP, names, up to 10 TCP connections; the only user of the network card
+- [x] Network server (`netd`): address by DHCP and from IPv6 routers, names, up to 10 TCP connections; the only user of the network card
 - [x] HTTP and HTTPS downloads: `get URL [FILE]` in the shell; `net` shows the connection
 - [x] Random numbers from the hardware source; without one there is no network and no encryption
 - [x] New disks are encrypted; a password protects the disk, the desktop and the serial port
@@ -90,6 +90,11 @@ only passes unit tests does not count.
 
 - TLS 1.2 and 1.3 come from `rustls` and `ring`, TCP/IP from `smoltcp`: no home-made cryptography.
 - Encryption happens inside the app that downloads, so `netd` never sees the content.
+- With IPv6 every computer can be reached from the whole world. So `netd` drops everything that begins a
+  connection from outside, or could hide that. The second half of the addresses is random and new after every
+  start, so it does not tell which computer this is.
+- If a name has addresses of both kinds, IPv6 is tried first, and IPv4 as well if there is no answer after a
+  quarter of a second. What routers say is read in `hal/src/ipv6.rs`.
 - `get` saves under a temporary name. The file appears under its own name only once it is complete.
 - A secure address never leads to one that is not secure. Plain `http` works, with a warning.
 
@@ -100,11 +105,22 @@ only passes unit tests does not count.
 - So without a password the encryption protects nothing. Setting one takes effect at once.
 - A forgotten password cannot be recovered.
 - This protects a machine that is switched off. While it is only locked, the key is in memory.
+- Every pointer of the filesystem carries a tag of the block it leads to (keyed BLAKE2b, 80 bits), up
+  to the superblock. What somebody without the password changed on the disk is noticed and never used,
+  even if older blocks are put back. That tags are needed is sealed together with the key, so they
+  cannot be turned off. Disks from before get their tags at the first start, all at once.
+
+- If `fsd` stops, `init` starts another one that goes on: with the same clients and grants, without asking
+  for the password again, and with every change that was confirmed. These are kept in memory that
+  only the two have. Changes that make it stop again are given up, with a message.
 
 ### How apps are limited
 
 - `wm` gives each app capabilities for only the files and the network that Settings allows.
   `fsd` checks every request; an app cannot name a file outside of what it was given.
+- Each app has its own label at `fsd` and `netd`. When Settings changes what an app may use, that counts at
+  once for those that run and what they started; connections that are not allowed any more end. A file
+  that was chosen for an app (an upload in the Browser) stays readable for it.
 - Files opened from Files are added for that one start. `/System` can be changed only by Settings.
 - A program started from Terminal may do what Terminal may. The serial port has full access.
 
@@ -199,10 +215,25 @@ only passes unit tests does not count.
 ### Shell and Terminal
 
 - `help` lists the commands. `a | b`, `>`, `>>`, `<`, `*`, `?`, `$NAME`, `if`, `while` and `for` work as in
-  other shells. `/Documents/.profile` runs first, for aliases and variables.
+  other shells, also in pipes and with files, as in `while read LINE; do ...; done < FILE`.
+  `/Documents/.profile` runs first, for aliases and variables.
+- `a &` runs `a` in the background, without input. `jobs` lists what runs there, `wait` waits for it, `fg`
+  brings it back to the front and `kill 1` ends job 1 with all that it has started. Jobs go on when the
+  shell ends; Activity shows them. There are no functions and no `( )` or `{ }`, and Ctrl+Z does nothing.
 - `zip`, `unzip` and `tar` pack and unpack. Nothing is replaced unless asked, except by `tar`, as ever.
 - `notify TEXT` shows a notification, for example at the end of a long script.
 - In Terminal, Ctrl+C copies if something is selected, and otherwise stops the program. Ctrl+Shift+T opens a tab.
+
+### Keyboards
+
+- Settings, Date & Time has English for the US, the UK and India, Hindi (InScript), German, French and
+  Spanish, and a second keyboard. Super+Space or the sign in the bar changes between the two; with Hindi
+  the second one is English unless something else is chosen.
+- On the Hindi keyboard, right Alt types what an English one does. Shortcuts such as Ctrl+C work on all.
+- On the lock screen it does not matter which keyboard is chosen: the password is tried on each.
+- On a phone a keyboard appears when something can be typed, and goes when a real one is used. Shift, Ctrl
+  and Alt count for the next key; Shift twice stays. On a laptop Super+K shows it.
+- The tables are in `hal/src/keyboard.rs`.
 
 ### Notifications and clipboard
 
@@ -362,21 +393,24 @@ only passes unit tests does not count.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
 - Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
-- There is no IPv6 yet. Connections end when `netd` is started again.
-- Changed app permissions count from the next start of the app.
+- IPv6 needs a router that lets computers make their own addresses; there is no DHCPv6. Packets that are too
+  large for a part of the way are not made smaller, and nobody checks whether an address is taken (they are
+  random, 62 bits long). The link between two devices uses IPv4.
+- Connections end when `netd` is started again.
 - Disks from Stage 3 keep working but are not encrypted and cannot have a password.
-- Encryption hides content but does not prove that nobody changed the disk while it was off.
+- Changes to the disk are noticed only if there is a password, and not if the *whole* disk is put back as it
+  was at an earlier time: that needs a chip that remembers.
 
-- Phones have no on-screen keyboard yet, and the phone layout uses the same mouse and keyboard in QEMU.
-- Keyboards: English for the US, the UK and India. So Hindi and other scripts can be pasted but not typed.
+- The keyboard on the screen takes one finger at a time and suggests no words. In QEMU the mouse is the finger.
+- Keyboards: English, Hindi, German, French and Spanish. Other languages can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
-- If `fsd` itself stops, files are unavailable until a restart.
-- The shell runs nothing in the background (`&`), and `if`, `while` and `for` cannot be part of a pipe.
-- One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
-- Programs use at most 512 MiB each.
-- Only the first RAM bank in the device tree is used.
+- One lock guards the lists of the kernel (programs, messages, capabilities). What takes long is done without it:
+  emptying memory, loading and clearing away programs, printing, random numbers; asking for the time needs
+  no lock at all. Many programs that only send messages still wait for each other.
+- Programs use at most 13 GiB each. One with more than 512 MiB must leave an eighth of all memory to the others.
+- Memory that a device tree marks as reserved (`/reserved-memory`) is not left out yet; real ARM devices need that.
 
 ## Test
 

@@ -11,12 +11,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use new_os_hal::ipv6::{self, Race};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
-use vayra_user::net::{event, request, NetError, CHUNK, OUTGOING};
+use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Cidr};
+use vayra_user::net::{event, request, NetError, CHUNK};
 use vayra_user::*;
 
 entry!(main);
@@ -35,6 +36,8 @@ const MAX_DATAGRAM: usize = 512;
 const LOOK_MS: u64 = 2000;
 /// How soon to offer data again to a program that is busy.
 const RETRY_MS: u64 = 2;
+/// Labels of apps begin after this one.
+const BEFORE_APPS: u32 = 15;
 
 struct Card {
     device: Cap,
@@ -83,8 +86,8 @@ impl Device for Card {
 enum Stage {
     /// Nobody has connected yet.
     Listening,
-    LookingUp(dns::QueryHandle),
-    Connecting,
+    /// The names that are looked up, and the addresses to try. It has a socket for each try.
+    Connecting(Vec<dns::QueryHandle>, Race),
     Open,
     /// The owner is done; what it sent is still being delivered.
     Closing,
@@ -93,8 +96,11 @@ enum Stage {
 struct Connection {
     id: u32,
     owner: u64,
+    /// Of the capability it was made with.
+    label: u32,
     port: u16,
-    socket: SocketHandle,
+    /// One, unless it is still connecting.
+    sockets: Vec<SocketHandle>,
     stage: Stage,
     events: Cap,
     /// Data to send that does not fit yet, and where to say that it was taken.
@@ -114,12 +120,28 @@ struct Server<'a> {
     dhcp: SocketHandle,
     dns: SocketHandle,
     lease: Option<Lease>,
+    card: Cap,
+    mac: [u8; 6],
+    six: ipv6::Network,
+    /// How often routers are still asked for IPv6, and when next.
+    questions: (u32, u64),
+    started_at: u64,
     /// Who wanted a connection before there was a lease, until this gives up.
-    early: Vec<(Vec<u8>, Cap, u64)>,
+    early: Vec<(Vec<u8>, Cap, u64, u32)>,
     give_up_at: u64,
     connections: Vec<Connection>,
     next_id: u32,
     datagrams: Option<(SocketHandle, Cap)>,
+    clients: Cap,
+    last_label: u32,
+    /// Labels of the apps that may use the network.
+    allowed: Vec<u32>,
+    /// Labels that were changed since the start. What the server before had left, which may
+    /// come later, does not count for them; nor for any if all were ended.
+    changed: Vec<u32>,
+    all_ended: bool,
+    /// `init` has not taken the newest list yet.
+    unsaved: bool,
 }
 
 fn now() -> Instant {
@@ -128,6 +150,11 @@ fn now() -> Instant {
 
 /// How long the network may take to give an address before that is an error.
 const PATIENCE_MS: u64 = 5000;
+/// How long to wait for IPv4 if there is IPv6 already: many computers only have the former.
+const BOTH_MS: u64 = 1000;
+/// Routers are asked this often, with so much time in between.
+const QUESTIONS: u32 = 3;
+const QUESTION_MS: u64 = 4000;
 
 fn main(_: u64) -> u32 {
     match run() {
@@ -149,9 +176,9 @@ fn run() -> Result<u32, SysError> {
         received: VecDeque::new(),
     };
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    let mut seed = [0; 8];
+    let (mut seed, mut id) = ([0; 8], [0; 8]);
     // Makes connections hard to hijack by guessing their numbers.
-    random(&mut seed).inspect_err(|_| eprintln!("netd: no source of random numbers"))?;
+    random(&mut seed).and_then(|_| random(&mut id)).inspect_err(|_| eprintln!("netd: no source of random numbers"))?;
     config.random_seed = u64::from_le_bytes(seed);
     let interface = Interface::new(config, &mut card, now());
     let mut sockets = SocketSet::new(Vec::new());
@@ -163,12 +190,24 @@ fn run() -> Result<u32, SysError> {
         dhcp,
         dns,
         lease: None,
+        card: device,
+        mac,
+        six: ipv6::Network::new(id),
+        questions: (QUESTIONS, 0),
+        started_at: time_ms(),
         early: Vec::new(),
         give_up_at: time_ms() + PATIENCE_MS,
         connections: Vec::new(),
         next_id: 1,
         datagrams: None,
+        clients,
+        last_label: BEFORE_APPS.max(services::labels().start as u32),
+        allowed: Vec::new(),
+        changed: Vec::new(),
+        all_ended: false,
+        unsaved: false,
     };
+    s.set_addresses();
     ready.send(&[])?;
 
     let mut buf = [0; MAX_MESSAGE];
@@ -176,9 +215,10 @@ fn run() -> Result<u32, SysError> {
     loop {
         s.interface.poll(now(), &mut card, &mut s.sockets);
         s.follow_lease();
-        if s.lease.is_some() || time_ms() >= s.give_up_at {
-            for (m, events, owner) in core::mem::take(&mut s.early) {
-                s.connect(&m, events, owner);
+        s.look_at_routers();
+        if s.is_ready() || time_ms() >= s.give_up_at {
+            for (m, events, owner, label) in core::mem::take(&mut s.early) {
+                s.connect(&m, events, owner, label);
             }
         }
         let busy = s.serve();
@@ -192,19 +232,28 @@ fn run() -> Result<u32, SysError> {
         }
 
         let mut ms = s.interface.poll_delay(now(), &s.sockets).map_or(u64::MAX, |d| d.total_millis());
-        if busy {
+        if s.unsaved {
+            s.save();
+        }
+        if busy || s.unsaved {
             ms = ms.min(RETRY_MS);
         }
         if active {
             ms = ms.min(LOOK_MS);
         }
         if !s.early.is_empty() {
-            ms = ms.min(s.give_up_at.saturating_sub(time_ms()));
+            ms = ms.min(s.give_up_at.saturating_sub(time_ms())).min(BOTH_MS / 10);
         }
+        ms = ms.min(s.next_wake().saturating_sub(time_ms()).max(1));
         let mut wait = if ms == u64::MAX { Wait::Forever } else { Wait::Ms(ms) };
         for _ in 0..16 {
             match receive_any(frames, clients, &mut buf, wait) {
-                Ok((r, false)) => take_frames(&buf[..r.len], &mut card.received),
+                Ok((r, false)) => take_frames(&buf[..r.len], |frame| {
+                    s.look_at(frame);
+                    if ipv6::may_enter(frame) {
+                        card.received.push_back(frame.to_vec());
+                    }
+                }),
                 Ok((r, true)) => s.request(&buf[..r.len], &r),
                 Err(SysError::TimedOut) => break,
                 Err(e) => return Err(e),
@@ -214,13 +263,13 @@ fn run() -> Result<u32, SysError> {
     }
 }
 
-fn take_frames(m: &[u8], to: &mut VecDeque<Vec<u8>>) {
+fn take_frames(m: &[u8], mut take: impl FnMut(&[u8])) {
     let mut rest = m.get(8..).unwrap_or(&[]);
     while let Some((len, after)) = rest.split_first_chunk::<2>() {
         let Some((frame, next)) = after.split_at_checked(u16::from_le_bytes(*len) as usize) else {
             return;
         };
-        to.push_back(frame.to_vec());
+        take(frame);
         rest = next;
     }
 }
@@ -247,33 +296,105 @@ impl Server<'_> {
                 Some((c.address, c.router, c.dns_servers.iter().map(|a| IpAddress::Ipv4(*a)).collect()))
             }
         };
+        if change.is_some() && !self.six.is_ready() {
+            self.questions = (QUESTIONS, 0); // Perhaps the cable was just plugged in.
+        }
+        self.lease = change;
+        self.set_addresses();
+    }
+
+    /// Tells the interface what was learned about the network.
+    fn set_addresses(&mut self) {
+        let (lease, six) = (self.lease.as_ref(), &self.six);
         self.interface.update_ip_addrs(|all| {
             all.clear();
-            if let Some((address, ..)) = &change {
-                let _ = all.push(IpCidr::Ipv4(*address));
-            }
+            // The interface takes the first one that fits.
+            let own = lease.map(|l| IpCidr::Ipv4(l.0)).into_iter();
+            let own = own.chain(six.addresses().chain([(six.near(), 64)]).map(|(a, bits)| Ipv6Cidr::new(a, bits).into()));
+            own.for_each(|a| drop(all.push(a)));
         });
         let routes = self.interface.routes_mut();
-        match change.as_ref().and_then(|c| c.1) {
+        match lease.and_then(|l| l.1) {
             Some(router) => drop(routes.add_default_ipv4_route(router)),
             None => drop(routes.remove_default_ipv4_route()),
         }
-        let servers = change.as_ref().map_or(&[][..], |c| &c.2);
-        let first = &servers[..servers.len().min(smoltcp::config::DNS_MAX_SERVER_COUNT)];
-        self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(first);
-        self.lease = change;
+        match six.router() {
+            Some(router) => drop(routes.add_default_ipv6_route(router)),
+            None => drop(routes.remove_default_ipv6_route()),
+        }
+        // Each gets its turn if those before do not answer.
+        let four = lease.map_or(&[][..], |l| &l.2).iter().copied();
+        let mut servers: Vec<IpAddress> = four.take(2).chain(six.names().map(Into::into)).collect();
+        servers.truncate(smoltcp::config::DNS_MAX_SERVER_COUNT);
+        self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(&servers);
+    }
+
+    /// Whether names can be looked up, probably.
+    fn is_ready(&self) -> bool {
+        let six = self.six.is_ready() && self.six.names().next().is_some();
+        self.lease.is_some() || six && time_ms() >= self.started_at + BOTH_MS
+    }
+
+    /// Asks for what is missing about IPv6, and forgets what is over.
+    fn look_at_routers(&mut self) {
+        let now = time_ms();
+        let (left, at) = self.questions;
+        if left > 0 && now >= at {
+            self.questions = (left - 1, now + QUESTION_MS);
+            self.send(&self.six.report(self.mac));
+            self.send(&self.six.ask_routers(self.mac));
+        }
+        let before = self.six.clone();
+        self.six.expire(now);
+        if self.six != before {
+            self.set_addresses();
+        }
+    }
+
+    /// Notes what a frame says about IPv6. The interface knows only the rest.
+    fn look_at(&mut self, frame: &[u8]) {
+        if ipv6::asks_for_groups(frame) {
+            self.send(&self.six.report(self.mac));
+        }
+        if let Some(advice) = ipv6::read_advice(frame) {
+            let before = self.six.clone();
+            self.six.learn(&advice, time_ms());
+            if self.six.is_ready() {
+                self.questions.0 = 0;
+            }
+            if self.six != before {
+                self.set_addresses();
+            }
+        }
+    }
+
+    /// When something has to be done even if nothing arrives.
+    fn next_wake(&self) -> u64 {
+        let tries = self.connections.iter().filter_map(|c| match &c.stage {
+            Stage::Connecting(_, race) => race.wake_at(c.sockets.len()),
+            _ => None,
+        });
+        let question = (self.questions.0 > 0).then_some(self.questions.1);
+        tries.chain(question).chain(self.six.next_change(time_ms())).min().unwrap_or(u64::MAX)
+    }
+
+    /// If the card is busy the frame is lost, as on any network.
+    fn send(&self, frame: &[u8]) {
+        let _ = self.card.send_frame(frame);
     }
 
     fn status(&self) -> String {
-        let Some((address, router, servers)) = &self.lease else {
-            return "Not connected\n".into();
-        };
-        let mut text = format!("Address  {address}\n");
-        if let Some(r) = router {
-            text += &format!("Router   {r}\n");
-        }
-        for s in servers {
-            text += &format!("Names    {s}\n");
+        let mut text = String::new();
+        let mut line = |name: &str, value: &dyn core::fmt::Display| text += &format!("{name:9}{value}\n");
+        let lease = self.lease.as_ref();
+        lease.iter().for_each(|l| line("Address", &l.0));
+        self.six.addresses().for_each(|(a, _)| line("Address", &format_args!("{a}/64")));
+        lease.and_then(|l| l.1).iter().for_each(|r| line("Router", r));
+        self.six.router().iter().for_each(|r| line("Router", r));
+        lease.iter().flat_map(|l| &l.2).for_each(|n| line("Names", n));
+        self.six.names().for_each(|n| line("Names", &n));
+        if text.is_empty() {
+            text = "Not connected\n".into();
         }
         text
     }
@@ -283,8 +404,38 @@ impl Server<'_> {
         let Some((&op, rest)) = m.split_first() else { return };
         let number = rest.split_first_chunk::<4>().map(|(id, data)| (u32::from_le_bytes(*id), data));
         let mine = |s: &Self, id| s.connections.iter().position(|c| c.id == id && c.owner == sender);
+        let label = received.label;
+        let is_app = label > BEFORE_APPS;
         let unused = match (op, cap) {
-            (request::CONNECT, Some(events)) => return self.connect(rest, events, sender),
+            (request::CONNECT, Some(events)) if !self.may_connect(label) => return refuse(events, NetError::Unavailable),
+            (request::STATUS, cap) if !self.may_connect(label) => cap,
+            (request::CONNECT, Some(events)) => return self.connect(rest, events, sender, label),
+            (request::APP, Some(answer)) if !is_app => {
+                self.add_app(rest == [1], answer);
+                Some(answer)
+            }
+            (request::ALLOW, cap) if !is_app => {
+                if let Some((label, allowed)) = number {
+                    self.allow(label, allowed == [1]);
+                }
+                // Else closing it says that this is not certain.
+                if let Some(answer) = cap.filter(|_| number.is_some() && !self.unsaved) {
+                    let _ = answer.try_send(&[]);
+                }
+                cap
+            }
+            (request::ALLOWED, cap) if label == 0 => {
+                let mut numbers = rest.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+                self.last_label = self.last_label.max(numbers.next().unwrap_or(0));
+                if !self.all_ended {
+                    let changed = &self.changed;
+                    self.allowed.extend(numbers.filter(|l| !changed.contains(l)));
+                }
+                if self.all_ended || !self.changed.is_empty() {
+                    self.save();
+                }
+                cap
+            }
             (request::SEND, Some(answer)) => {
                 if let Some((i, data)) = number.and_then(|(id, data)| Some((mine(self, id)?, data))) {
                     let c = &mut self.connections[i];
@@ -295,13 +446,13 @@ impl Server<'_> {
                 }
                 Some(answer) // Closing it says no.
             }
-            (request::LISTEN, Some(events)) if received.label != OUTGOING => {
+            (request::LISTEN, Some(events)) if label == 0 => {
                 return self.listen(rest, events, sender);
             }
-            (request::DATAGRAMS, Some(events)) if received.label != OUTGOING => {
+            (request::DATAGRAMS, Some(events)) if label == 0 => {
                 return self.take_datagrams(rest, events);
             }
-            (request::SEND_DATAGRAM, cap) if received.label != OUTGOING => {
+            (request::SEND_DATAGRAM, cap) if label == 0 => {
                 self.send_datagram(rest);
                 cap
             }
@@ -322,10 +473,64 @@ impl Server<'_> {
         }
     }
 
-    fn connect(&mut self, m: &[u8], events: Cap, owner: u64) {
-        let too_early = self.lease.is_none() && time_ms() < self.give_up_at;
+    fn may_connect(&self, label: u32) -> bool {
+        label <= BEFORE_APPS || self.allowed.contains(&label)
+    }
+
+    fn add_app(&mut self, allowed: bool, answer: Cap) {
+        if self.last_label as u64 >= services::labels().end {
+            return;
+        }
+        self.last_label += 1;
+        let label = self.last_label;
+        if let Ok(cap) = self.clients.label(label) {
+            self.allow(label, allowed);
+            let _ = answer.try_send_with(&label.to_le_bytes(), cap);
+            let _ = cap.close();
+        }
+    }
+
+    /// Label 0: all apps.
+    fn allow(&mut self, label: u32, allowed: bool) {
+        let is_meant = |l: u32| if label == 0 { l > BEFORE_APPS } else { l == label };
+        if label == 0 {
+            self.all_ended = true;
+        } else if !self.changed.contains(&label) {
+            self.changed.push(label);
+        }
+        self.allowed.retain(|l| !is_meant(*l));
+        if allowed && label != 0 {
+            self.allowed.push(label);
+        } else {
+            for (_, events, ..) in self.early.extract_if(.., |e| is_meant(e.3)) {
+                refuse(events, NetError::Unavailable);
+            }
+            for i in (0..self.connections.len()).rev() {
+                if is_meant(self.connections[i].label) {
+                    self.break_off(i);
+                }
+            }
+        }
+        self.save();
+    }
+
+    /// Leaves the list for the next server.
+    fn save(&mut self) {
+        let mut m = Vec::from([request::ALLOWED]);
+        m.extend_from_slice(&self.last_label.to_le_bytes());
+        self.allowed.iter().for_each(|l| m.extend_from_slice(&l.to_le_bytes()));
+        self.unsaved = !(0..20).any(|i| {
+            if i > 0 {
+                sleep_ms(RETRY_MS);
+            }
+            services::keep(&m, None)
+        });
+    }
+
+    fn connect(&mut self, m: &[u8], events: Cap, owner: u64, label: u32) {
+        let too_early = !self.is_ready() && time_ms() < self.give_up_at;
         if too_early && self.early.len() < MAX_CONNECTIONS {
-            return self.early.push((m.to_vec(), events, owner));
+            return self.early.push((m.to_vec(), events, owner, label));
         }
         let start = |s: &mut Self| {
             let (port, host) = m.split_first_chunk::<2>().ok_or(NetError::UnknownHost)?;
@@ -333,39 +538,36 @@ impl Server<'_> {
             if s.connections.len() >= MAX_CONNECTIONS {
                 return Err(NetError::TooMany);
             }
-            if s.lease.is_none() {
-                return Err(NetError::NoAddress);
-            }
-            let port = u16::from_le_bytes(*port);
-            let socket = s.sockets.add(new_socket());
-            let stage = match host.parse::<Ipv4Address>() {
-                Ok(address) => s.open(socket, address.into(), port).map(|_| Stage::Connecting),
-                Err(_) => {
+            // For IPv6 an own address is enough: the other one may be near.
+            let (four, six) = (s.lease.is_some(), s.six.addresses().next().is_some());
+            let mut race = Race::new(&s.six, false);
+            let mut queries = Vec::new();
+            match host.parse::<IpAddress>() {
+                Ok(a) if if matches!(a, IpAddress::Ipv4(_)) { four } else { six } => race.found([a.into()], time_ms()),
+                Err(_) if four || s.six.is_ready() => {
                     let dns = s.sockets.get_mut::<dns::Socket>(s.dns);
-                    let query = dns.start_query(s.interface.context(), host, DnsQueryType::A);
-                    query.map(Stage::LookingUp).map_err(|_| NetError::UnknownHost)
+                    for kind in [s.six.is_ready().then_some(DnsQueryType::Aaaa), four.then_some(DnsQueryType::A)].into_iter().flatten() {
+                        queries.extend(dns.start_query(s.interface.context(), host, kind));
+                    }
+                    race.is_searching = true;
                 }
-            };
-            match stage {
-                Ok(stage) => Ok((socket, stage, port)),
-                Err(e) => {
-                    s.sockets.remove(socket);
-                    Err(e)
-                }
+                _ => return Err(NetError::NoAddress),
             }
+            Ok((Stage::Connecting(queries, race), u16::from_le_bytes(*port)))
         };
         match start(self) {
-            Ok((socket, stage, port)) => self.add(socket, stage, port, events, owner),
+            Ok((stage, port)) => self.add(Vec::new(), stage, port, events, owner, label),
             Err(e) => refuse(events, e),
         }
     }
 
-    fn add(&mut self, socket: SocketHandle, stage: Stage, port: u16, events: Cap, owner: u64) {
+    fn add(&mut self, sockets: Vec<SocketHandle>, stage: Stage, port: u16, events: Cap, owner: u64, label: u32) {
         self.connections.push(Connection {
             id: self.next_id,
             owner,
+            label,
             port,
-            socket,
+            sockets,
             stage,
             events,
             sending: None,
@@ -390,7 +592,7 @@ impl Server<'_> {
             return refuse(events, NetError::Unavailable);
         }
         let socket = self.sockets.add(socket);
-        self.add(socket, Stage::Listening, port, events, owner);
+        self.add(Vec::from([socket]), Stage::Listening, port, events, owner, 0);
     }
 
     fn take_datagrams(&mut self, m: &[u8], events: Cap) {
@@ -423,18 +625,19 @@ impl Server<'_> {
         let Some((socket, events)) = &self.datagrams else { return };
         let socket = self.sockets.get_mut::<udp::Socket>(*socket);
         while let Ok((data, from)) = socket.recv() {
-            let IpAddress::Ipv4(address) = from.endpoint.addr;
+            let IpAddress::Ipv4(address) = from.endpoint.addr else { continue };
             let m = [&[event::DATAGRAM], &address.octets()[..], data].concat();
             let _ = events.try_send(&m);
         }
     }
 
-    fn open(&mut self, socket: SocketHandle, address: IpAddress, port: u16) -> Result<(), NetError> {
+    /// Begins to connect.
+    fn open(&mut self, address: IpAddress, port: u16) -> Result<SocketHandle, NetError> {
         let mut r = [0; 2];
         random(&mut r).map_err(|_| NetError::Unavailable)?;
         let in_use = |p: u16, s: &Self| {
-            s.connections.iter().any(|c| {
-                let local = s.sockets.get::<tcp::Socket>(c.socket).local_endpoint();
+            s.connections.iter().flat_map(|c| &c.sockets).any(|socket| {
+                let local = s.sockets.get::<tcp::Socket>(*socket).local_endpoint();
                 local.is_some_and(|l| l.port == p)
             })
         };
@@ -442,8 +645,69 @@ impl Server<'_> {
         while in_use(local, self) {
             local = 49152 | local.wrapping_add(1);
         }
-        let socket = self.sockets.get_mut::<tcp::Socket>(socket);
-        socket.connect(self.interface.context(), (address, port), local).map_err(|_| NetError::UnknownHost)
+        let mut socket = new_socket();
+        socket.connect(self.interface.context(), (address, port), local).map_err(|_| NetError::UnknownHost)?;
+        Ok(self.sockets.add(socket))
+    }
+
+    /// Looks up names and tries addresses until one answers, which is the one that remains.
+    /// `false`: not yet.
+    fn go_on_connecting(&mut self, i: usize) -> Result<bool, NetError> {
+        let c = &mut self.connections[i];
+        let Stage::Connecting(queries, race) = &mut c.stage else { return Ok(true) };
+        let now = time_ms();
+        let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
+        queries.retain(|q| match dns.get_query_result(*q) {
+            Err(dns::GetQueryResultError::Pending) => true,
+            Err(_) => false,
+            Ok(all) => {
+                race.found(all.iter().map(|a| (*a).into()), now);
+                false
+            }
+        });
+        race.is_searching = !queries.is_empty();
+
+        let state = |s: &SocketSet, t: SocketHandle| s.get::<tcp::Socket>(t).state();
+        c.sockets.retain(|t| {
+            let is_over = state(&self.sockets, *t) == tcp::State::Closed;
+            if is_over {
+                self.sockets.remove(*t);
+            }
+            !is_over
+        });
+        let answered = |t: &SocketHandle| !matches!(state(&self.sockets, *t), tcp::State::SynSent | tcp::State::SynReceived);
+        if let Some(first) = c.sockets.iter().copied().find(answered) {
+            for other in core::mem::replace(&mut c.sockets, Vec::from([first])) {
+                if other != first {
+                    self.sockets.remove(other);
+                }
+            }
+            let queries = core::mem::take(queries);
+            self.stop_looking_up(queries);
+            return Ok(true);
+        }
+        let port = c.port;
+        loop {
+            let c = &mut self.connections[i];
+            let Stage::Connecting(_, race) = &mut c.stage else { break };
+            let Some(address) = race.next(c.sockets.len(), now) else { break };
+            // If there is no way to it, the next one has its turn.
+            if let Ok(socket) = self.open(address.into(), port) {
+                self.connections[i].sockets.push(socket);
+            }
+        }
+        let c = &self.connections[i];
+        match &c.stage {
+            Stage::Connecting(_, race) if race.is_lost(c.sockets.len()) => {
+                Err(if race.has_tried() { NetError::Refused } else { NetError::UnknownHost })
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn stop_looking_up(&mut self, queries: Vec<dns::QueryHandle>) {
+        let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
+        queries.into_iter().for_each(|q| dns.cancel_query(q));
     }
 
     /// Moves every connection forward. `true` if a program has no room for its data.
@@ -470,28 +734,19 @@ impl Server<'_> {
 
     /// `Err`: the connection is over, and if so for what reason.
     fn serve_one(&mut self, i: usize) -> Result<bool, Option<NetError>> {
-        let c = &mut self.connections[i];
-        if let Stage::LookingUp(query) = c.stage {
-            let dns = self.sockets.get_mut::<dns::Socket>(self.dns);
-            let address = match dns.get_query_result(query) {
-                Err(dns::GetQueryResultError::Pending) => return Ok(false),
-                Err(_) => None,
-                Ok(all) => all.first().copied(),
-            };
-            c.stage = Stage::Connecting; // The query is over in any case.
-            let (socket, port) = (c.socket, c.port);
-            self.open(socket, address.ok_or(Some(NetError::UnknownHost))?, port).map_err(Some)?;
+        if !self.go_on_connecting(i).map_err(Some)? {
             return Ok(false);
         }
-        let socket = self.sockets.get_mut::<tcp::Socket>(c.socket);
+        let c = &mut self.connections[i];
+        let socket = self.sockets.get_mut::<tcp::Socket>(c.sockets[0]);
         match c.stage {
-            Stage::Listening | Stage::Connecting => match socket.state() {
+            Stage::Listening | Stage::Connecting(..) => match socket.state() {
                 tcp::State::Closed => return Err(Some(NetError::Refused)),
                 tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived => return Ok(false),
                 _ => {
-                    let address = match socket.remote_endpoint() {
-                        Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) => a.octets(),
-                        None => return Err(Some(NetError::Lost)),
+                    let address = match socket.remote_endpoint().ok_or(Some(NetError::Lost))?.addr {
+                        IpAddress::Ipv4(a) => a.octets().to_vec(),
+                        IpAddress::Ipv6(a) => a.octets().to_vec(),
                     };
                     c.held = Some([&[event::OPENED], &c.id.to_le_bytes()[..], &address].concat());
                     c.stage = Stage::Open;
@@ -556,15 +811,30 @@ impl Server<'_> {
             return self.forget(i);
         }
         c.stage = Stage::Closing;
-        self.sockets.get_mut::<tcp::Socket>(c.socket).close();
+        self.sockets.get_mut::<tcp::Socket>(c.sockets[0]).close();
+    }
+
+    /// Ends a connection that is not allowed any more, and tells both sides.
+    fn break_off(&mut self, i: usize) {
+        let c = &mut self.connections[i];
+        let _ = c.events.try_send(&[event::FAILED, NetError::Unavailable as u8]);
+        if !matches!(c.stage, Stage::Open | Stage::Closing) {
+            return self.forget(i);
+        }
+        if let Some((_, answer)) = c.sending.take() {
+            let _ = answer.close();
+        }
+        c.stage = Stage::Closing;
+        // The other side hears of it with the next poll; then it is forgotten.
+        self.sockets.get_mut::<tcp::Socket>(c.sockets[0]).abort();
     }
 
     fn forget(&mut self, i: usize) {
         let c = self.connections.remove(i);
-        if let Stage::LookingUp(query) = c.stage {
-            self.sockets.get_mut::<dns::Socket>(self.dns).cancel_query(query);
+        if let Stage::Connecting(queries, _) = c.stage {
+            self.stop_looking_up(queries);
         }
-        self.sockets.remove(c.socket);
+        c.sockets.into_iter().for_each(|s| drop(self.sockets.remove(s)));
         let _ = c.events.close();
         if let Some((_, answer)) = c.sending {
             let _ = answer.close();

@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 use crate::gfx::theme::{Theme, THEMES};
 use crate::gfx::{kit, mix, Font, Rect, WHITE};
 use crate::pictures::Picture;
-use crate::settings::{self, KEYBOARDS, WALLPAPERS};
+use crate::settings::{self, WALLPAPERS};
 use crate::ui::{key, Event, Ui};
+use new_os_hal::keyboard::LAYOUTS;
 
 pub const ROW: i32 = 44;
 /// The height of the title above the part that scrolls.
@@ -317,10 +318,10 @@ impl Page<'_> {
 
     /// The number of a keyboard, if another one was chosen.
     pub fn keyboards(&mut self, now: usize) -> Option<usize> {
-        self.group(KEYBOARDS.len());
+        self.group(LAYOUTS.len());
         let mut to = None;
-        for (i, (_, name, about)) in KEYBOARDS.into_iter().enumerate() {
-            if self.choice(name, about, i == now) {
+        for (i, layout) in LAYOUTS.iter().enumerate() {
+            if self.choice(layout.name, layout.about, i == now) {
                 to = Some(i);
             }
         }

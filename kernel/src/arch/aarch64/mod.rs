@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use new_os_abi::syscall::layout;
 use new_os_hal::dtb::{
-    dtb_total_size, parse_cpus, parse_memory_region, parse_options, psci_uses_smc, DtbError,
+    dtb_total_size, parse_cpus, parse_memory, MemoryRegion, parse_options, psci_uses_smc, DtbError,
 };
 use new_os_hal::frames::PAGE_SIZE;
 use new_os_hal::legacy;
@@ -35,7 +35,9 @@ core::arch::global_asm!(include_str!("boot.S"));
 
 /// What the device tree tells us about the machine.
 pub struct Machine {
-    ram_end: usize,
+    /// Separate blocks, in order.
+    ram: [MemoryRegion; mmu::MAX_BLOCKS],
+    ram_count: usize,
     dtb: (usize, usize),
     cpus: [u64; smp::MAX_CPUS],
     cpu_count: usize,
@@ -43,6 +45,8 @@ pub struct Machine {
     /// Stays in place: that memory is never given to anyone.
     pub options: &'static str,
 }
+
+const NO_RAM: MemoryRegion = MemoryRegion { base: 0, size: 0 };
 
 fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
     const MAX_DTB: usize = 2 * 1024 * 1024;
@@ -57,11 +61,15 @@ fn discover_machine(boot_ptr: usize) -> Result<Machine, DtbError> {
         return Err(DtbError::Truncated);
     }
     let dtb: &'static [u8] = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
-    let ram = parse_memory_region(dtb)?;
-    kprintln!("[boot] DTB memory: base={:#x} size={:#x}", ram.base, ram.size);
+    let mut ram = [NO_RAM; mmu::MAX_BLOCKS];
+    let ram_count = parse_memory(dtb, &mut ram)?;
+    for block in &ram[..ram_count] {
+        kprintln!("[boot] DTB memory: base={:#x} size={:#x}", block.base, block.size);
+    }
     let mut cpus = [0; smp::MAX_CPUS];
     Ok(Machine {
-        ram_end: ram.base.saturating_add(ram.size) as usize,
+        ram,
+        ram_count,
         dtb: (addr, addr + size),
         cpu_count: parse_cpus(dtb, &mut cpus)?,
         cpus,
@@ -93,8 +101,11 @@ pub fn start_machine(dtb_ptr: usize) -> Machine {
     let alloc_base = mmu::kernel_end().next_multiple_of(PAGE_SIZE);
     let machine = discover_machine(dtb_ptr).unwrap_or_else(|e| {
         kprintln!("[boot] DTB unusable ({:?}); assuming one CPU and 16 MiB of free RAM", e);
+        let mut ram = [NO_RAM; mmu::MAX_BLOCKS];
+        ram[0] = MemoryRegion { base: mmu::RAM_BASE as u64, size: (alloc_base + 16 * 1024 * 1024 - mmu::RAM_BASE) as u64 };
         Machine {
-            ram_end: alloc_base + 16 * 1024 * 1024,
+            ram,
+            ram_count: 1,
             dtb: (0, 0),
             cpus: [0; smp::MAX_CPUS],
             cpu_count: 0,
@@ -102,9 +113,28 @@ pub fn start_machine(dtb_ptr: usize) -> Machine {
             options: "",
         }
     });
-    let ram_end = machine.ram_end.min(mmu::RAM_LIMIT) & !(mmu::BLOCK - 1);
-    mmu::map_ram(alloc_base, ram_end);
-    unsafe { proc::init_memory(alloc_base, ram_end, &[machine.dtb], ram_end - mmu::RAM_BASE) };
+    // What must stay out: the device tree, and everything between the blocks.
+    let mut holes = [(0, 0); mmu::MAX_BLOCKS + 1];
+    holes[0] = machine.dtb;
+    let (mut count, mut end, mut size) = (1, 0, 0);
+    for block in &machine.ram[..machine.ram_count] {
+        // Below that are devices, and above that programs.
+        let from = (block.base as usize).max(mmu::RAM_BASE).next_multiple_of(mmu::BLOCK);
+        let to = ((block.base + block.size) as usize).min(mmu::RAM_LIMIT) & !(mmu::BLOCK - 1);
+        if from >= to {
+            continue;
+        }
+        mmu::map_ram(from.max(alloc_base & !(mmu::BLOCK - 1)), to);
+        if end != 0 {
+            holes[count] = (end, from);
+            count += 1;
+        }
+        size += to - from;
+        end = to;
+    }
+    // Usually the device tree comes first, but its place is up to the firmware.
+    holes[..count].sort_unstable();
+    unsafe { proc::init_memory(alloc_base, end, &holes[..count], size) };
     machine
 }
 
@@ -224,6 +254,10 @@ pub fn enable_interrupts() {
 pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
 }
+
+/// During long work with interrupts masked. Here CPUs need no answers from each other.
+#[inline(always)]
+pub fn while_working() {}
 
 /// Inside every loop that waits for another CPU with interrupts masked.
 #[inline(always)]

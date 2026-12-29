@@ -14,14 +14,16 @@ use new_os_hal::SerialPort;
 
 use crate::arch::blk::{Op, SECTORS_PER_BLOCK, SECTOR_SIZE};
 use crate::arch::interrupts::TrapFrame;
-use crate::kalloc::FRAMES;
-use crate::arch::mmu::{alloc_zeroed, Access};
-use crate::proc::{self, cpu_count, Kernel, Mapping, SharedDisk, MAX_PROCS, NOBODY};
+use crate::kalloc::{EmptyPages, FRAMES};
+use crate::arch::mmu::Access;
+use crate::proc::{self, cpu_count, Kernel, Loaded, Mapping, SharedDisk, MAX_PROCS, NOBODY};
 use crate::serial::{self, Serial};
 use crate::arch::{net, random, sound, timer};
 
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
+/// A program that has more than this must leave an eighth of all memory to the others.
+const LARGE_PROGRAM: usize = (512 << 20) / PAGE_SIZE;
 /// More mappings would make finding a free address slow.
 const MAX_MAPPINGS: usize = 64;
 /// Messages may use half of it, so full memory does not stop programs from talking.
@@ -56,6 +58,19 @@ fn within<T>(ns: u64, result: Result<T, Stop>) -> Result<T, Stop> {
         Stop::RetryOn(objects) if ns != 0 => Stop::RetryWithin(objects, ns),
         e => e,
     })
+}
+
+/// Answers calls that need nothing of what the kernel lock guards. Programs ask for the time often.
+pub fn without_lock(number: u64) -> Option<[u64; 3]> {
+    match SyscallNumber::from_raw(number)? {
+        SyscallNumber::TimeNs => Some([timer::now_ns(), timer::unix_seconds(), 0]),
+        SyscallNumber::CpuCount => Some([cpu_count() as u64, 0, 0]),
+        SyscallNumber::MemFree => {
+            let (free, total) = proc::memory();
+            Some([free as u64, total as u64, 0])
+        }
+        _ => None,
+    }
 }
 
 impl Kernel {
@@ -108,19 +123,13 @@ impl Kernel {
                     self.spawn_thread(a0, a1, a2, a3).map(|id| one(id as u64))
                 }
                 Some(SyscallNumber::FutexWake) => Ok(one(self.wake_futex(a0, a1))),
-                Some(SyscallNumber::TimeNs) => Ok([timer::now_ns(), timer::unix_seconds(), 0]),
-                Some(SyscallNumber::MemFree) => {
-                    let (free, total) = proc::memory();
-                    Ok([free as u64, total as u64, 0])
-                }
                 Some(SyscallNumber::Kill) => {
                     let me = self.current_proc().pid;
                     let pid = u32::try_from(a0).map_err(|_| SysError::NotFound);
-                    pid.and_then(|pid| self.kill(me, pid)).map(|_| one(0))
+                    pid.and_then(|pid| self.kill(me, pid, a1 != 0)).map(|_| one(0))
                 }
                 Some(SyscallNumber::ProcList) => self.list(a0, a1).map(one),
                 Some(SyscallNumber::DiskSize) => self.disk_size(a0).map(|s| [s / SECTORS_PER_BLOCK, s, 0]),
-                Some(SyscallNumber::CpuCount) => Ok(one(cpu_count() as u64)),
                 Some(SyscallNumber::EndpointCreate) => self.create_endpoint().map(one),
                 Some(SyscallNumber::ShmCreate) => self.create_shared(a0).map(one),
                 Some(SyscallNumber::MapShmem) => self.map_shared(a0, a1 != 0),
@@ -285,7 +294,7 @@ impl Kernel {
     fn random(&mut self, ptr: u64, len: u64) -> Result<(), SysError> {
         let mut bytes = [0; MAX_RANDOM];
         let bytes = bytes.get_mut(..len as usize).ok_or(SysError::Invalid)?;
-        if !random::fill(bytes) {
+        if !self.unlocked(|| random::fill(bytes)) {
             return Err(SysError::Unsupported);
         }
         let space = self.current_proc().space.as_ref();
@@ -438,14 +447,17 @@ impl Kernel {
         let mut buf = [0u8; 256];
         let n = len.min(buf.len() as u64) as usize;
         self.copy_in(ptr, &mut buf[..n])?;
-        let _lock = serial::exclusive();
-        let mut serial = Serial;
-        for &b in &buf[..n] {
-            if b == b'\n' {
-                serial.write_byte(b'\r');
+        self.unlocked(|| {
+            let _lock = serial::exclusive();
+            let mut serial = Serial;
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    serial.write_byte(b'\r');
+                }
+                serial.write_byte(b);
+                crate::arch::while_working();
             }
-            serial.write_byte(b);
-        }
+        });
         Ok(n as u64)
     }
 
@@ -470,14 +482,29 @@ impl Kernel {
             .ok_or(SysError::NotFound)?;
         self.copy_in(ptr, name)?;
         let name = core::str::from_utf8(name).map_err(|_| SysError::NotFound)?;
+        self.grants([first, second])?;
+        let loaded = self.unlocked(|| Loaded::new(name))?;
+        // Another thread may have closed them meanwhile. And whoever ends a program with all
+        // that it started must not miss this one.
+        let grants = match self.grants([first, second]) {
+            Ok(grants) if !self.is_ending() => grants,
+            other => {
+                self.unlocked(|| loaded.forget());
+                return Err(other.err().unwrap_or(SysError::Denied));
+            }
+        };
+        let parent = self.current_proc().pid;
+        self.spawn(loaded, arg, parent, grants).map(u64::from)
+    }
+
+    fn grants(&mut self, handles: [u64; 2]) -> Result<[Option<Cap>; 2], SysError> {
         let mut grants = [None; 2];
-        for (grant, handle) in grants.iter_mut().zip([first, second]) {
+        for (grant, handle) in grants.iter_mut().zip(handles) {
             if handle != 0 {
                 *grant = Some(self.cap(handle, Rights::NONE)?);
             }
         }
-        let parent = self.current_proc().pid;
-        self.spawn(name, arg, parent, grants).map(u64::from)
+        Ok(grants)
     }
 
     /// `Ok(None)` means the caller is now blocked.
@@ -509,36 +536,42 @@ impl Kernel {
         if bytes == 0 {
             return Err(SysError::Invalid);
         }
-        let pages = bytes.div_ceil(page);
-        let tables = pages / 512 + 3;
-        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE) as u64;
-        if pages > (layout::HEAP_END - layout::HEAP_BASE) / page || pages + tables > free {
+        let count = bytes.div_ceil(page);
+        if count > (layout::HEAP_END - layout::HEAP_BASE) / page {
+            return Err(SysError::NoMemory);
+        }
+        let has = self.current_proc().space.as_ref().ok_or(SysError::Unsupported)?.pages;
+        let large = has as u64 + count > LARGE_PROGRAM as u64;
+        let kept = if large { proc::memory().1 / 8 / PAGE_SIZE } else { 0 };
+        let kept = kept.max(KERNEL_RESERVE);
+        let needed = (count + count / 512 + 4) as usize; // With tables.
+        if needed + kept > FRAMES.lock().free_frames() {
             return Err(SysError::NoMemory);
         }
         if bytes > MAX_MAP {
             return Err(SysError::Invalid);
         }
+        let mut pages = self.unlocked(|| EmptyPages::take(needed, kept)).ok_or(SysError::NoMemory)?;
+
+        // Everything about addresses is checked only now: other threads may map memory, too.
         let p = self.current_proc();
         let space = p.space.as_mut().ok_or(SysError::Unsupported)?;
         let start = if at == 0 { p.heap_next } else { at };
-        let end = start.checked_add(pages * page).ok_or(SysError::Invalid)?;
+        let end = start.checked_add(count * page).ok_or(SysError::Invalid)?;
         if at == 0 {
             if end > layout::HEAP_END {
                 return Err(SysError::NoMemory);
             }
         } else {
             let given_back = at % page == 0 && at >= layout::HEAP_BASE && end <= p.heap_next;
-            if !given_back || !space.is_unmapped(at, pages as usize) {
+            if !given_back || !space.is_unmapped(at, count as usize) {
                 return Err(SysError::Invalid);
             }
         }
-        let mut frames = FRAMES.lock();
-        for i in 0..pages {
-            // Cannot run out: the frames were counted above, under the kernel lock.
-            // Only the kernel heap can compete, and it is covered by the reserve.
-            space
-                .map_new(&mut frames, start + i * page, Access::ReadWrite)
-                .ok_or(SysError::NoMemory)?;
+        for i in 0..count {
+            // Cannot fail: the addresses are free, and there are enough pages.
+            let mapped = space.map_new(&mut pages, start + i * page, Access::ReadWrite);
+            assert!(mapped.is_some(), "new memory");
         }
         p.heap_next = p.heap_next.max(end);
         Ok(start)
@@ -553,7 +586,7 @@ impl Kernel {
             return Err(SysError::Invalid);
         }
         let space = p.space.as_mut().ok_or(SysError::Unsupported)?;
-        let done = space.unmap_private(&mut FRAMES.lock(), start, (bytes / page) as usize);
+        let done = space.unmap_private(start, (bytes / page) as usize);
         done.then_some(()).ok_or(SysError::Invalid)
     }
 
@@ -581,28 +614,28 @@ impl Kernel {
             return Err(SysError::NoMemory);
         }
         let count = bytes.div_ceil(PAGE_SIZE as u64) as usize;
-        let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(count)
-            .map_err(|_| SysError::NoMemory)?;
-        {
+        let pages = self.unlocked(|| {
+            let mut pages = Vec::new();
+            pages.try_reserve_exact(count).ok()?;
+            let mut new = EmptyPages::take(count, KERNEL_RESERVE)?;
+            pages.extend(core::iter::from_fn(|| new.next()));
+            Some(pages)
+        });
+        let give_back = |pages: Vec<usize>| {
             let mut frames = FRAMES.lock();
-            if frames.free_frames() < count + KERNEL_RESERVE {
-                return Err(SysError::NoMemory);
+            for page in pages {
+                frames.free(page);
             }
-            for _ in 0..count {
-                pages.push(alloc_zeroed(&mut frames).expect("frames were counted"));
-            }
+            Err(SysError::NoMemory)
+        };
+        let pages = pages.ok_or(SysError::NoMemory)?;
+        // Another thread may have used the last place meanwhile.
+        if self.current_proc().caps.is_full() {
+            return give_back(pages);
         }
         match self.objects.create_shared(pages) {
             Ok(cap) => self.add_cap(cap),
-            Err(pages) => {
-                let mut frames = FRAMES.lock();
-                for page in pages {
-                    frames.free(page);
-                }
-                Err(SysError::NoMemory)
-            }
+            Err(pages) => give_back(pages),
         }
     }
 
@@ -619,9 +652,9 @@ impl Kernel {
             .ok_or(SysError::Invalid)?
             .len();
         let bytes = (count * PAGE_SIZE) as u64;
-        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE);
+        let mut tables = EmptyPages::take(count / 512 + 4, KERNEL_RESERVE).ok_or(SysError::NoMemory)?;
         let p = self.current_proc();
-        if p.mapped.len() >= MAX_MAPPINGS || count / 512 + 3 > free {
+        if p.mapped.len() >= MAX_MAPPINGS {
             return Err(SysError::NoMemory);
         }
         p.mapped.try_reserve(1).map_err(|_| SysError::NoMemory)?;
@@ -634,16 +667,14 @@ impl Kernel {
             return Err(SysError::NoMemory);
         }
 
-        let mut frames = FRAMES.lock();
         for i in 0..count {
             let page = self.objects.shared_pages(cap.object).expect("checked")[i];
             let va = start + (i * PAGE_SIZE) as u64;
             let space = self.current_proc().space.as_mut();
-            // Cannot fail: the address is free and frames for the tables were counted.
-            let mapped = space.is_some_and(|s| s.map_shared(&mut frames, va, page, access));
+            // Cannot fail: the address is free, and there are enough tables.
+            let mapped = space.is_some_and(|s| s.map_shared(&mut tables, va, page, access));
             assert!(mapped, "shared mapping");
         }
-        drop(frames);
         self.objects.retain(Cap {
             object: cap.object,
             rights: Rights::NONE,
