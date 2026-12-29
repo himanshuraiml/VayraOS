@@ -75,11 +75,9 @@ impl Console {
             Some((&WRITE, text)) => Port.echo(text),
             Some((&(READ | READ_SECRET), prompt)) => {
                 if let Some(reader) = cap.take() {
-                    // Nothing can be typed between the two, or a password would be shown.
-                    Port.echo(prompt);
                     let secret = message.data[0] == READ_SECRET;
                     let what = if secret { Reading::Secret } else { Reading::Line };
-                    self.input.read(reader, what, &mut Port);
+                    self.input.read_after(reader, what, prompt, &mut Port);
                 }
             }
             Some((&EDIT, [how, insert @ ..])) => match cap.take() {

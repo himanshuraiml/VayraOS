@@ -170,10 +170,9 @@ impl Tab {
                 cap.map(Cap::close);
             }
             (Some((&(console::READ | console::READ_SECRET), prompt)), Some(reader)) => {
-                self.shown.echo(prompt);
                 let secret = data[0] == console::READ_SECRET;
                 let what = if secret { Reading::Secret } else { Reading::Line };
-                self.input.read(reader, what, &mut self.shown)
+                self.input.read_after(reader, what, prompt, &mut self.shown)
             }
             (Some((&console::EDIT, [how, insert @ ..])), Some(reader)) => match *how {
                 console::EDIT_NEW => self.input.read(reader, Reading::Edit, &mut self.shown),
