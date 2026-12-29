@@ -407,7 +407,7 @@ only passes unit tests does not count.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
-- Programs use at most 512 MiB each.
+- Programs use at most 13 GiB each. One with more than 512 MiB must leave an eighth of all memory to the others.
 - Memory that a device tree marks as reserved (`/reserved-memory`) is not left out yet; real ARM devices need that.
 
 ## Test

@@ -184,7 +184,7 @@ def separate_memory():
     nodes = ["-object", "memory-backend-ram,id=a,size=1G", "-object", "memory-backend-ram,id=b,size=1538M",
              "-numa", "node,memdev=a", "-numa", "node,memdev=b"]
     wanted = ["DTB memory: base=0x40000000 size=0x20000000", "DTB memory: base=0x80000000 size=0x60200000",
-              "KiB of 2099200 KiB", "ok   more than 1 GiB of RAM in use at once"]
+              "KiB of 2099200 KiB", "ok   more than 1 GiB of RAM in use at once", "ok   one program with 1200 MiB"]
     selftest(2, expect=wanted, memory="2562M", timeout=120, extra=nodes, change=hide)
 
 
@@ -4316,7 +4316,7 @@ if __name__ == "__main__":
                               lambda tmp, start, s=seed + i: power_cuts(tmp, start, s))
            for i in range(3)},
         "selftest-8": (selftest, 8),
-        "selftest-3G": (lambda: selftest(4, memory="3G", timeout=180 if PC else 60, expect=["ok   more than 1 GiB"]),),
+        "selftest-3G": (lambda: selftest(4, memory="3G", timeout=180 if PC else 60, expect=["ok   more than 1 GiB", "ok   one program with 1200 MiB"]),),
         "selftest-el2": (lambda: selftest(2, kind="virt,gic-version=3,virtualization=on"),),
         "selftest-1": (selftest, 1),
         "selftest-2": (selftest, 2),

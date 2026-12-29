@@ -3,7 +3,7 @@
 //! 4 KiB granule, 39-bit VA (`T0SZ = 25`), one `TTBR0_EL1` table per process:
 //! - `L1[0]`: device MMIO, kernel only, never executable
 //! - `L1[1..256]`: RAM identity map (2 MiB / 1 GiB blocks), **kernel only** (EL0 has no access)
-//! - `L1[256]`: the process's own 4 KiB pages (`abi::syscall::layout`)
+//! - `L1[256..272]`: the process's own 4 KiB pages (`abi::syscall::layout`)
 //!
 //! The kernel entries are copied into every process table so the kernel can run on
 //! any of them; they never change once processes exist. No page is ever both writable and executable.
@@ -43,7 +43,9 @@ pub const BLOCK: usize = 0x20_0000;
 const GIB: usize = 1 << 30;
 /// How many separate blocks of memory are used.
 pub const MAX_BLOCKS: usize = 16;
+/// The first entry for programs, and the one after the last.
 const USER_L1: usize = (USER_BASE >> 30) as usize;
+const USER_L1_END: usize = (USER_END >> 30) as usize;
 
 pub const MAIR: u64 = 0xFF << 8;
 /// T0SZ=25, WB/WA walks, inner shareable, 4 KiB granule, TTBR1 disabled, 40-bit PA.
@@ -261,7 +263,7 @@ impl AddressSpace {
         for i in 0..pages {
             let va = va + (i * PAGE_SIZE) as u64;
             let mut current = self.l1;
-            for index in [USER_L1, (va >> 21) as usize & 511] {
+            for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
                 current = (unsafe { table(current)[index] } & ADDR_MASK) as usize;
             }
             let entry = unsafe { &mut table(current)[(va >> 12) as usize & 511] };
@@ -274,7 +276,7 @@ impl AddressSpace {
     /// The last-level entry for `va`, if there is a table for it.
     fn entry(&self, va: u64) -> Option<&'static mut u64> {
         let mut current = self.l1;
-        for index in [USER_L1, (va >> 21) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
             let entry = unsafe { table(current)[index] };
             if entry & VALID == 0 {
                 return None;
@@ -326,7 +328,7 @@ impl AddressSpace {
             return None;
         }
         let mut current = self.l1;
-        for index in [USER_L1, (va >> 21) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
             let entry = unsafe { &mut table(current)[index] };
             if *entry & VALID == 0 {
                 *entry = alloc_zeroed(frames)? as u64 | TABLE_OR_PAGE;
@@ -343,7 +345,7 @@ impl AddressSpace {
             return None;
         }
         let mut current = self.l1;
-        for index in [USER_L1, (va >> 21) as usize & 511, (va >> 12) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511, (va >> 12) as usize & 511] {
             let entry = unsafe { table(current)[index] };
             // Table entries never carry `AP_RO`, so this only rejects read-only pages.
             if entry & VALID == 0 || (write && entry & AP_RO != 0) {
@@ -357,8 +359,7 @@ impl AddressSpace {
     /// Frees all user pages and tables. The space must not be active.
     pub fn destroy(self, frames: &mut Frames) {
         unsafe {
-            let l2_entry = table(self.l1)[USER_L1];
-            if l2_entry & VALID != 0 {
+            for l2_entry in table(self.l1)[USER_L1..USER_L1_END].iter().filter(|e| **e & VALID != 0) {
                 let l2 = (l2_entry & ADDR_MASK) as usize;
                 for l3_entry in table(l2).iter().filter(|e| **e & VALID != 0) {
                     let l3 = (*l3_entry & ADDR_MASK) as usize;

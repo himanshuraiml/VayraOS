@@ -38,6 +38,7 @@ const TWO_ENDS: u64 = 21;
 const THREAD_CRASH: u64 = 22;
 const THREADS_LEFT: u64 = 23;
 const USE_RETURNED: u64 = 24;
+const LARGE: u64 = 25;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -92,6 +93,7 @@ fn main(arg: u64) -> u32 {
         PING => ping(1),
         STRESS => stress().is_err() as u32,
         BIG => big().is_err() as u32,
+        LARGE => (large() != Ok(true)) as u32,
         DISK_USER => disk_user().is_err() as u32,
         BLOCKED => endpoint().and_then(|e| e.receive(&mut [])).is_err() as u32,
         LATE_SENDER => {
@@ -920,6 +922,7 @@ fn stress() -> Result<(), SysError> {
 }
 
 const BIG_BYTES: usize = 480 << 20;
+const LARGE_BYTES: usize = 1200 << 20;
 
 /// Fills 480 MiB, waits until all partners have done the same, then checks it.
 fn big() -> Result<(), SysError> {
@@ -938,6 +941,23 @@ fn big() -> Result<(), SysError> {
     }
     let ok = mem.chunks_exact(4096).enumerate().all(|(p, b)| b[4088..] == tag(p).to_ne_bytes());
     if ok { Ok(()) } else { Err(SysError::Invalid) }
+}
+
+/// One program with much more than 512 MiB; it leaves something to the others all the same.
+fn large() -> Result<bool, SysError> {
+    let mem = map_mem(LARGE_BYTES)?;
+    let mut ok = mem.chunks_exact(4096).all(|b| b[0] == 0);
+    for (page, bytes) in mem.chunks_exact_mut(4096).enumerate() {
+        bytes[..8].copy_from_slice(&page.to_ne_bytes());
+    }
+    ok &= mem.chunks_exact(4096).enumerate().all(|(page, b)| b[..8] == page.to_ne_bytes());
+    // Given back and used again, across the borders of tables.
+    ok &= unsafe { unmap_mem(mem.as_mut_ptr(), LARGE_BYTES) };
+    ok &= map_mem(LARGE_BYTES)?.chunks_exact(4096).all(|b| b[0] == 0);
+    while map_mem(1 << 20).is_ok() {}
+    let left = free_memory();
+    println!("[selftest]      {} MiB are left to the others", left >> 20);
+    Ok(ok && left > 128 << 20 && run(EXIT_7)? == 7)
 }
 
 fn lots_of_ram(copies: u64) -> Result<bool, SysError> {
@@ -1111,6 +1131,10 @@ fn run_all() -> u32 {
     if copies >= 3 {
         println!("[selftest]      filling {} x 480 MiB", copies);
         r.check("more than 1 GiB of RAM in use at once", lots_of_ram(copies) == Ok(true));
+    }
+
+    if free_memory() >= 3 << 29 {
+        r.check("one program with 1200 MiB", no_leak(|| run(LARGE) == Ok(0)));
     }
 
     let free = free_memory();

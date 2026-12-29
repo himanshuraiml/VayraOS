@@ -1,9 +1,9 @@
 //! Memory protection of a PC: the kernel's own map plus one private address space per process.
 //!
 //! Four levels of tables, 4 KiB pages for programs and 2 MiB ones for the kernel. All of
-//! the memory is mapped at its own address, **for the kernel only**; the GiB at
-//! `abi::syscall::layout::USER_BASE` is left out of that, because programs have their pages
-//! there. The kernel entries are copied into every address space and
+//! the memory is mapped at its own address, **for the kernel only**; the 16 GiB
+//! from `abi::syscall::layout::USER_BASE` on are left out of that, because programs have their
+//! pages there. The kernel entries are copied into every address space and
 //! never change once processes exist. No page is ever both writable and executable.
 
 use core::arch::asm;
@@ -44,7 +44,9 @@ const DEVICE: u64 = KERNEL_RW | NO_CACHE | WRITE_THROUGH;
 /// Map granularity for the kernel.
 pub const BLOCK: usize = 0x20_0000;
 const GIB: usize = 1 << 30;
+/// The first entry for programs, and the one after the last.
 const USER_L3: usize = (USER_BASE >> 30) as usize;
+const USER_L3_END: usize = (USER_END >> 30) as usize;
 /// More memory than this is not used.
 const MAX_RAM_GIB: usize = 64;
 pub const RAM_LIMIT: usize = MAX_RAM_GIB * GIB;
@@ -102,7 +104,7 @@ fn kernel_entry(addr: usize) -> Option<&'static mut u64> {
 /// Maps the blocks that `[start, end)` touches, unless something is there already. `false`
 /// if that is impossible. Must run before any process or other CPU starts.
 fn map(start: usize, end: usize, attrs: u64) -> bool {
-    let user = USER_BASE as usize..USER_BASE as usize + GIB;
+    let user = USER_BASE as usize..USER_END as usize;
     if end <= start || end > 1 << 47 || start < user.end && end > user.start {
         return false;
     }
@@ -203,7 +205,7 @@ pub enum Access {
 /// A process's private page tables. Frames are reached through the identity map.
 pub struct AddressSpace {
     root: usize,
-    /// The table with the kernel's low memory and the one entry for programs.
+    /// The table with the kernel's low memory and the entries for programs.
     l3: usize,
     /// Private pages mapped.
     pub pages: usize,
@@ -278,7 +280,7 @@ impl AddressSpace {
     /// The last-level entry for `va`, if there is a table for it.
     fn entry(&self, va: u64) -> Option<&'static mut u64> {
         let mut current = self.l3;
-        for index in [USER_L3, (va >> 21) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
             let entry = unsafe { table(current)[index] };
             if entry & VALID == 0 {
                 return None;
@@ -328,7 +330,7 @@ impl AddressSpace {
             return None;
         }
         let mut current = self.l3;
-        for index in [USER_L3, (va >> 21) as usize & 511] {
+        for index in [(va >> 30) as usize & 511, (va >> 21) as usize & 511] {
             let entry = unsafe { &mut table(current)[index] };
             if *entry & VALID == 0 {
                 *entry = alloc_zeroed(frames)? as u64 | TABLE | USER;
@@ -355,8 +357,7 @@ impl AddressSpace {
     pub fn destroy(self, frames: &mut Frames) {
         debug_assert!(ACTIVE.iter().all(|a| a.load(Ordering::SeqCst) != self.root()));
         unsafe {
-            let l2_entry = table(self.l3)[USER_L3];
-            if l2_entry & VALID != 0 {
+            for l2_entry in table(self.l3)[USER_L3..USER_L3_END].iter().filter(|e| **e & VALID != 0) {
                 let l2 = (l2_entry & ADDR_MASK) as usize;
                 for l1_entry in table(l2).iter().filter(|e| **e & VALID != 0) {
                     let l1 = (*l1_entry & ADDR_MASK) as usize;

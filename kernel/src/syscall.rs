@@ -22,6 +22,8 @@ use crate::arch::{net, random, sound, timer};
 
 /// Frames programs cannot take, so the kernel itself never runs dry.
 const KERNEL_RESERVE: usize = 256;
+/// A program that has more than this must leave an eighth of all memory to the others.
+const LARGE_PROGRAM: usize = (512 << 20) / PAGE_SIZE;
 /// More mappings would make finding a free address slow.
 const MAX_MAPPINGS: usize = 64;
 /// Messages may use half of it, so full memory does not stop programs from talking.
@@ -510,8 +512,11 @@ impl Kernel {
             return Err(SysError::Invalid);
         }
         let pages = bytes.div_ceil(page);
-        let tables = pages / 512 + 3;
-        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE) as u64;
+        let tables = pages / 512 + 4;
+        let has = self.current_proc().space.as_ref().map_or(0, |s| s.pages as u64);
+        let large = has.saturating_add(pages) > LARGE_PROGRAM as u64;
+        let kept = if large { proc::memory().1 / 8 / PAGE_SIZE } else { 0 };
+        let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE.max(kept)) as u64;
         if pages > (layout::HEAP_END - layout::HEAP_BASE) / page || pages + tables > free {
             return Err(SysError::NoMemory);
         }
@@ -621,7 +626,7 @@ impl Kernel {
         let bytes = (count * PAGE_SIZE) as u64;
         let free = FRAMES.lock().free_frames().saturating_sub(KERNEL_RESERVE);
         let p = self.current_proc();
-        if p.mapped.len() >= MAX_MAPPINGS || count / 512 + 3 > free {
+        if p.mapped.len() >= MAX_MAPPINGS || count / 512 + 4 > free {
             return Err(SysError::NoMemory);
         }
         p.mapped.try_reserve(1).map_err(|_| SysError::NoMemory)?;

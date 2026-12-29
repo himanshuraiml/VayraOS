@@ -11,7 +11,7 @@
 - **No ambient authority**: Inference never receives unrestricted filesystem, network, or window control.
 - **Hybrid across form factors**: Small INT4 models run locally on phones and low-RAM machines; larger models run on paired laptops via Sutra Link.
 - **Fast hot paths stay non-LLM**: Scheduling, app preloading, memory-pressure tuning, and notification grouping use lightweight deterministic heuristics — never wake the LLM on hot OS loops.
-- **Current OS limit**: Each process is currently capped at **512 MiB** and returns freed memory only on exit. This blueprint is designed to work cleanly *within* that limit from day one.
+- **Current OS limit**: Each process can use up to **13 GiB** (one with more than 512 MiB must leave an eighth of all memory to the others) and returns freed memory only on exit. This blueprint is designed to work cleanly *within* that limit from day one.
 
 ---
 
@@ -59,9 +59,9 @@ Estimates assume **INT4 / Q4_K_M** quantization, runtime buffers, and modest con
 | State / Tier | Approx. Active RAM | Device Target | OS Fit Today |
 | :--- | :--- | :--- | :--- |
 | **Idle (`aiwork` exited)** | **~1–5 MiB** (`aid` only) | All devices | Effectively 0 MB AI RAM; preserves `< 350 MB` phone idle target. |
-| **Tiny (`100–135M` INT4)** | **~100–150 MiB** | Phone / low-RAM (`512 MB–1 GB`) | Fits easily inside the **512 MiB** per-process cap. Good for classification, short rewrites, command hints. |
-| **Small (`0.5B` INT4)** | **~400–500 MiB** | Phone (`2–4 GB`) / Laptop | Right at the **512 MiB** per-process cap. Good balance for summaries, explanations, and simple planning. |
-| **Medium (`1.5B–1.7B` INT4)** | **~1.1–1.5 GiB** | Laptop (`4+ GB`) | **Requires raising the 512 MiB per-process cap.** Strong quality for coding/writing/agent tasks. |
+| **Tiny (`100–135M` INT4)** | **~100–150 MiB** | Phone / low-RAM (`512 MB–1 GB`) | Fits easily. Good for classification, short rewrites, command hints. |
+| **Small (`0.5B` INT4)** | **~400–500 MiB** | Phone (`2–4 GB`) / Laptop | About where a program counts as large. Good balance for summaries, explanations, and simple planning. |
+| **Medium (`1.5B–1.7B` INT4)** | **~1.1–1.5 GiB** | Laptop (`4+ GB`) | Strong quality for coding/writing/agent tasks. |
 | **Large (`3B` INT4)** | **~2.2–2.6 GiB** | Laptop (`4–8+ GB`) | Laptop-only; leaves ~1.4–1.8 GiB for OS and apps on a 4 GB machine. |
 
 ### Memory & Power Rules
@@ -109,7 +109,7 @@ For multi-step actions across apps:
 | **1. `aid` + `aiwork` IPC Scaffold** | Always-on `aid` daemon, on-demand `aiwork` worker, idle kill, pressure/thermal hooks, Settings toggle | Worker spawns, handles a stub prompt, exits on idle, and returns 100% of memory in QEMU. |
 | **2. `ggml` / `llama.cpp` Crate** | Minimal C inference crate (matching `script/`), GGUF INT4 loader, SHA-256 check, token streaming | Loads a `~100–500M` INT4 model from `/Documents/Models` and generates tokens in QEMU. |
 | **3. First App Integrations** | Editor (summarize/rewrite), Terminal (explain error / suggest command), Files (smart search) | All three work offline with zero idle model RAM after timeout. |
-| **4. OS Heuristics & Memory Polish** | Lightweight preloading/grouping heuristics; optional lift of the 512 MiB cap for `1.5B–3B` laptop workers | Laptop runs a `1.5B` model smoothly; low-RAM pressure evicts `aiwork` cleanly. |
+| **4. OS Heuristics & Memory Polish** | Lightweight preloading/grouping heuristics; `1.5B–3B` laptop workers | Laptop runs a `1.5B` model smoothly; low-RAM pressure evicts `aiwork` cleanly. |
 | **5. Sutra Link Offload & Agent** | Phone → laptop encrypted inference offload; confirmed multi-step agent actions | Phone offloads to laptop with seamless local fallback; destructive actions always prompt. |
 
 ---

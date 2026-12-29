@@ -366,18 +366,18 @@ pub const fn fault_class(status: u64) -> Option<u64> {
     }
 }
 
-/// User address-space layout (one 1 GiB region, identical for every process).
+/// User address-space layout (one region of 16 GiB, identical for every process).
 pub mod layout {
     pub const USER_BASE: u64 = 0x40_0000_0000;
-    pub const USER_END: u64 = USER_BASE + 0x4000_0000;
+    pub const USER_END: u64 = USER_BASE + 0x4_0000_0000;
     /// Programs are linked and loaded in `[IMAGE_BASE, HEAP_BASE)`.
     pub const IMAGE_BASE: u64 = USER_BASE + 0x1_0000;
     pub const HEAP_BASE: u64 = USER_BASE + 0x1000_0000;
-    pub const HEAP_END: u64 = USER_BASE + 0x3000_0000;
+    pub const HEAP_END: u64 = USER_BASE + 0x3_8000_0000;
     /// Shared memory is mapped in `[HEAP_END, SHARED_END)`.
-    pub const SHARED_END: u64 = USER_BASE + 0x37F0_0000;
+    pub const SHARED_END: u64 = USER_BASE + 0x3_F7F0_0000;
     /// Grows down; the page below it is never mapped.
-    pub const STACK_TOP: u64 = USER_BASE + 0x3800_0000;
+    pub const STACK_TOP: u64 = USER_BASE + 0x3_F800_0000;
     /// Unless the program file asks for more, up to the most.
     pub const STACK_SIZE: u64 = 64 * 1024;
     pub const MAX_STACK_SIZE: u64 = 512 * 1024;
