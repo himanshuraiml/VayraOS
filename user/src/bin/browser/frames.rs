@@ -27,6 +27,9 @@ const MAX_FRAMES_ALL: usize = 16;
 const MAX_DEPTH: usize = 3;
 /// Bytes of a message from page to page.
 const MAX_POST: usize = 4 << 20;
+/// Stands for a page that must not act for its site. No server can have this name (RFC 2606),
+/// and as it is kept in the history, loading a page again changes nothing.
+pub const NOBODY: &str = "nobody.invalid";
 /// Of a page that is not shown, but may still do something.
 const HIDDEN: (i32, i32) = (300, 150);
 
@@ -179,6 +182,16 @@ impl Browser {
         }
     }
 
+    /// Whether the user worked on this page last.
+    pub fn has_focus(&self) -> bool {
+        self.now == self.shown && self.around.iter().all(|(t, i)| t.focus == Focus::Frame(t.frames[*i].key))
+    }
+
+    /// Who leads elsewhere, if a page does: one that must not act for its site is nobody.
+    fn leader(&self, from: Option<Url>) -> Option<Url> {
+        if self.rules().own { from } else { Url::parse(&format!("https://{NOBODY}/")) }
+    }
+
     fn frame(&self, key: u32) -> Option<usize> {
         self.tab.frames.iter().position(|f| f.key == key)
     }
@@ -233,6 +246,7 @@ impl Browser {
             return;
         }
         if self.is_framed() {
+            let from = self.leader(from);
             return self.wishes.push(Wish::Tab(from, address.into(), show));
         }
         let new = self.new_tab(Some((from, address)));
@@ -244,6 +258,7 @@ impl Browser {
     /// Shows another page in the whole tab.
     pub fn open_around(&mut self, from: Option<Url>, address: &str) {
         if self.rules().top {
+            let from = self.leader(from);
             self.wishes.push(Wish::Open(from, address.into()));
         }
     }

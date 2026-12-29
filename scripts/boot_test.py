@@ -3031,7 +3031,8 @@ def web_frames(tmp, start):
                 a.onload = () => { console.log('loaded'); a.contentWindow.postMessage({ n: 41 }, 'OTHER'); a.contentWindow.postMessage({ n: 1 }, 'https://wrong.example') };
                 onmessage = (e) => console.log('out got', JSON.stringify(e.data), e.origin === 'OTHER', e.source === a.contentWindow);</script>""")
         page("/form", "<body style='margin:0'><form method=post action=/posted><input type=hidden name=a value=b><button style='position:absolute;left:0;top:0;width:200px;height:100px'>Go</button></form>")
-        page("/boxed", "<body style='margin:0'><script>document.cookie = 'who=me'</script>" + frame("p", "/form", 0, "sandbox=allow-forms") + frame("q", "/form", 100), )
+        page("/boxed", "<body style='margin:0'><script>document.cookie = 'who=me'</script>" + frame("p", "/form", 0, "sandbox=allow-forms") + frame("q", "/form", 100) + frame("t", "/top", 200, "sandbox='allow-top-navigation allow-forms'"))
+        page("/top", "<body style='margin:0'><a href=/mine target=_top style='display:block;width:200px;height:100px;background:#ff8000'>x</a>")
         page("/hidden", "<script>console.log('hidden runs')</script>")
         page("/closed", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/arrived", 100), **{"Content-Security-Policy": "frame-src 'self'"})
         with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
@@ -3077,6 +3078,16 @@ def web_frames(tmp, start):
                 s.click(100, y)
                 time.sleep(1.5)
             yield f"one in a sandbox cannot act for the user: {site.said}", site.said == [("null", ""), (site.plain, "who=me")]
+            go(f"{site.plain}/mark")
+            shows(300, 300, (0, 0, 255))
+            go(f"{site.plain}/boxed")
+            s.settle()
+            time.sleep(1)
+            s.click(100, 364)
+            yield "nor when it leads the tab elsewhere", shows(300, 300, (255, 0, 255))
+            s.press("ctrl", "r")
+            time.sleep(1.5)
+            yield "nor when that is loaded again", shows(300, 300, (255, 0, 255)) and site.asked.count("/mine") == 2
             go(f"{site.plain}/self")
             s.until("[page] self", 20)
             time.sleep(2)

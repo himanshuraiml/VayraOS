@@ -398,6 +398,8 @@ struct Browser {
     wishes: Vec<Wish>,
     tabs: Vec<Tab>,
     now: usize,
+    /// The one that the user sees; `now` is another one while something is done for that.
+    shown: usize,
     /// A tab that a page has opened and that is to be shown.
     wanted: Option<usize>,
     /// Tabs that were closed, as [`Tab::write`] describes them.
@@ -434,6 +436,7 @@ fn main(_: u64) -> u32 {
         wishes: Vec::new(),
         tabs: Vec::from([Tab::empty()]),
         now: 0,
+        shown: 0,
         wanted: None,
         closed: Vec::new(),
         moves_tab: false,
@@ -593,6 +596,7 @@ impl Browser {
             self.tab.held = None;
             self.turn_to(to);
         }
+        self.shown = self.now;
         if core::mem::take(&mut self.tab.asleep) {
             self.tab.resume = self.tab.history[self.tab.at].scroll;
             self.reload();
@@ -814,7 +818,7 @@ impl Browser {
             let extras = Extras {
                 cookies: if fetch.has_cookies() && self.knows(&fetch.url) { self.jar.header(&fetch.url, kind, unix_time()) } else { String::new() },
                 origin: match &fetch.from {
-                    Some(_) if !self.rules().own => "null".into(),
+                    Some(f) if !self.rules().own || f.host == frames::NOBODY => "null".into(),
                     from => from.as_ref().map_or(String::new(), Url::origin),
                 },
                 ..own
@@ -2556,6 +2560,7 @@ impl Browser {
         if let Some(i) = self.wanted.take() {
             self.look_at(i);
         }
+        self.shown = self.now;
         self.look_after_scripts(ui);
         self.grant_wishes();
         self.look_after_tabs(ui);
@@ -2651,5 +2656,6 @@ impl Browser {
             self.tab.title = title_of(&self.tab.view); // Scripts may change it.
         }
         ui.set_title(&self.tab.title);
+        self.shown = self.now;
     }
 }
