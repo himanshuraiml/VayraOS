@@ -1048,7 +1048,7 @@ class Site:
             def do_POST(self):
                 self.close_connection = True
                 data = self.rfile.read(int(self.headers["Content-Length"]))
-                if self.path == "/posted":
+                if self.path == "/acted":
                     site.said.append((self.headers.get("Origin", ""), self.headers.get("Cookie", "")))
                     return self.answer(200, b"sent", **{"Content-Type": "text/html"})
                 if self.path == "/upload":
@@ -3030,7 +3030,7 @@ def web_frames(tmp, start):
              + """<script>const a = document.getElementById('a');
                 a.onload = () => { console.log('loaded'); a.contentWindow.postMessage({ n: 41 }, 'OTHER'); a.contentWindow.postMessage({ n: 1 }, 'https://wrong.example') };
                 onmessage = (e) => console.log('out got', JSON.stringify(e.data), e.origin === 'OTHER', e.source === a.contentWindow);</script>""")
-        page("/form", "<body style='margin:0'><form method=post action=/posted><input type=hidden name=a value=b><button style='position:absolute;left:0;top:0;width:200px;height:100px'>Go</button></form>")
+        page("/form", "<body style='margin:0'><form method=post action=/acted><input type=hidden name=a value=b><button style='position:absolute;left:0;top:0;width:200px;height:100px'>Go</button></form>")
         page("/boxed", "<body style='margin:0'><script>document.cookie = 'who=me'</script>" + frame("p", "/form", 0, "sandbox=allow-forms") + frame("q", "/form", 100) + frame("t", "/top", 200, "sandbox='allow-top-navigation allow-forms'"))
         page("/top", "<body style='margin:0'><a href=/mine target=_top style='display:block;width:200px;height:100px;background:#ff8000'>x</a>")
         page("/slow-file", "<body style='margin:0;background:#fff'><input type=file id=i style='position:absolute;left:0;top:200px;width:200px;height:40px'>" + frame("a", "OTHER/in", 0)
@@ -4907,7 +4907,7 @@ if __name__ == "__main__":
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
-        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "splash", "link-desktops", "old-disk"]:
+        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "web-sound", "splash", "link-desktops", "old-disk"]:
             del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:

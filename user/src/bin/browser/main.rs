@@ -1387,6 +1387,7 @@ impl Browser {
             b.tab.media.remove(i).end();
             b.tab.view.failed.insert(key, why.into());
             // The rest is for the user: it would tell the page about other sites.
+            println!("[page] cannot be played: {}", why.replace(|c: char| c.is_control(), " "));
             b.tell_media(key, "failed\0it cannot be played");
         };
         match what {

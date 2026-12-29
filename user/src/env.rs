@@ -453,7 +453,7 @@ pub fn is_interactive() -> bool {
 /// reads from a console that is gone.
 pub fn read_line() -> Option<String> {
     if is_interactive() {
-        return read(console::READ);
+        return read(console::READ, "");
     }
     let mut line = Vec::new();
     while let Some(part) = read_input() {
@@ -472,7 +472,7 @@ pub fn read_line() -> Option<String> {
 /// The next part of the input as it is: at least one byte, or `None` at the end.
 pub fn read_input() -> Option<Vec<u8>> {
     match &mut env().input {
-        Input::Console => read(console::READ).map(String::into_bytes),
+        Input::Console => read(console::READ, "").map(String::into_bytes),
         Input::File(_, _, rest) | Input::Pipe(_, rest) if !rest.is_empty() => Some(core::mem::take(rest)),
         Input::File(path, at, _) => match files::read(path, *at) {
             Ok(part) => {
@@ -630,15 +630,16 @@ pub fn edit_line(how: Edit) -> Edited {
     }
 }
 
-/// Like [`read_line`], for passwords: what is typed is not shown.
-pub fn read_secret() -> Option<String> {
-    read(console::READ_SECRET)
+/// Like [`read_line`], for passwords: what is typed is not shown, from the moment the user
+/// sees `prompt`.
+pub fn read_secret(prompt: &str) -> Option<String> {
+    read(console::READ_SECRET, prompt)
 }
 
-fn read(how: u8) -> Option<String> {
+fn read(how: u8, prompt: &str) -> Option<String> {
     let cap = env().console?;
     let mut buf = [0; 1024];
-    let n = match request(cap, &[how], &mut buf) {
+    let n = match request(cap, &[&[how], prompt.as_bytes()].concat(), &mut buf) {
         Err(SysError::Closed) => exit(1),
         result => result.ok()?,
     };

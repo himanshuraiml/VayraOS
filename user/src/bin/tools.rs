@@ -189,8 +189,7 @@ fn archive_tool(name: &str, args: &[String]) -> Outcome {
 fn with_password<T>(known: Option<String>, work: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
     match work(known.as_deref().unwrap_or("")) {
         Err(e) if known.is_none() && e.ends_with(archives::NEEDS_PASSWORD) => {
-            env::output(b"Password: ");
-            work(env::read_secret().ok_or(e)?.trim_end_matches('\n'))
+            work(env::read_secret("Password: ").ok_or(e)?.trim_end_matches('\n'))
         }
         result => result,
     }

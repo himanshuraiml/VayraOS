@@ -59,8 +59,7 @@ const JOB_TEXT: usize = 60;
 /// Returns once the user is known, if there is a password.
 fn login() {
     while files::needs_password() {
-        env::output(b"Password: ");
-        let Some(line) = env::read_secret() else {
+        let Some(line) = env::read_secret("Password: ") else {
             println!();
             continue;
         };
