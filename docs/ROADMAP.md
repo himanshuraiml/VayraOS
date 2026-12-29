@@ -182,7 +182,7 @@ only passes unit tests does not count.
 - [x] Programs give memory back before they end, and can have several threads
 - [x] Shell with pipes, redirection, patterns, history, completion, variables, aliases and scripts
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
-- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, tar, tar.gz), opened from Files
+- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, rar, tar, tar.gz), opened from Files
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -208,7 +208,7 @@ only passes unit tests does not count.
   deletes at once. The trash is never emptied by itself, so it takes space until then.
 - F3 shows two folders, Ctrl+F searches, Ctrl+D pins a folder, Ctrl+T opens a tab, F2 renames, and a
   letter goes to the next name that begins with it.
-- Pictures open in Pictures, zip, 7z and tar files in Archive, which unpacks into a new folder next to them
+- Pictures open in Pictures, zip, 7z, rar and tar files in Archive, which unpacks into a new folder next to them
   and asks for a password if it needs one.
   "Zip" packs what is selected.
 - Files cannot be dragged with the mouse yet, and pictures have no preview.
@@ -315,10 +315,18 @@ only passes unit tests does not count.
   alone, in the private folder of the Browser; "Log out everywhere" deletes it.
 - If there is too little memory, the page is shown as it came, without its scripts.
 
+### Programs in C
+
+- `clib/` is a very small C library for free C code: memory, text and mathematics, and no way to files, windows
+  or the network. The script engine and the readers for `rar` use it.
+- `rar/` holds the two readers for `rar` of libarchive 3.8.12 (`libarchive/`, unchanged, BSD licence). `c/bridge.c`
+  stands in for the rest of it, and `c/rar4.c` and `c/rar5.c` compare a checksum that they forget.
+- The reader runs in a program of its own (`unrar`) that can only ask for the bytes of the archive. What it
+  answers is checked by the program that asked: names, sizes and order.
+
 ### Scripts
 
-- `script/` holds the engine QuickJS-ng 0.19.0 (`quickjs/`, unchanged, MIT licence), a small C library
-  for it, and `src/dom.js`: the objects of a page (elements, events, timers, `fetch`, `Intl`...).
+- `script/` holds the engine QuickJS-ng 0.19.0 (`quickjs/`, unchanged, MIT licence), and `src/dom.js`: the objects of a page (elements, events, timers, `fetch`, `Intl`...).
 - `webscript` gets a copy of the page and sends it back when scripts have changed it; the Browser draws
   it. What a page writes to its console is shown on the serial port as `[page] ...`.
 
@@ -423,8 +431,9 @@ only passes unit tests does not count.
 - The keyboard on the screen takes one finger at a time and suggests no words. In QEMU the mouse is the finger.
 - Keyboards: English, Hindi, German, French and Spanish. Other languages can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
-- Archives in 7z or with a password can be opened, but not made. rar cannot be opened: there is no free
-  description of it.
+- Archives in 7z or rar or with a password can be opened, but not made. Of rar, those with a password cannot be
+  opened, nor old ones (before version 5) that are packed as one ("solid"). Links in them are left out, and very
+  old names keep only their plain English letters.
 - One user. There are no separate accounts.
 - One lock guards the lists of the kernel (programs, messages, capabilities). What takes long is done without it:
   emptying memory, loading and clearing away programs, printing, random numbers; asking for the time needs

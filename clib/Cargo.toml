@@ -1,0 +1,11 @@
+[package]
+name = "vayra_clib"
+version = "0.1.0"
+edition = "2021"
+description = "A very small C library, for the free C code that VayraOS uses."
+
+[dependencies]
+libm = "0.2"
+
+[build-dependencies]
+cc = "1"

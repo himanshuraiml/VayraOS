@@ -1,4 +1,4 @@
-//! Archive: shows what is in a zip, 7z or tar file, and unpacks it.
+//! Archive: shows what is in a zip, 7z, rar or tar file, and unpacks it.
 #![no_std]
 #![no_main]
 
@@ -68,7 +68,7 @@ fn main(_: u64) -> u32 {
         visible: 1,
         progress: Arc::default(),
         work: None,
-        status: Ok("Open a zip, 7z or tar file from Files".into()),
+        status: Ok("Open a zip, 7z, rar or tar file from Files".into()),
         made: None,
         password: String::new(),
         job: Job::List,

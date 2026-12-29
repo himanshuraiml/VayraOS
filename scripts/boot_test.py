@@ -3958,6 +3958,81 @@ def archives(tmp, start):
         s.settle("archive-password-done")
 
 
+def rar(files):
+    """An archive as `rar` 5 makes it, with everything only stored."""
+    def number(n):
+        out = b""
+        while n > 127:
+            out += bytes([n & 127 | 128])
+            n >>= 7
+        return out + bytes([n])
+
+    def head(body, data=b""):
+        body = number(len(body)) + body
+        return struct.pack("<I", zlib.crc32(body)) + body + data
+
+    out = b"Rar!\x1a\x07\x01\x00" + head(number(1) + number(0) + number(0))
+    for name, data in files:
+        name = name.encode()
+        body = number(2) + number(2) + number(len(data)) + number(4) + number(len(data)) + number(0o100644)
+        body += struct.pack("<I", zlib.crc32(data)) + number(0) + number(1) + number(len(name)) + name
+        out += head(body, data)
+    return out + head(number(5) + number(0) + number(0))
+
+
+def rar_archives(tmp, start):
+    """They are read by a program that can do nothing else."""
+    noise = random.Random(4).randbytes(900000)
+    sample = lambda name: open(f"rar/src/samples/{name}", "rb").read()
+    files = {name: sample(name) for name in ["solid5.rar", "stored4.rar", "best4.rar", "unicode4.rar", "secret5.rar", "loop5.rar"]}
+    files |= {f"p.part{i}.rar": sample(f"parts4.part{i}.rar") for i in (1, 2, 3)}
+    files |= {"q.rar": files["p.part1.rar"], "q.r00": files["p.part2.rar"], "q.r01": files["p.part3.rar"], "half.part1.rar": files["p.part1.rar"]}
+    files |= {"big.rar": rar([("in/noise", noise), ("last", b"end\n")]), "evil.rar": rar([("../../System/evil", b"x")])}
+    files["bad.rar"] = files["big.rar"].replace(noise[500000:500010], b"0123456789")
+    crc = lambda data: f"{zlib.crc32(data):08x} {len(data)}"
+    page = "5e05a663 20111"
+    with Site(tmp) as site, start(new_disk(tmp, 32), tmp, kind=Desktop) as s:
+        site.pages = {f"/{name}": ("application/x-rar", data) for name, data in files.items()}
+        s.until("Desktop ready.")
+        s.run("mkdir /new")
+        s.run("cd /new")
+        for name in files:
+            s.run(f"get {site.plain}/{name} /new/{name}")
+        out = s.run("unzip -l stored4.rar")
+        yield f"list: {out!r}", [l.split()[-1].rstrip("/") for l in out.splitlines()] == ["test.txt", "testdir/test.txt", "testdir", "testemptydir"]
+        out = s.run("unzip solid5.rar solid")
+        yield f"all packed as one: {out!r}", "7 files" in out and "36a448ff 4096" in s.run("sum solid/test6.bin")
+        out = s.run("unzip best4.rar best")
+        yield f"an old one: {out!r}", page in s.run("sum best/testdir/LibarchiveAddingTest.html")
+        yield "letters", "\u65b0\u898f\u30c6\u30ad\u30b9\u30c8" in s.run("unzip -l unicode4.rar")
+        out = s.run("unzip big.rar big")
+        yield f"a large file: {out!r}", "2 files" in out and crc(noise) in s.run("sum big/in/noise")
+        for first, folder in ("p.part1.rar", "p1"), ("p.part2.rar", "p2"), ("q.rar", "q"):
+            out = s.run(f"unzip {first} {folder}")
+            yield f"{first} with its other parts: {out!r}", "1 file " in out and page in s.run(f"sum {folder}/LibarchiveAddingTest.html")
+        out = s.run("unzip half.part1.rar half")
+        yield f"a missing part: {out!r}", "damaged" in out and "half/" not in s.run("ls").split()
+        out = s.run("unzip bad.rar bad")
+        yield f"damage is noticed: {out!r}", "damaged" in out and "bad/" not in s.run("ls").split()
+        out = s.run("unzip loop5.rar loop")
+        yield f"a trap for readers: {out!r}", "damaged" in out
+        out = s.run("unzip evil.rar /Documents/x")
+        yield f"nothing gets out of the folder: {out!r}", "not allowed" in out and "evil" not in s.run("ls /System")
+        out = s.run("unzip secret5.rar secret")
+        yield f"passwords are not supported: {out!r}", "not supported for rar" in out and "Password:" not in out
+        yield "they are only read", "but not made" in s.run("zip new.rar solid")
+        s.running("unrar", 0)
+
+        s.run("cp solid5.rar /Documents/a.rar")
+        s.open("files")
+        s.click(500, 223, times=2)
+        s.running("archive")
+        s.settle("archive-rar")
+        s.press("ret")
+        yield "Files opens it, Enter unpacks", eventually(lambda: "36a448ff 4096" in s.run("sum /Documents/a/test6.bin"))
+        s.settle("archive-rar-done")
+
+
 def notifications(tmp, start):
     """The panel with what was shown before, and with what was on the clipboard."""
     HINDI = "\u0928\u092e\u0938\u094d\u0924\u0947"
@@ -4850,6 +4925,7 @@ if __name__ == "__main__":
         "file-manager": (storage, "tabs, search and trash of Files", file_manager),
         "pictures": (storage, "the viewer for pictures", pictures),
         "archives": (storage, "zip and tar", archives),
+        "rar": (storage, "rar archives", rar_archives),
         "notifications": (storage, "notifications and old clipboards", notifications),
         "bad-apps": (storage, "crashing, hanging and lying apps", bad_apps),
         "terminal-tabs": (storage, "tabs, copying and scripts of the world in Terminal", terminal_tabs),

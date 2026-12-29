@@ -644,6 +644,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_clib"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libm",
+]
+
+[[package]]
 name = "vayra_link"
 version = "0.1.0"
 dependencies = [
@@ -679,11 +687,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_rar"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "new_os_hal",
+ "vayra_archive",
+ "vayra_clib",
+]
+
+[[package]]
 name = "vayra_script"
 version = "0.1.0"
 dependencies = [
  "cc",
- "libm",
+ "vayra_clib",
  "vayra_picture",
  "vayra_web",
 ]

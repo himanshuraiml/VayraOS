@@ -1,4 +1,4 @@
-/* The functions of `vayra.h` that are not in Rust (see `src/libc.rs`). */
+/* The functions of `vayra.h` that are not in Rust (see `src/lib.rs`). */
 #include "vayra.h"
 
 size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }

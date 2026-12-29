@@ -1,4 +1,5 @@
-//! Archives: `zip`, `tar`, `tar` packed with `gzip`, and `7z`, which is only read. Everything
+//! Archives: `zip`, `tar`, `tar` packed with `gzip`, and `7z`, which is only read (`rar` has its
+//! own crate). Everything
 //! is read and written piece by piece, so that archives can be larger than the memory. Nothing
 //! in an archive is trusted: names cannot lead outside of the folder it is unpacked into.
 #![cfg_attr(not(test), no_std)]
@@ -60,6 +61,8 @@ pub enum Format {
     TarGz,
     /// Is only read.
     Seven,
+    /// Is only read, and not here: see `vayra_rar`.
+    Rar,
 }
 
 impl Format {
@@ -70,6 +73,7 @@ impl Format {
         match () {
             _ if ends(&[".zip"]) => Some(Self::Zip),
             _ if ends(&[".7z"]) => Some(Self::Seven),
+            _ if ends(&[".rar"]) => Some(Self::Rar),
             _ if ends(&[".tar"]) => Some(Self::Tar),
             _ if ends(&[".tar.gz", ".tgz"]) => Some(Self::TarGz),
             _ => None,
@@ -80,25 +84,100 @@ impl Format {
 /// The name of an archive without its ending: a good name for a folder.
 pub fn stem(name: &str) -> &str {
     let small = name.to_ascii_lowercase();
-    let end = [".tar.gz", ".tgz", ".tar", ".zip", ".7z"].iter().find(|e| small.ends_with(*e));
-    end.map_or(name, |e| &name[..name.len() - e.len()])
+    let end = [".tar.gz", ".tgz", ".tar", ".zip", ".7z", ".rar"].iter().find(|e| small.ends_with(*e));
+    let stem = end.map_or(name, |e| &name[..name.len() - e.len()]);
+    match part_number(name) {
+        Some((start, _)) if start > 0 => &name[..start],
+        _ => stem,
+    }
+}
+
+/// If it is one of the parts of an archive (`name.part2.rar`): where that begins in the name, and the digits.
+fn part_number(name: &str) -> Option<(usize, &str)> {
+    let small = name.to_ascii_lowercase();
+    let start = small.strip_suffix(".rar")?.rfind(".part")?;
+    let digits = &name[start + 5..name.len() - 4];
+    let is_number = (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    is_number.then_some((start, digits))
+}
+
+/// Names of the other files that a `rar` archive can go on in, in their order. `None`: there are no more.
+pub fn next_part(first: &str, number: usize) -> Option<String> {
+    if let Some((start, digits)) = part_number(first) {
+        let next = format!("{:0width$}", number + 1, width = digits.len());
+        return Some(format!("{}{next}.rar", &first[..start + 5]));
+    }
+    // `.rar`, `.r00` to `.r99`, `.s00` and so on.
+    let letter = (b'r'..=b'z').nth((number - 1) / 100)? as char;
+    Some(format!("{}.{letter}{:02}", &first[..first.len() - 4], (number - 1) % 100))
+}
+
+/// The first part of a `rar` archive, of which `name` is one.
+pub fn first_part(name: &str) -> String {
+    match part_number(name) {
+        Some((start, digits)) => format!("{}{:0width$}{}", &name[..start + 5], 1, &name[name.len() - 4..], width = digits.len()),
+        None => name.into(),
+    }
 }
 
 /// A name from an archive, unless it would lead out of the folder.
-fn safe_name(name: &str) -> Result<String> {
-    let unsafe_name = || format!("the name {name:?} is not allowed");
+pub fn clean_name(name: &str) -> Result<String> {
+    let not_allowed = || format!("the name {name:?} is not allowed");
     if name.starts_with(['/', '\\']) || name.chars().any(char::is_control) || name.len() > MAX_NAME {
-        return Err(unsafe_name());
+        return Err(not_allowed());
     }
     let mut parts = Vec::new();
     for part in name.split(['/', '\\']) {
         match part {
             "" | "." => {}
-            ".." => return Err(unsafe_name()),
+            ".." => return Err(not_allowed()),
             part => parts.push(part),
         }
     }
     Ok(parts.join("/"))
+}
+
+/// Passes on what a decoder says that is not trusted: only names that lead nowhere else, exactly
+/// as much as was announced, and everything in its order.
+pub struct Guard<'a> {
+    sink: &'a mut dyn Sink,
+    /// What is still to come of the entry that is wanted.
+    left: Option<u64>,
+}
+
+impl<'a> Guard<'a> {
+    pub fn new(sink: &'a mut dyn Sink) -> Self {
+        Self { sink, left: None }
+    }
+
+    /// Whether everything was complete.
+    pub fn is_done(&self) -> bool {
+        self.left.is_none()
+    }
+}
+
+impl Sink for Guard<'_> {
+    fn begin(&mut self, entry: &Entry) -> Result<bool> {
+        let is_fine = self.left.is_none() && !entry.name.is_empty() && clean_name(&entry.name)? == entry.name;
+        if !is_fine || (entry.is_folder && entry.size > 0) {
+            return Err(DAMAGED.into());
+        }
+        let wanted = self.sink.begin(entry)?;
+        self.left = wanted.then_some(entry.size);
+        Ok(wanted)
+    }
+
+    fn data(&mut self, part: &[u8]) -> Result<()> {
+        self.left = Some(self.left.and_then(|l| l.checked_sub(part.len() as u64)).ok_or(DAMAGED)?);
+        self.sink.data(part)
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if self.left.take() != Some(0) {
+            return Err(DAMAGED.into());
+        }
+        self.sink.end()
+    }
 }
 
 const DAMAGED: &str = "the archive is damaged";
@@ -125,6 +204,7 @@ pub fn read(format: Format, source: &mut dyn Source, password: &str, sink: &mut 
         Format::Tar => read_tar(&mut Plain { source, at: 0, end: u64::MAX }, sink),
         Format::TarGz => read_tar(&mut Gzip::open(source)?, sink),
         Format::Seven => seven::read(source, password, sink),
+        Format::Rar => Err("rar is not read here".into()),
     }
 }
 
@@ -427,7 +507,7 @@ fn read_tar(from: &mut dyn Stream, sink: &mut dyn Sink) -> Result<()> {
         let name = long_name.take().unwrap_or(name);
         let size = long_size.take().unwrap_or(own_size);
         let is_folder = block[156] == b'5' || name.ends_with('/');
-        let entry = Entry { name: safe_name(&name)?, size: if is_folder { 0 } else { size }, is_folder };
+        let entry = Entry { name: clean_name(&name)?, size: if is_folder { 0 } else { size }, is_folder };
         // Links and devices are left out, and so is the folder itself.
         let known = matches!(block[156], 0 | b'0' | b'5' | b'7') && !entry.name.is_empty();
         if !known || !sink.begin(&entry)? || is_folder {
@@ -504,7 +584,7 @@ fn read_zip(source: &mut dyn Source, password: &str, sink: &mut dyn Sink) -> Res
             return Err(LARGE.into());
         }
         let is_folder = name.ends_with(['/', '\\']);
-        let entry = Entry { name: safe_name(&name)?, size, is_folder };
+        let entry = Entry { name: clean_name(&name)?, size, is_folder };
         if entry.name.is_empty() {
             continue;
         }
@@ -688,8 +768,8 @@ impl Packed {
 
 impl<'a> Writer<'a> {
     pub fn new(format: Format, out: &'a mut dyn Output, time: u64) -> Result<Self> {
-        if format == Format::Seven {
-            return Err("7z archives can be opened, but not made".into());
+        if matches!(format, Format::Seven | Format::Rar) {
+            return Err("7z and rar archives can be opened, but not made".into());
         }
         let mut out = Counted { out, len: 0 };
         let mut gzip = None;
@@ -951,6 +1031,51 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_rar_archives_have_names() {
+        assert_eq!(next_part("a.part1.rar", 1).unwrap(), "a.part2.rar");
+        assert_eq!(next_part("a.part1.rar", 9).unwrap(), "a.part10.rar");
+        assert_eq!(next_part("a.Part001.rar", 9).unwrap(), "a.Part010.rar");
+        assert_eq!(next_part("a.rar", 1).unwrap(), "a.r00");
+        assert_eq!(next_part("a.rar", 101).unwrap(), "a.s00");
+        assert_eq!(next_part("a.rar", 901), None);
+        assert_eq!(first_part("a.part03.rar"), "a.part01.rar");
+        assert_eq!((first_part("a.party.rar"), first_part("a.rar")), ("a.party.rar".into(), "a.rar".into()));
+        assert_eq!((stem("a.part03.rar"), stem("a.part.rar"), stem("b.RAR"), stem("é.part1.rar")), ("a", "a.part", "b", "é"));
+        assert_eq!(Format::of("x.RAR"), Some(Format::Rar));
+    }
+
+    #[test]
+    fn a_guard_lets_only_through_what_is_right() {
+        struct Yes;
+        impl Sink for Yes {
+            fn begin(&mut self, _: &Entry) -> Result<bool> {
+                Ok(true)
+            }
+            fn data(&mut self, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let entry = |name: &str, size| Entry { name: name.into(), size, is_folder: false };
+        let mut sink = Yes;
+        for name in ["", "../x", "/x", "a//b", "a/./b", "a/../b", "a\\b"] {
+            assert!(Guard::new(&mut sink).begin(&entry(name, 1)).is_err(), "{name}");
+        }
+        let mut guard = Guard::new(&mut sink);
+        assert!(guard.data(&[]).is_err() && guard.end().is_err());
+        assert!(guard.begin(&entry("a/b", 3)).unwrap() && !guard.is_done());
+        assert!(guard.data(&[1, 2]).is_ok() && guard.begin(&entry("c", 1)).is_err());
+        assert!(guard.data(&[1]).is_ok() && guard.end().is_ok() && guard.is_done());
+        guard.begin(&entry("d", 1)).unwrap();
+        assert!(guard.data(&[1, 2]).is_err());
+        let mut guard = Guard::new(&mut sink);
+        guard.begin(&entry("d", 1)).unwrap();
+        assert!(guard.end().is_err());
+    }
+
+    #[test]
     fn packs_and_unpacks() {
         for format in [Format::Zip, Format::Tar, Format::TarGz] {
             let packed = pack(format);
@@ -1001,9 +1126,9 @@ mod tests {
 
     #[test]
     fn damage_is_noticed_and_harmless() {
-        assert_eq!(safe_name("./a//b/").unwrap(), "a/b");
+        assert_eq!(clean_name("./a//b/").unwrap(), "a/b");
         for name in ["/etc", "../a", "a/../../b", "a\\..\\b", "\\a", "a\nb"] {
-            assert!(safe_name(name).is_err(), "{name}");
+            assert!(clean_name(name).is_err(), "{name}");
         }
         for format in [Format::Zip, Format::TarGz] {
             let mut packed = pack(format);

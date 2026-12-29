@@ -30,6 +30,7 @@ pub mod settings;
 pub mod time;
 pub mod trees;
 pub mod ui;
+pub mod unrar;
 pub mod windows;
 
 pub use heap::{map_mem, unmap_mem};

@@ -1,5 +1,5 @@
-//! Archives (`zip`, `7z`, `tar`, `tar.gz`) on the disk: looking into them, unpacking and
-//! making them. The formats themselves are in `vayra_archive`.
+//! Archives (`zip`, `7z`, `rar`, `tar`, `tar.gz`) on the disk: looking into them, unpacking and
+//! making them. The formats themselves are in `vayra_archive`, and `rar` in a program of its own.
 
 use alloc::format;
 use alloc::string::String;
@@ -11,7 +11,7 @@ pub use vayra_archive::{is_about_password, stem, Entry, Format, NEEDS_PASSWORD};
 
 use crate::files::{self, file_name, join, FileError, FsError, Kind};
 use crate::trees::{self, say, Outcome};
-use crate::unix_time;
+use crate::{unix_time, unrar};
 
 /// How far something is that runs in another thread.
 #[derive(Default)]
@@ -38,32 +38,69 @@ impl Progress {
 }
 
 struct Disk<'a> {
-    path: &'a str,
-    size: u64,
+    /// The files that it is in, one after the other, with their sizes.
+    parts: Vec<(String, u64)>,
     progress: &'a Progress,
+}
+
+impl Disk<'_> {
+    fn add(&mut self, path: String) -> Outcome {
+        let stat = say(&path, files::stat(&path))?;
+        if stat.kind == Kind::Dir {
+            return Err(format!("{path}: is a folder"));
+        }
+        self.parts.push((path, stat.size));
+        Ok(())
+    }
+
+    /// Adds the other files of a `rar` archive.
+    fn add_parts(&mut self) -> Outcome {
+        let first = self.parts[0].0.clone();
+        while let Some(next) = archive::next_part(&first, self.parts.len()).filter(|n| files::stat(n).is_ok()) {
+            self.add(next)?;
+        }
+        Ok(())
+    }
 }
 
 impl Source for Disk<'_> {
     fn size(&self) -> u64 {
-        self.size
+        self.parts.iter().fold(0, |sum, p| sum.saturating_add(p.1))
     }
 
     fn read(&mut self, at: u64) -> Result<Vec<u8>, String> {
         self.progress.check()?;
-        let part = say(self.path, files::read(self.path, at))?;
-        self.progress.done.fetch_max(at.saturating_add(part.len() as u64), Ordering::Relaxed);
-        Ok(part)
+        let mut within = at;
+        for (path, size) in &self.parts {
+            if within >= *size {
+                within -= size;
+                continue;
+            }
+            let mut part = say(path, files::read(path, within))?;
+            // It may have grown meanwhile.
+            part.truncate((size - within).min(part.len() as u64) as usize);
+            self.progress.done.fetch_max(at.saturating_add(part.len() as u64), Ordering::Relaxed);
+            return Ok(part);
+        }
+        Ok(Vec::new())
     }
 }
 
 fn read(path: &str, password: &str, sink: &mut dyn Sink, progress: &Progress) -> Outcome {
-    let format = Format::of(path).ok_or_else(|| format!("{path}: only zip, 7z, tar and tar.gz are supported"))?;
-    let stat = say(path, files::stat(path))?;
-    if stat.kind == Kind::Dir {
-        return Err(format!("{path}: is a folder"));
+    let format = Format::of(path).ok_or_else(|| format!("{path}: only zip, 7z, rar, tar and tar.gz are supported"))?;
+    let mut disk = Disk { parts: Vec::new(), progress };
+    if format == Format::Rar {
+        // Any of the parts can be opened.
+        disk.add(archive::first_part(path))?;
+        disk.add_parts()?;
+    } else {
+        disk.add(path.into())?;
     }
-    progress.total.store(stat.size, Ordering::Relaxed);
-    let result = archive::read(format, &mut Disk { path, size: stat.size, progress }, password, sink);
+    progress.total.store(disk.size(), Ordering::Relaxed);
+    let result = match format {
+        Format::Rar => unrar::read(&mut disk, sink, &|| progress.check()),
+        _ => archive::read(format, &mut disk, password, sink),
+    };
     result.map_err(|e| if e.starts_with('/') || e == "Cancelled" { e } else { format!("{path}: {e}") })
 }
 

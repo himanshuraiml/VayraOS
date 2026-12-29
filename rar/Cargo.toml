@@ -1,0 +1,13 @@
+[package]
+name = "vayra_rar"
+version = "0.1.0"
+edition = "2021"
+description = "Reads .rar archives, with the readers of libarchive."
+
+[dependencies]
+new_os_hal = { path = "../hal" }
+vayra_archive = { path = "../archive" }
+vayra_clib = { path = "../clib" }
+
+[build-dependencies]
+cc = "1"

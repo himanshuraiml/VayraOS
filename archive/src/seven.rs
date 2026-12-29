@@ -659,7 +659,7 @@ fn unpack(shared: &Shared, all: &[Folder], files: Vec<File>, sink: &mut dyn Sink
             (open, skipped) = (None, 0);
         }
         let size = part.map_or(0, |(_, _, what)| what.0);
-        let entry = Entry { name: safe_name(&file.name)?, size, is_folder: file.is_folder };
+        let entry = Entry { name: clean_name(&file.name)?, size, is_folder: file.is_folder };
         if entry.name.is_empty() || !sink.begin(&entry)? {
             skipped += size;
             continue;

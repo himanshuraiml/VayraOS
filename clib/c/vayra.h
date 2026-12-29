@@ -1,4 +1,4 @@
-/* All that QuickJS uses of a C library. Every file sees this first. Names get a prefix,
+/* The little that the C code in VayraOS uses of a C library. Every file sees this first. Names get a prefix,
    so that they cannot be mixed up with those of other libraries. */
 #pragma once
 #include <float.h>
@@ -32,11 +32,18 @@ char *strstr(const char *, const char *);
 void *memchr(const void *, int, size_t);
 double strtod(const char *, char **);
 
-/* The engine gets its memory from the bridge, never from here. */
+/* QuickJS gets its memory from its bridge, never from here. */
+#ifdef VS_NO_MALLOC
 #define malloc vs_no_malloc
 #define calloc vs_no_calloc
 #define realloc vs_no_realloc
 #define free vs_no_free
+#else
+#define malloc vs_malloc
+#define calloc vs_calloc
+#define realloc vs_realloc
+#define free vs_free
+#endif
 #define abort vs_abort
 #define exit(n) vs_abort()
 #define alloca __builtin_alloca
@@ -123,7 +130,7 @@ double vs_modf(double, double *);
 #define PRIu32 "u"
 #define PRIx32 "x"
 
-/* Only named, never called: clock and random numbers come from the bridge. */
+/* Only named, never called: clocks and random numbers come from elsewhere. */
 typedef long time_t;
 struct timeval { time_t tv_sec; long tv_usec; };
 struct timespec { time_t tv_sec; long tv_nsec; };

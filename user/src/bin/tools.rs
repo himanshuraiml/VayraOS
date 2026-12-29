@@ -108,7 +108,7 @@ fn main(_: u64) -> u32 {
 }
 
 const ZIP: &str = "usage: zip ARCHIVE FILE...";
-const UNZIP: &str = "usage: unzip [-l] [-o] [-P PASSWORD] ARCHIVE [FOLDER]   (-l lists, -o replaces files; also for 7z and tar)";
+const UNZIP: &str = "usage: unzip [-l] [-o] [-P PASSWORD] ARCHIVE [FOLDER]   (-l lists, -o replaces files; also for 7z, rar and tar)";
 const TAR: &str = "usage: tar -c|-x|-t [-z] -f ARCHIVE [-C FOLDER] [FILE...]";
 
 fn archive_tool(name: &str, args: &[String]) -> Outcome {
