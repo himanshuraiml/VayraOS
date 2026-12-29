@@ -2,10 +2,18 @@
 name = "vayra_video"
 version = "0.1.0"
 edition = "2021"
-description = "Decodes the pictures of videos: AV1 with dav1d, VP8 and VP9 with libvpx."
+description = "Decodes the pictures of videos: AV1 with dav1d, VP8 and VP9 with libvpx, H.264 and H.265 with rust_h264 and rust_h265."
+
+[features]
+# Patents cover these two: see docs/CODECS.md.
+default = ["h264", "h265"]
+h264 = ["dep:rust_h264"]
+h265 = ["dep:rust_h265"]
 
 [dependencies]
 vayra_clib = { path = "../clib" }
+rust_h264 = { version = "=0.6.1", default-features = false, optional = true }
+rust_h265 = { path = "h265", optional = true }
 
 [build-dependencies]
 cc = "1"

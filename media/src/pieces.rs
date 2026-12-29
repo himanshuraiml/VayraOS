@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::mp4::{self, number};
 use crate::webm::{self, head, id, vint, Inside};
+use crate::units::Setup;
 use crate::{Codec, Source};
 
 type Result<T> = core::result::Result<T, String>;
@@ -31,8 +32,9 @@ pub enum Kind {
 pub struct About {
     pub number: u64,
     pub kind: Kind,
-    /// What its decoder has to know.
+    /// What the decoder of sound has to know, and that of pictures.
     pub config: Vec<u8>,
+    pub setup: Setup,
     pub size: (u32, u32),
 }
 
@@ -41,6 +43,8 @@ pub struct About {
 pub struct Piece {
     pub track: u64,
     pub time: i64,
+    /// Grows in the order of decoding by as much as the times do, if it is said.
+    pub decoded: Option<i64>,
     /// How long it is seen or heard, if that is said.
     pub lasts: Option<u64>,
     pub is_key: bool,
@@ -199,7 +203,7 @@ impl Webm {
         let mut add = |i: usize, data: &[u8], lasts: Option<u64>| {
             // Those that stand together are told apart by their time, at least.
             let time = time + i as i64 * each.max(1) as i64;
-            found.push(Found::Piece(Piece { track, time, lasts: lasts.or(Some(each).filter(|e| *e > 0)), is_key, data: data.to_vec() }));
+            found.push(Found::Piece(Piece { track, time, decoded: None, lasts: lasts.or(Some(each).filter(|e| *e > 0)), is_key, data: data.to_vec() }));
         };
         if flags & 6 == 0 {
             return add(0, content, lasts);
@@ -224,18 +228,18 @@ fn about(track: webm::Track) -> Result<About> {
         "V_AV1" => Kind::Pictures(Codec::Av1),
         "V_VP8" => Kind::Pictures(Codec::Vp8),
         "V_VP9" => Kind::Pictures(Codec::Vp9),
+        "V_MPEG4/ISO/AVC" => Kind::Pictures(Codec::H264),
+        "V_MPEGH/ISO/HEVC" => Kind::Pictures(Codec::H265),
         "A_OPUS" => Kind::Opus,
         "A_VORBIS" => Kind::Vorbis,
         "A_AAC" => Kind::Aac,
         other => return Err(alloc::format!("{} cannot be played", printable(other.as_bytes()))),
     };
-    // Four bytes describe it, then comes what the decoder reads.
-    let config = match kind {
-        Kind::Pictures(Codec::Av1) => track.config.get(4..).unwrap_or(&[]).to_vec(),
-        Kind::Pictures(_) => Vec::new(),
-        _ => track.config,
+    let (config, setup) = match kind {
+        Kind::Pictures(codec) => (Vec::new(), Setup::of(codec, &track.config).ok_or(DAMAGED)?),
+        _ => (track.config, Setup::default()),
     };
-    Ok(About { number: track.number, kind, config, size: track.size })
+    Ok(About { number: track.number, kind, config, setup, size: track.size })
 }
 
 fn printable(name: &[u8]) -> String {
@@ -266,6 +270,7 @@ struct Sample {
     at: u64,
     len: u32,
     time: i64,
+    decoded: i64,
     lasts: u64,
     is_key: bool,
 }
@@ -349,7 +354,7 @@ impl Mp4 {
                 return Ok(Next::Wait(from.min(data.len() as u64) as usize));
             }
             let content = &data[from as usize..][..s.len as usize];
-            found.push(Found::Piece(Piece { track: s.track, time: s.time, lasts: Some(s.lasts), is_key: s.is_key, data: content.to_vec() }));
+            found.push(Found::Piece(Piece { track: s.track, time: s.time, decoded: Some(s.decoded), lasts: Some(s.lasts), is_key: s.is_key, data: content.to_vec() }));
             let len = from as usize + content.len();
             self.samples.pop_front();
             return Ok(Next::Done(len));
@@ -459,7 +464,7 @@ impl Mp4 {
                     let later = take(0x800)?.map_or(0, |l| l as i32 as i64);
                     let shown = micros(time + later, track.steps);
                     let lasts_us = micros(lasts as i64, track.steps) as u64;
-                    samples.push(Sample { track: track.number, at: place, len, time: shown, lasts: lasts_us, is_key: flags & 0x1_0000 == 0 });
+                    samples.push(Sample { track: track.number, at: place, len, time: shown, decoded: micros(time, track.steps), lasts: lasts_us, is_key: flags & 0x1_0000 == 0 });
                     time += lasts as i64;
                     place = place.saturating_add(len as u64);
                 }
@@ -510,7 +515,6 @@ fn start_of(list: &[u8], steps: u64, whole: u64) -> i64 {
 fn describe(tables: &[u8], own: u64, is_film: bool) -> Result<About> {
     let kinds = find(tables, &[b"stsd"]).and_then(|k| k.get(8..)).ok_or(DAMAGED)?;
     let (name, entry) = Boxes(kinds).next().ok_or(DAMAGED)?;
-    let new = |kind, config, size| Ok(About { number: own, kind, config, size });
     if matches!(&name, b"encv" | b"enca") {
         return Err("this film is protected".into());
     }
@@ -519,11 +523,14 @@ fn describe(tables: &[u8], own: u64, is_film: bool) -> Result<About> {
             b"av01" => Codec::Av1,
             b"vp08" => Codec::Vp8,
             b"vp09" => Codec::Vp9,
+            b"avc1" | b"avc3" => Codec::H264,
+            b"hvc1" | b"hev1" => Codec::H265,
             _ => return Err(alloc::format!("films of the kind {} cannot be shown", printable(&name))),
         };
         let size = (word(entry, 22).ok_or(DAMAGED)? & 0xFFFF, word(entry, 24).ok_or(DAMAGED)? & 0xFFFF);
-        let config = entry.get(78..).and_then(|e| find(e, &[b"av1C"])).and_then(|c| c.get(4..)).filter(|_| codec == Codec::Av1);
-        return new(Kind::Pictures(codec), config.unwrap_or(&[]).to_vec(), size);
+        let config = entry.get(78..).and_then(|e| find(e, &[mp4::config_name(&name)]));
+        let setup = Setup::of(codec, config.unwrap_or(&[])).ok_or(DAMAGED)?;
+        return Ok(About { number: own, kind: Kind::Pictures(codec), config: Vec::new(), setup, size });
     }
     if &name == b"Opus" {
         let about = entry.get(28..).and_then(|e| find(e, &[b"dOps"])).filter(|c| c.len() >= 11).ok_or(DAMAGED)?;
@@ -534,8 +541,8 @@ fn describe(tables: &[u8], own: u64, is_film: bool) -> Result<About> {
             config.extend(part.iter().rev());
         }
         config.extend(&about[10..]);
-        return new(Kind::Opus, config, (0, 0));
+        return Ok(About { number: own, kind: Kind::Opus, config, setup: Setup::default(), size: (0, 0) });
     }
     let config = mp4::Mp4::config(&mut Slice(tables), (0, tables.len() as u64))?;
-    new(Kind::Aac, config, (0, 0))
+    Ok(About { number: own, kind: Kind::Aac, config, setup: Setup::default(), size: (0, 0) })
 }

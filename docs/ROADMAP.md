@@ -327,6 +327,8 @@ only passes unit tests does not count.
 - `video/` holds the decoders for films, unchanged and without what makes films: dav1d 1.6.0 for AV1 (`dav1d/`) and
   libvpx 1.17.0 for VP8 and VP9 (`libvpx/`), both BSD licence. Their fast code for ARM is used; on PCs it is
   only C. `scripts/vpx_headers.py` copies libvpx and writes the headers that its own build would make.
+  H.264 is decoded by `rust_h264` 0.6.1, H.265 by `rust_h265` 0.5.0 (`h265/`, its README says what we changed), both in Rust
+  and under the MIT licence. `VAYRA_WITHOUT="h264 h265" scripts/run.sh` builds a system without them.
 - Our own code finds the packets in WebM and MP4 files (`media/src/webm.rs`, `mp4.rs`). `websound`, started by
   the Browser, loads the file and plays the sound; `decoder`, started by `websound` or Videos, gets packets and gives
   pictures, and can do nothing else. The sound is the clock, and pictures that come too late are left out
@@ -415,8 +417,8 @@ only passes unit tests does not count.
 - Summer time is not added by itself, and the clock of the computer is taken as world time (UTC). Windows
   keeps local time there, so the clock may be wrong by the time zone.
 
-- Films: AV1, VP8 and VP9 in WebM or MP4. Of H.264 and H.265, which most MP4 files have, only the sound is
-  played: they are covered by patents. Films in pages cannot fill the screen.
+- Films: AV1, VP8, VP9, H.264 and H.265 in WebM or MP4. Patents cover H.264 and H.265: read `docs/CODECS.md` before a
+  system with them is given away or sold. No H.264 with full colours (4:4:4). Films in pages cannot fill the screen.
 - Videos: subtitles that are inside of a film are not shown, and there is no choice between several sounds, no
   other speed and no list of films to play one after the other. There is one window.
 - Browser: no AVIF pictures. Of colours that flow into each other, only the first is shown behind
@@ -430,8 +432,9 @@ only passes unit tests does not count.
   a page puts together from pieces (`MediaSource`, as YouTube and DASH players do). No HLS, no protected films (DRM),
   no other speed, and texts of subtitles are not shown. At most 6 for each page. A film starts only after a click.
 - YouTube: search, pages and films work, but its server stops sending a film after about 45 seconds, because it wants a
-  proof that the browser is one it knows. We do not imitate one. Sites that only have H.264 (Vimeo, Dailymotion,
-  PeerTube, the Internet Archive and most others) show their pages, but no pictures of the films.
+  proof that the browser is one it knows. We do not imitate one. Films in H.264 were tried with files of
+  PeerTube, whole and in pieces. The page of PeerTube itself stays empty, and that of Dailymotion was not tried again. Vimeo and others
+  ask for a proof against robots at times, and their protected films (DRM) cannot be played. `indexedDB` is there, but says that it has no database.
 - Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
   other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep
   (`localStorage`) is lost with them. With `sandbox`, scripts run only if it says both `allow-scripts` and

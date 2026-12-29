@@ -1,0 +1,13 @@
+[package]
+name = "rust_h265"
+version = "0.5.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pictures of H.265 films, by roticv (https://github.com/roticv/rust_h265). See README.md for what differs."
+
+[dependencies]
+std = { package = "vayra_h265_std", path = "std" }
+
+[lib]
+test = false
+doctest = false

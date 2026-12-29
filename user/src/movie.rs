@@ -184,6 +184,9 @@ fn start_decoder(codec: Codec, pipe: Option<Pipe>) -> Result<Decoder, String> {
         Codec::Av1 => "av1",
         Codec::Vp8 => "vp8",
         Codec::Vp9 => "vp9",
+        Codec::H264 if vayra_video::Codec::H264.is_here() => "h264",
+        Codec::H265 if vayra_video::Codec::H265.is_here() => "h265",
+        Codec::H264 | Codec::H265 => return Err("this system was built without what shows H.264 or H.265".into()),
     };
     Decoder::start(kind, None, pipe).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))
 }
@@ -200,13 +203,23 @@ struct Pictures<S> {
     /// The next packet, read already to know when it is.
     ahead: Option<Packet>,
     at_end: bool,
-    at_work: usize,
+    /// Times of the packets that the decoder has.
+    at_work: VecDeque<u64>,
     /// When the decoder last said something.
     heard: u64,
+    /// By time. Some are decoded after others that are shown later.
     ready: VecDeque<Shown>,
     /// Nothing was shown since it went to another place.
     is_new: bool,
-    /// Times of the last packet, of the last one that is to be seen, and of the last jump.
+    /// The time of the picture that was shown last.
+    shown: u64,
+    /// Where it began to decode, once that is known: what is shown before needs others that
+    /// were left out.
+    start: Option<u64>,
+    /// The place of the last packet, and the latest time of all since the start.
+    sent: Option<u64>,
+    latest: u64,
+    /// The latest times of a packet, of one that is to be seen, and of the last jump.
     last: u64,
     seen: u64,
     jumped: u64,
@@ -230,10 +243,14 @@ impl<S: Source> Pictures<S> {
             generation: 0,
             ahead: None,
             at_end: false,
-            at_work: 0,
+            at_work: VecDeque::new(),
             heard: time_ms(),
             ready: VecDeque::new(),
             is_new: true,
+            shown: 0,
+            start: None,
+            sent: None,
+            latest: 0,
             last: 0,
             seen: 0,
             jumped: 0,
@@ -243,7 +260,7 @@ impl<S: Source> Pictures<S> {
 
     /// Everything was shown, or nothing more will be.
     fn is_over(&self) -> bool {
-        self.decoder.is_none() || self.at_end && self.ahead.is_none() && self.at_work == 0 && self.ready.is_empty()
+        self.decoder.is_none() || self.at_end && self.ahead.is_none() && self.at_work.is_empty() && self.ready.is_empty()
     }
 
     /// It is not known yet what comes next.
@@ -257,6 +274,7 @@ impl<S: Source> Pictures<S> {
         self.ready.clear();
         (self.ahead, self.at_end, self.is_new) = (None, false, true);
         (self.last, self.seen, self.jumped) = (ms, ms, ms);
+        (self.start, self.sent, self.latest) = (None, None, 0);
         Ok(())
     }
 
@@ -264,14 +282,18 @@ impl<S: Source> Pictures<S> {
     fn says(&mut self, message: &[u8], cap: Option<Cap>) {
         self.heard = time_ms();
         match message.first() {
-            Some(&report::DONE) => self.at_work = self.at_work.saturating_sub(1),
+            Some(&report::DONE) => {
+                self.at_work.pop_front();
+            }
             Some(&report::PICTURE) if message.len() == PICTURE_LEN => {
                 let short = |at: usize| u32::from_le_bytes([message[at], message[at + 1], message[at + 2], message[at + 3]]);
                 let time = short(5) as u64 | (short(9) as u64) << 32;
                 let Some(pixels) = cap else { return };
                 let picture = Shown { time, size: (short(13), short(17)), pixels };
-                if short(1) == self.generation && self.ready.len() < MAX_READY * 2 {
-                    self.ready.push_back(picture);
+                let is_late = !self.is_new && time < self.shown;
+                if short(1) == self.generation && self.ready.len() < MAX_READY * 2 && !is_late {
+                    let at = self.ready.partition_point(|p| p.time <= time);
+                    self.ready.insert(at, picture);
                 }
                 return;
             }
@@ -285,7 +307,7 @@ impl<S: Source> Pictures<S> {
     /// Gives the decoder more to do. `now`: what is heard.
     fn pump(&mut self, now: u64) -> Result<(), String> {
         let Some(mut orders) = self.decoder.as_ref().map(|d| d.orders) else { return Ok(()) };
-        if self.at_work > 0 && time_ms() > self.heard + QUIET_MS {
+        if !self.at_work.is_empty() && time_ms() > self.heard + QUIET_MS {
             self.heard = time_ms();
             if orders.try_send(&[order::LOOK, 0]) == Err(SysError::Closed) {
                 self.decoder = None;
@@ -295,7 +317,7 @@ impl<S: Source> Pictures<S> {
         if now > self.last + FAR_BEHIND_MS && now > self.jumped + FAR_BEHIND_MS && !self.at_end {
             self.jump(now)?;
         }
-        while self.at_work < MAX_AT_WORK && self.has_room() {
+        while self.at_work.len() < MAX_AT_WORK && self.has_room() {
             let packet = match self.ahead.take() {
                 Some(packet) => packet,
                 None if self.at_end => break,
@@ -310,7 +332,7 @@ impl<S: Source> Pictures<S> {
             let kind = self.movie.kind_of(&packet);
             if kind.0 != self.kind.0 {
                 // First, the pictures that the old one still makes.
-                if self.at_work > 0 {
+                if !self.at_work.is_empty() {
                     self.ahead = Some(packet);
                     break;
                 }
@@ -322,17 +344,20 @@ impl<S: Source> Pictures<S> {
             self.kind = kind;
             self.ahead = self.movie.next(&mut self.source)?;
             self.at_end = self.ahead.is_none() && !self.movie.waits();
-            // Nobody would see it, as the next one is shown already.
-            let late = self.ahead.as_ref().is_some_and(|a| a.time <= now);
-            let hidden = late && (self.is_new || packet.time < self.seen + AT_LEAST_MS);
+            // Nobody would see it, as a later one is shown already.
+            let is_later = |time: u64| packet.time < time && time <= now;
+            let late = is_later(self.latest) || self.ahead.as_ref().is_some_and(|a| is_later(a.time));
+            let hidden = packet.time < *self.start.get_or_insert(packet.time) || late && (self.is_new || packet.time < self.seen + AT_LEAST_MS);
             if !hidden {
-                self.seen = packet.time;
+                self.seen = self.seen.max(packet.time);
             }
-            self.last = packet.time;
+            self.latest = self.latest.max(packet.time);
+            self.last = self.last.max(packet.time);
+            self.sent = Some(packet.at);
             let job = Job { generation: self.generation, time: packet.time, hidden, size: self.size };
             let data = self.movie.load(&mut self.source, &packet)?;
             match send_bytes(orders, order::PACKET, &job.write(&data), false) {
-                Ok(()) => self.at_work += 1,
+                Ok(()) => self.at_work.push_back(packet.time),
                 Err(SysError::Closed) => {
                     self.decoder = None;
                     return Err("the decoder has stopped".into());
@@ -340,7 +365,7 @@ impl<S: Source> Pictures<S> {
                 // Damage that heals with the next complete picture.
                 Err(_) => {}
             }
-            if self.at_work == 1 {
+            if self.at_work.len() == 1 {
                 self.heard = time_ms();
             }
         }
@@ -349,11 +374,19 @@ impl<S: Source> Pictures<S> {
 
     /// Whether one more picture can be made in advance.
     fn has_room(&self) -> bool {
-        let count = (self.ready.len() + self.at_work) as u64;
+        let count = (self.ready.len() + self.at_work.len()) as u64;
         let each = self.ready.back().map_or(0, Shown::bytes);
         // The rest of the memory is for others.
         let most = MAX_BYTES.min((free_memory() + self.ready.len() as u64 * each) / 4);
-        count < 2 || count < MAX_READY as u64 && (count + 1) * each <= most
+        // The next one is needed before those that are there: it has to be made even so.
+        let (least, most) = if self.waits_for_earlier() { (4, most * 2) } else { (2, most) };
+        count < least || count < MAX_READY as u64 && (count + 1) * each <= most
+    }
+
+    /// A picture that is shown before the first one here is still to come.
+    fn waits_for_earlier(&self) -> bool {
+        let next = self.ahead.iter().map(|a| a.time).chain(self.at_work.iter().copied()).min();
+        next.is_some_and(|next| self.ready.front().is_some_and(|p| next < p.time))
     }
 
     /// Goes on with a later packet if one can start there.
@@ -361,13 +394,22 @@ impl<S: Source> Pictures<S> {
         self.jumped = now;
         let last = self.last;
         self.movie.seek(&mut self.source, now)?;
+        let mut is_next = self.sent.is_none();
         loop {
             self.ahead = self.movie.next(&mut self.source)?;
-            // Otherwise it stays where it was.
-            if self.ahead.as_ref().is_none_or(|a| a.time > last) {
-                self.at_end = self.ahead.is_none() && !self.movie.waits();
+            let Some(next) = &self.ahead else {
+                self.at_end = !self.movie.waits();
+                return Ok(());
+            };
+            if self.sent.is_none() || next.is_key && next.time > last {
+                (self.start, self.latest) = (None, 0);
                 return Ok(());
             }
+            // It stays where it was, or where it can be only a little later.
+            if is_next || next.time > last + FAR_BEHIND_MS {
+                return Ok(());
+            }
+            is_next = self.sent == Some(next.at);
         }
     }
 
@@ -376,9 +418,10 @@ impl<S: Source> Pictures<S> {
         while self.ready.get(1).is_some_and(|p| p.time <= now) {
             self.ready.pop_front();
         }
-        if self.is_new || self.ready.front()?.time <= now {
+        let next = self.ready.front()?.time;
+        if next <= now || self.is_new && !(self.waits_for_earlier() && self.has_room()) {
             let picture = self.ready.pop_front()?;
-            self.is_new = false;
+            (self.is_new, self.shown) = (false, next);
             return Some(picture);
         }
         None

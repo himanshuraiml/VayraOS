@@ -568,12 +568,12 @@ fn sound() {
 fn films() {
     let mut p = Page::new("<video id=v><source src=x.mp4 type='video/mp4'><source src=y.webm type='video/webm; codecs=&quot;vp9, vorbis&quot;'></video><video id=w><source src=h.webm type='video/webm; codecs=ec-3'><source src=h.mp4 type='video/mp4; codecs=avc1.42E01E'></video><script>
         [v, w] = document.querySelectorAll('video'); v.addEventListener('resize', () => console.log(v.videoWidth, v.videoHeight, v.duration)); v.muted = true;
-        console.log(v.videoWidth, ...['video/webm', 'video/webm; codecs=\"vp8, vorbis\"', 'video/mp4; codecs=\"av01.0.05M.08, mp4a.40.2\"', 'video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"', 'video/x-matroska'].map((t) => v.canPlayType(t) || 'no')); v.play(); w.play()</script>");
+        console.log(v.videoWidth, ...['video/webm', 'video/webm; codecs=\"vp8, vorbis\"', 'video/mp4; codecs=\"av01.0.05M.08, mp4a.40.2\"', 'video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"', 'video/mp4; codecs=\"hvc1.1.6.L93.B0\"', 'video/mp4; codecs=\"avc1.F4001E\"', 'video/x-matroska'].map((t) => v.canPlayType(t) || 'no')); v.play(); w.play()</script>");
     let [v, w] = ["v", "w"].map(|id| p.key(id));
     let asked = p.asked(ask::MEDIA);
     assert!(asked.contains(&format!("{v}|load|https://a.com/dir/y.webm")) && asked.contains(&format!("{w}|load|https://a.com/dir/h.mp4")), "{asked:?}");
     p.tell(tell::MEDIA, &format!("{v}\0ready\01500\0320\0180"));
-    assert_eq!(p.log(), "0 maybe probably probably no no\n320 180 1.5");
+    assert_eq!(p.log(), "0 maybe probably probably probably probably no no\n320 180 1.5");
 }
 
 #[test]
@@ -601,7 +601,7 @@ fn pages_within_pages() {
 #[test]
 fn films_in_pieces() {
     let mut p = Page::new("<video id=v></video><script>v = document.getElementById('v'); for (const t of ['loadedmetadata', 'loadeddata', 'canplay', 'waiting', 'playing', 'seeking', 'seeked', 'ended', 'error']) v.addEventListener(t, () => console.log(t, v.readyState));
-        const kinds = ['video/webm; codecs=\"vp9\"', 'video/webm; codecs=\"vp09.00.51.08.01.01.01.01.00\"', 'video/mp4; codecs=\"av01.0.08M.08\"', 'audio/mp4; codecs=\"mp4a.40.2\"', 'audio/webm; codecs=\"opus\"; channels=2', 'video/mp4; codecs=\"avc1.4D401E\"', 'video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"', 'video/mp4', 'video/mp2t'];
+        const kinds = ['video/webm; codecs=\"vp9\"', 'video/webm; codecs=\"vp09.00.51.08.01.01.01.01.00\"', 'video/mp4; codecs=\"av01.0.08M.08\"', 'audio/mp4; codecs=\"mp4a.40.2\"', 'audio/webm; codecs=\"opus\"; channels=2', 'video/mp4; codecs=\"avc1.4D401E\"', 'video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"', 'video/mp4', 'video/mp2t', 'video/mp4; codecs=\"hvc1.1.6.L93.B0,mp4a.40.2\"', 'video/mp4; codecs=\"avc1.6E001E\"', 'video/webm; codecs=\"avc1.4D401E\"'];
         console.log(kinds.map((t) => +MediaSource.isTypeSupported(t)).join(''));
         m = new MediaSource(); for (const t of ['sourceopen', 'sourceended', 'sourceclose']) m.addEventListener(t, () => console.log(t, m.readyState));
         m.addEventListener('sourceopen', () => { if (window.b) return; m.duration = 9; b = m.addSourceBuffer(kinds[0]); a = m.addSourceBuffer(kinds[4]); for (const t of ['updatestart', 'update', 'updateend', 'error', 'abort']) b.addEventListener(t, () => console.log('b', t, b.updating));
@@ -618,7 +618,7 @@ fn films_in_pieces() {
     let asked = new(&mut p);
     assert!(asked[0].starts_with("pieces|blob:"));
     assert_eq!(asked[1..], ["feed|length|0|0|9000", "feed|add|1|0|1", "feed|add|2|0|1", "feed|append|1|1|0|0||0|1|\u{c8}\u{7}"]);
-    assert_eq!(log(&mut p), "111110000\nsourceopen open\nInvalidStateError\n2 true 0 2\nb updatestart true");
+    assert_eq!(log(&mut p), "111111000100\nsourceopen open\nInvalidStateError\n2 true 0 2\nb updatestart true");
     tell(&mut p, "fed|1|1|1000|0-2000000,3000000-4500000|");
     tell(&mut p, "fed|2|0|1000|500000-3500000|");
     assert_eq!(log(&mut p), "b update false\nb updateend false");

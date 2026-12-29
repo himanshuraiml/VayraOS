@@ -17,8 +17,20 @@ mod tests;
 
 pub use engine::{Engine, Host};
 
+/// Whether films of a kind can be shown, as `dom.js` gets it.
+macro_rules! has {
+    ($name:ident, $feature:literal) => {
+        #[cfg(feature = $feature)]
+        macro_rules! $name { () => { "true" }; }
+        #[cfg(not(feature = $feature))]
+        macro_rules! $name { () => { "false" }; }
+    };
+}
+has!(h264, "h264");
+has!(h265, "h265");
+
 /// The objects of a page, for [`Engine::new`].
-pub const DOM: &str = concat!(include_str!("dom.js"), "\0");
+pub const DOM: &str = concat!("((hasH264, hasH265) => ", include_str!("dom.js"), ")(", h264!(), ", ", h265!(), ")\0");
 
 /// Short names that a page gives to modules (its "import map").
 #[derive(Default)]

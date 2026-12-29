@@ -3025,8 +3025,8 @@ def web_films(tmp, start):
         damaged[where.randrange(600, len(damaged))] = where.randrange(256)
     with Site(tmp) as site:
         site.pages["/a.webm"] = "video/webm", sample("colours.webm")
-        site.pages["/a.mp4"] = "video/mp4", sample("colours.mp4")
-        site.pages["/old.mp4"] = "video/mp4", sample("h264.mp4")
+        site.pages["/a.mp4"] = "video/mp4", sample("colours-h264.mp4")
+        site.pages["/old.mp4"] = "video/mp4", sample("old.mp4")
         site.pages["/bad.webm"] = "video/webm", bytes(damaged)
         # A click on `go` plays or pauses, one next to it goes to a place.
         site.pages["/film"] = "text/html", b"""<body style="margin:0;background:#fff"><div style="display:flex"><div id=go style="width:200px;height:100px;background:#888"></div><div id=to style="width:200px;height:100px;background:#444"></div></div>
@@ -3062,7 +3062,7 @@ def web_films(tmp, start):
             yield "its first picture is there before it plays", s.see(lambda rows: color(rows, first) == "red", 10)
             yield "others stay as they are", s.see(lambda rows: pixel(rows, 180, first) == (255, 255, 255))
             seen = set()
-            yield "one without sound plays by itself, again and again", s.see(lambda rows: seen.add(color(rows, second)) or {"red", "green", "blue"} <= seen, 40 if PC else 15)
+            yield "one with H.264 and without sound plays by itself, again and again", s.see(lambda rows: seen.add(color(rows, second)) or {"red", "green", "blue"} <= seen, 40 if PC else 15)
             s.screenshot("web-films")
             s.click(100, 164)
             out = says("film playing")
@@ -3180,8 +3180,8 @@ def videos(tmp, start):
     heard = f"{tmp}/heard.wav"
     card = sound_card(heard)
     with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
-        site.pages = {"/a.webm": ("video/webm", sample("opus.webm")), "/b.mp4": ("video/mp4", sample("colours.mp4")),
-                      "/old.mp4": ("video/mp4", sample("h264.mp4")),
+        site.pages = {"/a.webm": ("video/webm", sample("opus.webm")), "/b.mp4": ("video/mp4", sample("colours-h265.mp4")),
+                      "/old.mp4": ("video/mp4", sample("old.mp4")),
                       "/a.srt": ("text/plain", b"1\n00:00:00,000 --> 00:01:00,000\n<i>Red, green</i>\nand blue\n")}
         s.until("Desktop ready.")
         for name in ["a.webm", "a.srt", "b.mp4", "old.mp4"]:
@@ -3260,7 +3260,7 @@ def videos(tmp, start):
         out = s.run("ps")
         yield "back in the list nothing is decoded", "decoder" not in out and " video" in out
         s.click(300, 183, times=2)
-        yield "AV1, without sound", shows("green", 8)
+        yield "H.265, without sound", shows("green", 8)
         s.press("n")
         yield "a film that cannot be shown says why", s.see(lambda p: sum(r > 230 and 170 < g < 200 and b < 60 for r, g, b in (pixel(p, x, y) for y in range(98, 114) for x in range(150, 620))) > 100, 5 * slow)
         s.settle("videos-refused")

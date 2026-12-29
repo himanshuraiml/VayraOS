@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use vayra_user::http::Url;
 use vayra_user::media::{order, Report};
 use vayra_user::*;
+use vayra_video::Codec;
 use vayra_web::Document;
 
 use crate::page::Picture;
@@ -241,14 +242,15 @@ pub fn spare(all: &[Media]) -> Option<usize> {
 /// Whether there is any use in loading something of this kind.
 fn is_known(kind: &str) -> bool {
     let kind = kind.to_ascii_lowercase();
-    !["avc1", "avc3", "hvc1", "hev1", "application/", "mpegurl"].iter().any(|k| kind.contains(k))
+    let without = [(Codec::H264, ["avc1", "avc3"]), (Codec::H265, ["hvc1", "hev1"])].into_iter().filter(|c| !c.0.is_here()).flat_map(|c| c.1);
+    !["application/", "mpegurl"].into_iter().chain(without).any(|k| kind.contains(k))
 }
 
 /// The address of what an element plays, as the page says it.
 pub fn address(doc: &Document, n: usize) -> Option<String> {
     let of = |n: usize| doc.attr(n, "src").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let sources = || doc.nodes[n].children.iter().copied().filter(|c| doc.tag(*c) == "source");
-    // What is only called MP4 often has pictures that cannot be shown.
+    // What is only called MP4 can have pictures that cannot be shown.
     let kind = |c: &usize| doc.attr(*c, "type").unwrap_or("").trim();
     let known = || sources().filter(|c| is_known(kind(c)));
     of(n).or_else(|| known().filter(|c| kind(c) != "video/mp4").find_map(of)).or_else(|| known().find_map(of))

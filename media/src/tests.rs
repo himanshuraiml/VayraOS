@@ -532,9 +532,46 @@ fn the_first_pictures_come_with_what_describes_them() {
 }
 
 #[test]
+fn h264_and_h265_are_made_ready_for_their_decoders() {
+    let marks = |data: &[u8]| data.windows(4).filter(|w| *w == [0, 0, 0, 1]).count();
+    for (data, sets) in [(&include_bytes!("samples/steps-h264.mp4")[..], 2), (include_bytes!("samples/steps-h264.mkv"), 2), (include_bytes!("samples/steps-h265.mp4"), 3)] {
+        let mut file = File(data.to_vec());
+        let mut movie = Movie::open(&mut file).unwrap().unwrap();
+        let all = packets(&mut movie, &mut file);
+        assert_eq!((all.len(), all[0].is_key, all[1].is_key), (50, true, false));
+        // They are not in the order of their times, but none is missing.
+        assert!(all.windows(2).any(|w| w[1].time < w[0].time));
+        let mut times: Vec<u64> = all.iter().map(|p| p.time).collect();
+        times.sort();
+        assert!(times.iter().enumerate().all(|(i, t)| *t == i as u64 * 40), "{times:?}");
+        let [first, second] = [0, 1].map(|i| movie.load(&mut file, &all[i]).unwrap());
+        assert!(first.starts_with(&[0, 0, 0, 1]) && marks(&first) > sets && marks(&second) == 1, "{} {}", marks(&first), marks(&second));
+        for (to, from) in [(0, 0), (799, 0), (800, 800), (1599, 800), (1999, 1600)] {
+            movie.seek(&mut file, to).unwrap();
+            let next = movie.next(&mut file).unwrap().unwrap();
+            assert_eq!((next.time, next.is_key), (from, true));
+        }
+    }
+}
+
+#[test]
+fn damaged_descriptions_and_packets_of_units() {
+    use crate::units::Setup;
+    let set = [1, 100, 0, 30, 0xFF, 0xE1, 0, 2, 0x67, 9, 1, 0, 1, 0x68];
+    let setup = Setup::of(Codec::H264, &set).unwrap();
+    assert_eq!(setup.config, [0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68]);
+    assert_eq!(setup.packet(&[0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 200, 6, 7], false), [0, 0, 0, 1, 5, 0, 0, 0, 1, 6, 7]);
+    assert!((0..set.len()).all(|len| Setup::of(Codec::H264, &set[..len]).is_none()));
+    assert!((0..24).all(|len| Setup::of(Codec::H265, &[0xFF; 24][..len]).is_none()));
+    // Lengths of two bytes.
+    let setup = Setup::of(Codec::H264, &[1, 100, 0, 30, 0xFD, 0xE0, 0]).unwrap();
+    assert_eq!(setup.packet(&[0, 1, 5, 0, 1, 6, 9], true), [0, 0, 0, 1, 5, 0, 0, 0, 1, 6]);
+}
+
+#[test]
 fn other_films_are_refused_and_music_has_no_pictures() {
     let open = |data: &[u8]| Movie::open(&mut File(data.to_vec())).map(|m| m.is_some());
-    assert!(open(include_bytes!("samples/h264.mp4")).unwrap_err().contains("H.264"));
+    assert!(open(include_bytes!("samples/old.mp4")).unwrap_err().contains("only AV1"));
     for data in [M4A, TONE, FLAC[0].1, SAMPLES[0].1] {
         assert_eq!(open(data), Ok(false));
     }

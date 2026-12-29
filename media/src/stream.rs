@@ -15,7 +15,7 @@ use crate::pieces::{About, Found, Kind, Parser, Piece};
 use crate::rate::Converter;
 use crate::vorbis::Packets;
 use crate::webm_sound::heads;
-use crate::{Pair, RATE};
+use crate::{Codec, Pair, RATE};
 
 /// All times here are in microseconds. What follows after less than this belongs together.
 const SLACK: u64 = 100_000;
@@ -34,6 +34,8 @@ const BEFORE: u64 = 80_000;
 const MAX_DRIFT: i64 = RATE as i64 * 30 / 1000;
 
 pub struct Frame {
+    /// When it is seen. That can be another time than the one by which it is found.
+    pub shown: u64,
     lasts: u64,
     pub is_key: bool,
     pub data: Vec<u8>,
@@ -42,7 +44,9 @@ pub struct Frame {
     group: u32,
 }
 
-/// All of one kind, by time.
+/// All of one kind, in the order of decoding. Pictures can be decoded in another order than they
+/// are shown. Each has a time here that grows in that order: with each picture with which one
+/// can start, it is the one at which that is shown, and grows by as much as decoding goes on.
 #[derive(Default)]
 pub struct Frames {
     all: BTreeMap<u64, Frame>,
@@ -54,6 +58,8 @@ pub struct Frames {
     group: u32,
     /// Time of the last one that came, and how long such last.
     recent: Option<(u64, u64)>,
+    /// When the last one that came is decoded, and what has to be added for its time here.
+    order: Option<(i64, i64)>,
 }
 
 /// So that whoever fills it and whoever plays from it have the same.
@@ -108,7 +114,28 @@ impl Frames {
         inside.into_iter().chain(after).for_each(|t| self.drop_one(t));
     }
 
-    fn add(&mut self, time: u64, piece: Piece, about: &Rc<About>) {
+    /// The time here of what is shown at `shown`; `decoded` as in [`Piece`]. `mixed`: it can
+    /// be decoded after what is shown later.
+    fn place(&mut self, shown: u64, decoded: Option<i64>, is_key: bool, mixed: bool) -> u64 {
+        let last = self.recent.map(|r| r.0);
+        let Some(decoded) = decoded else {
+            // Then they follow one another as far as anyone can tell.
+            let near = self.recent.filter(|r| mixed && !is_key && r.0.abs_diff(shown) < 10 * SLACK);
+            return near.map_or(shown, |(last, lasts)| last + lasts.max(1));
+        };
+        let before = self.order.zip(last).map(|((at, add), last)| (decoded - at, add, last)).filter(|b| (1..2 * SLACK as i64).contains(&b.0));
+        let time = match (before, self.order) {
+            // No gap where there is none: others can still come that are shown before this one.
+            (Some((since, _, last)), _) if is_key => shown.clamp(last + 1, last + since as u64),
+            (_, Some((_, add))) if !is_key => (decoded + add).max(0) as u64,
+            _ => shown,
+        };
+        self.order = Some((decoded, time as i64 - decoded));
+        time
+    }
+
+    fn add(&mut self, shown: u64, decoded: Option<i64>, piece: Piece, about: &Rc<About>) {
+        let time = self.place(shown, decoded, piece.is_key, matches!(about.kind, Kind::Pictures(Codec::H264 | Codec::H265)));
         let lasts = match (piece.lasts, self.recent) {
             (Some(lasts), _) => lasts.min(MAX_LASTS),
             (None, Some((_, usual))) => usual,
@@ -140,7 +167,7 @@ impl Frames {
         self.recent = Some((time, lasts));
         self.drop_one(time);
         self.bytes += piece.data.len() + EACH;
-        self.all.insert(time, Frame { lasts, is_key: piece.is_key, data: piece.data, about: about.clone(), group: self.group });
+        self.all.insert(time, Frame { shown, lasts, is_key: piece.is_key, data: piece.data, about: about.clone(), group: self.group });
     }
 
     fn ranges(&self) -> Ranges {
@@ -294,7 +321,8 @@ impl Feed {
         self.parser.restart();
         self.shift = None;
         for (_, frames) in &self.tracks {
-            (frames.borrow_mut().needs_key, frames.borrow_mut().recent) = (true, None);
+            let mut frames = frames.borrow_mut();
+            (frames.needs_key, frames.recent, frames.order) = (true, None, None);
         }
     }
 
@@ -342,7 +370,7 @@ impl Feed {
         }
         let time = time.max(0) as u64;
         self.end = self.end.max(time + lasts as u64);
-        frames.borrow_mut().add(time, piece, about);
+        frames.borrow_mut().add(time, piece.decoded.map(|d| d.saturating_add(offset)), piece, about);
     }
 
     pub fn remove(&mut self, from: u64, to: u64) {

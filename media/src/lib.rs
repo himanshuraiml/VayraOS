@@ -21,6 +21,7 @@ mod rate;
 pub mod stream;
 pub mod subtitles;
 mod tags;
+mod units;
 mod vorbis;
 mod wav;
 mod webm;

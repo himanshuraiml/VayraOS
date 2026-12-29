@@ -1,6 +1,6 @@
 // The page as scripts see it: a function of `ask`, `run`, `bytes` and `everything` (what
 // `document.all` is) from `c/bridge.c`. Gives back the function that gets the events. Nothing here is a protection: the Browser checks what comes
-// out of this program. Texts with several parts have a zero character between them.
+// out of this program. `hasH264` and `hasH265` come from `lib.rs`. Texts with several parts have a zero character between them.
 (function (ask, run, bytes, everything) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
@@ -1068,16 +1068,18 @@ Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ER
 const heard = new Map();
 /** `at` is in seconds, at the time `since`; `url` what is loaded; `on` whether it is heard now. */
 const mediaOf = (n) => { let m = n._$m; if (!m) hide(n, { _$m: m = { url: '', gone: false, at: 0, since: 0, on: false, paused: true, ended: false, length: NaN, size: [0, 0], volume: 1, muted: n._$a.has('muted'), rate: 1, ready: 0, error: null, done: [], source: null, given: null, goal: -1, waits: false } }); return m; };
+/** Of H.264 not with full colours, and of H.265 not what is meant for screens. */
+const patented = (codec) => hasH264 && /^avc[13](\.(42|4d|64|6e|7a)[0-9a-f]{4})?$/.test(codec) || hasH265 && /^h(vc|ev)1(\.[1-4](\.|$)|$)/.test(codec);
 const playable = (type) => {
   type = String(type).toLowerCase();
   if (/^audio\/(mpeg|mp3|wav|wave|x-wav|flac|x-flac|aac|aacp|x-m4a|opus)\b/.test(type)) return 'probably';
-  if (/^audio\/(mp4|ogg|webm)\b|^video\/(mp4|webm)\b|^application\/ogg/.test(type)) { const codecs = /codecs\s*=\s*["']?([^"']*)/.exec(type)?.[1]; return codecs === undefined ? 'maybe' : codecs.split(',').every((c) => /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|opus|flac)$|^(vp8|vp9|vp09|vp08|av01)(\.|$)/.test(c.trim())) ? 'probably' : ''; }
+  if (/^audio\/(mp4|ogg|webm)\b|^video\/(mp4|webm)\b|^application\/ogg/.test(type)) { const codecs = /codecs\s*=\s*["']?([^"']*)/.exec(type)?.[1]; return codecs === undefined ? 'maybe' : codecs.split(',').map((c) => c.trim()).every((c) => patented(c) || /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|opus|flac)$|^(vp8|vp9|vp09|vp08|av01)(\.|$)/.test(c)) ? 'probably' : ''; }
   return '';
 };
 const mediaUrl = (n) => {
   if (n._$m?.given) return n._$m.given[1];
   if (n._$a.get('src')) return n.src;
-  // What is only called MP4 often has pictures that cannot be shown, but then there is still its sound.
+  // What is only called MP4 can have pictures that cannot be shown, but then there is still its sound.
   const type = (c) => (c._$a.get('type') ?? '').trim(), all = n._$c.filter((c) => c._$tag === 'source' && c._$a.get('src'));
   const source = all.find((c) => type(c) !== 'video/mp4' && (!type(c) || playable(type(c)))) ?? all.find((c) => n._$tag === 'video' && /^video\/mp4/.test(type(c)));
   return source ? absolute(source._$a.get('src')) : '';
@@ -1979,7 +1981,7 @@ class MediaSource extends EventTarget {
     const codecs = /codecs\s*=\s*("[^"]*"|'[^']*'|[^;\s]*)/.exec(type)?.[1].replace(/["']/g, '');
     if (codecs === undefined) return isWebm(type);
     // Pictures with 8 bits for each color.
-    return codecs.split(',').every((c) => (isWebm(type) ? /^(vp8|vp9|vp09\.00(\.\d\d(\.08.*)?)?|av01(\.0\.\d\d[mh]\.08.*)?|opus|vorbis)$/ : /^(mp4a\.40\.(2|5|29)|mp4a\.67|opus|vp09\.00(\.\d\d(\.08.*)?)?|av01\.0\.\d\d[mh]\.08.*)$/).test(c.trim()));
+    return codecs.split(',').map((c) => c.trim()).every((c) => !isWebm(type) && /^(avc[13]\.(42|4d|64)|h(vc|ev)1\.1\.)/.test(c) && patented(c) || (isWebm(type) ? /^(vp8|vp9|vp09\.00(\.\d\d(\.08.*)?)?|av01(\.0\.\d\d[mh]\.08.*)?|opus|vorbis)$/ : /^(mp4a\.40\.(2|5|29)|mp4a\.67|opus|vp09\.00(\.\d\d(\.08.*)?)?|av01\.0\.\d\d[mh]\.08.*)$/).test(c));
   }
   static get canConstructInDedicatedWorker() { return false; }
 }
@@ -2483,6 +2485,16 @@ class Closed extends EventTarget {
   send() { } postMessage() { } terminate() { } close() { this.readyState = 3; }
   static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
 }
+/** There is no database: each attempt fails, as in private windows of other browsers. */
+class IDBRequest extends EventTarget {
+  onsuccess = null; onerror = null; result = undefined; source = null; transaction = null; readyState = 'pending'; error = null;
+  _$fail() { setTimeout(() => { this.readyState = 'done'; this.error = problem('InvalidStateError', 'This Browser has no database'); send(this, 'error', { bubbles: true, cancelable: true }); }, 0); return this; }
+}
+class IDBOpenDBRequest extends IDBRequest { onblocked = null; onupgradeneeded = null; }
+class IDBFactory {
+  open() { return new IDBOpenDBRequest()._$fail(); } deleteDatabase() { return new IDBOpenDBRequest()._$fail(); }
+  databases() { return Promise.resolve([]); } cmp(a, b) { return a < b ? -1 : +(a > b); }
+}
 class FileReader extends EventTarget {
   result = null; readyState = 0; error = null;
   _$read(b, how) { this.readyState = 1; setTimeout(() => { this.result = how(b); this.readyState = 2; send(this, 'load', {}, ProgressEvent); send(this, 'loadend', {}, ProgressEvent); }, 0); }
@@ -2812,7 +2824,7 @@ class Window extends EventTarget { }
 Object.setPrototypeOf(g, Window.prototype);
 hide(g, {
   window: g, self: g, top: g, parent: g, frames: g, opener: null, frameElement: null, length: 0, name: '', closed: false, isSecureContext: true, origin: '', document, navigator, customElements, localStorage, sessionStorage, console, crypto,
-  ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, FileReader, WebSocket, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
+  ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, CSSLayerBlockRule: class CSSLayerBlockRule { }, IDBRequest, IDBOpenDBRequest, IDBFactory, indexedDB: new IDBFactory(), FileReader, WebSocket, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
   Window, Navigator: class Navigator { }, Selection: class Selection { }, MutationRecord: class MutationRecord { }, DOMStringMap: class DOMStringMap { }, DataTransfer: class DataTransfer { }, FileList: class FileList { }, CustomElementRegistry: class CustomElementRegistry { },
   IntersectionObserverEntry, ResizeObserverEntry: class ResizeObserverEntry { }, SVGSVGElement: SVGElement, SVGGraphicsElement: SVGElement, MathMLElement: class MathMLElement extends Element { }, XMLDocument, NodeIterator: TreeWalker,
   history: new History(), Intl, CSS: { supports: () => false, escape: (t) => String(t).replace(/[^-\w\u0080-\uFFFF]/g, '\\$&').replace(/^\d/, (d) => `\\3${d} `) },

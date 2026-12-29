@@ -254,6 +254,15 @@ impl Mp4 {
     }
 }
 
+/// The box that describes pictures of this kind.
+pub fn config_name(kind: &[u8; 4]) -> &'static [u8; 4] {
+    match kind {
+        b"avc1" | b"avc3" => b"avcC",
+        b"hvc1" | b"hev1" => b"hvcC",
+        _ => b"av1C",
+    }
+}
+
 /// What a file says about its pictures.
 pub struct Kind {
     pub kind: [u8; 4],
@@ -264,7 +273,7 @@ pub struct Kind {
 /// The pictures of a film.
 pub struct Pictures {
     places: Mp4,
-    /// When each is shown, in milliseconds.
+    /// When each is shown, in milliseconds. They are in the order of decoding.
     times: Vec<u32>,
     /// Those with which one can start, from 0 on. `None`: all.
     keys: Option<Vec<u32>>,
@@ -281,7 +290,7 @@ impl Pictures {
         let (kind, from, to) = *parts(source, from + 8, to)?.first().ok_or(DAMAGED)?;
         let size = read_exactly(source, from + 24, 4)?;
         let size = (number(size.get(..2).ok_or(DAMAGED)?) as u32, number(size.get(2..).ok_or(DAMAGED)?) as u32);
-        let config = match find(source, (from + 78, to), &[b"av1C"]) {
+        let config = match find(source, (from + 78, to), &[config_name(&kind)]) {
             Ok(Some((from, to))) => read_exactly(source, from, (to - from).min(MAX_TEXT) as usize)?,
             _ => Vec::new(),
         };
@@ -334,8 +343,12 @@ impl Pictures {
 
     /// To the last one with which one can start and that is not later than this.
     pub fn seek(&mut self, ms: u64) {
-        let i = self.times.partition_point(|t| *t as u64 <= ms).saturating_sub(1) as u32;
-        let i = self.keys.as_ref().map_or(i, |k| k.partition_point(|k| *k <= i).checked_sub(1).map_or(0, |at| k[at]));
+        // Only the times of these always grow.
+        let is_before = |i: usize| self.times.get(i).is_some_and(|t| *t as u64 <= ms);
+        let i = match &self.keys {
+            Some(keys) => keys.partition_point(|k| is_before(*k as usize)).checked_sub(1).map_or(0, |at| keys[at]),
+            None => self.times.partition_point(|t| *t as u64 <= ms).saturating_sub(1) as u32,
+        };
         self.places.go_to(i as u64);
     }
 }

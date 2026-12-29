@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "Runs the scripts of web pages: the engine QuickJS-ng, and the objects of a page for it."
 
+[features]
+# What pages are told about films, see `video/Cargo.toml`.
+default = ["h264", "h265"]
+h264 = []
+h265 = []
+
 [dependencies]
 vayra_web = { path = "../web" }
 

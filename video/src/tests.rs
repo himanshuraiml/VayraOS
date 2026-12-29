@@ -7,6 +7,8 @@ fn ivf(file: &[u8]) -> (Codec, Vec<&[u8]>) {
         b"AV01" => Codec::Av1,
         b"VP80" => Codec::Vp8,
         b"VP90" => Codec::Vp9,
+        b"H264" => Codec::H264,
+        b"HEVC" => Codec::H265,
         other => panic!("{other:?}"),
     };
     let (mut rest, mut packets) = (&file[32..], Vec::new());
@@ -18,11 +20,15 @@ fn ivf(file: &[u8]) -> (Codec, Vec<&[u8]>) {
     (codec, packets)
 }
 
-const SAMPLES: [&[u8]; 4] = [
+const SAMPLES: [&[u8]; 8] = [
     include_bytes!("samples/four-av1.ivf"),
     include_bytes!("samples/four-av1-10.ivf"),
     include_bytes!("samples/four-vp8.ivf"),
     include_bytes!("samples/four-vp9.ivf"),
+    include_bytes!("samples/four-h264.ivf"),
+    include_bytes!("samples/four-h264-10.ivf"),
+    include_bytes!("samples/four-h265.ivf"),
+    include_bytes!("samples/four-h265-10.ivf"),
 ];
 
 #[test]
@@ -53,7 +59,7 @@ fn colours_are_right_in_every_format() {
 
 #[test]
 fn damaged_packets_do_no_harm() {
-    let mut random = 1u64;
+    let mut random = std::env::var("VIDEO_SEED").map_or(1u64, |n| n.parse().unwrap());
     let mut next = |below: usize| {
         random ^= random << 13;
         random ^= random >> 7;
@@ -61,8 +67,10 @@ fn damaged_packets_do_no_harm() {
         (random % below as u64) as usize
     };
     let rounds = std::env::var("VIDEO_ROUNDS").map_or(60, |n| n.parse().unwrap());
+    // More films to damage.
+    let more: Vec<_> = std::env::var("VIDEOS").map_or(Vec::new(), |names| names.split(' ').map(|n| std::fs::read(n).unwrap()).collect());
     for _ in 0..rounds {
-        for sample in SAMPLES {
+        for sample in SAMPLES.into_iter().chain(more.iter().map(|m| &m[..])) {
             let (codec, packets) = ivf(sample);
             let mut decoder = Decoder::new(codec).unwrap();
             let mut pixels = Vec::new();
@@ -87,7 +95,7 @@ fn damaged_packets_do_no_harm() {
 
 #[test]
 fn empty_and_foreign_packets_are_refused() {
-    for codec in [Codec::Av1, Codec::Vp8, Codec::Vp9] {
+    for codec in [Codec::Av1, Codec::Vp8, Codec::Vp9, Codec::H264, Codec::H265] {
         let mut decoder = Decoder::new(codec).unwrap();
         for packet in [&[][..], &[0xFF; 100], b"no video at all"] {
             let _ = decoder.put(packet);
@@ -149,6 +157,8 @@ fn film(data: Vec<u8>) -> (usize, usize) {
         vayra_media::Codec::Av1 => Codec::Av1,
         vayra_media::Codec::Vp8 => Codec::Vp8,
         vayra_media::Codec::Vp9 => Codec::Vp9,
+        vayra_media::Codec::H264 => Codec::H264,
+        vayra_media::Codec::H265 => Codec::H265,
     };
     let mut decoder = Decoder::new(codec).unwrap();
     let (mut packets, mut pictures) = (0, 0);
@@ -167,7 +177,57 @@ fn every_packet_of_a_film_gives_its_picture() {
     if let Ok(name) = std::env::var("FILM") {
         println!("{:?}", film(std::fs::read(name).unwrap()));
     }
-    for (data, count) in [(&include_bytes!("../../media/src/samples/film.webm")[..], 30), (include_bytes!("../../media/src/samples/film.mp4"), 30), (include_bytes!("../../media/src/samples/live.webm"), 30), (include_bytes!("../../media/src/samples/colours.mp4"), 60)] {
+    for (data, count) in [(&include_bytes!("../../media/src/samples/film.webm")[..], 30), (include_bytes!("../../media/src/samples/film.mp4"), 30), (include_bytes!("../../media/src/samples/live.webm"), 30), (include_bytes!("../../media/src/samples/colours.mp4"), 60), (include_bytes!("../../media/src/samples/colours-h264.mp4"), 60), (include_bytes!("../../media/src/samples/colours-h265.mp4"), 60)] {
         assert_eq!(film(data.to_vec()), (count, count));
+    }
+}
+
+/// Films whose pictures become brighter by the same with each, and are not decoded in that order.
+#[test]
+fn each_picture_belongs_to_the_time_of_its_packet() {
+    use vayra_media::{stream::{Feed, Placing}, Movie};
+    let samples: [(&[u8], Codec); 5] = [
+        (include_bytes!("../../media/src/samples/steps-h264.mp4"), Codec::H264),
+        (include_bytes!("../../media/src/samples/steps-h264.mkv"), Codec::H264),
+        (include_bytes!("../../media/src/samples/steps-h264-pieces.mp4"), Codec::H264),
+        (include_bytes!("../../media/src/samples/steps-h265.mp4"), Codec::H265),
+        (include_bytes!("../../media/src/samples/steps-h265-pieces.mp4"), Codec::H265),
+    ];
+    for (i, (data, codec)) in samples.into_iter().enumerate() {
+        let mut file = File(data.to_vec());
+        let in_pieces = matches!(i, 2 | 4);
+        let mut movie = if in_pieces {
+            let mut feed = Feed::new(false);
+            feed.append(data, &Placing { offset: -80_000, from: 0, to: u64::MAX, in_sequence: false }).unwrap();
+            let (about, frames) = feed.pictures().unwrap();
+            Movie::of_stream(&about, frames).unwrap()
+        } else {
+            Movie::open(&mut file).unwrap().unwrap()
+        };
+        for (from, count) in [(0, 50), (1000, 30)] {
+            movie.seek(&mut file, from).unwrap();
+            let mut decoder = Decoder::new(codec).unwrap();
+            let mut seen = 0;
+            while let Some(packet) = movie.next(&mut file).unwrap() {
+                decoder.put(&movie.load(&mut file, &packet).unwrap()).unwrap();
+                let picture = decoder.next().unwrap().expect("a picture for each packet");
+                let is = picture.planes[0].row(30)[40] as i64;
+                assert!((is - (20 + 4 * packet.time as i64 / 40)).abs() <= 2, "sample {i}: {is} at {}", packet.time);
+                seen += 1;
+            }
+            assert_eq!(seen, count, "sample {i}");
+        }
+    }
+}
+
+#[test]
+fn what_the_decoder_cannot_do_gives_nothing() {
+    // H.264 with full colours.
+    let mut file = File(include_bytes!("../../media/src/samples/h264.mp4").to_vec());
+    let mut movie = vayra_media::Movie::open(&mut file).unwrap().unwrap();
+    let mut decoder = Decoder::new(Codec::H264).unwrap();
+    while let Some(packet) = movie.next(&mut file).unwrap() {
+        let _ = decoder.put(&movie.load(&mut file, &packet).unwrap());
+        assert!(!matches!(decoder.next(), Ok(Some(_))));
     }
 }
