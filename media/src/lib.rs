@@ -16,7 +16,9 @@ mod mp3;
 mod mp4;
 mod ogg;
 mod opus;
+mod pieces;
 mod rate;
+pub mod stream;
 pub mod subtitles;
 mod tags;
 mod vorbis;
@@ -78,14 +80,13 @@ enum Decoder {
     Opus(opus::File),
 }
 
-pub struct Sound<S> {
-    source: S,
-    decoder: Decoder,
-    facts: Facts,
-    /// In pairs of the file.
-    position: u64,
-    converter: Converter,
-    decoded: Vec<Pair>,
+/// The sound of a file, or of what comes in pieces.
+pub struct Sound<S>(Inner<S>);
+
+#[allow(clippy::large_enum_variant)] // There is only one of it.
+enum Inner<S> {
+    File(Whole<S>),
+    Stream(stream::Listener),
 }
 
 impl<S: Source> Sound<S> {
@@ -95,7 +96,65 @@ impl<S: Source> Sound<S> {
     }
 
     /// `opus`: decodes it, if the file contains Opus.
-    pub fn open_with(mut source: S, opus: Start) -> Result<Self, String> {
+    pub fn open_with(source: S, opus: Start) -> Result<Self, String> {
+        Whole::open(source, opus).map(|w| Self(Inner::File(w)))
+    }
+
+    /// What is put in there while it plays.
+    pub fn of_stream(frames: stream::Shared, opus: Start<'static>) -> Self {
+        Self(Inner::Stream(stream::Listener::new(frames, opus)))
+    }
+
+    /// In pairs of samples at [`RATE`]; may be an estimate.
+    pub fn length(&self) -> Option<u64> {
+        match &self.0 {
+            Inner::File(w) => w.length(),
+            Inner::Stream(_) => None,
+        }
+    }
+
+    pub fn position(&self) -> u64 {
+        match &self.0 {
+            Inner::File(w) => w.converted(w.position),
+            Inner::Stream(l) => l.position(),
+        }
+    }
+
+    /// Goes on near this place, as exactly as the file allows.
+    pub fn seek(&mut self, to: u64) {
+        match &mut self.0 {
+            Inner::File(w) => w.seek(to),
+            Inner::Stream(l) => l.seek(to),
+        }
+    }
+
+    /// Adds some more sound to `out`. `false` at the end. Adding nothing does not mean the
+    /// end: files can have long parts without sound.
+    pub fn read(&mut self, out: &mut Vec<Pair>) -> Result<bool, String> {
+        match &mut self.0 {
+            Inner::File(w) => w.read(out),
+            Inner::Stream(l) => l.read(out),
+        }
+    }
+
+    /// What comes next has not arrived yet, so there is no use in reading.
+    pub fn waits(&self) -> bool {
+        matches!(&self.0, Inner::Stream(l) if l.waits)
+    }
+}
+
+struct Whole<S> {
+    source: S,
+    decoder: Decoder,
+    facts: Facts,
+    /// In pairs of the file.
+    position: u64,
+    converter: Converter,
+    decoded: Vec<Pair>,
+}
+
+impl<S: Source> Whole<S> {
+    fn open(mut source: S, opus: Start) -> Result<Self, String> {
         let start = read_exactly(&mut source, 0, 12)?;
         let is_wav = start.starts_with(b"RIFF") && start.ends_with(b"WAVE");
         let (decoder, facts) = if is_wav {
@@ -140,17 +199,11 @@ impl<S: Source> Sound<S> {
         (pairs as u128 * RATE as u128 / self.facts.rate as u128) as u64
     }
 
-    /// In pairs of samples at [`RATE`]; may be an estimate.
-    pub fn length(&self) -> Option<u64> {
+    fn length(&self) -> Option<u64> {
         self.facts.length.map(|l| self.converted(l))
     }
 
-    pub fn position(&self) -> u64 {
-        self.converted(self.position)
-    }
-
-    /// Goes on near this place, as exactly as the file allows.
-    pub fn seek(&mut self, to: u64) {
+    fn seek(&mut self, to: u64) {
         let Some(length) = self.facts.length else { return };
         let to = ((to as u128 * self.facts.rate as u128 / RATE as u128) as u64).min(length);
         self.position = match &mut self.decoder {
@@ -165,9 +218,7 @@ impl<S: Source> Sound<S> {
         self.converter = Converter::new(self.facts.rate);
     }
 
-    /// Adds some more sound to `out`. `false` at the end. Adding nothing does not mean the
-    /// end: files can have long parts without sound.
-    pub fn read(&mut self, out: &mut Vec<Pair>) -> Result<bool, String> {
+    fn read(&mut self, out: &mut Vec<Pair>) -> Result<bool, String> {
         self.decoded.clear();
         let (more, rate) = match &mut self.decoder {
             Decoder::Aac(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
@@ -190,5 +241,7 @@ impl<S: Source> Sound<S> {
     }
 }
 
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;

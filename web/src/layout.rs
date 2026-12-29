@@ -65,6 +65,8 @@ pub struct Page {
     pub background: u32,
     pub items: Vec<Item>,
     stuck: Vec<Stuck>,
+    /// Elements that the mouse goes through.
+    through: BTreeSet<usize>,
 }
 
 impl Page {
@@ -75,22 +77,17 @@ impl Page {
 
     pub fn link_at(&self, x: i32, y: i32) -> Option<usize> {
         self.items.iter().rev().find_map(|i| match i {
-            Item::Link { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) => Some(*node),
+            Item::Link { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) && !self.through.contains(node) => Some(*node),
             _ => None,
         })
     }
 
-    /// The innermost element there, if the page was laid out with boxes.
+    /// The uppermost element there, if the page was laid out with boxes.
     pub fn node_at(&self, x: i32, y: i32) -> Option<usize> {
-        let mut best: Option<(i64, usize)> = None;
-        for item in &self.items {
-            let (Item::Box { node, rect } | Item::Image { node, rect } | Item::Field { node, rect, .. }) = item else { continue };
-            let size = rect.w as i64 * rect.h as i64;
-            if rect.contains(x, y) && best.is_none_or(|b| size <= b.0) {
-                best = Some((size, *node));
-            }
-        }
-        best.map(|b| b.1)
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Box { node, rect } | Item::Image { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) && !self.through.contains(node) => Some(*node),
+            _ => None,
+        })
     }
 
     /// The place of each element that has one: around all its parts.
@@ -348,7 +345,9 @@ pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i3
     let items = l.settle(items, 0);
     let (items, stuck) = ordered(items);
     let background = l.ground_of_page().map_or(0, |n| styles.of(doc, n).background);
-    Page { width: l.reach.0.min(20_000), height: l.reach.1, background, items, stuck }
+    let is_through = |n: &usize| !doc.is_text(*n) && (styles.of(doc, *n).through || styles.of(doc, *n).hidden);
+    let through = (1..doc.nodes.len()).filter(is_through).collect();
+    Page { width: l.reach.0.min(20_000), height: l.reach.1, background, items, stuck, through }
 }
 
 fn is_replaced(doc: &Document, n: usize) -> bool {
@@ -1134,6 +1133,9 @@ impl<'a> Layout<'a> {
             breaks = mem::replace(&mut self.breaks, 1);
         }
         let number = self.lines;
+        // Scripts want to know where these are, too.
+        let is_empty = |w: &[Piece]| matches!((&w[0].kind, &w[1].kind), (Kind::Open(a), Kind::Close(b)) if a == b);
+        let empty: Vec<usize> = line.pieces.windows(2).filter(|w| self.boxes && is_empty(w)).map(|w| w[0].node).collect();
         for (p, up) in line.pieces.into_iter().zip(places) {
             let s = self.style(p.node);
             let mut area = Rect { x, y: stand - up - ascent(s.font), w: p.w, h: ascent(s.font) + descent(s.font) };
@@ -1142,6 +1144,7 @@ impl<'a> Layout<'a> {
                 self.items.push(Item::Box { node, rect: area });
             }
             match p.kind {
+                Kind::Open(node) if empty.contains(&node) => self.items.push(Item::Box { node, rect: area }),
                 Kind::Text { text, .. } if !s.hidden && !text.is_empty() => {
                     let (underline, strike) = (s.underline, s.strike);
                     self.items.push(Item::Text { x, y: stand - up, w: p.w, text, font: s.font, color: s.color, underline, strike, line: number, breaks });
@@ -1344,6 +1347,11 @@ impl<'a> Layout<'a> {
         }
         let around = (self.flow.x, self.flow.width, self.flow.node);
         (self.flow.x, self.flow.width, self.flow.node) = (x + edges[3], w - sides, n);
+        // The margins of what is in a separate box stay in it.
+        let separate = !replaced && (forced.is_some() || s.clips);
+        if separate {
+            self.flow.commit();
+        }
         let inside_top = self.flow.y;
         // Percents are of the height of the outer box, if that is known.
         let height = |l: Length| match around_tall {
@@ -1355,9 +1363,14 @@ impl<'a> Layout<'a> {
         let least = height(s.height).max(height(s.min_height)) - if s.border_box { upright } else { 0 };
         let least = least.max(least_whole - upright);
         let known = s.height != Length::Auto && (around_tall.is_some() || !s.height.has_percent());
-        self.tall = (known || least_whole > 0).then_some(least.max(0));
+        if !replaced {
+            self.tall = (known || least_whole > 0).then_some(least.max(0));
+        }
         self.contents(n, s, least);
         self.finish_line();
+        if separate {
+            self.flow.commit();
+        }
         self.tall = around_tall;
         (self.flow.x, self.flow.width, self.flow.node) = around;
 
@@ -1526,6 +1539,10 @@ impl<'a> Layout<'a> {
         if field && doc.tag(n) != "iframe" {
             h = h.max(line.min(nh));
         }
+        if doc.tag(n) == "img" {
+            let least = |l: Length, whole| if l.has_percent() { 0 } else { l.of(whole).unwrap_or(0) };
+            (w, h) = (w.max(least(s.min_width, 0)), h.max(least(s.min_height, 0)));
+        }
         (w.clamp(0, 10_000), h.clamp(0, 20_000))
     }
 
@@ -1633,6 +1650,9 @@ impl<'a> Layout<'a> {
                 }
                 if c.clips || c.width != Length::Auto {
                     least = least.min(want);
+                }
+                if let Some(said) = c.min_width.of(whole) {
+                    least = said;
                 }
             }
             sizes.push((m, want.max(if s.wraps { least.min(whole) } else { 0 }), least));

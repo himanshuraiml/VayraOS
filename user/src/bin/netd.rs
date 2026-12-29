@@ -22,8 +22,11 @@ use vayra_user::*;
 
 entry!(main);
 
-/// Each needs a capability for its events, and one more for a pending answer.
-const MAX_CONNECTIONS: usize = 10;
+/// Each needs a capability for its events, and one more for a pending answer. A page with
+/// a film has about ten at once.
+const MAX_CONNECTIONS: usize = 16;
+/// Those that only wait for the other side to agree to the end.
+const MAX_CLOSING: usize = 12;
 const RECEIVE_BUFFER: usize = 64 * 1024;
 const SEND_BUFFER: usize = 16 * 1024;
 /// Data that is not acknowledged for this long means that the connection is dead.
@@ -527,6 +530,11 @@ impl Server<'_> {
         });
     }
 
+    /// How many have an owner.
+    fn in_use(&self) -> usize {
+        self.connections.iter().filter(|c| !matches!(c.stage, Stage::Closing)).count()
+    }
+
     fn connect(&mut self, m: &[u8], events: Cap, owner: u64, label: u32) {
         let too_early = !self.is_ready() && time_ms() < self.give_up_at;
         if too_early && self.early.len() < MAX_CONNECTIONS {
@@ -535,7 +543,7 @@ impl Server<'_> {
         let start = |s: &mut Self| {
             let (port, host) = m.split_first_chunk::<2>().ok_or(NetError::UnknownHost)?;
             let host = core::str::from_utf8(host).map_err(|_| NetError::UnknownHost)?;
-            if s.connections.len() >= MAX_CONNECTIONS {
+            if s.in_use() >= MAX_CONNECTIONS {
                 return Err(NetError::TooMany);
             }
             // For IPv6 an own address is enough: the other one may be near.
@@ -579,7 +587,7 @@ impl Server<'_> {
 
     fn listen(&mut self, m: &[u8], events: Cap, owner: u64) {
         self.drop_abandoned(); // Else one that ended would still be called.
-        if self.connections.len() >= MAX_CONNECTIONS {
+        if self.in_use() >= MAX_CONNECTIONS {
             return refuse(events, NetError::TooMany);
         }
         let port = m.try_into().map_or(0, u16::from_le_bytes);
@@ -755,7 +763,9 @@ impl Server<'_> {
             Stage::Closing => {
                 // Whatever still arrives is of no interest.
                 let _ = socket.recv(|data| (data.len(), ()));
-                return if socket.is_open() { Ok(false) } else { Err(None) };
+                // The end of the other side is confirmed by now; nothing else can come.
+                let is_over = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
+                return if is_over { Err(None) } else { Ok(false) };
             }
             _ => {}
         }
@@ -812,6 +822,12 @@ impl Server<'_> {
         }
         c.stage = Stage::Closing;
         self.sockets.get_mut::<tcp::Socket>(c.sockets[0]).close();
+        let closing = |c: &Connection| matches!(c.stage, Stage::Closing);
+        if self.connections.iter().filter(|c| closing(c)).count() > MAX_CLOSING {
+            if let Some(oldest) = self.connections.iter().position(closing) {
+                self.forget(oldest);
+            }
+        }
     }
 
     /// Ends a connection that is not allowed any more, and tells both sides.

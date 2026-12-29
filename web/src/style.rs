@@ -1,11 +1,13 @@
 //! What each element looks like: the browser's own rules, then the page's.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::css::{self, Around, Declaration, Sheet};
+use crate::css::{self, Around, Sheet};
 use crate::html::Document;
 use crate::Font;
 
@@ -161,6 +163,8 @@ pub struct Style {
     pub wrap: bool,
     pub marker: Marker,
     pub hidden: bool,
+    /// The mouse goes through it to what is below.
+    pub through: bool,
     pub underline: bool,
     pub strike: bool,
     pub upper: Option<bool>,
@@ -234,6 +238,7 @@ impl Style {
             wrap: true,
             marker: Marker::Disc,
             hidden: false,
+            through: false,
             underline: false,
             strike: false,
             upper: None,
@@ -248,7 +253,7 @@ impl Style {
             border_color: [0; 4],
             radius: 0,
             width: Length::Auto,
-            min_width: ZERO,
+            min_width: Length::Auto,
             max_width: Length::Auto,
             height: Length::Auto,
             min_height: ZERO,
@@ -298,6 +303,7 @@ impl Style {
             wrap: self.wrap,
             marker: self.marker,
             hidden: self.hidden,
+            through: self.through,
             underline: self.underline,
             strike: self.strike,
             upper: self.upper,
@@ -523,70 +529,134 @@ struct Units {
     height: i32,
 }
 
+/// What a calculation gives: a length with a part of the whole, or a plain number.
+#[derive(Clone, Copy, PartialEq)]
+struct Sum {
+    px: f32,
+    percent: f32,
+    plain: bool,
+}
+
+const ZERO_SUM: Sum = Sum { px: 0.0, percent: 0.0, plain: true };
+
+impl Sum {
+    fn times(self, n: f32) -> Self {
+        Self { px: self.px * n, percent: self.percent * n, ..self }
+    }
+}
+
 impl Units {
     fn length(&self, v: &str) -> Option<Length> {
         let v = v.trim();
         if v.eq_ignore_ascii_case("auto") {
             return Some(Length::Auto);
         }
-        if let Some(inside) = v.strip_prefix("calc(").and_then(|v| v.strip_suffix(')')) {
-            return self.calc(inside);
+        let mut rest = v;
+        let sum = self.factor(&mut rest, 0)?;
+        if !rest.is_empty() || sum.plain && sum.px != 0.0 {
+            return None;
         }
-        for name in ["min(", "max(", "clamp("] {
-            // Near enough: what it is on a usual screen.
-            if let Some(inside) = v.strip_prefix(name).and_then(|v| v.strip_suffix(')')) {
-                let mut values = inside.split(',').map(|v| self.calc(v));
-                let (a, b) = (values.next()??, values.next()??);
-                let (a_px, b_px) = (a.of(self.width)?, b.of(self.width)?);
-                return Some(match name {
-                    "min(" => if a_px < b_px { a } else { b },
-                    "max(" => if a_px > b_px { a } else { b },
-                    _ => Length::px(b_px.min(values.next()??.of(self.width)?).max(a_px)),
-                });
+        if sum.percent != 0.0 || v.contains('%') {
+            return Some(Length::Is { px: round(sum.px), percent: sum.percent.clamp(-1000.0, 1000.0) });
+        }
+        // A thin line stays visible.
+        Some(Length::px(if sum.px > 0.0 { round(sum.px).max(1) } else { round(sum.px) }))
+    }
+
+    /// `2px + 50% * (3 - 1)`; takes what it understood from `rest`.
+    fn sum(&self, rest: &mut &str, depth: usize) -> Option<Sum> {
+        let mut all = self.product(rest, depth)?;
+        loop {
+            *rest = rest.trim_start();
+            let sign = match rest.bytes().next() {
+                Some(b'+') => 1.0,
+                Some(b'-') => -1.0,
+                _ => return Some(all),
+            };
+            *rest = &rest[1..];
+            let one = self.product(rest, depth)?;
+            if one.plain != all.plain && one != ZERO_SUM && all != ZERO_SUM {
+                return None;
             }
+            let plain = one.plain && all.plain;
+            all = Sum { px: all.px + sign * one.px, percent: all.percent + sign * one.percent, plain };
         }
-        let end = v.find(|c: char| !c.is_ascii_digit() && !"+-.".contains(c)).unwrap_or(v.len());
-        let n = number(&v[..end])?;
-        let px = match v[end..].to_ascii_lowercase().as_str() {
-            "%" => return Some(Length::Is { px: 0, percent: n.clamp(-1000.0, 1000.0) }),
+    }
+
+    fn product(&self, rest: &mut &str, depth: usize) -> Option<Sum> {
+        let mut all = self.factor(rest, depth)?;
+        loop {
+            *rest = rest.trim_start();
+            let Some(op) = rest.bytes().next().filter(|b| b"*/".contains(b)) else { return Some(all) };
+            *rest = &rest[1..];
+            let one = self.factor(rest, depth)?;
+            all = match (op, all.plain, one.plain) {
+                (b'*', _, true) => all.times(one.px),
+                (b'*', true, _) => one.times(all.px),
+                (b'/', _, true) if one.px != 0.0 => all.times(1.0 / one.px),
+                _ => return None,
+            };
+        }
+    }
+
+    /// A number with its unit, something in brackets, or `calc`, `min`, `max` and `clamp`.
+    fn factor(&self, rest: &mut &str, depth: usize) -> Option<Sum> {
+        if depth > 16 {
+            return None;
+        }
+        *rest = rest.trim_start();
+        let name = rest.find(|c: char| !c.is_ascii_alphabetic() && c != '-').unwrap_or(rest.len());
+        if rest[name..].starts_with('(') {
+            let name = rest[..name].to_ascii_lowercase();
+            *rest = &rest[name.len() + 1..];
+            let mut values = Vec::new();
+            loop {
+                values.push(self.sum(rest, depth + 1)?);
+                *rest = rest.trim_start();
+                let end = rest.bytes().next()?;
+                *rest = &rest[1..];
+                match end {
+                    b')' => break,
+                    b',' if values.len() < 20 => {}
+                    _ => return None,
+                }
+            }
+            // Near enough: what it is on a usual screen.
+            let size = |s: &Sum| s.px + s.percent * self.width as f32 / 100.0;
+            let least = |a: Sum, b: Sum| if size(&b) < size(&a) { b } else { a };
+            let most = |a: Sum, b: Sum| if size(&b) > size(&a) { b } else { a };
+            return match (name.as_str(), &values[..]) {
+                ("" | "calc", [one]) => Some(*one),
+                ("min", _) => values.into_iter().reduce(least),
+                ("max", _) => values.into_iter().reduce(most),
+                ("clamp", [low, v, high]) => Some(most(*low, least(*v, *high))),
+                _ => None,
+            };
+        }
+        let sign = rest.starts_with(['+', '-']) as usize;
+        let digits = rest[sign..].find(|c: char| !c.is_ascii_digit() && c != '.').map_or(rest.len(), |i| i + sign);
+        let n = number(&rest[..digits])?;
+        let end = rest[digits..].find(|c: char| !c.is_ascii_alphabetic() && c != '%').map_or(rest.len(), |i| i + digits);
+        let unit = rest[digits..end].to_ascii_lowercase();
+        *rest = &rest[end..];
+        let px = match unit.as_str() {
+            "%" => return Some(Sum { px: 0.0, percent: n, plain: false }),
+            "" => return Some(Sum { px: n, percent: 0.0, plain: true }),
             "px" => n,
             "em" => n * self.em,
             "rem" => n * 16.0,
             "pt" => n * 4.0 / 3.0,
             "ex" | "ch" => n * self.em / 2.0,
-            "vw" => n * self.width as f32 / 100.0,
-            "vh" | "dvh" | "svh" => n * self.height as f32 / 100.0,
+            "vw" | "dvw" | "svw" | "lvw" => n * self.width as f32 / 100.0,
+            "vh" | "dvh" | "svh" | "lvh" => n * self.height as f32 / 100.0,
+            "vmin" => n * self.width.min(self.height) as f32 / 100.0,
+            "vmax" => n * self.width.max(self.height) as f32 / 100.0,
             "cm" => n * 37.8,
             "mm" => n * 3.78,
             "in" => n * 96.0,
-            "" if n == 0.0 => 0.0,
             _ => return None,
         };
-        // A thin line stays visible.
-        Some(Length::px(if px > 0.0 { round(px).max(1) } else { round(px) }))
-    }
-
-    /// Sums, and products with plain numbers.
-    fn calc(&self, text: &str) -> Option<Length> {
-        let (mut px, mut percent, mut sign) = (0, 0.0, 1.0);
-        let mut words = parts(text).peekable();
-        while let Some(word) = words.next() {
-            match word {
-                "+" => sign = 1.0,
-                "-" => sign = -1.0,
-                _ => {
-                    let Length::Is { px: mut p, percent: mut c } = self.length(word)? else { return None };
-                    while let Some(op) = words.next_if(|w| matches!(*w, "*" | "/")) {
-                        let n = number(words.next()?)?;
-                        let n = if op == "*" { n } else { 1.0 / n };
-                        (p, c) = (round(p as f32 * n), c * n);
-                    }
-                    px = limit(px + (p as f32 * sign) as i32);
-                    percent += c * sign;
-                }
-            }
-        }
-        Some(Length::Is { px, percent })
+        Some(Sum { px, percent: 0.0, plain: false })
     }
 
     fn px(&self, v: &str) -> Option<i32> {
@@ -881,6 +951,7 @@ impl Style {
             // Icons that are cut out of their colour would be plain boxes.
             "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => self.masked = v.contains("url("),
             "opacity" => self.transparent = number(v) == Some(0.0),
+            "pointer-events" => self.through = v == "none",
             "visibility" => self.hidden = matches!(v, "hidden" | "collapse"),
             "font-weight" => {
                 self.font.bold = match v {
@@ -1159,8 +1230,8 @@ fn tracks(v: &str, units: &Units) -> Vec<Track> {
     out
 }
 
-/// Puts in the values of `var(--name)`.
-pub fn with_variables(value: &str, sheet: &Sheet) -> Option<String> {
+/// Puts in the values of `var(--name)`, which `find` knows.
+pub fn with_variables<'a>(value: &str, find: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
     let mut text = String::from(value);
     for _ in 0..40 {
         let Some(at) = text.rfind("var(") else { return Some(text) };
@@ -1171,13 +1242,78 @@ pub fn with_variables(value: &str, sheet: &Sheet) -> Option<String> {
         })?;
         let inside = &text[at + 4..at + end];
         let (name, other) = inside.split_once(',').map_or((inside, None), |(n, o)| (n, Some(o)));
-        let new = sheet.variables.get(name.trim()).map(String::as_str).or(other)?.trim();
+        let new = find(name.trim()).or(other)?.trim();
         text = [&text[..at], new, &text[at + end + 1..]].concat();
         if text.len() > 4000 {
             return None;
         }
     }
     None
+}
+
+/// The variables that elements have otherwise than what they are in.
+struct Variables<'a> {
+    /// Without a value: it was taken away.
+    own: BTreeMap<Cow<'a, str>, Option<Cow<'a, str>>>,
+    above: Option<Rc<Variables<'a>>>,
+}
+
+/// What the texts of all variables of a page may need.
+const MAX_VARIABLES: usize = 8 << 20;
+
+fn variable<'s>(mut here: Option<&'s Rc<Variables>>, sheet: &'s Sheet, name: &str) -> Option<&'s str> {
+    while let Some(v) = here {
+        if let Some(value) = v.own.get(name) {
+            return value.as_deref();
+        }
+        here = v.above.as_ref();
+    }
+    sheet.variables.get(name).map(String::as_str)
+}
+
+/// Those of an element whose declarations are these, the strongest last.
+fn variables<'a>(above: Option<Rc<Variables<'a>>>, sheet: &'a Sheet, declared: &[Said<'a>], left: &mut usize) -> Option<Rc<Variables<'a>>> {
+    let mut raw: BTreeMap<&str, &Said> = BTreeMap::new();
+    raw.extend(declared.iter().filter(|d| d.0.starts_with("--")).map(|d| (&*d.0, d)));
+    let mut own = BTreeMap::new();
+    for (name, said) in &raw {
+        let find = |name: &str| match raw.get(name) {
+            Some(said) => Some(&*said.1),
+            None => variable(above.as_ref(), sheet, name),
+        };
+        let value = match &said.1 {
+            v if v.contains("var(") => with_variables(v, find).map(Cow::Owned),
+            v if matches!(&**v, "initial") => None,
+            v if matches!(&**v, "inherit" | "unset") => continue,
+            v => Some(v.clone()),
+        };
+        // Many pages set the same ones again on every element.
+        if value.as_deref() == variable(above.as_ref(), sheet, name) {
+            continue;
+        }
+        let size = 100 + name.len() + value.as_ref().map_or(0, |v| v.len());
+        if size > *left {
+            break;
+        }
+        *left -= size;
+        own.insert(said.0.clone(), value);
+    }
+    if own.is_empty() { above } else { Some(Rc::new(Variables { own, above })) }
+}
+
+/// Name and value of a declaration.
+type Said<'a> = (Cow<'a, str>, Cow<'a, str>);
+
+/// What the page says about an element, the strongest last.
+fn said<'a>(doc: &Document, n: usize, around: &Around, sheet: &'a Sheet) -> Vec<Said<'a>> {
+    let page = sheet.matching(doc, n, around);
+    let inline = doc.attr(n, "style").map(css::declarations).unwrap_or_default();
+    let mut out = Vec::with_capacity(page.len() + inline.len());
+    for important in [false, true] {
+        out.extend(page.iter().filter(|d| d.2 == important).map(|d| (Cow::Borrowed(d.0.as_str()), Cow::Borrowed(d.1.as_str()))));
+        out.extend(inline.iter().filter(|d| d.2 == important).map(|d| (Cow::Owned(d.0.clone()), Cow::Owned(d.1.clone()))));
+    }
+    out
 }
 
 /// The styles of all elements of a document.
@@ -1195,6 +1331,8 @@ impl Styles {
         let mut styles: Vec<Option<Box<Style>>> = Vec::with_capacity(doc.nodes.len());
         styles.push(Some(Box::new(Style { display: Display::Block, ..Style::first() })));
         let mut around = alloc::vec![Around::default(); doc.nodes.len()];
+        let mut known: Vec<Option<Rc<Variables>>> = alloc::vec![None; doc.nodes.len()];
+        let mut left = MAX_VARIABLES;
         // Parents come before what is in them.
         for n in 1..doc.nodes.len() {
             let parent = doc.nodes[n].parent;
@@ -1207,7 +1345,14 @@ impl Styles {
                 around[n] = here.inside(doc, n);
             }
             let style = match &styles[parent] {
-                Some(parent) if !doc.is_text(n) => Some(Box::new(style(doc, n, parent, &here, [&own, sheet], (width, height)))),
+                Some(above) if !doc.is_text(n) => {
+                    let said = said(doc, n, &here, sheet);
+                    known[n] = variables(known[parent].clone(), sheet, &said, &mut left);
+                    let find = |name: &str| variable(known[n].as_ref(), sheet, name);
+                    let ready = said.iter().filter(|d| !d.0.starts_with("--"));
+                    let ready: Vec<(&str, String)> = ready.filter_map(|(name, value)| Some((&**name, with_variables(value, find)?))).collect();
+                    Some(Box::new(style(doc, n, above, &here, &own, &ready, (width, height))))
+                }
                 _ => None,
             };
             styles.push(style);
@@ -1236,19 +1381,12 @@ impl Styles {
     }
 }
 
-/// `sheets`: the browser's own, and that of the page.
-fn style(doc: &Document, n: usize, parent: &Style, around: &Around, sheets: [&Sheet; 2], (width, height): (i32, i32)) -> Style {
-    let [own, sheet] = sheets;
+/// `own`: the sheet of the browser; `ready`: what the page says.
+fn style(doc: &Document, n: usize, parent: &Style, around: &Around, own: &Sheet, ready: &[(&str, String)], (width, height): (i32, i32)) -> Style {
     let mut s = parent.inherit();
     let tag = doc.tag(n);
     let mut units = Units { em: s.font.size as f32, width, height };
     let own = own.matching(doc, n, around);
-    let page = sheet.matching(doc, n, around);
-    let inline = doc.attr(n, "style").map(css::declarations).unwrap_or_default();
-    let all = || page.iter().copied().chain(&inline);
-    let ordered = all().filter(|d| !d.2).chain(all().filter(|d| d.2));
-    let ready: Vec<(&str, String)> =
-        ordered.filter_map(|(name, value, _): &Declaration| Some((name.as_str(), with_variables(value, sheet)?))).collect();
 
     for (name, value, _) in &own {
         s.apply_first(name, value, parent, &units);
@@ -1258,12 +1396,12 @@ fn style(doc: &Document, n: usize, parent: &Style, around: &Around, sheets: [&Sh
         s.apply(name, value, parent, &units);
     }
     s.apply_attributes(doc, n, &units);
-    for (name, value) in &ready {
+    for (name, value) in ready {
         s.apply_first(name, value, parent, &units);
     }
     units.em = s.font.size as f32;
     s.border_color = s.border_color.map(|c| if c == 0 { s.color } else { c });
-    for (name, value) in &ready {
+    for (name, value) in ready {
         s.apply(name, value, parent, &units);
     }
 
@@ -1278,7 +1416,9 @@ fn style(doc: &Document, n: usize, parent: &Style, around: &Around, sheets: [&Sh
     }
     s.padding = s.padding.map(|p| if p == Length::Auto { ZERO } else { p });
     let shut = |l: Length| l.of(0).is_some_and(|px| px <= 1) && !l.has_percent();
-    let closed = s.clips && (shut(s.height) || shut(s.max_height)) && !doc.tag(n).starts_with("html");
+    // With a padding it is a place for a picture, as high as a part of the width.
+    let empty = [0, 2].iter().all(|i| s.padding[*i] == ZERO);
+    let closed = s.clips && empty && (shut(s.height) || shut(s.max_height)) && !doc.tag(n).starts_with("html");
     if s.ground.as_ref().is_some_and(|g| g.address.is_empty() || g.address.starts_with("data:")) {
         s.ground = None;
     }

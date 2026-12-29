@@ -120,6 +120,9 @@ fn hostile_pages_end_soon() {
         ("words", many("x ", 1_000_000)),
         ("siblings", format!("<style>b~i~u{{color:red}}</style>{}", many("<b></b><u></u>", 20_000))),
         ("selectors", format!("<style>{}{{color:red}}</style>{}<p>", String::from("[z] ") + &many("div ", 18) + "p", many("<div>", 90))),
+        ("variables of elements", format!("<style>{}</style>{}",
+            (0..90).map(|i| format!(".a{i}{{--b:var(--a{i});--a{}:{}}}", i + 1, "x".repeat(1900))).collect::<String>(),
+            (0..3000).map(|i| format!("<div class=a{}>x", i % 90)).collect::<String>())),
         ("variables", format!("<style>:root{{{}}}p{{color:var(--x29)}}</style><p>x",
             (0..30).map(|i| format!("--x{}:var(--x{i}) var(--x{i});", i + 1)).collect::<String>())),
         ("counting", format!("<style>u:nth-child(odd){{color:red}}</style>{}", many("<u></u>", 50_000))),
@@ -211,6 +214,12 @@ fn rules_and_their_order() {
     assert_eq!(color("<style>@media only screen\n  and\n (max-width:500px){p{color:red}}@media(min-width:500px){p{color:blue}}</style><p>x"), 0xFF0000);
     assert_eq!(color("<style>@media print{p{color:blue}}@media (prefers-color-scheme:dark){p{color:blue}}p{color:red}</style><p>x"), 0xFF0000);
     assert_eq!(color("<style>:root{--c:#ff0000}p{color:var(--c)}b{color:var(--d,blue)}</style><p>x"), 0xFF0000);
+    // Variables of single elements are for what is in them; the element itself comes first.
+    assert_eq!(color("<style>:root{--c:red}div{--c:#0000ff}p{color:var(--c)}</style><div><p>x</div>"), 0x0000FF);
+    assert_eq!(color("<style>:root{--c:red}p{color:var(--c)}</style><div style='--d:#0000ff;--c:var(--d)'><p>x</div>"), 0x0000FF);
+    assert_eq!(color("<style>:root{--c:red}p{color:var(--c)}</style><div style='--c:#0000ff'></div><p>x"), 0xFF0000);
+    assert_eq!(color("<style>div{--c:red}p{color:var(--c,#0000ff)}</style><div><div style='--c:initial'><p>x</div></div>"), 0x0000FF);
+    assert_eq!(color("<style>#a{--c:#0000ff}div{--c:red}p{color:var(--c)}</style><div id=a><p>x</div>"), 0x0000FF);
     assert_eq!(color("<style>[data-a='b'] i{color:rgb(0 0 255 / 50%)}</style><p data-a=b><i>x"), 0x0000FF);
     assert_eq!(color("<style>.a\\:b{color:red}</style><p class='a:b'>x"), 0xFF0000);
     assert_eq!(color("<style>p:not(:focus):not(.b){color:red}p:not(.a){color:blue}</style><p class=a>x"), 0xFF0000);
@@ -249,6 +258,17 @@ fn boxes() {
     assert_eq!(fills(&p)[0].0, Rect { x: 0, y: 0, w: 150, h: 39 });
     let p = page("<div style='width:calc(100% - 40px);height:30px;background:blue'></div>");
     assert_eq!(fills(&p)[0].0, Rect { x: 0, y: 0, w: 360, h: 30 });
+    for (width, w) in [("calc((100% - 40px) / 2)", 180), ("calc(2 * (10px + 1rem))", 52), ("calc(1/4*100%)", 100), ("calc(100% - max(20px,min(50px,30px)))", 370),
+        ("min(100px, 50% - 10px)", 100), ("clamp(10px, 500px, 120px)", 120), ("calc(-1 * -30px)", 30), ("calc(5px*var(--n,3))", 15),
+        ("calc(10px / 0)", 400), ("calc(10px * 2px)", 400), ("calc(3 + 2px)", 400), ("calc()", 400)] {
+        let p = page(&format!("<div style='width:{width};height:30px;background:blue'></div>"));
+        assert_eq!(fills(&p)[0].0.w, w, "{width}");
+    }
+    let deep = format!("<p style='width:{}1px{}'>x", "calc(".repeat(300), ")".repeat(300));
+    assert_eq!(at(&page(&deep), "x").0, 0);
+    // Margins stay in boxes that are separate from what is around them.
+    let p = page("<style>p{margin:20px 0}</style><div style='position:absolute;top:0'><p>a</div><div style='display:flex'><div><p>b</div></div><div style='overflow:hidden'><p>c</div>");
+    assert_eq!((at(&p, "a").1, at(&p, "b").1, at(&p, "c").1), (at(&p, "b").1, at(&p, "a").1, at(&p, "b").1 + 59));
     let p = page("<span style='background:blue;padding:2px 5px'>ab</span>c");
     assert_eq!((fills(&p)[0].0.w, at(&p, "ab").0, at(&p, "c").0), (26, 5, 26));
 }
@@ -643,4 +663,43 @@ fn under_the_mouse() {
     assert!(texts(&doc) > before);
     doc.over = doc.chain(p);
     assert_eq!(texts(&doc), before);
+}
+
+#[test]
+fn a_click_is_for_what_is_on_top() {
+    let over = "position:absolute;left:0;top:0;width:200px;height:100px";
+    let hit = |more: &str| {
+        let doc = Document::parse(&format!("<body style='margin:0'><button id=a style='width:50px;height:40px'>a</button><div id=b style='{over};{more}'><i id=c style='position:absolute;left:150px;pointer-events:auto'>c</i></div>"));
+        let p = layout_with(&doc, &Styles::new(&doc, &Sheet::default(), 400, 600), &BTreeMap::new(), &Even, (400, 600), true);
+        [(10, 10), (152, 10)].map(|(x, y)| doc.attr(p.node_at(x, y).unwrap(), "id").unwrap_or("").to_string())
+    };
+    assert_eq!(hit(""), ["b", "c"]);
+    assert_eq!(hit("pointer-events:none"), ["a", "c"]);
+    assert_eq!(hit("visibility:hidden"), ["a", ""]);
+}
+
+#[test]
+fn a_padding_makes_room_for_a_picture() {
+    let doc = Document::parse("<body style='margin:0'><div style='width:400px;height:0;padding-top:50%;overflow:hidden;position:relative'><img id=a style='position:absolute;top:0;width:100%;height:100%'></div>
+        <div style='width:80px;height:60px'><img id=b style='display:block;width:100%;height:100%'></div><img id=c style='min-width:1px;min-height:1px'><div style='height:0;overflow:hidden'><b id=d>x</b></div>");
+    let p = layout_with(&doc, &Styles::new(&doc, &Sheet::default(), 500, 600), &BTreeMap::new(), &Even, (500, 600), true);
+    let size = |id: &str| p.items.iter().find_map(|i| match i {
+        Item::Box { node, rect } if doc.attr(*node, "id") == Some(id) => Some((rect.w, rect.h)),
+        _ => None,
+    });
+    assert_eq!(["a", "b", "c", "d"].map(size), [Some((400, 250)), Some((80, 60)), Some((1, 1)), None]);
+}
+
+#[test]
+fn a_least_width_of_nothing_lets_the_words_be_cut() {
+    let width = |more: &str| {
+        let doc = Document::parse(&format!("<body style='margin:0'><div style='display:flex;width:300px'><div style='flex:none;width:200px'>a</div><div id=b style='flex:1;{more}'><p style='white-space:nowrap;overflow:hidden'>many many many many words</p></div></div>"));
+        let p = layout_with(&doc, &Styles::new(&doc, &Sheet::default(), 500, 600), &BTreeMap::new(), &Even, (500, 600), true);
+        p.items.iter().find_map(|i| match i {
+            Item::Box { node, rect } if doc.attr(*node, "id") == Some("b") => Some(rect.w),
+            _ => None,
+        })
+    };
+    assert!(width("") > Some(100));
+    assert_eq!(width("min-width:0"), Some(100));
 }

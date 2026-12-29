@@ -18,7 +18,7 @@ const MAX_INSIDE: usize = 1000;
 /// The sizes of packets that stand together are among so many bytes.
 const MAX_SIZES: usize = 4096;
 
-mod id {
+pub mod id {
     pub const SEGMENT: u32 = 0x1853_8067;
     pub const SEEK_HEAD: u32 = 0x114D_9B74;
     pub const INFO: u32 = 0x1549_A966;
@@ -36,11 +36,11 @@ pub fn is_webm(start: &[u8]) -> bool {
     start.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
 }
 
-fn number(data: &[u8]) -> u64 {
+pub fn number(data: &[u8]) -> u64 {
     data.iter().fold(0, |n, b| n << 8 | *b as u64)
 }
 
-fn float(data: &[u8]) -> f64 {
+pub fn float(data: &[u8]) -> f64 {
     match data.len() {
         4 => f32::from_bits(number(data) as u32) as f64,
         8 => f64::from_bits(number(data)),
@@ -50,14 +50,14 @@ fn float(data: &[u8]) -> f64 {
 
 /// A number that says itself how long it is, and that length. `None` as number: all bits
 /// are set.
-fn vint(data: &[u8]) -> Option<(Option<u64>, usize)> {
+pub fn vint(data: &[u8]) -> Option<(Option<u64>, usize)> {
     let len = data.first()?.leading_zeros() as usize + 1;
     let value = number(data.get(..len).filter(|_| len <= 8)?) & ((1 << (7 * len)) - 1);
     Some(((value != (1 << (7 * len)) - 1).then_some(value), len))
 }
 
 /// Name, start of the content and its size, both from the start of `data`.
-fn head(data: &[u8]) -> Option<(u32, usize, Option<u64>)> {
+pub fn head(data: &[u8]) -> Option<(u32, usize, Option<u64>)> {
     let len = data.first()?.leading_zeros() as usize + 1;
     let name = number(data.get(..len).filter(|_| len <= 4)?) as u32;
     let (size, more) = vint(&data[len..])?;
@@ -65,7 +65,7 @@ fn head(data: &[u8]) -> Option<(u32, usize, Option<u64>)> {
 }
 
 /// The elements in something small.
-struct Inside<'a>(&'a [u8]);
+pub struct Inside<'a>(pub &'a [u8]);
 
 impl<'a> Iterator for Inside<'a> {
     type Item = (u32, &'a [u8]);
@@ -97,8 +97,8 @@ fn element(source: &mut impl Source, at: u64, end: u64) -> Result<Option<Element
 
 #[derive(Debug, Clone, Default)]
 pub struct Track {
-    number: u64,
-    kind: u64,
+    pub number: u64,
+    pub kind: u64,
     /// Such as `V_VP9`.
     pub codec: String,
     /// What its decoder has to know.
@@ -106,6 +106,8 @@ pub struct Track {
     pub size: (u32, u32),
     pub rate: f64,
     pub channels: u64,
+    /// Nanoseconds of each packet, if it says that.
+    pub lasts: u64,
     /// Encrypted, or packed once more.
     pub is_wrapped: bool,
 }
@@ -114,7 +116,7 @@ pub const PICTURES: u64 = 1;
 pub const SOUND: u64 = 2;
 
 impl Track {
-    fn read(data: &[u8]) -> Self {
+    pub fn read(data: &[u8]) -> Self {
         let mut track = Self { rate: 8000.0, channels: 1, ..Self::default() };
         for (name, content) in Inside(data) {
             match name {
@@ -122,6 +124,7 @@ impl Track {
                 0x83 => track.kind = number(content),
                 0x86 => track.codec = String::from_utf8_lossy(content).trim_end_matches('\0').into(),
                 0x63A2 => track.config = content.to_vec(),
+                0x23_E383 => track.lasts = number(content),
                 0x6D80 => track.is_wrapped = true,
                 0xE0 => for (name, content) in Inside(content) {
                     match name {
@@ -389,7 +392,7 @@ impl Webm {
 }
 
 /// Where the first of several packets begins, and how long each is.
-fn sizes_of(data: &[u8], how: u8, all: usize) -> Option<(usize, Vec<usize>)> {
+pub fn sizes_of(data: &[u8], how: u8, all: usize) -> Option<(usize, Vec<usize>)> {
     let count = *data.first()? as usize + 1;
     let (mut at, mut sizes) = (1, Vec::new());
     if how == 2 {

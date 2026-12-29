@@ -20,6 +20,9 @@ typedef struct {
     JSContext *context;
     void *host;
     JSValue handler;
+    size_t limit;
+    /* When to look for garbage, if it was set here. */
+    size_t next;
 } Engine;
 
 /* Memory: the size is kept in front of each block. */
@@ -113,6 +116,12 @@ static JSValue ask(JSContext *c, JSValueConst this, int argc, JSValueConst *argv
     JSValue value = JS_NewStringLen(c, answer, answer_len);
     vs_dealloc(answer, answer_len);
     return value;
+}
+
+/* What `document.all` does if it is called. Scripts must take it for `undefined`, although it is
+   there: they compare with it to know whether a value is really missing. */
+static JSValue nothing(JSContext *c, JSValueConst this, int argc, JSValueConst *argv) {
+    return JS_NULL;
 }
 
 /* Bytes for scripts, which get a copy each time. 0: from a text with a character up to 255 for
@@ -249,7 +258,7 @@ void vs_end(Engine *e) {
 Engine *vs_start(void *host, size_t memory_limit, size_t stack, const char *dom, size_t dom_len) {
     Engine *e = vs_alloc(sizeof *e);
     if (!e) return NULL;
-    *e = (Engine){.host = host, .handler = JS_UNDEFINED};
+    *e = (Engine){.host = host, .limit = memory_limit, .handler = JS_UNDEFINED};
     JSRuntimeOptions options = {
         .version = JS_RUNTIME_OPTIONS_VERSION,
         .malloc_functions = &memory,
@@ -272,9 +281,10 @@ Engine *vs_start(void *host, size_t memory_limit, size_t stack, const char *dom,
     JS_SetContextOpaque(c, e);
     JSValue f = JS_Eval(c, dom, dom_len, "dom.js", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(f)) {
-        JSValue args[] = {JS_NewCFunction(c, ask, "ask", 2), JS_NewCFunction(c, run, "run", 3), JS_NewCFunction(c, bytes, "bytes", 2)};
-        e->handler = JS_Call(c, f, JS_UNDEFINED, 3, (JSValueConst *)args);
-        for (int i = 0; i < 3; i++) JS_FreeValue(c, args[i]);
+        JSValue args[] = {JS_NewCFunction(c, ask, "ask", 2), JS_NewCFunction(c, run, "run", 3), JS_NewCFunction(c, bytes, "bytes", 2), JS_NewCFunction(c, nothing, "all", 0)};
+        JS_SetIsHTMLDDA(c, args[3]);
+        e->handler = JS_Call(c, f, JS_UNDEFINED, 4, (JSValueConst *)args);
+        for (int i = 0; i < 4; i++) JS_FreeValue(c, args[i]);
         JS_FreeValue(c, f);
     }
     if (!JS_IsFunction(c, e->handler)) {
@@ -295,10 +305,22 @@ static void run_jobs(Engine *e) {
     }
 }
 
+/* The engine looks for garbage when it has half as much again as was left the last time. With
+   much in use that is beyond the limit, and scripts would end though there is room. */
+static void keep_threshold_low(Engine *e) {
+    size_t next = JS_GetGCThreshold(e->runtime), high = e->limit - e->limit / 8;
+    if (next > high && next != e->next) {
+        size_t some = next / 3 * 2 + e->limit / 32;
+        e->next = some > high ? some : high;
+        JS_SetGCThreshold(e->runtime, e->next);
+    }
+}
+
 /* Gives an event to `dom.js`. The answer as for `vs_ask`. */
 char *vs_tell(Engine *e, int what, const char *text, size_t len, size_t *answer_len) {
     JSContext *c = e->context;
     JS_UpdateStackTop(e->runtime);
+    keep_threshold_low(e);
     JSValue args[] = {JS_NewInt32(c, what), JS_NewStringLen(c, text, len)};
     JSValue result = JS_Call(c, e->handler, JS_UNDEFINED, 2, (JSValueConst *)args);
     JS_FreeValue(c, args[1]);

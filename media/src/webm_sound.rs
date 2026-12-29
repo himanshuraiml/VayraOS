@@ -15,7 +15,7 @@ pub struct Webm {
 }
 
 /// The three packets that stand together before the sound of Vorbis.
-fn heads(config: &[u8]) -> Option<[&[u8]; 3]> {
+pub fn heads(config: &[u8]) -> Option<[&[u8]; 3]> {
     let (count, mut rest) = config.split_first()?;
     let mut lens = [0; 2];
     for len in &mut lens {

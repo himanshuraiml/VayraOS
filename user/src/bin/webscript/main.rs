@@ -26,8 +26,8 @@ use vayra_web::Document;
 entry!(main);
 
 const MEMORY: usize = 448 << 20;
-/// Of 1 MiB; the rest is for our own functions, which scripts call.
-const STACK: usize = 640 << 10;
+/// Of 2 MiB; the rest is for our own functions, which scripts call. Large sites need so much.
+const STACK: usize = 1536 << 10;
 /// A script that runs longer is stopped.
 const MOST_MS: u64 = 10_000;
 /// A script file that takes longer is left out.

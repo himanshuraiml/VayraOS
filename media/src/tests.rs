@@ -2,7 +2,7 @@ use alloc::format;
 
 use super::*;
 
-struct File(Vec<u8>);
+pub struct File(pub Vec<u8>);
 
 impl Source for File {
     fn size(&self) -> u64 {
@@ -22,14 +22,19 @@ const SAMPLES: [(&str, &[u8]); 3] = [
     ("mono", include_bytes!("samples/mono.mp3")),
 ];
 
-fn open(data: &[u8]) -> Result<Sound<File>, String> {
+pub fn open(data: &[u8]) -> Result<Sound<File>, String> {
     Sound::open(File(data.to_vec()))
 }
 
-fn rest(sound: &mut Sound<File>) -> Vec<Pair> {
+fn file_of(sound: &mut Sound<File>) -> &mut Whole<File> {
+    let Inner::File(whole) = &mut sound.0 else { panic!("it is a stream") };
+    whole
+}
+
+pub fn rest(sound: &mut Sound<File>) -> Vec<Pair> {
     let mut out = Vec::new();
     // Every call uses up some of the file or ends.
-    for _ in 0..sound.source.size() + 100 {
+    for _ in 0..file_of(sound).source.size() + 100 {
         if !sound.read(&mut out).unwrap() {
             return out;
         }
@@ -38,7 +43,7 @@ fn rest(sound: &mut Sound<File>) -> Vec<Pair> {
 }
 
 /// How loud one frequency is in one channel, 1.0 being the loudest possible.
-fn tone(sound: &[Pair], channel: usize, frequency: f32) -> f32 {
+pub fn tone(sound: &[Pair], channel: usize, frequency: f32) -> f32 {
     let (mut a, mut b) = (0.0, 0.0);
     for (i, pair) in sound.iter().enumerate() {
         let at = i as f64 * frequency as f64 / RATE as f64;
@@ -285,6 +290,7 @@ const SIX: &[u8] = include_bytes!("samples/six.ogg");
 /// Without changing the rate.
 fn raw(data: &[u8]) -> Vec<Pair> {
     let mut s = open(data).unwrap();
+    let s = file_of(&mut s);
     let Decoder::Vorbis(d) = &mut s.decoder else { panic!("not Vorbis") };
     let mut out = Vec::new();
     while d.read(&mut s.source, &mut out).unwrap() {}
@@ -476,10 +482,10 @@ fn damaged_ogg_files() {
     }
 }
 
-const FILM_WEBM: &[u8] = include_bytes!("samples/film.webm");
-const FILM_MP4: &[u8] = include_bytes!("samples/film.mp4");
+pub const FILM_WEBM: &[u8] = include_bytes!("samples/film.webm");
+pub const FILM_MP4: &[u8] = include_bytes!("samples/film.mp4");
 /// Does not say how long it or its parts are, as if it was still being recorded.
-const LIVE: &[u8] = include_bytes!("samples/live.webm");
+pub const LIVE: &[u8] = include_bytes!("samples/live.webm");
 
 fn packets(movie: &mut Movie, file: &mut File) -> Vec<Packet> {
     core::iter::from_fn(|| movie.next(file).unwrap()).take(1000).collect()

@@ -11,7 +11,11 @@ fn main() {
     // Pages may be deeply nested, and layout calls itself for each level.
     println!("cargo:rustc-link-arg-bin=browser=--defsym=STACK_WANTED=524288");
     // The engine for scripts stops them when they use too much of it (see `webscript`).
-    println!("cargo:rustc-link-arg-bin=webscript=--defsym=STACK_WANTED=1048576");
+    println!("cargo:rustc-link-arg-bin=webscript=--defsym=STACK_WANTED=2097152");
+    // Some kinds of JPEG need much of it.
+    for program in ["webload", "view"] {
+        println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=524288");
+    }
     // The decoders for films and Opus were made for systems that have much of it.
     println!("cargo:rustc-link-arg-bin=decoder=--defsym=STACK_WANTED=1048576");
     println!("cargo:rerun-if-changed=user.ld");

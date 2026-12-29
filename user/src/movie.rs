@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use vayra_media::stream::{Feed, Shared as Frames};
 use vayra_media::{Codec, Movie, Packet, Sound, Source};
 
 use crate::env::{pipe, Command};
@@ -178,9 +179,21 @@ impl Drop for Decoder {
     }
 }
 
+fn start_decoder(codec: Codec, pipe: Option<Pipe>) -> Result<Decoder, String> {
+    let kind = match codec {
+        Codec::Av1 => "av1",
+        Codec::Vp8 => "vp8",
+        Codec::Vp9 => "vp9",
+    };
+    Decoder::start(kind, None, pipe).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))
+}
+
 struct Pictures<S> {
     movie: Movie,
     source: S,
+    /// What the decoder is for, and how large the pictures are now.
+    kind: (Codec, (u32, u32)),
+    pipe: Option<Pipe>,
     /// `None` once it has failed.
     decoder: Option<Decoder>,
     generation: u32,
@@ -203,13 +216,14 @@ struct Pictures<S> {
 impl<S: Source> Pictures<S> {
     fn open(mut source: S, pipe: Option<Pipe>) -> Result<Option<Self>, String> {
         let Some(movie) = Movie::open(&mut source)? else { return Ok(None) };
-        let kind = match movie.codec {
-            Codec::Av1 => "av1",
-            Codec::Vp8 => "vp8",
-            Codec::Vp9 => "vp9",
-        };
-        let decoder = Decoder::start(kind, None, pipe).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))?;
-        Ok(Some(Self {
+        Self::of(movie, source, pipe).map(Some)
+    }
+
+    fn of(movie: Movie, source: S, pipe: Option<Pipe>) -> Result<Self, String> {
+        let decoder = start_decoder(movie.codec, pipe)?;
+        Ok(Self {
+            kind: (movie.codec, movie.size),
+            pipe,
             movie,
             source,
             decoder: Some(decoder),
@@ -224,7 +238,7 @@ impl<S: Source> Pictures<S> {
             seen: 0,
             jumped: 0,
             size: USUAL_SIZE,
-        }))
+        })
     }
 
     /// Everything was shown, or nothing more will be.
@@ -270,7 +284,7 @@ impl<S: Source> Pictures<S> {
 
     /// Gives the decoder more to do. `now`: what is heard.
     fn pump(&mut self, now: u64) -> Result<(), String> {
-        let Some(orders) = self.decoder.as_ref().map(|d| d.orders) else { return Ok(()) };
+        let Some(mut orders) = self.decoder.as_ref().map(|d| d.orders) else { return Ok(()) };
         if self.at_work > 0 && time_ms() > self.heard + QUIET_MS {
             self.heard = time_ms();
             if orders.try_send(&[order::LOOK, 0]) == Err(SysError::Closed) {
@@ -288,13 +302,26 @@ impl<S: Source> Pictures<S> {
                 None => match self.movie.next(&mut self.source)? {
                     Some(packet) => packet,
                     None => {
-                        self.at_end = true;
+                        self.at_end = !self.movie.waits();
                         break;
                     }
                 },
             };
+            let kind = self.movie.kind_of(&packet);
+            if kind.0 != self.kind.0 {
+                // First, the pictures that the old one still makes.
+                if self.at_work > 0 {
+                    self.ahead = Some(packet);
+                    break;
+                }
+                self.decoder = None;
+                let new = start_decoder(kind.0, self.pipe)?;
+                orders = new.orders;
+                self.decoder = Some(new);
+            }
+            self.kind = kind;
             self.ahead = self.movie.next(&mut self.source)?;
-            self.at_end = self.ahead.is_none();
+            self.at_end = self.ahead.is_none() && !self.movie.waits();
             // Nobody would see it, as the next one is shown already.
             let late = self.ahead.as_ref().is_some_and(|a| a.time <= now);
             let hidden = late && (self.is_new || packet.time < self.seen + AT_LEAST_MS);
@@ -338,7 +365,7 @@ impl<S: Source> Pictures<S> {
             self.ahead = self.movie.next(&mut self.source)?;
             // Otherwise it stays where it was.
             if self.ahead.as_ref().is_none_or(|a| a.time > last) {
-                self.at_end = self.ahead.is_none();
+                self.at_end = self.ahead.is_none() && !self.movie.waits();
                 return Ok(());
             }
         }
@@ -386,8 +413,29 @@ pub struct Film<S> {
     /// Without sound: where it is, and when that was.
     clock: (u64, u64),
     playing: bool,
+    stream: Option<Stream>,
     /// Why there are no pictures, or no sound.
     pub lacks: Option<String>,
+}
+
+/// What a film has that arrives in pieces while it plays.
+struct Stream {
+    parts: Vec<Frames>,
+    length: Option<u64>,
+    /// It wants to go on, but something is missing.
+    stalled: bool,
+}
+
+/// So much must be there to go on, in microseconds, and to go on for a while.
+const LEAST_AHEAD: u64 = 150_000;
+const ENOUGH_AHEAD: u64 = 1_000_000;
+
+/// How much of a film in pieces is there, in the numbers that pages use (`readyState`).
+pub mod ready {
+    pub const NOTHING: u8 = 1;
+    pub const NOW: u8 = 2;
+    pub const SOON: u8 = 3;
+    pub const ENOUGH: u8 = 4;
 }
 
 impl<S: Source> Film<S> {
@@ -402,15 +450,81 @@ impl<S: Source> Film<S> {
             (Err(why), Ok(Some(pictures))) => (None, Some(pictures), Some(why)),
             (Err(why), Ok(None)) | (Err(_), Err(why)) => return Err(why),
         };
-        Ok(Self { sound, sound_over: false, pictures, clock: (0, 0), playing: false, lacks })
+        Ok(Self { sound, sound_over: false, pictures, clock: (0, 0), playing: false, stream: None, lacks })
+    }
+
+    /// Plays what is put into these, all of which must know what they contain.
+    pub fn of_stream(feeds: &[&Feed], source: S, length: Option<u64>) -> Result<Self, String> {
+        let source = Shared(Rc::new(RefCell::new(source)));
+        let mut parts = Vec::new();
+        let mut pictures = None;
+        if let Some((about, frames)) = feeds.iter().find_map(|f| f.pictures()) {
+            parts.push(frames.clone());
+            pictures = Movie::of_stream(&about, frames).map(|m| Pictures::of(m, source, None)).transpose()?;
+        }
+        let mut sound = None;
+        if let Some(frames) = feeds.iter().find_map(|f| f.sound()) {
+            parts.push(frames.clone());
+            sound = Some(Player::of(Sound::of_stream(frames, &opus::start)));
+        }
+        let (sound, lacks) = match sound {
+            Some(Err(why)) if pictures.is_some() => {
+                // Its time is not waited for then.
+                parts.truncate(1);
+                (None, Some(why))
+            }
+            other => (other.transpose()?, None),
+        };
+        Ok(Self { sound, sound_over: false, pictures, clock: (0, 0), playing: false, stream: Some(Stream { parts, length, stalled: false }), lacks })
+    }
+
+    pub fn set_length(&mut self, ms: Option<u64>) {
+        if let Some(stream) = &mut self.stream {
+            stream.length = ms;
+        }
+    }
+
+    /// See [`ready`].
+    pub fn ready(&self) -> u8 {
+        let Some(stream) = &self.stream else { return ready::ENOUGH };
+        let at = self.position_ms().saturating_mul(1000);
+        // At the very end, nothing is missing.
+        let parts = stream.parts.iter().map(|p| p.borrow());
+        let ahead = parts.map(|p| if p.is_after_all(at) { Some(ENOUGH_AHEAD) } else { p.ahead(at, ENOUGH_AHEAD) }).min().flatten();
+        match ahead {
+            None => ready::NOTHING,
+            Some(a) if a < LEAST_AHEAD => ready::NOW,
+            Some(a) if a < ENOUGH_AHEAD => ready::SOON,
+            _ => ready::ENOUGH,
+        }
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.stalled)
+    }
+
+    /// Stops and goes on by what is there.
+    fn look_ahead(&mut self) -> Result<(), String> {
+        let stalled = self.playing && self.ready() < ready::SOON;
+        let Some(stream) = &mut self.stream else { return Ok(()) };
+        if core::mem::replace(&mut stream.stalled, stalled) != stalled {
+            self.clock.1 = time_ms();
+            if let Some(sound) = self.sound.as_mut().filter(|_| !self.sound_over) {
+                sound.play(self.playing && !stalled)?;
+            }
+        }
+        Ok(())
     }
 
     /// Of its pictures, if it has any.
     pub fn size(&self) -> Option<(u32, u32)> {
-        self.pictures.as_ref().map(|p| p.movie.size)
+        self.pictures.as_ref().map(|p| p.kind.1)
     }
 
     pub fn length_ms(&self) -> Option<u64> {
+        if let Some(stream) = &self.stream {
+            return stream.length;
+        }
         self.sound.as_ref().and_then(Player::length_ms).max(self.pictures.as_ref().and_then(|p| p.movie.length))
     }
 
@@ -439,10 +553,14 @@ impl<S: Source> Film<S> {
     pub fn play(&mut self, on: bool) -> Result<(), String> {
         self.playing = on;
         self.clock.1 = time_ms();
-        match &mut self.sound {
-            Some(sound) if !self.sound_over => sound.play(on),
-            _ => Ok(()),
+        if let Some(stream) = &mut self.stream {
+            stream.stalled = false;
         }
+        match &mut self.sound {
+            Some(sound) if !self.sound_over => sound.play(on)?,
+            _ => {}
+        }
+        self.look_ahead()
     }
 
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
@@ -451,7 +569,7 @@ impl<S: Source> Film<S> {
         if let Some(sound) = &mut self.sound {
             sound.seek_ms(ms)?;
             let was_over = core::mem::take(&mut self.sound_over);
-            if was_over && self.playing {
+            if was_over && self.playing && !self.stream.as_ref().is_some_and(|s| s.stalled) {
                 sound.play(true)?;
             }
         }
@@ -463,6 +581,8 @@ impl<S: Source> Film<S> {
 
     /// Reads on. `false` once everything was heard and seen.
     pub fn tick(&mut self) -> Result<bool, String> {
+        self.look_ahead()?;
+        let stalled = self.stalled();
         let now = time_ms();
         let since = now.saturating_sub(core::mem::replace(&mut self.clock.1, now));
         let is_waiting = self.pictures.as_ref().is_some_and(Pictures::is_waiting);
@@ -475,7 +595,7 @@ impl<S: Source> Film<S> {
                 }
             }
             // It waits for pictures that are not there yet.
-            _ if self.playing && !is_waiting => self.clock.0 += since,
+            _ if self.playing && !stalled && !is_waiting => self.clock.0 += since,
             _ => {}
         }
         let at = self.position_ms();
