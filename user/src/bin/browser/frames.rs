@@ -182,9 +182,10 @@ impl Browser {
         }
     }
 
-    /// Whether the user worked on this page last.
+    /// Whether the user worked on this page last, and not on one around or within it.
     pub fn has_focus(&self) -> bool {
-        self.now == self.shown && self.around.iter().all(|(t, i)| t.focus == Focus::Frame(t.frames[*i].key))
+        let is_here = matches!(self.tab.focus, Focus::Page | Focus::Field(_));
+        is_here && self.now == self.shown && self.around.iter().all(|(t, i)| t.focus == Focus::Frame(t.frames[*i].key))
     }
 
     /// Who leads elsewhere, if a page does: one that must not act for its site is nobody.
