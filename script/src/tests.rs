@@ -85,6 +85,8 @@ struct World {
     names: Names,
     part: String,
     files: Vec<(&'static str, &'static str)>,
+    /// Beginnings of what the policy refuses.
+    refused: Vec<&'static str>,
 }
 
 struct Tab(Rc<RefCell<World>>, Instant);
@@ -103,6 +105,10 @@ impl Host for Tab {
             ask::NAMES => w.names = Names::new(text),
             ask::RESOLVE => return text.split_once('\0').and_then(|(_, name)| w.names.find(name)).or_else(|| text.split_once('\0').map(|(_, name)| format!("https://a.com/{}", name.trim_start_matches("./")))),
             ask::LOG => w.log.push(text.into()),
+            ask::ALLOWED => {
+                let refused = w.refused.iter().any(|r| text.replace('\0', "|").starts_with(r));
+                return Some(String::from(if refused || text == "any" && !w.refused.is_empty() { "0" } else { "1" }));
+            }
             ask::RANDOM => return Some("5a".repeat(text.parse().unwrap())),
             _ => w.asked.push((what, text.replace('\0', "|"))),
         }
@@ -132,7 +138,11 @@ struct Page {
 
 impl Page {
     fn with(html: &str, files: &[(&'static str, &'static str)]) -> Self {
-        let world = Rc::new(RefCell::new(World { files: files.to_vec(), ..World::default() }));
+        Self::in_world(html, World { files: files.to_vec(), ..World::default() })
+    }
+
+    fn in_world(html: &str, world: World) -> Self {
+        let world = Rc::new(RefCell::new(world));
         let engine = Engine::new(Box::new(Tab(world.clone(), Instant::now())), 32 << 20, 256 << 10, DOM);
         let mut page = Self { engine: engine.unwrap_or_else(|| panic!("{:?}", world.borrow().log)), world };
         let doc = vayra_web::Document::parse_with_comments(html).to_records();
@@ -368,4 +378,39 @@ fn hostile_pages() {
     let mut p = Page::new("<script>for (;;) document.body.append(document.createElement('p'))</script>ok");
     assert!(!p.log().is_empty());
     p.tell(tell::TIMERS, "");
+}
+
+#[test]
+fn the_mouse_moves() {
+    let mut p = Page::new("<div id=a><p id=b>1<p id=c>2</div><div id=d>3</div><script>
+        for (const t of ['mouseover', 'mouseout', 'mousemove']) document.addEventListener(t, (e) => console.log(t.slice(5), e.target.id, e.relatedTarget?.id));
+        for (const id of ['a', 'b']) for (const t of ['mouseenter', 'mouseleave']) document.getElementById(id).addEventListener(t, (e) => console.log(t.slice(5), e.target.id, e.clientX));
+        document.getElementById('d').onpointerenter = () => console.log('pointer', document.querySelectorAll(':hover').length);</script>");
+    let mut go = |id: &str| {
+        let key = p.key(id);
+        p.tell(tell::MOVE, &format!("{key}\05\06"));
+        core::mem::take(&mut p.world.borrow_mut().log).join(", ")
+    };
+    assert_eq!(go("b"), "over b undefined, enter a 5, enter b 5, move b undefined");
+    assert_eq!(go("b"), "move b undefined");
+    assert_eq!(go("c"), "out b c, leave b 5, over c b, move c undefined");
+    assert_eq!(go("d"), "out c d, leave a 5, over d c, pointer 3, move d undefined");
+    p.tell(tell::MOVE, "");
+    assert_eq!(p.log(), "out d undefined");
+}
+
+#[test]
+fn what_the_page_forbids() {
+    let html = "<script>console.log('inline')</script><script nonce=n>console.log('nonce');
+        for (const f of [() => eval('1'), () => new Function('1'), () => (async () => {}).constructor('1'), () => (() => {}).constructor('1')]) try { console.log(f()) } catch (e) { console.log(e.name) }
+        setTimeout('console.log(\"text\")', 0); const s = document.createElement('script'); s.src = '/one.js'; s.onerror = () => console.log('error'); document.head.append(s); console.log(document.links[1].href);</script>
+        <script src=/one.js></script><base href=https://evil.com/><button id=b onclick='console.log(1)'>x</button><a id=l href='javascript:console.log(2)'>y</a><a id=x href=/x>z</a>";
+    let refused = Vec::from(["text|console.log('inline')", "eval", "handler", "script|https://a.com/one.js", "base"]);
+    let mut p = Page::in_world(html, World { files: Vec::from([("https://a.com/one.js", "console.log('one')")]), refused, ..World::default() });
+    p.wait();
+    p.click("b");
+    p.click("l");
+    let log: Vec<String> = p.world.borrow().log.iter().filter(|l| !l.starts_with("refused")).cloned().collect();
+    assert_eq!(log, ["nonce", "EvalError", "EvalError", "EvalError", "EvalError", "https://a.com/x", "error"]);
+    assert!(p.asked(ask::WANT).is_empty());
 }

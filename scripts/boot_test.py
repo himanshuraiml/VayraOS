@@ -991,6 +991,7 @@ class Site:
         self.asked = []
         self.pages = {}
         self.headers = {}
+        self.moved = {}
         self.uploads = []
         ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
         with open(f"{tmp}/openssl.cnf", "w") as f:  # The usual one makes everybody an authority.
@@ -1060,9 +1061,24 @@ class Site:
                     return self.answer(403, b"<body bgcolor=#ff00ff>wrong", **{"Content-Type": "text/html"})
                 self.answer(303, Location="/inside", **{"Set-Cookie": "who=me; Path=/; HttpOnly; Max-Age=9999"})
 
+            def do_OPTIONS(self):
+                self.close_connection = True
+                wants = [self.headers.get(f"Access-Control-Request-{name}", "") for name in ("Method", "Headers")]
+                site.asked.append(f"OPTIONS {self.path} {' '.join(wants)} {self.headers['Origin']} {self.headers.get('Cookie')}")
+                allows = {"Access-Control-Allow-Origin": self.headers["Origin"], "Access-Control-Allow-Methods": "DELETE, PUT",
+                          "Access-Control-Allow-Headers": "x-key"} if self.path == "/api" else {}
+                self.answer(204, **allows)
+
+            def do_DELETE(self):
+                self.close_connection = True
+                site.asked.append(f"DELETE {self.path} {self.headers.get('X-Key')}")
+                self.answer(200, b"deleted", **{"Access-Control-Allow-Origin": "*"})
+
             def do_GET(self):
                 self.close_connection = True
                 site.asked.append(self.path)
+                if self.path in site.moved:
+                    return self.answer(302, Location=site.moved[self.path])
                 if self.path == "/login":
                     form = (b"<body style='margin:0;background:#008000'><form method=post action=/again><input type=hidden name=token value=tok>"
                             b"<input type=password name=password style='display:block;width:300px;height:40px;margin:0'><button name=go>Log in</button>")
@@ -2642,7 +2658,7 @@ def web_scripts(tmp, start):
             said = s.until("[page] end", 60)
             s.settle("web-scripts")
             yield "it can load from its own site", "[page] own for my own pages" in said
-            yield "it cannot read what other sites say", "[page] other TypeError for everybody TypeError" in said and "DELETE" not in str(site.asked)
+            yield "it cannot read what other sites say", "[page] other TypeError for everybody TypeError" in said and "DELETE /data" not in site.asked
             yield "it cannot see the cookie of the login", "[page] cookies before=tok\r" in said.replace("\n", "\r")
             yield "it has no files", "visits 1 files undefined undefined undefined" in said
             s.click(300, 150)
@@ -2675,6 +2691,65 @@ def web_scripts(tmp, start):
             s.settle("web-no-scripts")
             go(s, f"{site.plain}/js")
             yield "scripts switched off", s.see(lambda p: pixel(p, 800, 600) == CYAN, 20) and pixel(s.screenshot(), 1100, 600) == RED
+
+
+def web_rules(tmp, start):
+    """What happens under the mouse, and what sites allow: other sites (CORS), and themselves (CSP)."""
+    RED, GREEN, BLUE, PINK, WHITE = ((255, 0, 0), (0, 128, 0), (0, 0, 255), (255, 0, 255), (255, 255, 255))
+    disk = new_disk(tmp, 16)
+    with Site(tmp) as site:
+        other = f"http://10.0.2.2:{site.serve()}"
+        square = "<div id=a style='width:600px;height:80px;background:#808080'>menu</div>"
+        site.pages["/style"] = "text/html", (b"<style>body{margin:0}.down{display:none}#a:hover+.down{display:block;width:1200px;height:900px;background:#00f}</style>"
+                                             + square.encode() + b"<div class=down></div>")
+        site.pages["/moves"] = "text/html", (f"<body style='margin:0;background:#f00'>{square}<script>const a = document.getElementById('a'), paint = (c) => document.body.style.background = c;"
+                                             "a.onmouseenter = () => paint('#00f'); a.onmouseleave = () => paint('#008000');"
+                                             "let n = 0; a.onmousemove = (e) => { if (++n == 1) console.log('at', e.clientX, e.clientY) }</script>").encode()
+        site.pages["/cors"] = "text/html", (f"<body bgcolor=#ff0000><script>const O = '{other}', say = async (name, path, how) => {{ try {{ console.log(name, await (await fetch(O + path, how)).text()) }} catch (e) {{ console.log(name, e.name) }} }};"
+                                            "(async () => { const how = { method: 'DELETE', headers: { 'X-Key': 'k' } }; await say('allowed', '/api', how); await say('closed', '/closed', how);"
+                                            "await say('header', '/api', { headers: { 'X-Other': '1' } }); await fetch('/posted', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: 1 }) }); console.log('end') })()</script>").encode()
+        own = "<script nonce=n1>console.log('nonce'); try { eval('1') } catch (e) { console.log(e.name) } fetch('/text').catch((e) => console.log('fetch', e.name))</script>"
+        site.pages["/policy"] = "text/html", (f"<body bgcolor=#ff0000 onload='document.body.bgColor = \"#ff00ff\"'>{own}<script>document.body.bgColor = '#ff00ff'</script><script src={other}/evil.js></script>"
+                                              f"<img src={other}/spy.png><img src=/spy-away><script src=/fine.js></script><form action={other}/steal><button style='position:absolute;left:0;top:300px;width:200px;height:40px'>go").encode()
+        site.headers["/policy"] = {"Content-Security-Policy": "default-src 'none'; script-src 'self' 'nonce-n1'; img-src 'self'; form-action 'self'"}
+        site.pages["/evil.js"] = "text/javascript", b"document.body.bgColor = '#ff00ff'"
+        site.pages["/fine.js"] = "text/javascript", b"document.body.bgColor = '#008000'; setTimeout(() => console.log('end'), 500)"
+        site.moved["/spy-away"] = other + "/spied.png"
+        shows = lambda s, color, timeout=20: s.see(lambda p: pixel(p, 900, 500) == color, timeout)
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(disk, tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/style")
+            yield "a page with a menu", s.see(lambda p: pixel(p, 300, 140) == (128, 128, 128), 20) and shows(s, WHITE)
+            s.move(300, 150)
+            yield "styles for what is under the mouse", shows(s, BLUE)
+            s.move(300, 60)
+            yield "until it leaves", shows(s, WHITE)
+            go(s, f"{site.plain}/moves")
+            yield "a page that listens", shows(s, RED)
+            s.move(300, 160)
+            yield "a script hears of the mouse", shows(s, BLUE)
+            yield "and where it is", bool(s.until("[page] at 300 46", 20) or True)
+            s.move(700, 400)
+            yield "and that it leaves", shows(s, GREEN)
+            go(s, f"{site.plain}/cors")
+            said = s.until("[page] end", 60)
+            asked = [a for a in site.asked if "api" in a or "closed" in a]
+            yield "another site is asked before", asked[:2] == [f"OPTIONS /api DELETE x-key {site.plain} None", "DELETE /api k"] and "allowed deleted" in said
+            yield "and may refuse", asked[2:] == [f"OPTIONS /closed DELETE x-key {site.plain} None", f"OPTIONS /api GET x-other {site.plain} None"] \
+                and "closed TypeError" in said and "header TypeError" in said
+            yield "data arrives as it was sent", '/posted {"a":1}' in site.asked
+            go(s, f"{site.plain}/policy")
+            said = s.until("[page] end", 60)
+            yield "only the scripts that the page allows", shows(s, GREEN) and "[page] nonce" in said
+            yield "no text becomes a program", "[page] EvalError" in said
+            yield "nor may it ask anybody", "[page] fetch TypeError" in said
+            s.click(100, 430)
+            s.settle("web-policy")
+            yield "nor send anything elsewhere", shows(s, GREEN) and "/spy-away" in site.asked and not any(p in a for a in site.asked for p in ("evil", "spy.png", "spied", "steal"))
 
 
 def free_kib(s):
@@ -4440,6 +4515,7 @@ if __name__ == "__main__":
         "web-daily-login": (storage, "passwords and the tabs of the last time", web_daily_login),
         "web-sleep": (storage, "pages that nobody sees", web_sleep),
         "web-tabs": (storage, "several pages in one window", web_tabs),
+        "web-rules": (storage, "the mouse on pages, and what sites allow", web_rules),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),

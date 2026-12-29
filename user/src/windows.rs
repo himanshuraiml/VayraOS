@@ -66,6 +66,8 @@ pub mod request {
     /// 1 if what is typed now goes into a text, 0 if not any more: whether a keyboard on the
     /// screen is of use.
     pub const TYPING: u8 = 25;
+    /// 1 if the app wants to know where the mouse is over its window, 0 if not any more.
+    pub const FOLLOW: u8 = 26;
 }
 
 /// From the server to an app.
@@ -97,6 +99,8 @@ pub mod event {
     pub const MOUSE_DRAG: i32 = 2;
     /// `y` is the number of steps, positive towards the end.
     pub const MOUSE_WHEEL: i32 = 3;
+    /// Without a button, for those who asked with `FOLLOW`. -1, -1: it has left.
+    pub const MOUSE_MOVE: i32 = 4;
 }
 
 pub const SHIFT: i32 = 1;

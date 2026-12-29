@@ -10,8 +10,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use vayra_user::files::Chosen;
 use vayra_user::http::Url;
+use vayra_user::time_ms;
 use vayra_user::ui::Field;
 use vayra_web::css::{address_ends, Sheet};
+use vayra_web::policy::{Kind, Policy};
 use vayra_web::select::PageText;
 use vayra_web::style::{Display, Fit, Ground, Styles};
 use vayra_web::{decode, encode_address, layout_with, style_sheets, Document, Entered, Item, Page};
@@ -22,6 +24,8 @@ const MAX_PICTURES: usize = 100;
 const MAX_SHEETS: usize = 20;
 /// Of all pictures of a page together.
 const MAX_PIXELS: usize = 32_000_000;
+/// Nothing changes under the mouse on pages that take longer to arrange.
+const SLOW_MS: u64 = 200;
 /// Of all drawings in the page itself.
 const MAX_DRAWN: usize = 6_000_000;
 
@@ -68,6 +72,11 @@ pub struct View {
     pub keys: Vec<u32>,
     /// Whether it is to be known where each element is.
     pub live: bool,
+    /// What the page may load.
+    pub policy: Policy,
+    /// The number of the element under the mouse, and how long it took to arrange the page.
+    over: Option<u32>,
+    took: u64,
     /// Those that have arrived: numbers of the elements, their addresses and texts.
     sheets: Vec<(u32, String, Option<String>)>,
     /// All of them, with a number that says of which texts.
@@ -133,6 +142,9 @@ impl View {
             doc,
             html,
             live: false,
+            policy: Policy::default(),
+            over: None,
+            took: 0,
             asked: BTreeSet::new(),
             page: Page::default(),
             sheets: Vec::new(),
@@ -168,6 +180,7 @@ impl View {
         self.doc.with_scripts(false);
         self.keys = (0..self.doc.nodes.len() as u32).collect();
         self.fields.clear();
+        self.over = None;
         self.live = false;
         self.changed();
     }
@@ -179,7 +192,7 @@ impl View {
         let own = self.url.as_ref();
         let base = || {
             let base = self.doc.attr(self.doc.find("base")?, "href")?;
-            own?.join(&encode_address(base))
+            own?.join(&encode_address(base)).filter(|b| self.policy.allows(Kind::Base, &alloc::format!("{b}"), "", false))
         };
         let scheme = address.split_once(':').map(|(s, _)| s).filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)));
         if scheme.is_some_and(|s| !s.is_empty()) {
@@ -210,7 +223,8 @@ impl View {
             if self.sheets.iter().any(|s| (s.0, &s.1) == (key, &w.address)) || self.sheets.len() >= MAX_SHEETS {
                 continue;
             }
-            if let Some(url) = self.resolve_part(&w.address) {
+            let nonce = self.doc.attr(w.node, "nonce").unwrap_or("");
+            if let Some(url) = self.resolve_part(&w.address).filter(|u| self.policy.allows(Kind::Style, &alloc::format!("{u}"), nonce, false)) {
                 out.push((url, Need::Sheet(self.sheets.len())));
                 self.sheets.push((key, w.address, None));
             }
@@ -263,6 +277,10 @@ impl View {
         for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| self.doc.tag(*n) != "img")).collect::<Vec<_>>() {
             let Some(address) = self.address_of(n).filter(|a| !self.asked.contains(a)) else { continue };
             let Some(url) = self.resolve_part(&address) else { continue };
+            if !self.policy.allows(Kind::Picture, &alloc::format!("{url}"), "", false) {
+                self.asked.insert(address);
+                continue;
+            }
             let name = url.path.split('?').next().unwrap_or("").to_ascii_lowercase();
             if [".avif", ".ico"].iter().any(|end| name.ends_with(end)) {
                 continue; // These cannot be shown.
@@ -341,6 +359,31 @@ impl View {
         self.drawn.get(&key).map(|d| &d.picture)
     }
 
+    pub fn wants_mouse(&self) -> bool {
+        self.live || self.sheet.as_ref().is_some_and(|s| s.1.has_hover())
+    }
+
+    /// The mouse is over this element. Returns whether something looks different then.
+    pub fn set_over(&mut self, n: Option<usize>) -> bool {
+        let key = n.map(|n| self.keys[n]);
+        if key == self.over {
+            return false;
+        }
+        self.over = key;
+        let new = n.map_or(Vec::new(), |n| self.doc.chain(n));
+        let old = core::mem::take(&mut self.doc.over);
+        let changed: Vec<usize> = new.iter().filter(|n| !old.contains(n)).chain(old.iter().filter(|n| !new.contains(n))).copied().collect();
+        // On pages for which that takes long, the mouse would feel stuck.
+        if self.took > SLOW_MS || !self.sheet.as_ref().is_some_and(|s| s.1.hover_matters(&self.doc, &changed)) {
+            // As it looks now, also if it is arranged for another reason.
+            self.doc.over = if self.took > SLOW_MS { old } else { new };
+            return false;
+        }
+        self.doc.over = new;
+        self.styles = None;
+        true
+    }
+
     /// The element with this number.
     pub fn node(&self, key: u32) -> Option<usize> {
         if self.keys.get(key as usize) == Some(&key) {
@@ -354,6 +397,9 @@ impl View {
     pub fn replace(&mut self, doc: Document, keys: Vec<u32>, values: bool, active: Option<u32>) {
         let mut old: BTreeMap<u32, Field> = core::mem::take(&mut self.fields).into_iter().filter_map(|(n, f)| Some((*self.keys.get(n)?, f))).collect();
         (self.doc, self.keys) = (doc, keys);
+        if let Some(n) = self.over.and_then(|k| self.node(k)) {
+            self.doc.over = self.doc.chain(n);
+        }
         for n in 0..self.keys.len() {
             let key = self.keys[n];
             let field = old.remove(&key);
@@ -388,6 +434,7 @@ impl View {
 
     /// Gives everything its place, if something changed since the last time.
     pub fn arrange(&mut self, letters: &Letters, size: (i32, i32)) {
+        let start = time_ms();
         if self.styles.is_none() || self.size.0 != size.0 {
             // In the order of the page: what comes later counts more.
             let mut texts: Vec<Cow<str>> = Vec::new();
@@ -417,6 +464,7 @@ impl View {
         self.words = None;
         static VERSIONS: AtomicU64 = AtomicU64::new(1);
         self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
+        let boxes = self.live || self.sheet.as_ref().is_some_and(|s| s.1.has_hover());
         if let Some(styles) = &self.styles {
             let size_of = |n: usize| match self.doc.tag(n) {
                 "img" => self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied(),
@@ -424,7 +472,8 @@ impl View {
                 _ => None,
             };
             let sizes = (0..self.doc.nodes.len()).filter_map(|n| Some((n, size_of(n)?))).collect();
-            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size, self.live));
+            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size, boxes));
+            self.took = time_ms() - start;
         }
     }
 }

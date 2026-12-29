@@ -211,6 +211,20 @@ pub fn may_add(name: &str) -> bool {
 }
 
 impl Extras {
+    /// Whether a script needs permission to ask another site in this way: what no form could
+    /// send. Then the names of such headers, in small letters.
+    pub fn unusual(method: &str, headers: &[(String, String)], form: Option<&Form>) -> Option<Vec<String>> {
+        const HARMLESS: [&str; 3] = ["accept", "accept-language", "content-language"];
+        let mut names: Vec<String> = headers.iter().map(|h| h.0.to_ascii_lowercase()).filter(|n| !HARMLESS.contains(&n.as_str())).collect();
+        let kind = form.map_or(String::new(), |f| f.kind.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+        if !matches!(kind.as_str(), "" | "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data") {
+            names.push("content-type".into());
+        }
+        names.sort();
+        names.dedup();
+        (!names.is_empty() || !matches!(method, "" | "GET" | "POST")).then_some(names)
+    }
+
     /// For another program; see [`Self::decode`].
     pub fn encode(&self) -> Vec<u8> {
         let kind = self.form.as_ref().map_or("", |f| &f.kind);
@@ -297,11 +311,56 @@ pub struct Head {
     pub gzip: bool,
     /// The `Set-Cookie` lines.
     pub cookies: Vec<String>,
-    /// Which other sites may read this: an origin, `*` or nothing.
-    pub allowed: String,
+    pub says: Says,
     /// `Content-Disposition` (see [`crate::saved::disposition`]).
     pub disposition: String,
     pub body: Body,
+}
+
+/// What a server says about who may do what with an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Says {
+    /// Which other sites may read this: an origin, `*` or nothing.
+    pub allowed: String,
+    /// What scripts of others may ask with, if a request asked for that.
+    pub methods: String,
+    pub headers: String,
+    /// `Content-Security-Policy`
+    pub policy: String,
+    /// `X-Frame-Options`
+    pub frames: String,
+}
+
+/// Limits what is passed on of it.
+const MAX_SAYS: usize = 32_000;
+
+impl Says {
+    /// Whether a script of a page from `origin` may read it.
+    pub fn may_read(&self, origin: &str) -> bool {
+        self.allowed == "*" || self.allowed == origin
+    }
+
+    /// Whether a script from `origin` may ask in this way (see [`Extras::unusual`]).
+    pub fn permits(&self, origin: &str, method: &str, headers: &[String]) -> bool {
+        let has = |list: &str, name: &str| list.split(',').any(|l| l.trim().eq_ignore_ascii_case(name));
+        // This one has to be named.
+        let header = |h: &String| has(&self.headers, h) || h != "authorization" && has(&self.headers, "*");
+        let method_fits = matches!(method, "" | "GET" | "POST") || has(&self.methods, method) || has(&self.methods, "*");
+        self.may_read(origin) && method_fits && headers.iter().all(header)
+    }
+
+    /// For another program; see [`Self::decode`].
+    pub fn encode(&self) -> Vec<u8> {
+        let all = [&self.allowed, &self.methods, &self.headers, &self.frames, &self.policy];
+        all.map(|t| t.replace('\0', "")).join("\0").into_bytes()
+    }
+
+    pub fn decode(data: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(data);
+        let mut parts = text.splitn(5, '\0').map(String::from);
+        let mut next = || parts.next().unwrap_or_default();
+        Self { allowed: next(), methods: next(), headers: next(), frames: next(), policy: next() }
+    }
 }
 
 /// Reads the head at the start of `data`. Also returns its length, or `None` if more data
@@ -319,7 +378,8 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
     let status = status.filter(|_| version.starts_with("HTTP/1.")).ok_or(HttpError::Invalid)?;
     let (mut location, mut length, mut chunked) = (None, None, false);
     let (mut content_type, mut gzip) = (String::new(), false);
-    let (mut cookies, mut allowed, mut disposition) = (Vec::new(), String::new(), String::new());
+    let (mut cookies, mut says, mut disposition) = (Vec::new(), Says::default(), String::new());
+    let more = |list: &mut String| if !list.is_empty() { list.push_str(", ") };
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(HttpError::Invalid)?;
         let value = value.trim();
@@ -341,7 +401,18 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
             cookies.push(value.to_string());
         } else if name.eq_ignore_ascii_case("access-control-allow-origin") {
             // Said twice counts as not said.
-            allowed = if allowed.is_empty() { value.to_string() } else { "null".into() };
+            says.allowed = if says.allowed.is_empty() { value.to_string() } else { "null".into() };
+        } else if let Some(list) = match name.to_ascii_lowercase().as_str() {
+            "access-control-allow-methods" => Some(&mut says.methods),
+            "access-control-allow-headers" => Some(&mut says.headers),
+            "content-security-policy" => Some(&mut says.policy),
+            "x-frame-options" => Some(&mut says.frames),
+            _ => None,
+        } {
+            if list.len() + value.len() < MAX_SAYS {
+                more(list);
+                list.push_str(value);
+            }
         } else if name.eq_ignore_ascii_case("content-disposition") {
             disposition = value.to_string();
         } else if name.eq_ignore_ascii_case("content-type") {
@@ -366,7 +437,7 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
         content_type,
         gzip,
         cookies,
-        allowed,
+        says,
         disposition,
         body,
     };
@@ -604,8 +675,30 @@ mod tests {
         assert!(!text.contains("Evil") && !text.contains("bad name"), "{text}");
         assert!(may_add("X-CSRF-Token") && may_add("authorization"));
         assert!(!["Cookie", "HOST", "Sec-Fetch-Site", "proxy-x", "a b", "", "Origin"].iter().any(|n| may_add(n)));
-        let head = |lines: &str| parse_head(format!("HTTP/1.1 200 OK\r\n{lines}\r\n").as_bytes()).unwrap().unwrap().0.allowed;
-        assert_eq!(head("Access-Control-Allow-Origin: *\r\n"), "*");
-        assert_eq!(head("access-control-allow-origin: https://a.com\r\nAccess-Control-Allow-Origin: *\r\n"), "null");
+        let head = |lines: &str| parse_head(format!("HTTP/1.1 200 OK\r\n{lines}\r\n").as_bytes()).unwrap().unwrap().0.says;
+        assert_eq!(head("Access-Control-Allow-Origin: *\r\n").allowed, "*");
+        assert_eq!(head("access-control-allow-origin: https://a.com\r\nAccess-Control-Allow-Origin: *\r\n").allowed, "null");
+        let says = head("Content-Security-Policy: a b\r\ncontent-security-policy: c\r\nX-Frame-Options: DENY\r\n");
+        assert_eq!((says.policy.as_str(), says.frames.as_str()), ("a b, c", "DENY"));
+        assert_eq!(Says::decode(&says.encode()), says);
+        assert_eq!(Says::decode(b"\xFF"), Says { allowed: "\u{FFFD}".into(), ..Says::default() });
+    }
+
+    #[test]
+    fn asking_for_permission() {
+        let pairs = |all: &[(&str, &str)]| all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let json = Form::new("Application/JSON; charset=x", Vec::new());
+        let plain = Form::new("text/plain;charset=UTF-8", Vec::new());
+        assert_eq!(Extras::unusual("GET", &pairs(&[("Accept", "x")]), None), None);
+        assert_eq!(Extras::unusual("POST", &[], Some(&plain)), None);
+        assert_eq!(Extras::unusual("DELETE", &[], None), Some(Vec::new()));
+        let names = Extras::unusual("POST", &pairs(&[("X-B", "1"), ("authorization", "2")]), Some(&json)).unwrap();
+        assert_eq!(names, ["authorization", "content-type", "x-b"]);
+        let says = |methods: &str, headers: &str| Says { allowed: "https://a.com".into(), methods: methods.into(), headers: headers.into(), ..Says::default() };
+        let all = "X-B, Content-Type,Authorization";
+        assert!(says("", all).permits("https://a.com", "POST", &names) && !says("", all).permits("https://b.com", "POST", &names));
+        assert!(!says("", all).permits("https://a.com", "PUT", &names) && says("put, delete", all).permits("https://a.com", "PUT", &names));
+        assert!(!says("*", "*").permits("https://a.com", "PUT", &names) && says("*", "*, authorization").permits("https://a.com", "PUT", &names));
+        assert!(!says("*", "x-b").permits("https://a.com", "PUT", &names));
     }
 }

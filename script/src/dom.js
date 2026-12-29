@@ -4,7 +4,10 @@
 (function (ask, run) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
-  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18 };
+  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19 };
+// What the page says about itself (`Content-Security-Policy`); `policed` if it does.
+let policed = false;
+const allowed = (what, of = '', nonce = '', added = false) => !policed || ask(ASK.ALLOWED, join(what, of, nonce, added ? 1 : 0)) === '1' || (log('refused by the policy of the page:', what, of.slice(0, 200)), false);
 const g = globalThis;
 const cut = (text) => String(text).replaceAll('\0', '');
 const join = (...parts) => parts.map(cut).join('\0');
@@ -106,7 +109,7 @@ const handlerOf = (target, type) => {
   const text = target._$a?.get(name);
   if (text === undefined) return null;
   let f = null;
-  try { f = run(`(function (event) { with (this.ownerDocument) { with (this) {\n${text}\n} } })`, documentUrl(), false); } catch (e) { fault(e); }
+  if (allowed('handler', text)) try { f = run(`(function (event) { with (this.ownerDocument) { with (this) {\n${text}\n} } })`, documentUrl(), false); } catch (e) { fault(e); }
   (target._$on ??= new Map()).set(type, f);
   return f;
 };
@@ -433,7 +436,8 @@ const compile = (text) => {
       case 'focus-within': return (n) => n.contains(document.activeElement);
       case 'link': case 'any-link': return (n) => n._$tag === 'a' && n.hasAttribute('href');
       case 'defined': return (n) => !n._$tag.includes('-') || !!n._$custom;
-      case 'hover': case 'active': case 'visited': case 'target': case 'invalid': case 'autofill': case '-webkit-autofill': case 'fullscreen': case 'modal': case 'popover-open': case 'indeterminate': return () => false;
+      case 'hover': return (n) => !!over && n.contains(over);
+      case 'active': case 'visited': case 'target': case 'invalid': case 'autofill': case '-webkit-autofill': case 'fullscreen': case 'modal': case 'popover-open': case 'indeterminate': return () => false;
       case 'valid': return () => true;
       default: throw wrong();
     }
@@ -846,11 +850,12 @@ class HTMLElement extends Element {
 }
 reflect(HTMLElement, 'title lang dir accessKey role ariaLabel=aria-label ariaExpanded=aria-expanded ariaHidden=aria-hidden nonce', 'hidden inert autofocus');
 for (const type of ('click dblclick mousedown mouseup mousemove mouseover mouseout mouseenter mouseleave keydown keyup keypress input change submit reset focus blur load error scroll wheel ' +
-  'touchstart touchend touchmove touchcancel pointerdown pointerup pointermove contextmenu select toggle paste copy cut drag dragstart dragend dragover drop transitionend animationend abort').split(' ')) {
+  'touchstart touchend touchmove touchcancel pointerdown pointerup pointermove pointerover pointerout pointerenter pointerleave contextmenu select toggle paste copy cut drag dragstart dragend dragover drop transitionend animationend abort').split(' ')) {
   const value = { get() { return handlerOf(this, type) ?? null; }, set(f) { (this._$on ??= new Map()).set(type, typeof f === 'function' ? f : null); }, configurable: true, enumerable: true };
   Object.defineProperty(Element.prototype, 'on' + type, value);
 }
 
+reflect(HTMLElement, 'nonce');
 const kinds = {};
 const kind = (name, tags, base = HTMLElement) => { const Kind = { [name]: class extends base { } }[name]; for (const t of tags.split(' ').filter(Boolean)) kinds[t] = Kind; hide(g, { [name]: Kind }); return Kind; };
 for (const [name, tags] of Object.entries({ Div: 'div', Span: 'span', Paragraph: 'p', Heading: 'h1 h2 h3 h4 h5 h6', UList: 'ul', OList: 'ol', LI: 'li', Body: 'body', Head: 'head', Html: 'html',
@@ -862,6 +867,7 @@ reflect(Anchor, 'target rel download hreflang type ping referrerPolicy', '', '',
 addressParts(Anchor);
 Object.defineProperty(Anchor.prototype, 'text', { get() { return textOf(this); }, set(v) { setText(this, v); } });
 Anchor.prototype.toString = function () { return this.href; };
+reflect(kinds.body, 'bgColor text link vLink aLink background');
 reflect(kind('HTMLMetaElement', 'meta'), 'name content httpEquiv=http-equiv');
 const Link = kind('HTMLLinkElement', 'link');
 reflect(Link, 'rel type media as crossOrigin', 'disabled', '', 'href');
@@ -1144,17 +1150,18 @@ class URLSearchParams {
 }
 let here = null;
 const documentUrl = () => here?.href ?? 'about:blank';
-const baseUrl = () => { const b = document.querySelector('base[href]'); try { return b ? new URL(b._$a.get('href'), here) : here; } catch { return here; } };
+const baseUrl = () => { const b = document.querySelector('base[href]'); try { const to = b ? new URL(b._$a.get('href'), here) : here; return !b || allowed('base', to.href) ? to : here; } catch { return here; } };
 const absolute = (a) => { try { return new URL(a, baseUrl()).href; } catch { return String(a); } };
 
 /** `replace`: true for the same entry of the history, 2 for a tab of its own. */
 const open = (address, replace) => {
   let to;
   try { to = new URL(address, baseUrl()); } catch { throw problem('SyntaxError', `'${address}' is not a valid address`); }
-  if (to._$protocol === 'javascript:') return void runText(decodeURIComponent(to.href.slice(11)));
+  if (to._$protocol === 'javascript:') return void runLink(to.href);
   if (replace !== 2 && to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
   ask(ASK.OPEN, join(to.href, +replace));
 };
+const runLink = (href) => { const text = decodeURIComponent(href.slice(11)); if (allowed('handler', text)) runText(text); };
 const toHash = (to, replace) => {
   const oldURL = here.href;
   if (to.href === oldURL) return;
@@ -1328,8 +1335,9 @@ const startScript = (n) => {
   const src = n._$a.get('src'), module = /^module$/i.test(n._$a.get('type')?.trim());
   if (src === undefined && !n._$c.length || !module && n._$a.has('nomodule')) return;
   n._$started = true;
-  if (src === undefined) return runScript(n, textOf(n), documentUrl(), module);
+  if (src === undefined) return allowed('text', textOf(n), n.nonce) ? runScript(n, textOf(n), documentUrl(), module) : undefined;
   const url = absolute(src);
+  if (!allowed('script', url, n.nonce, !n._$own)) return void setTimeout(() => send(n, 'error'), 0);
   ask(ASK.WANT, url);
   // One that a script adds does not hold up the script.
   if (booting || later.running) runNow(n, url, module); else later.push([n, url, module]);
@@ -1370,7 +1378,7 @@ const runTimers = () => {
     if (!timers.has(t.id)) continue;
     if (t.every) t.due = now() + t.every; else timers.delete(t.id);
     nesting = t.depth;
-    try { if (typeof t.f === 'function') t.f.apply(g, t.args); else runText(String(t.f)); } catch (e) { fault(e); }
+    try { if (typeof t.f === 'function') t.f.apply(g, t.args); else if (allowed('eval')) runText(String(t.f)); } catch (e) { fault(e); }
     nesting = 0;
   }
 };
@@ -1476,6 +1484,7 @@ const fetch = (input, options) => new Promise((resolve, reject) => {
   const r = new Request(input, options), [body, type] = bodyOf(r._$body);
   if (type && !r.headers.has('content-type')) r.headers.set('content-type', type);
   if (r.signal.aborted) return reject(r.signal.reason);
+  if (/^data:/i.test(r.url) && !allowed('connect', r.url.slice(0, 100))) return reject(new TypeError('Failed to fetch'));
   if (/^data:/i.test(r.url)) { const [, head, data] = /^data:([^,]*),(.*)$/s.exec(r.url) ?? [, '', '']; return resolve(new Response(/;base64$/.test(head) ? atob(data) : decodeURIComponent(data), { headers: { 'content-type': head.replace(/;base64$/, '') } })); }
   const stop = load(r.method, r.url, [...r.headers], body, r.credentials, (a) => a
     ? resolve(Object.assign(new Response(a.text, { status: a.status, headers: a.type ? { 'content-type': a.type } : {} }), { url: a.url, redirected: a.url !== r.url }))
@@ -1900,7 +1909,18 @@ performance.timing ??= { navigationStart: Date.now() }; performance.navigation ?
 
 // What the user does.
 
-let entered = null;
+let entered = null, over = null;
+/** The page does not want that text becomes a program. */
+const noEval = () => {
+  const no = function () { throw new EvalError('refused by the policy of the page'); };
+  for (const f of [function () { }, async function () { }, function* () { }, async function* () { }]) {
+    const proto = Object.getPrototypeOf(f), F = function () { no(); };
+    F.prototype = proto;
+    Object.defineProperty(proto, 'constructor', { value: F, configurable: false, writable: false });
+    if (proto === Function.prototype) hide(g, { Function: F });
+  }
+  hide(g, { eval: no });
+};
 const focusOn = (n, tell) => {
   const old = active;
   if (old === n) return;
@@ -1932,7 +1952,7 @@ const press = (n, at) => {
   if (form && /^(submit|image)$/.test(box.type)) return (form.noValidate || box._$a.has('formnovalidate') || form.reportValidity()) && send(form, 'submit', { bubbles: true, cancelable: true, submitter: box }, SubmitEvent);
   if (box?._$tag === 'a' && box._$a.has('href')) {
     const href = box._$a.get('href').trim();
-    if (/^javascript:/i.test(href)) { runText(decodeURIComponent(href.slice(11))); return false; }
+    if (/^javascript:/i.test(href)) { runLink(href); return false; }
     if (href[0] === '#') { attempt(() => { const to = new URL(href, here); if (to._$hash) toHash(to, false); }); return href === '#'; }
   }
   return true;
@@ -2003,13 +2023,17 @@ const tell = {
     complete(document);
     for (const n of elementsBelow(document, () => true)) { byKey.set(n._$k, n); }
     shownKey = nextKey;
+    policed = ask(ASK.ALLOWED, 'any') === '0';
+    if (!allowed('eval')) noEval();
   },
   // The scripts of the page, now that the text of the page is no longer needed.
   RUN() {
     const scripts = elementsBelow(document, (n) => n._$tag === 'script' && (isScript(n) || n._$a.get('type') === 'importmap'));
-    for (const n of scripts) if (n._$a.has('src') && !n._$a.has('nomodule')) ask(ASK.WANT, absolute(n._$a.get('src')));
+    for (const n of scripts) n._$own = true;
+    const want = (n, name) => { const url = absolute(n._$a.get(name)); if (!policed || ask(ASK.ALLOWED, join('script', url, n.nonce)) === '1') ask(ASK.WANT, url); };
+    for (const n of scripts) if (n._$a.has('src') && !n._$a.has('nomodule')) want(n, 'src');
     // Else those that a module needs come one after the other.
-    for (const n of elementsBelow(document, (n) => n._$tag === 'link' && n._$a.get('rel') === 'modulepreload' && n._$a.has('href')).slice(0, 60)) ask(ASK.WANT, absolute(n._$a.get('href')));
+    for (const n of elementsBelow(document, (n) => n._$tag === 'link' && n._$a.get('rel') === 'modulepreload' && n._$a.has('href')).slice(0, 60)) want(n, 'href');
     dirty = true;
     // Those that may wait come after the others, as on a page that is still being read.
     const waits = (n) => n._$a.has('src') && (n._$a.has('defer') || n._$a.has('async')) || /^module$/i.test(n._$a.get('type') ?? '');
@@ -2030,6 +2054,19 @@ const tell = {
     focusOn(f, false);
     send(n, 'pointerup', at, PointerEvent); send(n, 'mouseup', at, MouseEvent);
     return press(n, at) ? '1' : '0';
+  },
+  MOVE(key, x, y) {
+    const n = (key && find(key)) || null, old = over?.isConnected ? over : null;
+    const at = { clientX: +x - scroll.x, clientY: +y - scroll.y, pageX: +x, pageY: +y, x: +x - scroll.x, y: +y - scroll.y, composed: true, view: g }, up = { ...at, bubbles: true, cancelable: true };
+    // For the mouse, and for what stands for any pointer.
+    const both = (n, type, how) => { send(n, 'pointer' + type, how, PointerEvent); send(n, 'mouse' + type, how, MouseEvent); };
+    const around = (n, not) => { const all = []; for (; n && n !== document && !n.contains(not); n = n.parentElement) all.push(n); return all; };
+    over = n;
+    if (n !== old) {
+      if (old) { both(old, 'out', { ...up, relatedTarget: n }); for (const o of around(old, n)) both(o, 'leave', { ...at, relatedTarget: n }); }
+      if (n) { both(n, 'over', { ...up, relatedTarget: old }); for (const o of around(n, old).reverse()) both(o, 'enter', { ...at, relatedTarget: old }); }
+    }
+    if (n?.isConnected) both(n, 'move', up);
   },
   INPUT(key, text) {
     const n = find(key);
@@ -2091,7 +2128,7 @@ const tell = {
   NEXT: untilNext,
   FLUSH: flush,
 };
-const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN'];
+const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE'];
 // Pages and answers can have more parts than a function may get.
 return (what, text) => { const name = names[what]; if (name === 'START') return tell.START(text); const all = text.split('\0'); return name === 'ANSWER' ? tell.ANSWER(all) : tell[name]?.(...all.slice(0, 100)); };
 })

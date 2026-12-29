@@ -35,6 +35,9 @@ pub mod ask {
     pub const PART: i32 = 18;
     /// Short names for modules: names and addresses.
     pub const NAMES: i32 = 17;
+    /// Whether the policy of the page allows something: what, then an address or a text, a
+    /// nonce, and `1` if a script added it. `1` if so.
+    pub const ALLOWED: i32 = 19;
     /// From the engine: the address of a module, and its text.
     pub const RESOLVE: i32 = 100;
     pub const MODULE: i32 = 101;
@@ -64,4 +67,6 @@ pub mod tell {
     pub const FLUSH: i32 = 15;
     /// Once after START: runs the scripts of the page.
     pub const RUN: i32 = 16;
+    /// The mouse is over this element, at this place; without them, over none.
+    pub const MOVE: i32 = 17;
 }

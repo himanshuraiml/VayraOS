@@ -85,7 +85,7 @@ fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Resu
     if data.len() > MAX_BYTES {
         return Err("it is too large to show".into());
     }
-    Ok(Loaded::Content(data, download.head.content_type.clone(), status, download.head.allowed.clone()))
+    Ok(Loaded::Content(data, download.head.content_type.clone(), status, download.head.says.clone()))
 }
 
 /// Whether this can neither be shown as text nor as a picture.

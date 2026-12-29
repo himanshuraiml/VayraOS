@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub use new_os_hal::http::Url;
-pub use new_os_hal::http::{is_token, may_add, Extras, Form, Save};
+pub use new_os_hal::http::{is_token, may_add, Extras, Form, Save, Says};
 use new_os_hal::http::{parse_head, Head, HttpError};
 
 use crate::net::Stream;

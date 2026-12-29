@@ -88,6 +88,12 @@ pub trait App {
     /// A message on the extra endpoint given to [`run`].
     fn message(&mut self, _ui: &mut Ui, _data: &[u8], _cap: Option<Cap>, _sender: &Received) {}
 
+    /// The mouse is there now, without a button, or has left the window. Only for those that
+    /// call [`Ui::follow_mouse`]. Returns whether to draw again.
+    fn moved(&mut self, _ui: &mut Ui, _at: Option<(i32, i32)>) -> bool {
+        false
+    }
+
     /// What the app is doing, so that it can go on with it on another device. It gets this
     /// there from `env::take_state`. Only asked if [`windows::AppInfo::continues`].
     fn state(&self) -> Option<Vec<u8>> {
@@ -129,6 +135,10 @@ pub struct Ui {
     told: Vec<i32>,
     /// Whether this frame has a place where text is typed, and what the desktop was told.
     typing: (bool, bool),
+    /// The same for [`Ui::follow_mouse`].
+    follows: (bool, bool),
+    /// Nothing has to be drawn after what was last handled.
+    unchanged: bool,
 }
 
 /// Longest time events are handled without drawing.
@@ -181,13 +191,15 @@ fn open_and_run(
         cursors: Vec::new(),
         told: Vec::new(),
         typing: (false, false),
+        follows: (false, false),
+        unchanged: false,
     };
     // Drawn here first, so that nobody sees half a picture.
     let mut picture: Vec<u32> = Vec::new();
     let mut shown: Option<*mut u8> = None;
     let mut buf = [0; MAX_MESSAGE];
     while !ui.quit {
-        let mut resized = false;
+        let (mut resized, mut changed) = (false, false);
         for i in 0..MAX_EVENTS_PER_FRAME {
             let now = time_ms();
             let wait = match ui.wake_at {
@@ -201,6 +213,7 @@ fn open_and_run(
                     if ui.wake_at.is_some_and(|at| at <= now) || i == 0 {
                         ui.wake_at = None;
                         ui.react(app, Event::Tick);
+                        changed = true;
                     }
                     break;
                 }
@@ -212,8 +225,9 @@ fn open_and_run(
             } else {
                 resized |= ui.handle(app, data, r.cap, server)?;
             }
+            changed |= !core::mem::take(&mut ui.unchanged);
         }
-        if ui.area.is_empty() || ui.quit {
+        if ui.area.is_empty() || ui.quit || !changed {
             continue;
         }
         let (w, h) = (ui.area.w as usize, ui.area.h as usize);
@@ -282,6 +296,10 @@ impl Ui {
             }
             event::MOUSE => {
                 self.modifiers = modifiers;
+                if a == event::MOUSE_MOVE {
+                    self.unchanged = !app.moved(self, (b >= 0 && c >= 0).then_some((b, c)));
+                    return Ok(false);
+                }
                 let event = match a {
                     event::MOUSE_DOWN => Event::Down {
                         x: b,
@@ -349,7 +367,14 @@ impl Ui {
         self.canvas.fill(self.area, self.theme.window);
         self.cursors.clear();
         self.typing.0 = false;
+        self.follows.0 = false;
         app.frame(self);
+        if self.follows.0 != self.follows.1 {
+            if let Some(server) = env::windows() {
+                let _ = server.send(&encode(request::FOLLOW, &[self.follows.0 as i32], &[]));
+            }
+            self.follows.1 = self.follows.0;
+        }
         if self.typing.0 != self.typing.1 {
             if let Some(server) = env::windows() {
                 let _ = server.send(&encode(request::TYPING, &[self.typing.0 as i32], &[]));
@@ -367,6 +392,11 @@ impl Ui {
     /// What is typed goes into a text, until the next frame.
     pub fn takes_text(&mut self) {
         self.typing.0 = true;
+    }
+
+    /// The app hears where the mouse is, until the next frame (see [`App::moved`]).
+    pub fn follow_mouse(&mut self) {
+        self.follows.0 = true;
     }
 
     /// The mouse looks like this over `r`, until the next frame.

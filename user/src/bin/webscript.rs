@@ -17,6 +17,7 @@ use new_os_hal::http::Url;
 use vayra_script::codes::{ask, tell};
 use vayra_script::{Engine, Host, Names, DOM};
 use vayra_user::*;
+use vayra_web::policy::{Inline, Kind, Policy};
 use vayra_web::Document;
 
 entry!(main);
@@ -53,9 +54,27 @@ struct World {
     busy: bool,
     /// Minutes to add to get UTC.
     zone: i32,
+    policy: Policy,
 }
 
 struct Page(Rc<RefCell<World>>);
+
+/// See [`ask::ALLOWED`].
+fn is_allowed(policy: &Policy, text: &str) -> bool {
+    let mut parts = text.split('\0');
+    let mut next = || parts.next().unwrap_or("");
+    let (what, of, nonce, added) = (next(), next(), next(), next() == "1");
+    match what {
+        "any" => policy.is_empty(),
+        "script" => added && policy.trusts_added() || policy.allows(Kind::Script, of, nonce, false),
+        "text" => policy.allows_text(Inline::Script, of, nonce),
+        "handler" => policy.allows_text(Inline::Handler, of, ""),
+        "eval" => policy.allows_text(Inline::Eval, "", ""),
+        "base" => policy.allows(Kind::Base, of, "", false),
+        "connect" => policy.allows(Kind::Connect, of, "", false),
+        _ => false,
+    }
+}
 
 impl World {
     fn send(&self, what: u8, text: &str) {
@@ -146,6 +165,11 @@ impl Host for Page {
                 w.send(what as u8, text);
             }
             ask::WANT => w.want(text),
+            ask::ALLOWED => return Some(String::from(if is_allowed(&w.policy, text) { "1" } else { "0" })),
+            ask::MODULE if !w.policy.allows_import(text) => {
+                w.send(ask::LOG as u8, &format!("refused by the policy of the page: {text}"));
+                return None;
+            }
             ask::SCRIPT | ask::MODULE => return w.script(text),
             ask::NAMES => w.names = Names::new(text),
             ask::RESOLVE => {
@@ -218,13 +242,16 @@ fn run(browser: Cap, begin: &str) -> Option<u32> {
     // Without the one of the Browser, waiting ends.
     theirs.close().ok()?;
 
-    let mut parts = begin.splitn(6, '\0');
+    let mut parts = begin.splitn(7, '\0');
     let mut next = || parts.next();
-    let (url, width, height, cookies, count, rest) = (next()?, next()?, next()?, next()?, next()?, next()?);
+    let (url, width, height, policy, cookies, count, rest) = (next()?, next()?, next()?, next()?, next()?, next()?, next()?);
     let values = count.parse::<usize>().ok()? * 2;
     let html = rest.splitn(values + 1, '\0').last()?;
     let stored = &rest[..rest.len() - html.len()];
-    let start = format!("{url}\0{width}\0{height}\0{count}\0{stored}{}", Document::parse_with_comments(html).to_records());
+    let doc = Document::parse_with_comments(html);
+    let policy = Policy::new(policy, url).with_page(&doc);
+    let start = format!("{url}\0{width}\0{height}\0{count}\0{stored}{}", doc.to_records());
+    drop(doc);
 
     let world = Rc::new(RefCell::new(World {
         names: Names::default(),
@@ -238,6 +265,7 @@ fn run(browser: Cap, begin: &str) -> Option<u32> {
         late: time_ms() + MOST_MS,
         events: 0,
         busy: false,
+        policy,
         zone: -env::args().get(1).and_then(|z| z.parse().ok()).unwrap_or(0),
     }));
     // The Browser needs some of what is left, too.

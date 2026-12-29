@@ -611,3 +611,22 @@ fn grids_as_wide_as_needed() {
     let p = page("<div style='display:flex'><div style='display:grid;grid-template-columns:1fr 1fr;gap:4px'><b>ab</b><b>label</b></div><p>next</p></div>");
     assert_eq!((at(&p, "label").0, at(&p, "next").0), (44, 84));
 }
+
+#[test]
+fn under_the_mouse() {
+    let mut doc = Document::parse("<style>.menu ul{display:none}.menu:hover ul{display:block}a:not(:hover){color:red}</style><div class=menu id=m><b>Menu</b><ul><li>one</ul></div><a href=/x>x</a><p>y");
+    let mut sheet = css::Sheet::default();
+    sheet.add(&doc.text(doc.find("style").unwrap()), 400);
+    assert!(sheet.has_hover());
+    let texts = |doc: &Document| {
+        let styles = style::Styles::new(doc, &sheet, 400, 300);
+        layout(doc, &styles, &Default::default(), &Even, 400).items.iter().filter(|i| matches!(i, Item::Text { .. })).count()
+    };
+    let (b, p) = (doc.find("b").unwrap(), doc.find("p").unwrap());
+    assert!(sheet.hover_matters(&doc, &doc.chain(b)) && !sheet.hover_matters(&doc, &doc.chain(p)));
+    let before = texts(&doc);
+    doc.over = doc.chain(b);
+    assert!(texts(&doc) > before);
+    doc.over = doc.chain(p);
+    assert_eq!(texts(&doc), before);
+}

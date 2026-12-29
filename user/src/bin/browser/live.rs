@@ -78,6 +78,9 @@ impl Live {
     }
 
     pub fn tell(&mut self, what: i32, text: String) {
+        if what == tell::MOVE && self.waiting.back().is_some_and(|w| w.0 == what as u8) {
+            self.waiting.pop_back(); // Only the newest place matters.
+        }
         if [tell::CLICK, tell::INPUT, tell::ENTER, tell::CHOICE].contains(&what) {
             self.events += 1;
             self.touched = true;
@@ -137,8 +140,7 @@ pub struct Request {
     pub no_cookies: bool,
 }
 
-/// Reads what a script of the page at `page` asks for. `Err` with its number if it may not:
-/// to other sites only what every page could send with a form.
+/// Reads what a script of the page at `page` asks for. `Err` with its number if it may not.
 pub fn read_request(text: &str, page: &Url) -> Option<Result<Request, u32>> {
     let mut rest = text;
     let mut next = || {
@@ -150,7 +152,7 @@ pub fn read_request(text: &str, page: &Url) -> Option<Result<Request, u32>> {
     let (method, address, credentials) = (next()?.to_ascii_uppercase(), next()?, next()?);
     let mut headers = Vec::new();
     let mut kind = String::new();
-    for _ in 0..next()?.parse::<usize>().ok().filter(|n| *n <= 200)? / 2 {
+    for _ in 0..next()?.parse::<usize>().ok().filter(|n| *n <= 100)? {
         let (name, value) = (next()?, next()?);
         if name.eq_ignore_ascii_case("content-type") {
             kind = value.into();
@@ -162,14 +164,8 @@ pub fn read_request(text: &str, page: &Url) -> Option<Result<Request, u32>> {
     if page.secure && !url.secure && url.port == 80 {
         (url.secure, url.port) = (true, 443);
     }
-    let own = url.origin() == page.origin();
-    let harmless = |name: &str| ["accept", "accept-language", "content-language"].iter().any(|h| name.eq_ignore_ascii_case(h));
-    let plain = kind.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let usual = matches!(method.as_str(), "GET" | "POST")
-        && headers.iter().all(|h| harmless(&h.0))
-        && matches!(plain.as_str(), "" | "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data");
     let known = matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") && is_token(&method);
-    if !known || !own && !usual || page.secure && !url.secure {
+    if !known || page.secure && !url.secure {
         return Some(Err(id));
     }
     let has_data = method != "GET" && (!rest.is_empty() || method != "DELETE");

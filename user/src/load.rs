@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::env::Command;
-use crate::http::Extras;
+use crate::http::{Extras, Says};
 use crate::{read_shared, share, Cap, Rights, SysError};
 
 /// Pixels in a picture, and bytes of a page: what fits into shared memory.
@@ -28,8 +28,8 @@ pub const FILE_PART: usize = 256 * 1024;
 
 pub enum Loaded {
     /// Bytes, content type, the status, which may be an error with an explanation, and
-    /// which other sites may read it (see `Head::allowed`).
-    Content(Vec<u8>, String, u16, String),
+    /// what the server says about its use.
+    Content(Vec<u8>, String, u16, Says),
     /// The server says that it is there now (see [`crate::http::follow`]), and
     /// whether a form is to be sent there again.
     Moved(String, bool),
@@ -86,10 +86,10 @@ pub fn answer(to: Cap, what: &Loaded) -> Result<(), SysError> {
         Loaded::Want(..) => Ok(()), // See `want_part`.
         Loaded::Cookie(line) if line.len() < 5000 => to.send(&[&[COOKIE], line.as_bytes()].concat()),
         Loaded::Cookie(_) => Ok(()),
-        Loaded::Content(data, kind, status, allowed) => {
-            let len = (data.len() as u32).to_le_bytes();
-            let words = [cut(kind, 200), cut(allowed, 300)].join(&0);
-            send(&[&[CONTENT], &len[..], &status.to_le_bytes(), &words].concat(), data)
+        Loaded::Content(data, kind, status, says) => {
+            let says = says.encode();
+            let lengths = [says.len() as u32, data.len() as u32].map(u32::to_le_bytes).concat();
+            send(&[&[CONTENT], &lengths[..], &status.to_le_bytes(), &cut(kind, 200)].concat(), &[says, data.to_vec()].concat())
         }
         Loaded::Picture(pixels, size, natural) => {
             let mut head = Vec::from([PICTURE]);
@@ -122,11 +122,11 @@ pub fn read(message: &[u8], cap: Option<Cap>) -> Option<Loaded> {
         END => Some(Loaded::End),
         WANT => Some(Loaded::Want(number(0)? as usize, u64::from_le_bytes(message.get(5..13)?.try_into().unwrap()))),
         CONTENT => {
-            let data = read_shared(cap?, number(0)? as usize)?;
-            let status = u16::from_le_bytes(message.get(5..7)?.try_into().unwrap());
-            let words = text(&message[7..]);
-            let (kind, allowed) = words.split_once('\0').unwrap_or((&words, ""));
-            Some(Loaded::Content(data, kind.into(), status, allowed.into()))
+            let (says, data) = (number(0)? as usize, number(1)? as usize);
+            let status = u16::from_le_bytes(message.get(9..11)?.try_into().unwrap());
+            let mut all = read_shared(cap?, says.checked_add(data)?)?;
+            let data = all.split_off(says);
+            Some(Loaded::Content(data, text(&message[11..]), status, Says::decode(&all)))
         }
         PICTURE => {
             let [w, h, nw, nh] = [number(0)?, number(1)?, number(2)?, number(3)?];

@@ -30,6 +30,7 @@ use new_os_hal::cookies::{self, From, Jar};
 use new_os_hal::saved::{self, Bookmarks, Passwords};
 use vayra_user::files::Chosen;
 use vayra_user::http::{Extras, Form, Save, Url};
+use vayra_web::policy::{Kind, Policy};
 use vayra_user::load::{self, Loaded};
 use vayra_user::ui::{self, key, App, Event, Field, Key, Ui};
 use vayra_user::windows::{ALT, CTRL, SHIFT};
@@ -57,6 +58,8 @@ const MAX_LOADING_ALL: usize = 8;
 const MAX_HISTORY: usize = 100;
 /// A page is shown without style sheets that take longer.
 const SHEETS_MS: u64 = 5000;
+/// Scripts hear at most this often that the mouse has moved on the same element.
+const MOVES_MS: u64 = 50;
 /// Movement of the mouse that is not a click any more.
 const SLOP: i32 = 6;
 
@@ -110,6 +113,8 @@ struct Fetch {
     extras: Extras,
     /// It came by another site, so that must allow the page to read it.
     crossed: bool,
+    /// First the other site is asked whether a script may ask like that.
+    asks: bool,
     /// The files of the form, and the name for a file that is to be saved.
     files: Vec<Rc<Chosen>>,
     name: String,
@@ -119,9 +124,41 @@ impl Fetch {
     fn new(url: Url, job: Job, from: Option<Url>) -> Self {
         let save = if matches!(job, Job::Page(_)) { Save::Perhaps } else { Save::Never };
         let extras = Extras { save, ..Extras::default() };
-        let mut fetch = Self { url, job, moved: 0, form: None, from, extras, crossed: false, files: Vec::new(), name: String::new() };
+        let mut fetch = Self { url, job, moved: 0, form: None, from, extras, crossed: false, asks: false, files: Vec::new(), name: String::new() };
         fetch.crossed = fetch.is_from_other_origin();
         fetch
+    }
+
+    /// Only these kinds need permission: a page and a form can go anywhere.
+    fn needs_permission(&self) -> Option<Vec<String>> {
+        let is_script = matches!(self.job, Job::Answer(..)) && self.is_from_other_origin();
+        is_script.then(|| Extras::unusual(&self.extras.method, &self.extras.headers, self.form.as_ref()))?
+    }
+
+    /// The question for that.
+    fn question(&self) -> Extras {
+        let method = match self.extras.method.as_str() {
+            "" if self.form.is_some() => "POST",
+            "" => "GET",
+            m => m,
+        };
+        let mut headers = Vec::from([("Access-Control-Request-Method".into(), method.into())]);
+        let names = self.needs_permission().unwrap_or_default();
+        if !names.is_empty() {
+            headers.push(("Access-Control-Request-Headers".into(), names.join(",")));
+        }
+        Extras { method: "OPTIONS".into(), headers, raw: true, ..Extras::default() }
+    }
+
+    /// What it is for the policy of its page.
+    fn kind(&self) -> Option<Kind> {
+        match self.job {
+            Job::Page(_) => None,
+            Job::Part(Need::Sheet(_)) => Some(Kind::Style),
+            Job::Part(Need::Picture(..)) => Some(Kind::Picture),
+            Job::Script => Some(Kind::Script),
+            Job::Answer(..) => Some(Kind::Connect),
+        }
     }
 
     fn is_from_other_origin(&self) -> bool {
@@ -229,6 +266,8 @@ struct Tab {
     from: Option<Url>,
     /// The scroll position that the scripts know.
     told_scroll: i32,
+    /// The element under the mouse that they know, and since when.
+    told_over: (Option<u32>, u64),
     title: String,
     /// Only the history is left. The page is loaded when the user looks at it.
     asleep: bool,
@@ -266,6 +305,7 @@ impl Tab {
             unique: false,
             from: None,
             told_scroll: 0,
+            told_over: (None, 0),
             asleep: false,
             hidden_at: time_ms(),
             apart: false,
@@ -341,6 +381,8 @@ struct Browser {
     session_due: Option<u64>,
     /// Of the page that was visited last.
     visited: String,
+    /// Where the page is in the window.
+    page_area: Rect,
 }
 
 fn main(_: u64) -> u32 {
@@ -367,6 +409,7 @@ fn main(_: u64) -> u32 {
         owns_session: false,
         session_due: None,
         visited: String::new(),
+        page_area: Rect::default(),
         jar,
         pages: 0,
         scripts,
@@ -713,11 +756,11 @@ impl Browser {
                 (true, None) => From::Link,
                 (true, Some(_)) => From::Form,
             };
+            let own = if fetch.asks { fetch.question() } else { Extras { form: fetch.form.clone(), ..fetch.extras.clone() } };
             let extras = Extras {
                 cookies: if fetch.has_cookies() { self.jar.header(&fetch.url, kind, unix_time()) } else { String::new() },
                 origin: fetch.from.as_ref().map_or(String::new(), Url::origin),
-                form: fetch.form.clone(),
-                ..fetch.extras.clone()
+                ..own
             };
             match load::start(&fetch.url.to_string(), size, &extras, self.reports) {
                 Ok(pid) => self.tab.loading.push((pid, fetch)),
@@ -802,8 +845,22 @@ impl Browser {
     }
 
     fn arrived(&mut self, fetch: Fetch, what: Option<Loaded>, ui: &mut Ui) {
-        let Fetch { url, job, moved, form, from, mut extras, mut crossed, files, mut name } = fetch;
+        if fetch.asks {
+            let page = fetch.from.as_ref().map_or(String::new(), Url::origin);
+            let names = fetch.needs_permission().unwrap_or_default();
+            let fine = matches!(&what, Some(Loaded::Content(_, _, 200..=299, says)) if says.permits(&page, &fetch.extras.method, &names));
+            if fine {
+                return self.tab.waiting.push_front(Fetch { asks: false, ..fetch });
+            }
+            if let (Job::Answer(id, _), Some(live)) = (&fetch.job, &mut self.tab.live) {
+                live.tell(tell::ANSWER, format!("{id}\0\0\0\0"));
+            }
+            return;
+        }
+        let kind = fetch.kind();
+        let Fetch { url, job, moved, form, from, mut extras, mut crossed, files, mut name, .. } = fetch;
         let what = match what {
+            Some(Loaded::Moved(to, _)) if self.leaves_policy(kind, &url, &to) => Some(Loaded::Failed("the policy of the page does not allow it".into())),
             Some(Loaded::Moved(to, again)) => {
                 let next = http::follow(&url, &to).and_then(|n| if moved < http::MAX_REDIRECTS { Ok(n) } else { Err(http::TOO_MANY) });
                 match next {
@@ -821,7 +878,9 @@ impl Browser {
                         if !again && extras.method != "GET" {
                             extras.method.clear();
                         }
-                        return self.tab.waiting.push_front(Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, files, name });
+                        let mut next = Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, asks: false, files, name };
+                        next.asks = next.needs_permission().is_some();
+                        return self.tab.waiting.push_front(next);
                     }
                     Err(why) => Some(Loaded::Failed(format!("{}: {why}", url.host))),
                 }
@@ -831,7 +890,7 @@ impl Browser {
         let address = url.to_string();
         let is_answer = form.is_some();
         match (job, what) {
-            (Job::Page(part), Some(Loaded::Content(data, kind, ..))) => {
+            (Job::Page(part), Some(Loaded::Content(data, kind, _, says))) => {
                 let shown = if part.is_empty() { address } else { format!("{address}#{part}") };
                 let start = &data[..data.len().min(1000)];
                 if start.contains(&0) {
@@ -839,7 +898,9 @@ impl Browser {
                     let why = format!("The Browser cannot show this kind of file ({kind}).");
                     return self.fail(None, &shown, &why);
                 }
+                let policy = Policy::new(&says.policy, &shown);
                 let mut view = View::new(Some(url), &data, &kind);
+                view.policy = policy.with_page(&view.doc);
                 if let Some(next) = refresh(&view, self.scripts) {
                     // The page only leads to another one.
                     return self.open_for(view.url.clone(), &next, None, self.tab.how);
@@ -859,7 +920,7 @@ impl Browser {
                 self.note_visit();
                 self.tab.unique = is_answer;
                 if scripts {
-                    self.start_scripts(ui);
+                    self.start_scripts(&says.policy, ui);
                 }
                 if self.tab.live.is_none() {
                     self.tab.view.html = String::new();
@@ -903,7 +964,7 @@ impl Browser {
             (Job::Answer(id, _), what) => {
                 let page = from.map_or(String::new(), |f| f.origin());
                 let answer = match what {
-                    Some(Loaded::Content(data, kind, status, allowed)) if !crossed || allowed == "*" || allowed == page => {
+                    Some(Loaded::Content(data, kind, status, says)) if !crossed || says.may_read(&page) => {
                         format!("{id}\0{status}\0{kind}\0{address}\0{}", vayra_web::decode(&data, &kind))
                     }
                     _ => format!("{id}\0\0\0\0"),
@@ -914,6 +975,14 @@ impl Browser {
             }
             _ => {}
         }
+    }
+
+    /// Whether a page would get something from where its policy forbids it, because a server
+    /// sent it there. Scripts with a nonce may come from anywhere.
+    fn leaves_policy(&self, kind: Option<Kind>, from: &Url, to: &str) -> bool {
+        let (policy, Some(kind)) = (&self.tab.view.policy, kind) else { return false };
+        let Ok(to) = http::follow(from, to) else { return false };
+        policy.allows(kind, &from.to_string(), "", true) && !policy.allows(kind, &to.to_string(), "", true)
     }
 
     // Moving around.
@@ -1027,6 +1096,9 @@ impl Browser {
         match result.map(|s| (self.tab.view.resolve(&s.address), s.post)) {
             Ok((Some(url), Some(_))) if !url.secure && self.tab.view.url.as_ref().is_some_and(|u| u.secure) => {
                 self.tab.status = "Not sent: others could read it on the way".into();
+            }
+            Ok((Some(url), _)) if !self.tab.view.policy.allows(Kind::Form, &url.to_string(), "", false) => {
+                self.tab.status = "Not sent: the page itself does not allow it".into();
             }
             Ok((Some(url), post)) => {
                 let view = &self.tab.view;
@@ -1565,7 +1637,8 @@ fn refresh(view: &View, scripts: bool) -> Option<String> {
 impl Browser {
     // Scripts.
 
-    fn start_scripts(&mut self, ui: &mut Ui) {
+    /// `policy`: what the server said about it.
+    fn start_scripts(&mut self, policy: &str, ui: &mut Ui) {
         let Some(url) = self.tab.view.url.clone() else { return };
         let stored = files::read_all(&store_file(&url)).ok().and_then(|s| String::from_utf8(s).ok());
         let stored = stored.filter(|s| !s.is_empty() && s.split('\0').count() % 2 == 0);
@@ -1573,7 +1646,8 @@ impl Browser {
         let stored = stored.map_or(String::new(), |s| s + "\0");
         let part = self.tab.history[self.tab.at].address.split_once('#').map_or(String::new(), |(_, p)| format!("#{}", p.replace('\0', "")));
         let cookies = self.jar.for_scripts(&url, unix_time());
-        let begin = format!("{url}{part}\0{}\0{}\0{cookies}\0{count}\0{stored}{}", ui.area.w, ui.area.h - self.top(), self.tab.view.html);
+        let policy = policy.replace('\0', "");
+        let begin = format!("{url}{part}\0{}\0{}\0{policy}\0{cookies}\0{count}\0{stored}{}", ui.area.w, ui.area.h - self.top(), self.tab.view.html);
         match scripts::start(&begin, settings::load_zone(), self.reports) {
             Ok(pid) => {
                 self.pages += 1;
@@ -1743,10 +1817,16 @@ impl Browser {
                 self.tell_cookies();
             }
             ask::FETCH => match live::read_request(text, &live.url) {
+                Some(Ok(r)) if !self.tab.view.policy.allows(Kind::Connect, &r.url.to_string(), "", false) => {
+                    println!("[page] refused by the policy of the page: {}", r.url);
+                    live.tell(tell::ANSWER, format!("{}\0\0\0\0", r.id));
+                }
                 Some(Ok(mut r)) if self.tab.waiting.len() < MAX_WISHES => {
                     let fetch = Fetch::new(r.url, Job::Answer(r.id, r.no_cookies), Some(live.url.clone()));
                     let form = r.extras.form.take();
-                    self.tab.waiting.push_back(Fetch { form, extras: r.extras, ..fetch });
+                    let mut fetch = Fetch { form, extras: r.extras, ..fetch };
+                    fetch.asks = fetch.needs_permission().is_some();
+                    self.tab.waiting.push_back(fetch);
                     self.load_more();
                 }
                 Some(Ok(live::Request { id, .. }) | Err(id)) => live.tell(tell::ANSWER, format!("{id}\0\0\0\0")),
@@ -1950,6 +2030,23 @@ impl App for Browser {
         }
     }
 
+    fn moved(&mut self, _: &mut Ui, at: Option<(i32, i32)>) -> bool {
+        let area = self.page_area;
+        let at = at.filter(|(x, y)| area.contains(*x, *y) && self.tab.styles_until.is_none() && !self.asks_to_close);
+        let at = at.map(|(x, y)| (x - area.x + self.tab.scroll.0, y - area.y + self.tab.scroll.1));
+        let page = &self.tab.view.page;
+        let over = at.and_then(|(x, y)| page.node_at(x, y).or(page.link_at(x, y)));
+        if let Some(live) = &mut self.tab.live {
+            let key = over.map(|n| self.tab.view.keys[n]);
+            // Many pages do something each time; they get as much as they can show.
+            if self.tab.told_over.0 != key || key.is_some() && time_ms() >= self.tab.told_over.1 + MOVES_MS {
+                self.tab.told_over = (key, time_ms());
+                live.tell(tell::MOVE, key.zip(at).map_or(String::new(), |(k, (x, y))| format!("{k}\0{x}\0{y}")));
+            }
+        }
+        self.tab.view.set_over(over)
+    }
+
     fn state(&self) -> Option<Vec<u8>> {
         let visit = &self.tab.history[self.tab.at];
         (!visit.address.is_empty() && !visit.address.starts_with(OWN)).then(|| visit.write(self.tab.scroll.1).into_bytes())
@@ -2095,7 +2192,11 @@ impl Browser {
         self.strips(ui, &mut area);
         self.find_row(ui, &mut area);
         let status = (!self.tab.status.is_empty()).then(|| area.cut_bottom(26));
+        self.page_area = area;
         self.frame_page(ui, area);
+        if self.tab.view.wants_mouse() {
+            ui.follow_mouse();
+        }
         if let Some(r) = status {
             ui.canvas.fill(r, ui.theme.sidebar);
             ui.canvas.label(r.inset(4).moved(8, 0), &self.tab.status, Font::Ui, ui.theme.muted);

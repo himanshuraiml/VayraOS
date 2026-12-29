@@ -99,6 +99,8 @@ pub struct Window {
     full: bool,
     /// Whether what is typed goes into a text.
     typing: bool,
+    /// It wants to know where the mouse is.
+    follows: bool,
 }
 
 /// A window that nobody sees needs no program: it ends, and is started again when needed.
@@ -149,8 +151,8 @@ impl Window {
             return;
         }
         // Only the newest position matters to an app that is behind.
-        let is_drag = |m: &[u8]| m[0] == event::MOUSE && m[1] as i32 == event::MOUSE_DRAG;
-        if is_drag(&message) && self.backlog.back().is_some_and(|last| is_drag(last)) {
+        let is_move = |m: &[u8]| m[0] == event::MOUSE && [event::MOUSE_DRAG, event::MOUSE_MOVE].contains(&(m[1] as i32));
+        if is_move(&message) && self.backlog.back().is_some_and(|last| last[..2] == message[..2]) {
             self.backlog.pop_back();
         }
         if self.backlog.len() < MAX_BACKLOG {
@@ -215,6 +217,8 @@ pub struct Desktop {
     mouse: (i32, i32),
     cursor: Cursor,
     grab: Option<Grab>,
+    /// The program that was last told where the mouse is.
+    under_mouse: Option<u64>,
     last_click: (u64, i32, i32, i32),
     keyboard: Keyboard,
     /// The one on the screen.
@@ -377,6 +381,7 @@ fn run() -> Result<u32, String> {
         notice: None,
         panel: Panel::default(),
         grab: None,
+        under_mouse: None,
         last_click: (0, 0, 0, 0),
         keyboard: Keyboard::default(),
         keys: ScreenKeyboard::new(),
@@ -1194,6 +1199,7 @@ impl Desktop {
                 });
                 self.windows[i].cursors = parts.collect();
             }
+            (request::FOLLOW, Some(i), _) => self.windows[i].follows = a != 0,
             (request::WALLPAPER, ..) if self.is_app(sender, "Settings") => self.set_wallpaper(),
             (request::THEME, ..) => self.set_theme(a.max(0) as usize),
             (request::ZONE, ..) if time::ZONES.contains(&a) => {
@@ -1332,6 +1338,7 @@ impl Desktop {
             cursors: Vec::new(),
             hidden_at: None,
             typing: false,
+            follows: false,
             full,
         });
         if full {
@@ -1441,7 +1448,7 @@ impl Desktop {
         let (x, y) = to;
         let work = self.work_area();
         match self.grab {
-            None => {}
+            None => self.tell_motion(),
             Some(Grab::Content(pid)) => self.send_mouse(pid, event::MOUSE_DRAG, 0),
             Some(Grab::Move(pid, dx, dy)) => {
                 let Some(i) = self.find(pid) else { return };
@@ -1470,6 +1477,27 @@ impl Desktop {
                 }
                 self.set_frame(i, f);
             }
+        }
+    }
+
+    /// The window whose content is under the mouse.
+    fn content_here(&self) -> Option<usize> {
+        let (x, y) = self.mouse;
+        if self.lock.is_some() || self.launcher.is_some() || self.panel_covers(x, y) || !self.is_full() && !self.work_area().contains(x, y) {
+            return None;
+        }
+        self.window_at(x, y, 0).filter(|i| self.windows[*i].content_area(self.phone).contains(x, y))
+    }
+
+    /// Tells the app under the mouse where it is, and the one that it left.
+    fn tell_motion(&mut self) {
+        let now = self.content_here().filter(|i| self.windows[*i].follows).map(|i| self.windows[i].pid);
+        if let Some(i) = self.under_mouse.filter(|old| now != Some(*old)).and_then(|old| self.find(old)) {
+            self.windows[i].send(encode(event::MOUSE, &[event::MOUSE_MOVE, -1, -1, 0, 0], &[]));
+        }
+        self.under_mouse = now;
+        if let Some(pid) = now {
+            self.send_mouse(pid, event::MOUSE_MOVE, 0);
         }
     }
 
