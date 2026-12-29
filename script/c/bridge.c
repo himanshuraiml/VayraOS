@@ -116,12 +116,17 @@ static JSValue ask(JSContext *c, JSValueConst this, int argc, JSValueConst *argv
 }
 
 /* Bytes for scripts, which get a copy each time. 0: from a text with a character up to 255 for
-   each, 1: to such a text, 2: from a text as UTF-8, 3: to a text from UTF-8. */
+   each, 1: to such a text, 2: from a text as UTF-8, 3: to a text from UTF-8. 4: gives back what nobody
+   needs any more, such as pictures that scripts have drawn. */
 static JSValue bytes(JSContext *c, JSValueConst this, int argc, JSValueConst *argv) {
     int32_t how;
     size_t len, n = 0;
     if (argc < 2 || JS_ToInt32(c, &how, argv[0])) return JS_EXCEPTION;
     JSValue value = JS_EXCEPTION;
+    if (how == 4) {
+        JS_RunGC(JS_GetRuntime(c));
+        return JS_UNDEFINED;
+    }
     if (how == 0 || how == 2) {
         const char *text = JS_ToCStringLen(c, &len, argv[1]);
         if (!text) return JS_EXCEPTION;

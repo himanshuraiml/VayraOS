@@ -18,6 +18,9 @@ pub const DONE: u8 = 201;
 pub const SCRIPT: u8 = 202;
 /// To the program: the cookies that scripts may see.
 pub const COOKIES: u8 = 203;
+/// To the Browser: number of an element, width and height, the first row, and pixels of a
+/// picture that scripts draw.
+pub const DRAWN: u8 = 204;
 
 /// What fits into a message.
 const SHORT: usize = 4000;

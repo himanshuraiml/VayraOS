@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+mod letters;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
@@ -14,6 +16,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use new_os_hal::http::Url;
+use vayra_picture::canvas::{to_bytes, to_text, Boards};
 use vayra_script::codes::{ask, tell};
 use vayra_script::{Engine, Host, Names, DOM};
 use vayra_user::*;
@@ -61,9 +64,15 @@ struct World {
     /// which module.
     trusted: BTreeSet<String>,
     asked_by: BTreeMap<String, String>,
+    /// What scripts have drawn.
+    boards: Boards,
+    letters: letters::Shared,
 }
 
 struct Page(Rc<RefCell<World>>);
+
+/// Pixels of a picture that is read from a file.
+const MAX_PICTURE: usize = 16_000_000;
 
 /// See [`ask::ALLOWED`].
 fn is_allowed(policy: &Policy, text: &str) -> bool {
@@ -72,6 +81,7 @@ fn is_allowed(policy: &Policy, text: &str) -> bool {
     let (what, of, nonce, added) = (next(), next(), next(), next() == "1");
     match what {
         "any" => policy.is_empty(),
+        "picture" => policy.allows(Kind::Picture, of, "", false),
         "script" => added && policy.trusts_added() || policy.allows(Kind::Script, of, nonce, false),
         "text" => policy.allows_text(Inline::Script, of, nonce),
         "handler" => policy.allows_text(Inline::Handler, of, ""),
@@ -135,12 +145,61 @@ impl World {
         self.scripts.remove(address)?
     }
 
+    /// The answer to a [`ask::FETCH`] with this number.
+    fn wait_for(&mut self, id: &str) -> Option<String> {
+        let is_it = |m: &(u8, String)| m.0 as i32 == tell::ANSWER && m.1.split('\0').next() == Some(id);
+        let end = time_ms() + LOAD_MS;
+        while time_ms() < end {
+            if let Some(i) = self.held.iter().position(is_it) {
+                self.late = time_ms() + MOST_MS;
+                return self.held.remove(i).map(|m| m.1);
+            }
+            let message = self.receive(1000);
+            self.held.extend(message);
+        }
+        None
+    }
+
+    /// See [`ask::BOARD`].
+    fn board(&mut self, text: &str) -> Option<String> {
+        let mut parts = text.splitn(4, '\0');
+        let (what, id) = (parts.next()?, parts.next()?);
+        match what {
+            "png" => {
+                let p = self.boards.picture(id.parse().ok()?)?;
+                Some(to_text(&pictures::Picture { pixels: p.pixels.clone(), w: p.w, h: p.h }.to_png()))
+            }
+            "decode" => {
+                let data = to_bytes(text.splitn(3, '\0').nth(2)?);
+                let p = pictures::decode_for(&data, (0, 0), MAX_PICTURE)??.0;
+                let size = format!("{} {}", p.w, p.h);
+                self.boards.set(id.parse().ok()?, vayra_picture::Picture { pixels: p.pixels, w: p.w, h: p.h }).then_some(size)
+            }
+            "show" => {
+                let id = id.parse().ok()?;
+                if text.ends_with("\x001") {
+                    self.boards.touch(id);
+                }
+                let (from, to) = self.boards.changed(id)?;
+                let picture = self.boards.picture(id)?;
+                let head = [parts.next()?.parse().ok()?, picture.w as u32, picture.h as u32, from as u32].map(u32::to_le_bytes).concat();
+                let rows = &picture.pixels[from * picture.w..to * picture.w];
+                let content = [&head[..], &rows.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<u8>>()].concat();
+                if scripts::send_bytes(self.browser, scripts::DRAWN, &content, true).is_ok() {
+                    self.busy = true;
+                }
+                None
+            }
+            _ => self.boards.answer(text, &mut self.letters),
+        }
+    }
+
     /// Notes a script that has the nonce of the page.
     fn trust(&mut self, text: &str, fine: bool) {
         let mut parts = text.split('\0');
         let mut next = || parts.next().unwrap_or("");
         let (what, of, nonce) = (next(), next(), next());
-        if fine && !nonce.is_empty() {
+        if fine && self.policy.knows_nonce(nonce) {
             let address = if what == "text" { self.page.clone() } else { of.into() };
             self.trusted.insert(address);
         }
@@ -213,6 +272,12 @@ impl Host for Page {
                 }
                 return Some(address);
             }
+            ask::DRAW => {
+                let w = &mut *w;
+                w.boards.draw(text, &mut w.letters, &mut || time_ms() > w.late);
+            }
+            ask::BOARD => return w.board(text),
+            ask::WAIT => return w.wait_for(text),
             ask::RANDOM => {
                 let mut bytes = [0; MAX_RANDOM];
                 let bytes = bytes.get_mut(..text.parse().ok()?)?;
@@ -300,6 +365,8 @@ fn run(browser: Cap, begin: &str) -> Option<u32> {
         policy,
         trusted: BTreeSet::new(),
         asked_by: BTreeMap::new(),
+        boards: Boards::default(),
+        letters: letters::Shared::default(),
         page: url.split('#').next().unwrap_or("").into(),
         zone: -env::args().get(1).and_then(|z| z.parse().ok()).unwrap_or(0),
     }));
@@ -332,7 +399,7 @@ fn run(browser: Cap, begin: &str) -> Option<u32> {
             let answer = run(what, &text);
             let mut w = world.borrow_mut();
             match what {
-                tell::BOXES => w.busy = false,
+                tell::BOXES | tell::SEEN => w.busy = false,
                 tell::CLICK | tell::INPUT | tell::ENTER | tell::CHOICE => w.events += 1,
                 _ => {}
             }

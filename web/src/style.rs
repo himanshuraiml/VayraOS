@@ -395,7 +395,7 @@ impl Style {
 const OWN: &str = "
 address,article,aside,blockquote,body,center,dd,details,dialog,dir,div,dl,dt,fieldset,figcaption,figure,footer,form,
 frameset,h1,h2,h3,h4,h5,h6,header,hgroup,hr,html,legend,main,menu,nav,ol,optgroup,p,pre,search,section,summary,ul,xmp{display:block}
-head,script,style,title,meta,link,template,datalist,area,base,param,source,track,iframe,object,embed,video,audio,canvas,
+head,script,style,title,meta,link,template,datalist,area,base,param,source,track,iframe,object,embed,video,audio,
 noframes,noembed,option,dialog,rp,map area{display:none}
 body{margin:8px}
 p,dl,menu,ol,ul{margin:1em 0} li ul,li ol,dl dl{margin:0}
@@ -413,7 +413,7 @@ hr{border-top:1px solid #b8b8c0;margin:.5em 0}
 fieldset{border:1px solid #c0c0c8;padding:8px 12px;margin:0 2px} abbr{text-decoration:none}
 table{display:table;font-size:1em;color:inherit} caption{display:block;text-align:center} tr{display:table-row}
 thead,tbody,tfoot{display:table-row-group} td,th{display:table-cell;padding:1px;vertical-align:middle} th{text-align:center}
-img,svg,select,input,textarea,button,meter,progress{display:inline-block} textarea{margin:0}
+img,svg,canvas,select,input,textarea,button,meter,progress{display:inline-block} textarea{margin:0}
 button,input[type=submit],input[type=button],input[type=reset]{background:#ececf0;border:1px solid #b4b4be;border-radius:5px;padding:3px 12px;text-align:center;color:#1a1a1a;font-size:14px;line-height:normal;box-sizing:border-box}
 input[type=hidden]{display:none}
 ";
@@ -495,7 +495,7 @@ pub fn color(v: &str) -> Option<u32> {
                 None => number(v.trim_end_matches("deg")),
             }
         };
-        let byte = |v: f32| v.clamp(0.0, 255.0) as u32;
+        let byte = |v: f32| (v.clamp(0.0, 255.0) + 0.5) as u32;
         let (r, g, b) = match name {
             "rgb" | "rgba" => (next(255.0)?, next(255.0)?, next(255.0)?),
             "hsl" | "hsla" => {

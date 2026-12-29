@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use vayra_script::codes::tell;
 use vayra_user::http::{is_token, may_add, Extras, Form, Url};
 use vayra_user::*;
+use vayra_web::policy::Kind;
 use vayra_web::socket::{BROKEN, NO_CODE};
 
 /// Messages that wait because the program is busy. A page that lets more come together
@@ -17,6 +18,8 @@ use vayra_web::socket::{BROKEN, NO_CODE};
 const MAX_WAITING: usize = 200;
 /// The same for what arrives on connections that stay open. If there is more, they end.
 const MAX_ARRIVED: usize = 2000;
+/// Bytes of it together, for each program.
+const MAX_HELD: usize = 32 << 20;
 const MAX_SOCKETS: usize = 6;
 /// So long the program has to say whether a click is dealt with.
 const ANSWER_MS: u64 = 4000;
@@ -192,7 +195,7 @@ impl Live {
             _ => return,
         };
         socket.waiting.push_back(message);
-        if socket.waiting.len() > MAX_ARRIVED {
+        if socket.waiting.len() > MAX_ARRIVED || socket.waiting.iter().map(|w| w.1.len()).sum::<usize>() > MAX_HELD {
             return self.drop_socket(i);
         }
         socket.pump();
@@ -242,7 +245,8 @@ impl Live {
             }
             _ => return false,
         };
-        if self.waiting.len() > MAX_ARRIVED {
+        let held: usize = self.waiting.iter().map(|w| w.1.len()).sum();
+        if self.waiting.len() > MAX_ARRIVED || held + news.len() > MAX_HELD {
             self.drop_socket(i);
         } else {
             self.waiting.push_back((tell::SOCKET as u8, news));
@@ -271,6 +275,7 @@ pub struct Request {
     pub url: Url,
     pub extras: Extras,
     pub no_cookies: bool,
+    pub kind: Kind,
 }
 
 /// Reads what a script of the page at `page` asks for. `Err` with its number if it may not.
@@ -303,8 +308,10 @@ pub fn read_request(text: &str, page: &Url) -> Option<Result<Request, u32>> {
     }
     let (is_text, data) = rest.split_once('\0').map(|(how, data)| (how != "b", data))?;
     let data = if is_text { data.as_bytes().to_vec() } else { data.chars().map(|c| c as u8).collect() };
+    // What is loaded to be drawn is a picture for the policy; the page gets it only like all else.
+    let kind_of = if credentials == "picture" && method == "GET" { Kind::Picture } else { Kind::Connect };
     let has_data = method != "GET" && (!data.is_empty() || method != "DELETE");
     let form = has_data.then(|| Form::new(if kind.is_empty() { "text/plain" } else { &kind }, data));
     let extras = Extras { origin: page.origin(), form, method, headers, raw: true, ..Extras::default() };
-    Some(Ok(Request { id, url, extras, no_cookies: credentials == "omit" }))
+    Some(Ok(Request { id, url, extras, no_cookies: credentials == "omit", kind: kind_of }))
 }

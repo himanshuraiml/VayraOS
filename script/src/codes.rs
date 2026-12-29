@@ -42,6 +42,13 @@ pub mod ask {
     /// Connections that stay open: number, then `open`, address and protocols, `text` and
     /// a text, `data` and bytes (a character for each), or `close`, code and reason.
     pub const SOCKET: i32 = 20;
+    /// What is to be drawn on pictures (see `vayra_picture::canvas`), and questions about them.
+    /// Some are only for `webscript`: `show` for the page (number, element, `1` for all of it),
+    /// `png` and `decode`.
+    pub const DRAW: i32 = 21;
+    pub const BOARD: i32 = 22;
+    /// Waits for the answer to a `FETCH` with this number.
+    pub const WAIT: i32 = 23;
     /// From the engine: the address of a module, and its text.
     pub const RESOLVE: i32 = 100;
     pub const MODULE: i32 = 101;
@@ -76,4 +83,9 @@ pub mod tell {
     /// About a connection: number, then `open` and protocol, `text` or `data` and what came,
     /// or `close`, code, `1` if it ended properly, and reason.
     pub const SOCKET: i32 = 18;
+    /// The button of the mouse goes `down`, stays so in a `move`, or goes `up`: which, an
+    /// element, and where on the page.
+    pub const DRAG: i32 = 19;
+    /// The Browser has what was drawn.
+    pub const SEEN: i32 = 20;
 }

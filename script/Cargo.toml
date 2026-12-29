@@ -11,5 +11,8 @@ vayra_web = { path = "../web" }
 [target.'cfg(any(target_os = "none", target_env = "musl"))'.dependencies]
 libm = "0.2"
 
+[dev-dependencies]
+vayra_picture = { path = "../picture" }
+
 [build-dependencies]
 cc = "1"

@@ -7,6 +7,8 @@
 
 extern crate alloc;
 
+pub mod canvas;
+mod draw;
 pub mod gif;
 pub mod svg;
 pub mod webp;

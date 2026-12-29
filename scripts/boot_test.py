@@ -2842,6 +2842,62 @@ def web_live(tmp, start):
             yield "nothing stays behind", True
 
 
+def web_canvas(tmp, start):
+    """Pictures that scripts draw. The page starts at (0, 114)."""
+    WHITE = (255, 255, 255)
+    with Site(tmp) as site:
+        other = f"http://10.0.2.2:{site.serve()}"
+        script = """<body style="margin:0;background:#fff"><canvas id=c width=600 height=400></canvas><canvas id=small width=10 height=10 style="width:100px;height:100px"></canvas><script>
+            const c = document.getElementById('c'), x = c.getContext('2d');
+            const fill = (color, ...r) => { x.fillStyle = color; x.fillRect(...r) };
+            fill('#ff0000', 0, 0, 100, 100);
+            x.fillStyle = '#008000'; x.beginPath(); x.arc(150, 50, 50, 0, 7); x.fill();
+            fill('rgba(0, 0, 255, 0.5)', 200, 0, 100, 100);
+            x.fillStyle = '#000'; x.font = 'bold 60px sans-serif'; x.fillText('HI', 0, 200); x.font = '40px sans-serif'; x.fillText('\u0915\u093f', 120, 200);
+            console.log('words', Math.round(x.measureText('HI').width), x.measureText('').width, new Blob([c.toDataURL()]).size > 500);
+            const y = document.getElementById('small').getContext('2d'); y.fillStyle = '#ff00ff'; y.fillRect(0, 0, 10, 10);
+            const own = new Image(), far = new Image(), open = new Image(), all = [];
+            const come = (i, name) => new Promise((f) => { i.onload = () => { x.drawImage(i, ...{ own: [300, 0], far: [350, 0], open: [400, 0] }[name]); f(name + i.naturalWidth) }; i.onerror = () => f(name + ' failed') });
+            all.push(come(own, 'own'), come(far, 'far'), come(open, 'open'));
+            own.src = '/blue.png'; far.src = 'OTHER/spy.png'; open.src = 'OTHER/open.png';
+            Promise.all(all).then((l) => { console.log('loaded', l.join()); console.log('read', [...x.getImageData(310, 10, 1, 1).data].join(), x.getImageData(360, 10, 1, 1).data[3]) });
+            let down = false; c.onpointerdown = (e) => { down = true; x.beginPath(); x.moveTo(e.offsetX, e.offsetY) };
+            c.onpointermove = (e) => { if (!down) return; x.lineTo(e.offsetX, e.offsetY); x.lineWidth = 20; x.strokeStyle = '#ff8000'; x.stroke() };
+            c.onpointerup = () => { down = false; console.log('drawn') };
+            let n = 0; const start = performance.now();
+            const step = () => { fill(n % 2 ? '#00ffff' : '#ffff00', 500, 300, 100, 100); if (++n < 60) requestAnimationFrame(step); else console.log('took', Math.round(performance.now() - start), 'frames') }; step();
+        </script>"""
+        site.pages["/canvas"] = "text/html", script.replace("OTHER", other).encode()
+        site.pages["/blue.png"] = site.pages["/spy.png"] = site.pages["/open.png"] = "image/png", png(40, 40, (0, 0, 255))
+        site.headers["/open.png"] = {"Access-Control-Allow-Origin": "*"}
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/canvas\n")
+            said = s.until(" frames\n", 45)
+            shows = lambda x, y, color: s.see(lambda p: all(abs(a - b) < 4 for a, b in zip(pixel(p, x, y + 114), color)), 20)
+            yield "boxes and circles", shows(50, 50, (255, 0, 0)) and shows(150, 50, (0, 128, 0)) and shows(103, 3, WHITE)
+            yield "what one can see through", shows(250, 50, (127, 127, 255))
+            yield "a small picture shown large", shows(650, 350, (255, 0, 255))
+            yield "letters", shows(10, 180, (0, 0, 0)) and "[page] words 40 0 true" in said
+            said += s.until("[page] read", 20) if "[page] read" not in said else ""
+            yield "a picture of its own site", shows(310, 10, (0, 0, 255)) and "[page] loaded own40,far" in said and "[page] read 0,0,255,255 0" in said
+            yield "one of another site only if that allows it", shows(410, 10, (0, 0, 255)) and shows(360, 10, WHITE) and "open40" in said
+            yield "it moves", shows(550, 350, (0, 255, 255))
+            s.move(100, 414)
+            s.button(True)
+            for x in (150, 250, 350):
+                s.move(x, 414)
+                time.sleep(0.1)
+            s.button(False)
+            s.until("[page] drawn", 10)
+            yield "one draws with the mouse", shows(200, 300, (255, 128, 0)) and shows(200, 330, WHITE)
+            s.screenshot("canvas")
+
+
 def free_kib(s):
     return int(re.search(r"(\d+) KiB free", s.run("free"))[1])
 
@@ -4607,6 +4663,7 @@ if __name__ == "__main__":
         "web-tabs": (storage, "several pages in one window", web_tabs),
         "web-rules": (storage, "the mouse on pages, and what sites allow", web_rules),
         "web-live": (storage, "connections of pages that stay open", web_live),
+        "web-canvas": (storage, "pictures that scripts draw", web_canvas),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),

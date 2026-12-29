@@ -142,7 +142,8 @@ impl Reader {
             if kind >= 8 && (len > 125 || !last) {
                 return Err(WRONG);
             }
-            if len + self.begun.as_ref().map_or(0, |b| b.1.len()) as u64 > MAX_MESSAGE as u64 {
+            let begun = self.begun.as_ref().map_or(0, |b| b.1.len());
+            if len > MAX_MESSAGE.saturating_sub(begun) as u64 {
                 return Err(TOO_LONG);
             }
             let end = head + len as usize;
@@ -245,6 +246,7 @@ mod tests {
             (&[0xC1, 0][..], 1002), (&[0x81, 0x80], 1002), (&[0x83, 0], 1002), (&[0x80, 0], 1002), (&[0x01, 0, 0x81, 0], 1002), (&[0x09, 0], 1002),
             (&[0x89, 126, 0, 126], 1002), (&[0x88, 1, 3], 1002), (&[0x88, 2, 3, 0xED], 1002), (&[0x81, 1, 0xFF], 1007),
             (&[0x82, 127, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 1009), (&[0x82, 127, 0, 0, 0, 0, 2, 0, 0, 0], 1009),
+            (&[0x02, 1, 7, 0x80, 127, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 1009),
         ] {
             let mut reader = Reader::default();
             reader.add(bytes);

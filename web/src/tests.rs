@@ -327,6 +327,9 @@ fn images() {
     assert_eq!(image("<body style=margin:0><img src=a>", &[(3, (800, 400))]), Some((400, 200)));
     assert_eq!(image("<img src=a alt=words>", &[]), None);
     assert_eq!(plain(&page("<img src=a alt=words>")), "words");
+    assert_eq!(image("<canvas>not shown</canvas>", &[]), Some((300, 150)));
+    assert_eq!(image("<canvas width=600 height=30 style='width:200px'>", &[]), Some((200, 10)));
+    assert_eq!(plain(&page("a<canvas>b</canvas>c")), "ac");
 }
 
 fn nothing(_: usize) -> Option<String> {

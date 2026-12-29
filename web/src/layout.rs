@@ -353,7 +353,7 @@ pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i3
 
 fn is_replaced(doc: &Document, n: usize) -> bool {
     match doc.tag(n) {
-        "img" | "svg" | "textarea" | "select" | "meter" | "progress" => true,
+        "img" | "svg" | "canvas" | "textarea" | "select" | "meter" | "progress" => true,
         "input" => is_field(doc, n),
         _ => false,
     }
@@ -1474,6 +1474,10 @@ impl<'a> Layout<'a> {
                 Some((of("width")?, of("height")?))
             }),
             "svg" => Some(self.images.get(&n).copied().unwrap_or((24, 24))),
+            "canvas" => {
+                let side = |name, usual| doc.attr(n, name).and_then(|v| v.trim().parse::<i32>().ok()).filter(|v| (0..=16_000).contains(v)).unwrap_or(usual);
+                Some((side("width", 300), side("height", 150)))
+            }
             "textarea" => Some((count("cols", 30) * 8 + 16, count("rows", 3) * (s.font.size as i32 * 5 / 4) + 12)),
             "select" => {
                 let widest = doc.nodes[n].children.iter().map(|o| self.measure.width(doc.text(*o).trim(), s.font)).max();
@@ -1483,7 +1487,7 @@ impl<'a> Layout<'a> {
             "input" => Some((count("size", 20) * 8 + 16, line)),
             _ => Some((120, 14)),
         };
-        let field = !matches!(doc.tag(n), "img" | "svg");
+        let field = !matches!(doc.tag(n), "img" | "svg" | "canvas");
         let (nw, nh) = natural.unwrap_or((0, 0));
         let width = s.width.of(whole);
         let height = match self.tall {
@@ -1517,7 +1521,7 @@ impl<'a> Layout<'a> {
         let edges = self.edges(s, self.flow.width);
         let whole = self.flow.width + if s.border_box { edges[1] + edges[3] } else { 0 };
         let (mut w, h) = self.replaced_size(n, whole);
-        if !matches!(self.doc.tag(n), "img" | "svg") && !(w == 16 && h == 16) {
+        if !matches!(self.doc.tag(n), "img" | "svg" | "canvas") && !(w == 16 && h == 16) {
             w = self.flow.width;
         }
         let tag = self.doc.tag(n);
@@ -1532,7 +1536,7 @@ impl<'a> Layout<'a> {
         let rect = Rect { x: self.flow.x, y: self.flow.y, w, h };
         if !s.hidden && w > 0 && h > 0 {
             match tag {
-                "img" | "svg" => self.items.push(Item::Image { node: n, rect }),
+                "img" | "svg" | "canvas" => self.items.push(Item::Image { node: n, rect }),
                 "meter" | "progress" => self.items.push(Item::Fill { rect, color: 0xFFD8D8DE, radius: 4 }),
                 _ => self.items.push(Item::Field { node: n, rect, font: s.font }),
             }

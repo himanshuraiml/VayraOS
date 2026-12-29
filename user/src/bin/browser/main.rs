@@ -159,7 +159,7 @@ impl Fetch {
             Job::Part(Need::Sheet(_)) => Some(Kind::Style),
             Job::Part(Need::Picture(..)) => Some(Kind::Picture),
             Job::Script => Some(Kind::Script),
-            Job::Answer(..) => Some(Kind::Connect),
+            Job::Answer(_, _, kind) => Some(kind),
         }
     }
 
@@ -176,7 +176,7 @@ impl Fetch {
     fn has_cookies(&self) -> bool {
         match self.job {
             Job::Page(_) => true,
-            Job::Answer(_, none) => !none && !self.crossed,
+            Job::Answer(_, none, _) => !none && !self.crossed,
             _ => !self.is_from_other_site(),
         }
     }
@@ -188,8 +188,9 @@ enum Job {
     Part(Need),
     /// A script file of the page.
     Script,
-    /// For a script: the number of its request, and whether it wants no cookies.
-    Answer(u32, bool),
+    /// For a script: the number of its request, whether it wants no cookies, and what it is
+    /// for the policy of the page.
+    Answer(u32, bool, Kind),
 }
 
 /// How the history changes when a page arrives.
@@ -254,6 +255,9 @@ struct Tab {
     status: String,
     /// Where the mouse went down in the page, the scroll position then, and whether it moved.
     held: Option<((i32, i32), (i32, i32), bool)>,
+    /// The element on which the user draws: with the button down, its scripts get each move.
+    draws: Option<u32>,
+    drew: (i32, i32),
     /// Moving the mouse selects text; else it moves the page.
     selects: bool,
     selected: Option<Selection>,
@@ -300,6 +304,8 @@ impl Tab {
             resume: 0,
             status: String::new(),
             held: None,
+            draws: None,
+            drew: (0, 0),
             selects: false,
             selected: None,
             reveal: false,
@@ -830,6 +836,7 @@ impl Browser {
         self.tab.view = view;
         self.tab.unique = false;
         (self.tab.held, self.tab.selected, self.tab.choosing) = (None, None, None);
+        self.tab.draws = None;
         self.tab.focus = if address.is_empty() { Focus::Address } else { Focus::Page };
         if !self.tab.status.starts_with("Loading") {
             self.tab.status.clear();
@@ -855,7 +862,7 @@ impl Browser {
             if fine {
                 return self.tab.waiting.push_front(Fetch { asks: false, ..fetch });
             }
-            if let (Job::Answer(id, _), Some(live)) = (&fetch.job, &mut self.tab.live) {
+            if let (Job::Answer(id, ..), Some(live)) = (&fetch.job, &mut self.tab.live) {
                 live.tell(tell::ANSWER, format!("{id}\0\0\0\0t\0"));
             }
             return;
@@ -964,7 +971,7 @@ impl Browser {
                     live.send(scripts::SCRIPT, format!("{address}\0{}\0{}", text.is_some() as u8, text.unwrap_or_default()));
                 }
             }
-            (Job::Answer(id, _), what) => {
+            (Job::Answer(id, ..), what) => {
                 let page = from.map_or(String::new(), |f| f.origin());
                 let answer = match what {
                     Some(Loaded::Content(data, kind, status, says)) if !crossed || says.may_read(&page) => {
@@ -1156,11 +1163,16 @@ impl Browser {
                 self.tab.focus = Focus::Page;
                 self.tab.held = Some(((x, y), self.tab.scroll, false));
                 let place = (x - view.x + self.tab.scroll.0, y - view.y + self.tab.scroll.1);
+                if let Some(n) = self.tab.view.page.node_at(place.0, place.1).filter(|n| self.tab.live.is_some() && self.tab.view.doc.tag(*n) == "canvas") {
+                    (self.tab.held, self.tab.draws) = (None, Some(self.tab.view.keys[n]));
+                    return self.tell_drag("down", place);
+                }
                 let selected = self.begin_selection(place, clicks, ui.modifiers & SHIFT != 0);
                 // With a finger one moves the page, except after choosing a word.
                 self.tab.selects = selected || view.w >= NARROW;
             }
             Event::Drag { x, y } => {
+                self.tell_drag("move", (x - view.x + self.tab.scroll.0, y - view.y + self.tab.scroll.1));
                 if let Some((from, scroll, moved)) = &mut self.tab.held {
                     *moved |= (x - from.0).abs() > SLOP || (y - from.1).abs() > SLOP;
                     let moved = *moved;
@@ -1177,6 +1189,11 @@ impl Browser {
                 }
             }
             Event::Up => {
+                if self.tab.draws.is_some() {
+                    let place = self.tab.drew;
+                    self.tell_drag("up", place);
+                    self.tab.draws = None;
+                }
                 let Some(((x, y), _, false)) = self.tab.held.take() else { return };
                 let (x, y) = (x - view.x + self.tab.scroll.0, y - view.y + self.tab.scroll.1);
                 let link = self.tab.view.page.link_at(x, y);
@@ -1204,6 +1221,14 @@ impl Browser {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// For an element on which the user draws.
+    fn tell_drag(&mut self, what: &str, (x, y): (i32, i32)) {
+        self.tab.drew = (x, y);
+        if let (Some(key), Some(live)) = (self.tab.draws, &mut self.tab.live) {
+            live.tell(tell::DRAG, format!("{what}\0{key}\0{x}\0{y}"));
         }
     }
 
@@ -1416,6 +1441,7 @@ impl Browser {
                         continue;
                     }
                     let fit = self.tab.view.fit(*node);
+                    let is_canvas = self.tab.view.doc.tag(*node) == "canvas";
                     let picture = if self.tab.view.doc.tag(*node) == "svg" { self.tab.view.drawing(*node, (r.w, r.h)) } else { self.tab.view.picture(*node) };
                     match picture {
                         Some(p) => {
@@ -1424,7 +1450,7 @@ impl Browser {
                             ui.canvas.picture(Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), &p.pixels, p.w, p.h);
                             ui.canvas.set_clip(clip);
                         }
-                        None if r.w > 12 && r.h > 12 => {
+                        None if r.w > 12 && r.h > 12 && !is_canvas => {
                             ui.canvas.outline(r, 0, 0xD0_D4DA);
                             if let (Some(alt), true) = (self.tab.view.doc.attr(*node, "alt"), r.w > 60 && r.h > 20) {
                                 ui.canvas.label(r.inset(6), alt, Font::Ui, 0x80_8890);
@@ -1824,12 +1850,12 @@ impl Browser {
                 self.tell_cookies();
             }
             ask::FETCH => match live::read_request(text, &live.url) {
-                Some(Ok(r)) if !self.tab.view.policy.allows(Kind::Connect, &r.url.to_string(), "", false) => {
+                Some(Ok(r)) if !self.tab.view.policy.allows(r.kind, &r.url.to_string(), "", false) => {
                     println!("[page] refused by the policy of the page: {}", r.url);
                     live.tell(tell::ANSWER, format!("{}\0\0\0\0t\0", r.id));
                 }
                 Some(Ok(mut r)) if self.tab.waiting.len() < MAX_WISHES => {
-                    let fetch = Fetch::new(r.url, Job::Answer(r.id, r.no_cookies), Some(live.url.clone()));
+                    let fetch = Fetch::new(r.url, Job::Answer(r.id, r.no_cookies, r.kind), Some(live.url.clone()));
                     let form = r.extras.form.take();
                     let mut fetch = Fetch { form, extras: r.extras, ..fetch };
                     fetch.asks = fetch.needs_permission().is_some();
@@ -1963,6 +1989,13 @@ impl Browser {
                 // Better than to end the whole Browser.
                 self.tab.status = "The scripts of this page were stopped: there is not enough memory".into();
                 let _ = kill(live.pid);
+            } else if data.first() == Some(&scripts::DRAWN) {
+                if let Some((_, content)) = scripts::read_bytes(data, cap) {
+                    self.tab.view.draw_on(&content);
+                }
+                if let Some(live) = &mut self.tab.live {
+                    live.tell(tell::SEEN, String::new());
+                }
             } else if let Some((what, text)) = scripts::read(data, cap) {
                 self.script_wants(what, &text, ui);
             }
@@ -1972,7 +2005,9 @@ impl Browser {
             return;
         }
         if let Some(live) = self.tab.live.as_mut().filter(|l| l.has_socket(ended.unwrap_or(sender))) {
-            let kept = live.socket_says(ended.unwrap_or(sender), ended.is_none().then_some(data), cap);
+            // Without memory for more, the connection ends.
+            let news = ended.is_none().then_some(data).filter(|_| free_memory() >= LEAST_FREE);
+            let kept = live.socket_says(ended.unwrap_or(sender), news, cap);
             if let Some(cap) = cap.filter(|_| !kept) {
                 let _ = cap.close();
             }

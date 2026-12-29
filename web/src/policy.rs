@@ -159,6 +159,12 @@ impl Policy {
         })
     }
 
+    /// Whether the nonce of a script is that of the policy: everywhere where one is said.
+    pub fn knows_nonce(&self, nonce: &str) -> bool {
+        let mut said = self.rules(Kind::Script.names()).filter(|s| s.iter().any(|s| quoted(s, "nonce-").is_some())).peekable();
+        said.peek().is_some() && said.all(|s| has_nonce(s, nonce))
+    }
+
     pub fn allows_text(&self, what: Inline, text: &str, nonce: &str) -> bool {
         let names: &[&str] = match what {
             Inline::Script => Kind::Script.names(),
@@ -340,6 +346,9 @@ mod tests {
         let own = Policy::new("script-src 'self'", PAGE);
         assert!(!own.trusts_added() && own.allows_import("https://a.com/m.js", false) && !own.allows_import("https://b.com/m.js", true));
         assert!(strict.allows_import("https://b.com/m.js", false));
+        // Allowed for another reason, a made-up nonce means nothing.
+        assert!(strict.knows_nonce("n") && !strict.knows_nonce("m") && !strict.knows_nonce("") && !own.knows_nonce("n"));
+        assert!(!Policy::new("script-src 'nonce-n', script-src 'nonce-m'", PAGE).knows_nonce("n"));
         let nonce = Policy::new("script-src 'nonce-n' 'sha256-x'", PAGE);
         assert!(nonce.allows_import("https://b.com/m.js", true) && !nonce.allows_import("https://b.com/m.js", false));
     }

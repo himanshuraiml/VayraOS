@@ -4,7 +4,7 @@
 (function (ask, run, bytes) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
-  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20 };
+  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20, DRAW: 21, BOARD: 22, WAIT: 23 };
 // What the page says about itself (`Content-Security-Policy`); `policed` if it does.
 let policed = false;
 const allowed = (what, of = '', nonce = '', added = false) => !policed || ask(ASK.ALLOWED, join(what, of, nonce, added ? 1 : 0)) === '1' || (log('refused by the policy of the page:', what, of.slice(0, 200)), false);
@@ -724,7 +724,8 @@ class Element extends Node {
     if (oldValue !== v || observers.size) note('attributes', this, { attributeName: k, oldValue });
     if (this._$custom) this._$told(k, oldValue, v);
     if (k === 'src' && this._$tag === 'script' && !booting && this.isConnected) startScript(this);
-    if (k === 'src' && this._$tag === 'img' && !booting && oldValue !== v) setTimeout(() => send(this, 'load'), 20);
+    if (k === 'src' && this._$tag === 'img' && !booting && oldValue !== v) loadPicture(this);
+    if ((k === 'width' || k === 'height') && this._$tag === 'canvas') surfaces.get(this)?.reset(this.width, this.height);
   }
   _$told(k, a, b) { if (this.constructor.observedAttributes?.includes(k)) attempt(() => this.attributeChangedCallback?.(k, a, b, null)); }
   removeAttribute(k) {
@@ -907,12 +908,15 @@ const Image = kind('HTMLImageElement', 'img');
 reflect(Image, 'alt srcset sizes loading decoding crossOrigin useMap referrerPolicy fetchPriority', 'isMap', '', 'src');
 for (const side of ['width', 'height']) {
   const at = side === 'width' ? 2 : 3;
-  Object.defineProperty(Image.prototype, side, { get() { return this._$box?.[at] ?? (parseInt(this._$a.get(side)) || 0); }, set(v) { this.setAttribute(side, v); }, configurable: true });
-  Object.defineProperty(Image.prototype, side === 'width' ? 'naturalWidth' : 'naturalHeight', { get() { return this[side] || 1; } });
+  Object.defineProperty(Image.prototype, side, { get() { return this._$box?.[at] ?? (parseInt(this._$a.get(side)) || this._$pic?.surface?.[side[0]] || 0); }, set(v) { this.setAttribute(side, v); }, configurable: true });
+  Object.defineProperty(Image.prototype, side === 'width' ? 'naturalWidth' : 'naturalHeight', { get() { return this._$pic?.surface?.[side[0]] ?? (this[side] || 1); } });
 }
-Object.defineProperty(Image.prototype, 'complete', { get() { return true; } });
+Object.defineProperty(Image.prototype, 'complete', { get() { return !this._$pic?.waits; } });
 Object.defineProperty(Image.prototype, 'currentSrc', { get() { return this.src; } });
-Image.prototype.decode = () => Promise.resolve();
+Image.prototype.decode = function () {
+  if (!this._$pic?.waits) return Promise.resolve();
+  return new Promise((yes, no) => { this.addEventListener('load', () => yes(), { once: true }); this.addEventListener('error', () => no(problem('EncodingError', 'This picture cannot be shown')), { once: true }); });
+};
 const Script = kind('HTMLScriptElement', 'script');
 reflect(Script, 'type charset crossOrigin integrity event', 'defer noModule', '', 'src');
 Object.defineProperty(Script.prototype, 'async', { get() { return this._$a.has('async') || !!this._$made; }, set(v) { this._$made = false; this.toggleAttribute('async', !!v); } });
@@ -925,8 +929,7 @@ reflect(Frame, 'name width height allow loading srcdoc', 'allowFullscreen', '', 
 Object.defineProperty(Frame.prototype, 'contentWindow', { get() { return null; } });
 Object.defineProperty(Frame.prototype, 'contentDocument', { get() { return null; } });
 const Canvas = kind('HTMLCanvasElement', 'canvas');
-reflect(Canvas, '', '', 'width height');
-Object.assign(Canvas.prototype, { getContext() { return null; }, toDataURL() { return 'data:,'; } });
+for (const [side, usual] of [['width', 300], ['height', 150]]) Object.defineProperty(Canvas.prototype, side, { get() { const n = parseInt(this._$a.get(side)); return n >= 0 ? n : usual; }, set(v) { this.setAttribute(side, Math.max(0, v | 0)); }, configurable: true, enumerable: true });
 const Media = kind('HTMLMediaElement', '');
 reflect(Media, 'preload crossOrigin', 'autoplay loop controls muted playsInline', '', 'src');
 Object.assign(Media.prototype, { play() { return Promise.reject(problem('NotSupportedError', 'The Browser plays no media yet')); }, pause() { }, load() { }, canPlayType() { return ''; }, paused: true, ended: false, currentTime: 0, duration: NaN, volume: 1, readyState: 0, buffered: { length: 0 } });
@@ -1942,6 +1945,323 @@ class FileReader extends EventTarget {
 }
 
 const scrollWindow = (x, y) => { if (typeof x === 'object' && x) y = x.top; if (y !== undefined) ask(ASK.SCROLL, join('', Math.max(0, Math.round(+y || 0)))); };
+// Pictures that scripts draw. They are kept outside (see `vayra_picture::canvas`), and so is all
+// that decides what is painted; here it is only written down.
+
+let nextBoard = 1, strokes = [], drawing = 0, made = 0, shownBoards = new Set();
+/** Those that have changed since the Browser got them. */
+const drawnOn = new Set();
+const surfaces = new WeakMap();
+const sendStrokes = () => { if (strokes.length) { const all = strokes.join('\0'); strokes = []; drawing = 0; ask(ASK.DRAW, all); } };
+const board = (...parts) => { sendStrokes(); return ask(ASK.BOARD, join(...parts)); };
+const dropped = new FinalizationRegistry((id) => { board('drop', id); });
+/** `on`: the element that shows it, if there is one. */
+class Surface {
+  constructor(w, h, on = null) { this.id = nextBoard++; this.on = on; this.shown = false; this.context = null; dropped.register(this, this.id); this.reset(w, h); }
+  reset(w, h) {
+    this.w = w; this.h = h;
+    // The engine does not know how much memory there is behind the numbers.
+    made += w * h;
+    if (made > 8e6) { made = 0; bytes(4, 0); }
+    this.fine = board('new', this.id, w, h) === '1';
+    this.context?._$fresh();
+    this.touch();
+  }
+  touch() { if (this.on) drawnOn.add(this); }
+}
+const surfaceOf = (c) => { let s = surfaces.get(c); if (!s) surfaces.set(c, s = new Surface(c.width, c.height, c instanceof Canvas ? c : null)); return s; };
+
+class DOMPoint { constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x, y, z, w }); } static fromPoint(p) { return new DOMPoint(p.x, p.y, p.z, p.w); } matrixTransform(m) { return DOMMatrix.fromMatrix(m).transformPoint(this); } }
+/** Only for what is flat. */
+const times = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+class DOMMatrix {
+  constructor(from) {
+    let v = [1, 0, 0, 1, 0, 0];
+    if (typeof from === 'string') { const f = /matrix\(([^)]*)\)/.exec(from); if (f) v = f[1].split(',').map(Number); }
+    else if (from?.length === 6) v = [...from]; else if (from?.length === 16) v = [0, 1, 4, 5, 12, 13].map((i) => from[i]);
+    this._$set(v);
+  }
+  _$set(v) { ['a', 'b', 'c', 'd', 'e', 'f'].forEach((k, i) => { this[k] = +v[i]; }); return this; }
+  get _$v() { return [this.a, this.b, this.c, this.d, this.e, this.f]; }
+  static fromMatrix(m = {}) { return new DOMMatrix([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]); }
+  static fromFloat32Array(v) { return new DOMMatrix(v); } static fromFloat64Array(v) { return new DOMMatrix(v); }
+  get is2D() { return true; } get isIdentity() { return this._$v.join() === '1,0,0,1,0,0'; }
+  multiplySelf(m) { return this._$set(times(this._$v, DOMMatrix.fromMatrix(m)._$v)); }
+  preMultiplySelf(m) { return this._$set(times(DOMMatrix.fromMatrix(m)._$v, this._$v)); }
+  translateSelf(x = 0, y = 0) { return this._$set(times(this._$v, [1, 0, 0, 1, x, y])); }
+  scaleSelf(x = 1, y = x) { return this._$set(times(this._$v, [x, 0, 0, y, 0, 0])); }
+  rotateSelf(d = 0) { const r = d * Math.PI / 180, c = Math.cos(r), s = Math.sin(r); return this._$set(times(this._$v, [c, s, -s, c, 0, 0])); }
+  skewXSelf(d = 0) { return this._$set(times(this._$v, [1, 0, Math.tan(d * Math.PI / 180), 1, 0, 0])); } skewYSelf(d = 0) { return this._$set(times(this._$v, [1, Math.tan(d * Math.PI / 180), 0, 1, 0, 0])); }
+  invertSelf() { const { a, b, c, d, e, f } = this, k = a * d - b * c; return this._$set(k ? [d / k, -b / k, -c / k, a / k, (c * f - d * e) / k, (b * e - a * f) / k] : [NaN, NaN, NaN, NaN, NaN, NaN]); }
+  transformPoint(p = {}) { const x = p.x ?? 0, y = p.y ?? 0; return new DOMPoint(this.a * x + this.c * y + this.e, this.b * x + this.d * y + this.f, p.z ?? 0, p.w ?? 1); }
+  toFloat64Array() { return new Float64Array([this.a, this.b, 0, 0, this.c, this.d, 0, 0, 0, 0, 1, 0, this.e, this.f, 0, 1]); } toFloat32Array() { return new Float32Array(this.toFloat64Array()); }
+  toString() { return `matrix(${this._$v.join(', ')})`; } toJSON() { return { ...this }; }
+}
+for (const k of ['multiply', 'translate', 'scale', 'rotate', 'skewX', 'skewY']) DOMMatrix.prototype[k] = function (...a) { return new DOMMatrix(this._$v)[k + 'Self'](...a); };
+DOMMatrix.prototype.inverse = function () { return new DOMMatrix(this._$v).invertSelf(); };
+for (const [k, of] of Object.entries({ m11: 'a', m12: 'b', m21: 'c', m22: 'd', m41: 'e', m42: 'f' })) Object.defineProperty(DOMMatrix.prototype, k, { get() { return this[of]; }, set(v) { this[of] = v; } });
+
+/** What draws paths: `_$p` writes down one step. Numbers that are none make it do nothing. */
+const pathSteps = {
+  _$n(name, ...n) { n = n.map(Number); if (n.every(Number.isFinite)) this._$p(name, ...n); },
+  moveTo(x, y) { this._$n('move', x, y); }, lineTo(x, y) { this._$n('line', x, y); }, closePath() { this._$p('close'); },
+  quadraticCurveTo(a, b, x, y) { this._$n('simple', a, b, x, y); }, bezierCurveTo(a, b, c, d, x, y) { this._$n('curve', a, b, c, d, x, y); },
+  arc(x, y, r, from, to, back = false) { this.ellipse(x, y, r, r, 0, from, to, back); },
+  ellipse(x, y, rx, ry, turn, from, to, back = false) { if (rx < 0 || ry < 0) throw problem('IndexSizeError', 'A radius must not be negative'); this._$n('arc', x, y, rx, ry, turn, from, to, back ? 1 : 0); },
+  arcTo(a, b, c, d, r) { if (r < 0) throw problem('IndexSizeError', 'A radius must not be negative'); this._$n('corner', a, b, c, d, r); },
+  rect(x, y, w, h) { this._$n('rect', x, y, w, h); },
+  roundRect(x, y, w, h, radii = 0) {
+    x = +x; y = +y; w = +w; h = +h;
+    if (![x, y, w, h].every(Number.isFinite)) return;
+    let all = (Array.isArray(radii) ? radii : [radii]).map((r) => typeof r === 'object' ? [+r.x || 0, +r.y || 0] : [+r || 0, +r || 0]);
+    if (!all.length || all.length > 4 || all.some((r) => r[0] < 0 || r[1] < 0)) throw new RangeError('One to four radii are needed, and none may be negative');
+    all = [all[0], all[1] ?? all[0], all[2] ?? all[0], all[3] ?? all[1] ?? all[0]];
+    if (w < 0) { x += w; w = -w; all = [all[1], all[0], all[3], all[2]]; }
+    if (h < 0) { y += h; h = -h; all = [all[3], all[2], all[1], all[0]]; }
+    const [a, b, c, d] = all, k = Math.min(1, w / (a[0] + b[0] || 1e-9), w / (c[0] + d[0] || 1e-9), h / (a[1] + d[1] || 1e-9), h / (b[1] + c[1] || 1e-9)), q = Math.PI / 2;
+    this.moveTo(x + a[0] * k, y);
+    [[x + w, y, b, 3, -1, 1], [x + w, y + h, c, 0, -1, -1], [x, y + h, d, 1, 1, -1], [x, y, a, 2, 1, 1]].forEach(([px, py, r, i, sx, sy]) => this.ellipse(px + sx * r[0] * k, py + sy * r[1] * k, r[0] * k, r[1] * k, 0, i * q, (i + 1) * q));
+    this.closePath(); this.moveTo(x, y);
+  },
+};
+class Path2D {
+  constructor(from) { hide(this, { _$l: from instanceof Path2D ? [...from._$l] : from === undefined ? [] : ['svg', cut(from)] }); }
+  _$p(...step) { this._$l.push(...step); }
+  addPath(path, m) { if (m) { const v = DOMMatrix.fromMatrix(m)._$v; if (v.every(Number.isFinite)) this._$l.push('save', 'by', ...v, ...path._$l, 'restore'); } else this._$l.push(...path._$l); }
+}
+hide(Path2D.prototype, pathSteps);
+class CanvasGradient {
+  constructor(kind, values) { values = values.map(Number); if (!values.every(Number.isFinite)) throw new TypeError('These must be numbers'); hide(this, { _$k: kind, _$v: values, _$stops: [], _$id: 0 }); }
+  addColorStop(at, color) {
+    if (!(at >= 0 && at <= 1)) throw problem('IndexSizeError', 'The place must be between 0 and 1');
+    const c = colorOf(color);
+    if (!c) throw problem('SyntaxError', `'${color}' is not a color`);
+    this._$stops.push(+at, c); this._$sent = false;
+  }
+  _$use() {
+    if (!this._$id) { hide(this, { _$id: nextBoard++ }); dropped.register(this, this._$id); }
+    if (!this._$sent) { strokes.push('gradient', this._$id, this._$k, ...this._$v, this._$stops.length / 2, ...this._$stops); hide(this, { _$sent: true }); }
+    return this._$id;
+  }
+}
+class CanvasPattern {
+  constructor(surface, how) { hide(this, { _$s: surface, _$how: how, _$id: nextBoard++, _$m: [1, 0, 0, 1, 0, 0] }); dropped.register(this, this._$id); this._$write(); }
+  _$write() { strokes.push('pattern', this._$id, this._$s.id, this._$how, ...this._$m); }
+  setTransform(m) { const v = DOMMatrix.fromMatrix(m)._$v; if (v.every(Number.isFinite)) { this._$m = v; this._$write(); } }
+  _$use() { return this._$id; }
+}
+class TextMetrics { }
+const answers = new Map();
+/** Answers that do not change. */
+const once = (...parts) => {
+  const key = parts.map(cut).join('\0');
+  let answer = answers.get(key);
+  if (answer === undefined) { if (answers.size > 2000) answers.clear(); answers.set(key, answer = ask(ASK.BOARD, key)); }
+  return answer;
+};
+const colorOf = (v) => once('color', String(v));
+class ImageData {
+  constructor(a, b, c, d) {
+    const own = typeof a === 'object';
+    const width = own ? b : a, height = own ? c ?? a.length / 4 / b : b;
+    if (!(width > 0 && height > 0)) throw problem('IndexSizeError', 'A picture needs a size');
+    if (own && a.length !== 4 * width * height) throw problem('InvalidStateError', 'The data does not fit the size');
+    Object.defineProperties(this, { width: { value: width, enumerable: true }, height: { value: height, enumerable: true }, data: { value: own ? a : new Uint8ClampedArray(4 * width * height), enumerable: true } });
+    this.colorSpace = 'srgb';
+  }
+}
+class ImageBitmap {
+  constructor(surface) { hide(this, { _$s: surface }); }
+  get width() { return this._$s?.w ?? 0; } get height() { return this._$s?.h ?? 0; }
+  close() { this._$s = null; }
+}
+const fresh = () => ({ place: [1, 0, 0, 1, 0, 0], fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, dashes: [], lineDashOffset: 0,
+  font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', imageSmoothingEnabled: true, shadowColor: 'rgba(0, 0, 0, 0)', shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0 });
+class CanvasRenderingContext2D {
+  constructor(canvas, surface, options) { hide(this, { canvas, _$s: surface, _$now: fresh(), _$saved: [], _$moved: false, _$o: { alpha: options?.alpha !== false, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false } }); this._$fresh(); }
+  _$fresh() { this._$now = fresh(); this._$saved = []; this._$moved = false; if (!this._$o.alpha) this._$p('fill-rect', 0, 0, this._$s.w, this._$s.h); }
+  _$p(...step) {
+    if (drawing !== this._$s.id) strokes.push('@', drawing = this._$s.id);
+    if (this._$moved) { this._$moved = false; strokes.push('place', ...this._$now.place); }
+    strokes.push(...step);
+    this._$s.touch();
+    if (strokes.length > 20000) sendStrokes();
+  }
+  getContextAttributes() { return { ...this._$o }; } isContextLost() { return false; }
+  save() { if (this._$saved.length < 1000) { this._$p('save'); this._$saved.push({ ...this._$now }); } }
+  restore() { const old = this._$saved.pop(); if (old) { this._$moved = false; this._$p('restore'); this._$now = old; } }
+  reset() { this._$s.reset(this._$s.w, this._$s.h); }
+  _$to(v) { if (v.every(Number.isFinite)) { this._$now.place = v; this._$moved = true; } }
+  transform(a, b, c, d, e, f) { this._$to(times(this._$now.place, [a, b, c, d, e, f].map(Number))); }
+  setTransform(a, b, c, d, e, f) { this._$to(typeof a === 'object' || a === undefined ? DOMMatrix.fromMatrix(a)._$v : [a, b, c, d, e, f].map(Number)); }
+  resetTransform() { this._$to([1, 0, 0, 1, 0, 0]); } getTransform() { return new DOMMatrix(this._$now.place); }
+  translate(x, y) { this.transform(1, 0, 0, 1, x, y); } scale(x, y) { this.transform(x, 0, 0, y, 0, 0); } rotate(r) { const c = Math.cos(r), s = Math.sin(r); this.transform(c, s, -s, c, 0, 0); }
+  beginPath() { this._$p('begin'); }
+  _$with(path, f) { if (path instanceof Path2D) { this._$p('(', ...path._$l); try { return f(); } finally { this._$p(')'); } } return f(); }
+  fill(path, rule) { this._$with(path, () => this._$p('fill', (path instanceof Path2D ? rule : path) === 'evenodd' ? 'evenodd' : 'nonzero')); }
+  stroke(path) { this._$with(path, () => this._$p('stroke')); }
+  clip(path, rule) { this._$with(path, () => this._$p('clip', (path instanceof Path2D ? rule : path) === 'evenodd' ? 'evenodd' : 'nonzero')); }
+  _$inside(line, a) { const path = a[0] instanceof Path2D ? a.shift() : null; return this._$with(path, () => { this._$p(); return board('inside', this._$s.id, +a[0], +a[1], a[2] ?? 'nonzero', line) === '1'; }); }
+  isPointInPath(...a) { return this._$inside(0, a); } isPointInStroke(...a) { return this._$inside(1, a); }
+  fillRect(x, y, w, h) { this._$n('fill-rect', x, y, w, h); } strokeRect(x, y, w, h) { this._$n('stroke-rect', x, y, w, h); } clearRect(x, y, w, h) { this._$n('clear', x, y, w, h); }
+  _$text(how, text, x, y, most) { const n = [x, y, most ?? 1e9].map(Number); if (n.every(Number.isFinite)) this._$p(how, cut(text).toWellFormed().replace(/[\t\n\v\f\r]/g, ' '), ...n); }
+  fillText(text, x, y, most) { this._$text('fill-text', text, x, y, most); } strokeText(text, x, y, most) { this._$text('stroke-text', text, x, y, most); }
+  measureText(text) {
+    const now = this._$now, [width, left, right, up, down] = (once('measure', now.font, cut(text).toWellFormed()) ?? '0 0 0 0 0').split(' ').map(Number), size = parseFloat(/([\d.]+)px/.exec(once('font', now.font) ?? '')?.[1] ?? 10);
+    const by = /^(center)$/.test(now.textAlign) ? width / 2 : /^(right|end)$/.test(now.textAlign) ? width : 0;
+    return Object.assign(new TextMetrics(), { width, actualBoundingBoxLeft: left + by, actualBoundingBoxRight: right - by, actualBoundingBoxAscent: up, actualBoundingBoxDescent: down, fontBoundingBoxAscent: size * 0.905, fontBoundingBoxDescent: size * 0.212, emHeightAscent: size * 0.8, emHeightDescent: size * 0.2, alphabeticBaseline: 0, hangingBaseline: size * 0.725, ideographicBaseline: -size * 0.212 });
+  }
+  setLineDash(l) { l = [...l].map(Number); if (l.every((n) => Number.isFinite(n) && n >= 0)) { this._$now.dashes = l.length % 2 ? [...l, ...l] : l; this._$p('dashes', l.join(' ')); } }
+  getLineDash() { return [...this._$now.dashes]; }
+  drawImage(from, ...n) {
+    const s = sourceOf(from);
+    n = n.map(Number);
+    if (![2, 4, 8].includes(n.length)) throw new TypeError('Two, four or eight numbers are needed');
+    if (!s || !n.every(Number.isFinite)) return;
+    if (n.length === 2) n.push(s.w, s.h);
+    this._$p('image', s.id, ...n.length === 8 ? n : [0, 0, s.w, s.h, ...n]);
+  }
+  createLinearGradient(a, b, c, d) { return new CanvasGradient('line', [a, b, c, d, 0, 0]); }
+  createRadialGradient(...v) { if (v[2] < 0 || v[5] < 0) throw problem('IndexSizeError', 'A radius must not be negative'); return new CanvasGradient('circles', v.slice(0, 6)); }
+  createConicGradient(from, x, y) { return new CanvasGradient('turn', [from, x, y, 0, 0, 0]); }
+  createPattern(from, how) {
+    how = how || 'repeat';
+    if (!/^(repeat|repeat-x|repeat-y|no-repeat)$/.test(how)) throw problem('SyntaxError', `'${how}' is not known`);
+    const s = sourceOf(from);
+    return s ? new CanvasPattern(s, how) : null;
+  }
+  createImageData(a, b) { return typeof a === 'object' ? new ImageData(a.width, a.height) : new ImageData(Math.abs(a | 0), Math.abs(b | 0)); }
+  getImageData(x, y, w, h) {
+    [x, y, w, h] = [x, y, w, h].map((n) => Math.trunc(+n) || 0);
+    if (!w || !h) throw problem('IndexSizeError', 'A picture needs a size');
+    if (w < 0) { x += w; w = -w; } if (h < 0) { y += h; h = -h; }
+    const data = board('get', this._$s.id, x, y, w, h);
+    if (data === null) throw new RangeError('This picture is too large');
+    return new ImageData(new Uint8ClampedArray(bytes(0, data).buffer), w, h);
+  }
+  putImageData(from, x, y, left = 0, top = 0, w = from.width, h = from.height) {
+    if (w < 0) { left += w; w = -w; } if (h < 0) { top += h; h = -h; }
+    sendStrokes();
+    const d = from.data;
+    ask(ASK.BOARD, join('put', this._$s.id, x | 0, y | 0, from.width, left, top, w, h) + '\0' + bytes(1, new Uint8Array(d.buffer, d.byteOffset, d.byteLength)));
+    this._$s.touch();
+  }
+  drawFocusIfNeeded() { } scrollPathIntoView() { }
+}
+hide(CanvasRenderingContext2D.prototype, pathSteps);
+{
+  const value = (name, read, write) => Object.defineProperty(CanvasRenderingContext2D.prototype, name, { get() { return this._$now[name]; }, set(v) { v = read(v); if (v !== undefined && v !== this._$now[name]) { this._$now[name] = v; write(this, v); } }, configurable: true, enumerable: true });
+  const number = (name, step, fits) => value(name, (v) => { v = +v; return Number.isFinite(v) && fits(v) ? v : undefined; }, (c, v) => c._$p(step, v));
+  const word = (name, step, all) => { all = all.split(' '); value(name, (v) => all.includes(String(v)) ? String(v) : undefined, (c, v) => c._$p(step, v)); };
+  const paint = (name, step) => Object.defineProperty(CanvasRenderingContext2D.prototype, name, { get() { return this._$now[name]; }, configurable: true, enumerable: true, set(v) {
+    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { this._$now[name] = v; const id = v._$use(); this._$p(step + '-with', id); return; }
+    const c = colorOf(v);
+    if (c && c !== this._$now[name]) { this._$now[name] = c; this._$p(step + '-color', c); }
+  } });
+  const shadow = (c) => { const n = c._$now; c._$p('shadow', n.shadowColor, n.shadowBlur, n.shadowOffsetX, n.shadowOffsetY); };
+  paint('fillStyle', 'fill'); paint('strokeStyle', 'stroke');
+  number('globalAlpha', 'alpha', (v) => v >= 0 && v <= 1); number('lineWidth', 'width', (v) => v > 0); number('miterLimit', 'most', (v) => v > 0); number('lineDashOffset', 'dash-start', () => true);
+  word('globalCompositeOperation', 'mode', 'source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop xor copy lighter multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion');
+  word('lineCap', 'cap', 'butt round square'); word('lineJoin', 'join', 'miter round bevel'); word('textAlign', 'align', 'start end left right center'); word('textBaseline', 'line-at', 'alphabetic top hanging middle ideographic bottom');
+  value('font', (v) => once('font', String(v)) ? String(v) : undefined, (c, v) => c._$p('font', cut(v)));
+  value('imageSmoothingEnabled', Boolean, (c, v) => c._$p('smooth', v ? 1 : 0));
+  value('shadowColor', (v) => colorOf(v) ?? undefined, shadow); value('shadowBlur', (v) => +v >= 0 && +v < 1e6 ? +v : undefined, shadow);
+  for (const k of ['shadowOffsetX', 'shadowOffsetY']) value(k, (v) => Number.isFinite(+v) ? +v : undefined, shadow);
+  for (const [k, v] of Object.entries({ imageSmoothingQuality: 'low', direction: 'ltr', filter: 'none', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto' })) CanvasRenderingContext2D.prototype[k] = v;
+}
+const pngOf = (c) => { const s = surfaceOf(c); return s.w && s.h ? board('png', s.id) : null; };
+const canvasMethods = {
+  getContext(kind, options) {
+    if (kind !== '2d') return null;
+    const s = surfaceOf(this);
+    return s.context ??= new CanvasRenderingContext2D(this, s, options);
+  },
+};
+hide(Canvas.prototype, { ...canvasMethods,
+  toDataURL() { const png = pngOf(this); return png === null ? 'data:,' : 'data:image/png;base64,' + btoa(png); },
+  toBlob(f) { const png = pngOf(this); setTimeout(() => f(png === null ? null : new Blob([bytes(0, png)], { type: 'image/png' })), 0); },
+  transferControlToOffscreen() { throw problem('NotSupportedError', 'There are no workers'); }, captureStream() { throw problem('NotSupportedError', 'This Browser records nothing'); },
+});
+class OffscreenCanvas extends EventTarget {
+  constructor(w, h) { super(); hide(this, { _$w: w >>> 0, _$h: h >>> 0 }); }
+  get width() { return this._$w; } set width(v) { this._$w = v >>> 0; surfaces.get(this)?.reset(this._$w, this._$h); }
+  get height() { return this._$h; } set height(v) { this._$h = v >>> 0; surfaces.get(this)?.reset(this._$w, this._$h); }
+  convertToBlob() { const png = pngOf(this); return png === null ? Promise.reject(problem('IndexSizeError', 'There is nothing in it')) : Promise.resolve(new Blob([bytes(0, png)], { type: 'image/png' })); }
+  transferToImageBitmap() { const s = part(surfaceOf(this)); surfaceOf(this).reset(this._$w, this._$h); return new ImageBitmap(s); }
+}
+hide(OffscreenCanvas.prototype, canvasMethods);
+/** A copy of a part of a picture. */
+const part = (s, x = 0, y = 0, w = s.w, h = s.h) => { const to = new Surface(Math.abs(w), Math.abs(h)); strokes.push('@', to.id, 'image', s.id, x, y, w, h, 0, 0, to.w, to.h); drawing = to.id; return to; };
+/** Reads a file; null if it is no picture. */
+const decoded = (data) => {
+  if (data === null) return null;
+  const s = new Surface(0, 0), size = ask(ASK.BOARD, `decode\0${s.id}\0` + bytes(1, asBytes(data)));
+  if (size === null) return null;
+  [s.w, s.h] = size.split(' ').map(Number);
+  made += s.w * s.h;
+  return s;
+};
+const fromDataUrl = (url) => { try { const at = url.indexOf(','), text = unescape(url.slice(at + 1)); return /;base64$/i.test(url.slice(0, at)) ? bytes(0, atob(text.replace(/\s/g, ''))) : bytes(0, text); } catch { return null; } };
+const pictures = new Map();
+/** The pixels of a picture from the web, which are only for this page if its server says so. */
+const pictureAt = (url, done) => {
+  let pic = pictures.get(url);
+  if (!pic) {
+    pic = { url, waits: true, surface: null, then: [], id: 0 };
+    if (pictures.size > 100) pictures.delete(pictures.keys().next().value);
+    pictures.set(url, pic);
+    const come = (data) => { pic.surface = decoded(data); pic.waits = false; if (!pic.surface) pictures.delete(url); for (const f of pic.then.splice(0)) f(); };
+    if (/^data:/i.test(url)) come(fromDataUrl(url));
+    else if (/^blob:/i.test(url)) come(blobs.get(url)?._$d ?? null);
+    else if (!allowed('picture', url)) come(null);
+    else { pic.id = nextAsk; load('GET', url, [], '', 'picture', (a) => come(a && a.status >= 200 && a.status < 300 ? a.data : null)); }
+  }
+  if (pic.waits) pic.then.push(done); else done();
+  return pic;
+};
+const hasCanvas = () => nextBoard > 1 || !!document.getElementsByTagName('canvas').length;
+const loadPicture = (img) => {
+  const url = img.src;
+  // Those on the page are loaded by the Browser.
+  if (img.isConnected || !hasCanvas()) { if (img._$pic) img._$pic = null; setTimeout(() => send(img, 'load'), 20); return; }
+  hide(img, { _$pic: { waits: true } });
+  const pic = pictureAt(url, () => setTimeout(() => {
+    if (img.src !== url) return;
+    hide(img, { _$pic: pic });
+    let own = true;
+    try { own = !/^http/.test(url) || new URL(url).origin === here.origin; } catch { }
+    if (!pic.surface && !own) log('This picture is from another site that does not allow to draw it:', url);
+    send(img, pic.surface || !own ? 'load' : 'error');
+  }, 0));
+};
+/** Where the pixels of something are, if there are any yet. */
+const sourceOf = (from) => {
+  let s = null;
+  if (from instanceof Canvas || from instanceof OffscreenCanvas) {
+    s = surfaceOf(from);
+    if (!s.w || !s.h) throw problem('InvalidStateError', 'There is nothing in it');
+  } else if (from instanceof ImageBitmap) {
+    s = from._$s;
+    if (!s) throw problem('InvalidStateError', 'It is closed');
+  } else if (from instanceof Image) {
+    if (!from._$pic && from.src) {
+      const pic = pictureAt(from.src, () => { });
+      while (pic.waits && pic.id) { const answer = ask(ASK.WAIT, String(pic.id)); if (answer === null) break; tell.ANSWER(...split(answer, counts.ANSWER)); }
+      hide(from, { _$pic: pic });
+    }
+    s = from._$pic?.surface ?? null;
+  } else if (!(from instanceof Media)) throw new TypeError('This cannot be drawn');
+  return s;
+};
+const createImageBitmap = async (from, x, y, w, h) => {
+  let s = null;
+  if (from instanceof Blob) s = decoded(from._$d);
+  else if (from instanceof ImageData) { s = new Surface(from.width, from.height); new CanvasRenderingContext2D(null, s).putImageData(from, 0, 0); }
+  else s = sourceOf(from);
+  if (!s) throw problem('InvalidStateError', 'This is no picture');
+  return new ImageBitmap(typeof x === 'number' ? part(s, x, y, w, h) : from instanceof Blob || from instanceof ImageData ? s : part(s));
+};
+
 hide(g, {
   window: g, self: g, top: g, parent: g, frames: g, opener: null, frameElement: null, length: 0, name: '', closed: false, isSecureContext: true, origin: '', document, navigator, customElements, localStorage, sessionStorage, console, crypto,
   ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, FileReader, WebSocket, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
@@ -1950,6 +2270,7 @@ hide(g, {
   history: new History(), Intl, CSS: { supports: () => false, escape: (t) => String(t).replace(/[^-\w\u0080-\uFFFF]/g, '\\$&').replace(/^\d/, (d) => `\\3${d} `) },
   Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent, ErrorEvent, MessageEvent, PopStateEvent, HashChangeEvent, ProgressEvent, StorageEvent, TransitionEvent, AnimationEvent, EventTarget,
   Node, NodeList, HTMLCollection, CharacterData, Text, Comment, Attr, Element, HTMLElement, SVGElement, Document, HTMLDocument, DocumentType, DocumentFragment, ShadowRoot, DOMTokenList, CSSStyleDeclaration, DOMRect, DOMRectReadOnly: DOMRect,
+  CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D: class OffscreenCanvasRenderingContext2D { }, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, ImageData, ImageBitmap, TextMetrics, createImageBitmap, DOMMatrix, DOMMatrixReadOnly: DOMMatrix, DOMPoint, DOMPointReadOnly: DOMPoint,
   MutationObserver, IntersectionObserver, ResizeObserver, DOMParser, XMLSerializer, TreeWalker, NodeFilter, Range, URL, URLSearchParams, Location, History, Headers, Request, Response, Blob, File, FormData, ReadableStream, AbortController, AbortSignal,
   XMLHttpRequest, fetch, TextEncoder, TextDecoder, btoa, atob, MessageChannel, MessagePort, BroadcastChannel, structuredClone: (v) => copy(v), matchMedia, getComputedStyle, getSelection: () => selection,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame: frame, cancelAnimationFrame: clearTimeout, requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 20 }), 50, [], false), cancelIdleCallback: clearTimeout,
@@ -1970,7 +2291,11 @@ performance.timing ??= { navigationStart: Date.now() }; performance.navigation ?
 
 // What the user does.
 
-let entered = null, over = null;
+let entered = null, over = null, held = null;
+const mouseAt = (n, x, y) => {
+  const box = boxes.get(n?._$k) ?? [0, 0];
+  return { clientX: +x - scroll.x, clientY: +y - scroll.y, pageX: +x, pageY: +y, x: +x - scroll.x, y: +y - scroll.y, offsetX: +x - box[0], offsetY: +y - box[1], composed: true, view: g };
+};
 /** The page does not want that text becomes a program. */
 const noEval = () => {
   const no = function () { throw new EvalError('refused by the policy of the page'); };
@@ -2031,7 +2356,12 @@ const follow = (n) => {
 let shownKey = 0;
 const MAX_NODES = 50000;
 const flush = () => {
-  if (!dirty) return;
+  if (dirty) sendPage();
+  sendStrokes();
+  for (const s of drawnOn) if (s.shown || s.on?.isConnected && byKey.has(s.on._$k)) { ask(ASK.BOARD, join('show', s.id, s.on._$k, s.shown ? 0 : 1)); s.shown = true; }
+  drawnOn.clear();
+};
+const sendPage = () => {
   dirty = false;
   // In pieces: a whole page at once would need many times its memory.
   let count = 0, out = [];
@@ -2050,6 +2380,7 @@ const flush = () => {
     }
     const me = ++count;
     byKey.set(n._$k, n);
+    if (tag === 'canvas') { const s = surfaces.get(n); if (s) { shownBoards.add(s); if (!s.shown) drawnOn.add(s); } }
     const attrs = [];
     for (const [k, v] of n._$a) if (k !== 'checked' && k !== 'selected' || !/^(input|option)$/.test(tag)) attrs.push(k, cut(v));
     if (tag === 'input' && n.checked) attrs.push('checked', '');
@@ -2062,8 +2393,11 @@ const flush = () => {
     if (host && ++count) return void out.push(me, nextKey++, '', cut(textOf(n)).replace(/:host\(([^()]*(?:\([^()]*\))?[^()]*)\)/g, (_, s) => (/^[\w*]/.test(s) ? '' : host._$tag) + s).replace(/:host\b(?!-)/g, host._$tag).replace(/::slotted\(([^()]*)\)/g, `${host._$tag} $1`));
     for (const c of (n._$shadow ?? n)._$c) add(c, me);
   };
-  const root = document.documentElement;
+  const root = document.documentElement, had = shownBoards;
+  shownBoards = new Set();
   if (root) add(root, 0);
+  // Those that are gone are forgotten by the Browser.
+  for (const s of had) if (!shownBoards.has(s)) { s.shown = false; drawnOn.delete(s); }
   shownKey = nextKey;
   ask(ASK.SHOW, out.join('\0'));
 };
@@ -2109,7 +2443,7 @@ const tell = {
   CLICK(key, x, y) {
     const n = find(key);
     if (!n?.isConnected) return '0';
-    const at = { clientX: +x - scroll.x, clientY: +y - scroll.y, pageX: +x, pageY: +y, x: +x - scroll.x, y: +y - scroll.y, bubbles: true, cancelable: true, composed: true, view: g };
+    const at = { ...mouseAt(n, x, y), bubbles: true, cancelable: true };
     send(n, 'pointerdown', at, PointerEvent); send(n, 'mousedown', at, MouseEvent);
     const f = n.closest('input,textarea,select,button,a');
     focusOn(f, false);
@@ -2118,7 +2452,7 @@ const tell = {
   },
   MOVE(key, x, y) {
     const n = (key && find(key)) || null, old = over?.isConnected ? over : null;
-    const at = { clientX: +x - scroll.x, clientY: +y - scroll.y, pageX: +x, pageY: +y, x: +x - scroll.x, y: +y - scroll.y, composed: true, view: g }, up = { ...at, bubbles: true, cancelable: true };
+    const at = mouseAt(n, x, y), up = { ...at, bubbles: true, cancelable: true };
     // For the mouse, and for what stands for any pointer.
     const both = (n, type, how) => { send(n, 'pointer' + type, how, PointerEvent); send(n, 'mouse' + type, how, MouseEvent); };
     const around = (n, not) => { const all = []; for (; n && n !== document && !n.contains(not); n = n.parentElement) all.push(n); return all; };
@@ -2129,6 +2463,15 @@ const tell = {
     }
     if (n?.isConnected) both(n, 'move', up);
   },
+  DRAG(what, key, x, y) {
+    const n = find(key);
+    if (!n?.isConnected) return;
+    const at = { ...mouseAt(n, x, y), bubbles: true, cancelable: true, buttons: what === 'up' ? 0 : 1 };
+    send(n, 'pointer' + what, at, PointerEvent); send(n, 'mouse' + what, at, MouseEvent);
+    if (what === 'down') { held = n; focusOn(n.closest('[tabindex]'), false); }
+    if (what === 'up' && held === n) send(n, 'click', at, PointerEvent);
+  },
+  SEEN() { },
   INPUT(key, text) {
     const n = find(key);
     if (!n) return;
@@ -2204,7 +2547,7 @@ const tell = {
   NEXT: untilNext,
   FLUSH: flush,
 };
-const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET'];
+const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET', 'DRAG', 'SEEN'];
 /** The last part has all that is left, zero characters too. */
 const split = (text, count) => { const out = []; let at = 0; for (let i; out.length < count - 1 && (i = text.indexOf('\0', at)) >= 0; at = i + 1) out.push(text.slice(at, i)); out.push(text.slice(at)); return out; };
 const counts = { ANSWER: 6, SOCKET: 3 };

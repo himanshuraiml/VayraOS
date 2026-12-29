@@ -28,6 +28,9 @@ const MAX_PIXELS: usize = 32_000_000;
 const SLOW_MS: u64 = 200;
 /// Of all drawings in the page itself.
 const MAX_DRAWN: usize = 6_000_000;
+/// Of all that scripts draw on, and how many they are.
+const MAX_CANVAS: usize = 24_000_000;
+const MAX_CANVASES: usize = 200;
 
 pub struct Picture {
     pub pixels: Vec<u32>,
@@ -88,6 +91,8 @@ pub struct View {
     natural: Vec<(i32, i32)>,
     /// Drawings in the page, for the elements with these numbers.
     drawn: BTreeMap<u32, Drawn>,
+    /// What scripts have drawn, for the elements with these numbers.
+    canvases: BTreeMap<u32, Picture>,
     /// Addresses of pictures that were asked for.
     asked: BTreeSet<String>,
     /// What the user entered.
@@ -154,6 +159,7 @@ impl View {
             pictures: Vec::new(),
             natural: Vec::new(),
             drawn: BTreeMap::new(),
+            canvases: BTreeMap::new(),
             fields: BTreeMap::new(),
             files: BTreeMap::new(),
             version: 0,
@@ -181,6 +187,7 @@ impl View {
         self.keys = (0..self.doc.nodes.len() as u32).collect();
         self.fields.clear();
         self.over = None;
+        self.canvases.clear();
         self.live = false;
         self.changed();
     }
@@ -324,7 +331,30 @@ impl View {
     }
 
     pub fn picture(&self, node: usize) -> Option<&Picture> {
+        if self.doc.tag(node) == "canvas" {
+            return self.canvases.get(self.keys.get(node)?);
+        }
         self.pictures.get(*self.shown.get(&self.address_of(node)?)?)
+    }
+
+    /// Takes over what a script has drawn (see `scripts::DRAWN`). Nothing in it is trusted.
+    pub fn draw_on(&mut self, content: &[u8]) -> Option<()> {
+        let (head, pixels) = content.split_first_chunk::<16>()?;
+        let [key, w, h, from] = [0, 4, 8, 12].map(|i| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize);
+        let size = w.checked_mul(h).filter(|s| *s <= MAX_CANVAS)?;
+        let end = from.checked_mul(w)?.checked_add(pixels.len() / 4).filter(|e| *e <= size)?;
+        let key = key as u32;
+        self.node(key).filter(|n| self.doc.tag(*n) == "canvas")?;
+        if self.canvases.get(&key).is_none_or(|p| (p.w as usize, p.h as usize) != (w, h)) {
+            self.canvases.remove(&key);
+            if self.canvases.len() >= MAX_CANVASES || self.canvases.values().map(|p| p.pixels.len()).sum::<usize>() + size > MAX_CANVAS {
+                return None;
+            }
+            self.canvases.insert(key, Picture { pixels: alloc::vec![0; size], w: w as i32, h: h as i32 });
+        }
+        let to = &mut self.canvases.get_mut(&key)?.pixels[from * w..end];
+        to.iter_mut().zip(pixels.chunks_exact(4)).for_each(|(to, p)| *to = u32::from_le_bytes(p.try_into().unwrap()));
+        Some(())
     }
 
     /// The size that this picture has by itself.
@@ -397,6 +427,8 @@ impl View {
     pub fn replace(&mut self, doc: Document, keys: Vec<u32>, values: bool, active: Option<u32>) {
         let mut old: BTreeMap<u32, Field> = core::mem::take(&mut self.fields).into_iter().filter_map(|(n, f)| Some((*self.keys.get(n)?, f))).collect();
         (self.doc, self.keys) = (doc, keys);
+        let left: BTreeSet<u32> = (0..self.keys.len()).filter(|n| self.doc.tag(*n) == "canvas").map(|n| self.keys[n]).collect();
+        self.canvases.retain(|k, _| left.contains(k));
         if let Some(n) = self.over.and_then(|k| self.node(k)) {
             self.doc.over = self.doc.chain(n);
         }
