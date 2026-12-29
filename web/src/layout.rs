@@ -353,7 +353,7 @@ pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i3
 
 fn is_replaced(doc: &Document, n: usize) -> bool {
     match doc.tag(n) {
-        "img" | "svg" | "canvas" | "audio" | "video" | "textarea" | "select" | "meter" | "progress" => true,
+        "img" | "svg" | "canvas" | "audio" | "video" | "iframe" | "textarea" | "select" | "meter" | "progress" => true,
         "input" => is_field(doc, n),
         _ => false,
     }
@@ -1475,6 +1475,7 @@ impl<'a> Layout<'a> {
             }),
             "svg" => Some(self.images.get(&n).copied().unwrap_or((24, 24))),
             "audio" => Some((300, 40)),
+            "iframe" => Some((300, 150)),
             "canvas" | "video" => {
                 let side = |name, usual| doc.attr(n, name).and_then(|v| v.trim().parse::<i32>().ok()).filter(|v| (0..=16_000).contains(v)).unwrap_or(usual);
                 Some((side("width", 300), side("height", 150)))
@@ -1498,7 +1499,7 @@ impl<'a> Layout<'a> {
         let (mut w, mut h) = match (width, height) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) if field => (w, nh),
-            (None, Some(h)) if field => (nw, h.max(line)),
+            (None, Some(h)) if field => (nw, if doc.tag(n) == "iframe" { h } else { h.max(line) }),
             (Some(w), None) => (w, if nw > 0 { (w as i64 * nh as i64 / nw as i64) as i32 } else { 0 }),
             (None, Some(h)) => (if nh > 0 { (h as i64 * nw as i64 / nh as i64) as i32 } else { h }, h),
             (None, None) => (nw, nh),
@@ -1511,7 +1512,7 @@ impl<'a> Layout<'a> {
             h = if field || w == 0 || cut { h } else { (h as i64 * most as i64 / w as i64) as i32 };
             w = most;
         }
-        if field {
+        if field && doc.tag(n) != "iframe" {
             h = h.max(line.min(nh));
         }
         (w.clamp(0, 10_000), h.clamp(0, 20_000))
@@ -1522,7 +1523,7 @@ impl<'a> Layout<'a> {
         let edges = self.edges(s, self.flow.width);
         let whole = self.flow.width + if s.border_box { edges[1] + edges[3] } else { 0 };
         let (mut w, h) = self.replaced_size(n, whole);
-        if !matches!(self.doc.tag(n), "img" | "svg" | "canvas" | "audio" | "video") && !(w == 16 && h == 16) {
+        if !matches!(self.doc.tag(n), "img" | "svg" | "canvas" | "audio" | "video" | "iframe") && !(w == 16 && h == 16) {
             w = self.flow.width;
         }
         let tag = self.doc.tag(n);

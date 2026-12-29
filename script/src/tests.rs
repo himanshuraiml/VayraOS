@@ -169,7 +169,7 @@ impl Page {
         let engine = Engine::new(Box::new(Tab(world.clone(), Instant::now())), 32 << 20, 256 << 10, DOM);
         let mut page = Self { engine: engine.unwrap_or_else(|| panic!("{:?}", world.borrow().log)), world };
         let doc = vayra_web::Document::parse_with_comments(html).to_records();
-        page.tell(tell::START, &format!("https://a.com/dir/page?q=1\01000\0600\01\0old\0kept\0{doc}"));
+        page.tell(tell::START, &format!("https://a.com/dir/page?q=1\01000\0600\00\01\0old\0kept\0{doc}"));
         page.tell(tell::RUN, "");
         page
     }
@@ -562,4 +562,26 @@ fn sound() {
     p.tell(tell::MEDIA, &format!("{key}\0ready\0500"));
     p.tell(tell::MEDIA, &format!("{key}\0failed\0no sound"));
     assert_eq!(p.log(), "0.5 0.5\nerror no sound 4");
+}
+
+#[test]
+fn pages_within_pages() {
+    let mut p = Page::new("<iframe id=f src=/in></iframe><script>f = document.getElementById('f'); f.onload = () => console.log('there');
+        console.log(window.top === window, f.contentDocument, f.contentWindow === f.contentWindow, f.contentWindow.parent === window);
+        try { f.contentWindow.document } catch (e) { console.log(e.name) }
+        const o = { a: [1, undefined, NaN, null, 5n], m: new Map([['k', new Set([1])]]), b: new Uint16Array([1, 700]), d: new Date(5) }; o.self = o; f.contentWindow.postMessage(o, '*'); f.contentWindow.postMessage('x\\0y', 'https://b.com/z');
+        try { f.contentWindow.postMessage(() => 1, '*') } catch (e) { console.log(e.name) }
+        onmessage = (e) => { const d = e.data; console.log(e.origin, e.source === f.contentWindow, typeof d === 'object' ? [d.self === d, d.a.length, d.a[1], d.a[2], d.a[4], d.m.get('k').has(1), d.b[1], +d.d].join() : d) }; addEventListener('messageerror', () => console.log('broken'));</script>");
+    let key = p.key("f");
+    assert_eq!(p.log(), "true null true true\nSecurityError\nDataCloneError");
+    let posted = p.asked(ask::POST);
+    assert!(posted.len() == 2 && posted[0].starts_with(&format!("{key}|*|[")) && posted[1].starts_with(&format!("{key}|https://b.com|[")), "{posted:?}");
+    p.world.borrow_mut().log.clear();
+    p.tell(tell::POSTED, &format!("load\0{key}"));
+    p.tell(tell::POSTED, &format!("message\0{key}\0https://b.com\0{}", posted[0].splitn(3, '|').nth(2).unwrap()));
+    for strange in ["", "[]", "[[\"list\",7]]", "{", "[[\"view\",99,0]]", "[[\"object\",\"__proto__\",1],[\"is\",{}]]"] {
+        p.tell(tell::POSTED, &format!("message\0\0https://b.com\0{strange}"));
+    }
+    let log = p.log();
+    assert!(log.starts_with("there\nhttps://b.com true true,5,,NaN,5,true,700,5\nbroken\nbroken\nbroken\nbroken\nbroken\n"), "{log}");
 }

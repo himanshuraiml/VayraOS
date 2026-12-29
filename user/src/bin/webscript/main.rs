@@ -339,15 +339,15 @@ fn run(browser: Cap, begin: &str) -> Option<u32> {
     // Without the one of the Browser, waiting ends.
     theirs.close().ok()?;
 
-    let mut parts = begin.splitn(7, '\0');
+    let mut parts = begin.splitn(8, '\0');
     let mut next = || parts.next();
-    let (url, width, height, policy, cookies, count, rest) = (next()?, next()?, next()?, next()?, next()?, next()?, next()?);
+    let (url, width, height, policy, cookies, depth, count, rest) = (next()?, next()?, next()?, next()?, next()?, next()?, next()?, next()?);
     let values = count.parse::<usize>().ok()? * 2;
     let html = rest.splitn(values + 1, '\0').last()?;
     let stored = &rest[..rest.len() - html.len()];
     let doc = Document::parse_with_comments(html);
     let policy = Policy::new(policy, url).with_page(&doc);
-    let start = format!("{url}\0{width}\0{height}\0{count}\0{stored}{}", doc.to_records());
+    let start = format!("{url}\0{width}\0{height}\0{depth}\0{count}\0{stored}{}", doc.to_records());
     drop(doc);
 
     let world = Rc::new(RefCell::new(World {

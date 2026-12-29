@@ -77,6 +77,8 @@ pub struct View {
     pub live: bool,
     /// What the page may load.
     pub policy: Policy,
+    /// The same as it was said.
+    pub said: String,
     /// The number of the element under the mouse, and how long it took to arrange the page.
     over: Option<u32>,
     took: u64,
@@ -150,6 +152,7 @@ impl View {
             html,
             live: false,
             policy: Policy::default(),
+            said: String::new(),
             over: None,
             took: 0,
             asked: BTreeSet::new(),

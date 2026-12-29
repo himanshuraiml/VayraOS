@@ -297,6 +297,15 @@ only passes unit tests does not count.
 - The list of endings under which anyone can have a site (`hal/src/suffixes.txt`, from publicsuffix.org,
   Mozilla Public License 2.0) stops a site from setting cookies for others. `scripts/public_suffixes.py`
   renews it.
+- A connection that stays open (`websock`) and each sound (`websound`) have a program of their own, too, without
+  files or windows. The Browser decides which address they may have. Pictures that scripts draw are drawn in
+  `webscript`; one that holds something of another site cannot be read, unless that site allows it.
+- `Content-Security-Policy` is checked in the Browser, not only in the program of the page. Before a script asks
+  another site for something unusual, the Browser asks that site whether it may (CORS preflight), every time.
+- A page within another has its own programs. If it is of another site than one around it, it gets no
+  cookies and nothing that was kept, and may set none. `X-Frame-Options` and `frame-ancestors` count. It can lead
+  the whole tab elsewhere, or open one, only after a click in it.
+- Nothing is heard before the user has clicked or typed in the page.
 - What is typed into a form on a secure page is never sent to an address that is not secure.
 - The scripts of a page run in a program of their own (`webscript`) without files, windows or network.
   It can only ask the Browser, which checks everything it says like something from a stranger, and
@@ -373,13 +382,20 @@ only passes unit tests does not count.
 - Summer time is not added by itself, and the clock of the computer is taken as world time (UTC). Windows
   keeps local time there, so the clock may be wrong by the time zone.
 
-- Browser: no video and no AVIF pictures. Of colours that flow into each other, only the first is shown behind
+- Browser: of videos only the sound is played, with their first picture if the page has one. No AVIF pictures. Of colours that flow into each other, only the first is shown behind
   elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
   hand that are fully outside. Pictures that are part of the address (`data:`) are not shown.
-- Scripts: no canvas, WebSocket, workers, frames, and no events when the mouse only moves over
-  something. Questions of a page (`confirm`) are answered with no. `Content-Security-Policy` is not
-  read, and requests to other sites that would need to ask first (CORS preflight) are refused. Dates and
-  numbers are written in English. Checks against robots (Cloudflare, for example) do not let us in.
+- Scripts: no workers, `EventSource`, WebGL or Web Audio. Questions of a page (`confirm`) are answered
+  with no. Dates and numbers are written in English. `:focus` and `:active` never apply, and on pages that take
+  long to arrange `:hover` does not either. Of the headers of an answer, scripts see only the kind of its content.
+- Canvas: no filters or `letterSpacing`, about 30 pictures a second, and no touch events or held keys.
+- Sound in pages: MP3, AAC, FLAC, OGG Vorbis and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
+  and no other speed. At most 6 for each page.
+- Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
+  other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep
+  (`localStorage`) is lost with them. With `sandbox`, scripts run only if it says both `allow-scripts` and
+  `allow-same-origin`. Text in them is not found with Ctrl+F, and passwords in them are not offered.
+- `Content-Security-Policy`: `style` attributes and `<style>` are not checked, `sandbox` in it and reports are ignored. Checks against robots (Cloudflare, for example) do not let us in.
 - Large sites need more memory with scripts: with 128 MB some are shown without them. `scripts/run.sh`
   gives the machine 4 GB. They are slow in QEMU.
 - What a page keeps only in its memory, such as a game, is lost when it sleeps. Only the tabs
@@ -389,7 +405,7 @@ only passes unit tests does not count.
 - Chinese, Arabic and emoji are missing everywhere.
 
 - Music plays no Opus or ALAC files, and "high efficiency" AAC files without their highest tones. There is no
-  recording, and no sound in the Browser. Lengths of some MP3 and AAC files are estimates. The codes of AAC
+  recording. Lengths of some MP3 and AAC files are estimates. The codes of AAC
   (`media/src/aac_codes.rs`) come from Symphonia, Mozilla Public License 2.0.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is

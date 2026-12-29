@@ -4,7 +4,7 @@
 (function (ask, run, bytes) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
-  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20, DRAW: 21, BOARD: 22, WAIT: 23, MEDIA: 24 };
+  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20, DRAW: 21, BOARD: 22, WAIT: 23, MEDIA: 24, POST: 25 };
 // What the page says about itself (`Content-Security-Policy`); `policed` if it does.
 let policed = false;
 const allowed = (what, of = '', nonce = '', added = false) => !policed || ask(ASK.ALLOWED, join(what, of, nonce, added ? 1 : 0)) === '1' || (log('refused by the policy of the page:', what, of.slice(0, 200)), false);
@@ -928,7 +928,72 @@ const Template = kind('HTMLTemplateElement', 'template');
 Object.defineProperty(Template.prototype, 'content', { get() { return this._$content ??= new DocumentFragment(); } });
 const Frame = kind('HTMLIFrameElement', 'iframe');
 reflect(Frame, 'name width height allow loading srcdoc', 'allowFullscreen', '', 'src');
-Object.defineProperty(Frame.prototype, 'contentWindow', { get() { return null; } });
+Object.defineProperty(Frame.prototype, 'contentWindow', { get() { if (!this.isConnected) return null; if (!this._$win) hide(this, { _$win: new FrameWindow(this._$k, this) }); return this._$win; } });
+/** The window of another page around or within this one: all one can do is to write to it, and
+ *  to lead it elsewhere. `n`: its element. */
+class FrameWindow {
+  constructor(to, n) { hide(this, { _$to: to, _$n: n }); }
+  postMessage(data, target = '/') {
+    if (target && typeof target === 'object') target = target.targetOrigin ?? '/';
+    if (target === '/') target = here.origin;
+    else if (target !== '*') try { target = new URL(target).origin; } catch { throw problem('SyntaxError', `'${target}' is not a valid origin`); }
+    // The page in it may only come with what has changed.
+    if (this._$n) flush();
+    ask(ASK.POST, join(this._$to, target) + '\0' + pack(data));
+  }
+  get self() { return this; } get window() { return this; } get frames() { return this; } get length() { return 0; } get closed() { return !!this._$n && !this._$n.isConnected; } get opener() { return null; }
+  get parent() { return this._$n ? g : g.top; } get top() { return g.top; }
+  get location() { const to = (a) => this.location = a; return { assign: to, replace: to, get href() { throw foreign(); }, set href(a) { to(a); }, toString() { throw foreign(); } }; }
+  set location(a) { if (this._$n) this._$n.src = absolute(a); else open(a, 3); }
+  focus() { } blur() { } close() { }
+}
+const foreign = () => problem('SecurityError', 'This belongs to another page');
+for (const name of ['document', 'localStorage', 'sessionStorage', 'history', 'navigator', 'frameElement', 'origin', 'name', 'addEventListener']) Object.defineProperty(FrameWindow.prototype, name, { get() { throw foreign(); } });
+/** What a page says to another as text: a list of values that name each other by number. */
+const views = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView];
+const pack = (v) => {
+  const all = [], seen = new Map();
+  const put = (v) => {
+    if (typeof v === 'function' || typeof v === 'symbol' || v instanceof EventTarget) throw problem('DataCloneError', 'This cannot be sent');
+    if (seen.has(v)) return seen.get(v);
+    const at = all.push(0) - 1;
+    seen.set(v, at);
+    const kind = views.findIndex((k) => v instanceof k);
+    all[at] = v === undefined ? ['none'] : typeof v === 'bigint' ? ['big', String(v)] : typeof v === 'number' && !Number.isFinite(v) ? ['number', String(v)] : v === null || typeof v !== 'object' ? ['is', v]
+      : v instanceof Date ? ['date', +v] : v instanceof RegExp ? ['pattern', v.source, v.flags] : v instanceof Error ? ['error', String(v.name), String(v.message)]
+      : v instanceof ArrayBuffer ? ['bytes', bytes(1, new Uint8Array(v))] : kind >= 0 ? ['view', kind, put(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))]
+      : v instanceof Map ? ['map', ...[...v].flat().map(put)] : v instanceof Set ? ['set', ...[...v].map(put)]
+      : Array.isArray(v) ? ['list', ...Array.from(v, put)] : ['object', ...Object.keys(v).flatMap((k) => [k, put(v[k])])];
+    return at;
+  };
+  put(v);
+  return JSON.stringify(all);
+};
+/** Another page may have written it, so nothing in it is trusted. */
+const unpack = (text) => {
+  const all = JSON.parse(text), made = new Map();
+  const get = (at) => {
+    if (made.has(at)) return made.get(at);
+    const [what, ...rest] = all[at], keep = (v) => { made.set(at, v); return v; };
+    switch (what) {
+      case 'none': return undefined;
+      case 'big': return BigInt(rest[0]);
+      case 'number': return Number(rest[0]);
+      case 'is': return typeof rest[0] === 'object' ? null : rest[0];
+      case 'date': return keep(new Date(rest[0]));
+      case 'pattern': return keep(new RegExp(String(rest[0]), String(rest[1])));
+      case 'error': { const E = { TypeError, RangeError, SyntaxError, ReferenceError }[rest[0]] ?? Error; return keep(new E(rest[1])); }
+      case 'bytes': return keep(bytes(0, String(rest[0])).buffer);
+      case 'view': return keep(new views[rest[0]](get(rest[1])));
+      case 'map': { const m = keep(new Map()); for (let i = 0; i < rest.length; i += 2) m.set(get(rest[i]), get(rest[i + 1])); return m; }
+      case 'set': { const s = keep(new Set()); for (const i of rest) s.add(get(i)); return s; }
+      case 'list': { const l = keep([]); for (const i of rest) l.push(get(i)); return l; }
+      case 'object': { const o = keep({}); for (let i = 0; i < rest.length; i += 2) Object.defineProperty(o, rest[i], { value: get(rest[i + 1]), writable: true, enumerable: true, configurable: true }); return o; }
+    }
+    throw new TypeError('This is no message');
+  };
+  return get(0);
+};
 Object.defineProperty(Frame.prototype, 'contentDocument', { get() { return null; } });
 const Canvas = kind('HTMLCanvasElement', 'canvas');
 for (const [side, usual] of [['width', 300], ['height', 150]]) Object.defineProperty(Canvas.prototype, side, { get() { const n = parseInt(this._$a.get(side)); return n >= 0 ? n : usual; }, set(v) { this.setAttribute(side, Math.max(0, v | 0)); }, configurable: true, enumerable: true });
@@ -1238,7 +1303,7 @@ const open = (address, replace) => {
   let to;
   try { to = new URL(address, baseUrl()); } catch { throw problem('SyntaxError', `'${address}' is not a valid address`); }
   if (to._$protocol === 'javascript:') return void runLink(to.href);
-  if (replace !== 2 && to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
+  if (!(replace > 1) && to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
   ask(ASK.OPEN, join(to.href, +replace));
 };
 const runLink = (href) => { const text = decodeURIComponent(href.slice(11)); if (allowed('handler', text)) runText(text); };
@@ -2354,7 +2419,7 @@ hide(g, {
   XMLHttpRequest, fetch, TextEncoder, TextDecoder, btoa, atob, MessageChannel, MessagePort, BroadcastChannel, structuredClone: (v) => copy(v), matchMedia, getComputedStyle, getSelection: () => selection,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame: frame, cancelAnimationFrame: clearTimeout, requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 20 }), 50, [], false), cancelIdleCallback: clearTimeout,
   alert: say, confirm: (t) => { say(`${t} (the Browser answered no)`); return false; }, prompt: (t) => { say(t); return null; }, print() { }, stop() { }, focus() { }, blur() { }, close() { }, postMessage: (data) => { setTimeout(() => send(g, 'message', { data, origin: here.origin, source: g }, MessageEvent), 0); },
-  open: (a, name) => { if (a) open(a, /^_(self|top|parent)$/.test(name) ? false : 2); return null; }, scrollTo: scrollWindow, scroll: scrollWindow, scrollBy: (x, y) => scrollWindow(0, scroll.y + (typeof x === 'object' ? x.top : y)),
+  open: (a, name) => { if (a) open(a, name === '_self' ? false : /^_(top|parent)$/.test(name) ? 3 : 2); return null; }, scrollTo: scrollWindow, scroll: scrollWindow, scrollBy: (x, y) => scrollWindow(0, scroll.y + (typeof x === 'object' ? x.top : y)),
   reportError: fault, Option: function (text = '', value, _, selected) { const o = make('option'); o.text = text; if (value !== undefined) o.value = value; if (selected) o.selected = true; return o; },
   Image: function (w, h) { const n = make('img'); if (w) n.width = w; if (h) n.height = h; return n; }, Audio: function (src) { const n = make('audio'); if (src) n.src = src; return n; },
   screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() { } } }, devicePixelRatio: 1, screenX: 0, screenY: 0, visualViewport: Object.assign(new EventTarget(), { scale: 1, offsetTop: 0, offsetLeft: 0 }),
@@ -2425,7 +2490,7 @@ const press = (n, at) => {
 /** What usually follows a click, if a script did it. */
 const follow = (n) => {
   const box = n.closest('input,button,a,summary');
-  if (box?._$tag === 'a' && box._$a.has('href')) open(box.href, box._$a.get('target') === '_blank' ? 2 : false);
+  if (box?._$tag === 'a' && box._$a.has('href')) open(box.href, ({ _blank: 2, _top: 3, _parent: 3 })[box._$a.get('target')] ?? false);
   else if (box?._$tag === 'summary') box._$p.toggleAttribute('open');
   else if (box?.form && /^(submit|image)$/.test(box.type)) { flush(); ask(ASK.SUBMIT, join(box.form._$k, box._$k)); }
 };
@@ -2489,6 +2554,8 @@ const tell = {
     const parts = new Parts(text);
     here = steps[0].url = new URL(parts.next());
     scroll.w = +parts.next(); scroll.h = +parts.next();
+    const depth = +parts.next();
+    if (depth) { g.parent = new FrameWindow('parent'); g.top = depth === 1 ? g.parent : new FrameWindow('top'); }
     hide(g, { origin: here.origin, isSecureContext: here.protocol === 'https:' });
     for (let count = +parts.next(); count > 0; count--) { const k = parts.next(); localStorage._$all.set(k, parts.next()); }
     const doctype = new DocumentType();
@@ -2553,6 +2620,14 @@ const tell = {
     if (what === 'up' && held === n) send(n, 'click', at, PointerEvent);
   },
   SEEN() { },
+  POSTED(kind, from, origin, data) {
+    const n = /^\d+$/.test(from) ? find(from) : null;
+    if (kind === 'load') { if (n) send(n, 'load'); return; }
+    const source = n ? n.contentWindow : from === 'parent' ? g.parent : null;
+    let type = 'message', value = null;
+    try { value = unpack(data); } catch { type = 'messageerror'; }
+    send(g, type, { data: value, origin, source }, MessageEvent);
+  },
   MEDIA(key, what, a, b) {
     const n = heard.get(+key) ?? find(key);
     if (!n || !(n instanceof Media)) return;
@@ -2661,9 +2736,9 @@ const tell = {
   NEXT: untilNext,
   FLUSH: flush,
 };
-const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET', 'DRAG', 'SEEN', 'MEDIA'];
+const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET', 'DRAG', 'SEEN', 'MEDIA', 'POSTED'];
 /** The last part has all that is left, zero characters too. */
 const split = (text, count) => { const out = []; let at = 0; for (let i; out.length < count - 1 && (i = text.indexOf('\0', at)) >= 0; at = i + 1) out.push(text.slice(at, i)); out.push(text.slice(at)); return out; };
-const counts = { ANSWER: 6, SOCKET: 3 };
+const counts = { ANSWER: 6, SOCKET: 3, POSTED: 4 };
 return (what, text) => { const name = names[what]; return name === 'START' ? tell.START(text) : tell[name]?.(...split(text, counts[name] ?? 100)); };
 })

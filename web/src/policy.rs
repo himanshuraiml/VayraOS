@@ -127,6 +127,18 @@ impl Policy {
         }
     }
 
+    /// Whether it says anything about this.
+    pub fn speaks_of(&self, what: Kind) -> bool {
+        self.rules(what.names()).next().is_some()
+    }
+
+    /// All that is said by the header and in the head of the page, for what is made with it.
+    pub fn text_with_page(said: &str, doc: &Document) -> String {
+        let metas = (0..doc.nodes.len()).filter(|n| doc.tag(*n) == "meta" && doc.is_inside(*n, "body").is_none());
+        let is_policy = |n: &usize| doc.attr(*n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("content-security-policy"));
+        metas.filter(is_policy).fold(said.into(), |all: String, n| all + "," + doc.attr(n, "content").unwrap_or(""))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
     }

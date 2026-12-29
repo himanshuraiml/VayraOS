@@ -600,8 +600,11 @@ impl Boards {
             let all = b.saved.iter().chain([&b.now]).filter_map(|s| s.clip.as_ref());
             all.filter(|c| core::mem::replace(&mut last, Rc::as_ptr(c)) != Rc::as_ptr(c)).map(|c| c.len() / 4).sum::<usize>()
         };
-        let patterns = self.sources.values().map(|s| if let Source::Pattern(p, ..) = s { p.pixels.len() } else { 0 });
-        self.all.values().map(|b| b.out.pixels.len() + clips(b)).sum::<usize>() + patterns.sum::<usize>()
+        // One that was replaced may still be what something is drawn with.
+        let used = self.all.values().flat_map(|b| b.saved.iter().chain([&b.now])).flat_map(|s| [&s.fill, &s.stroke]);
+        let patterns: BTreeMap<*const Picture, usize> =
+            self.sources.values().chain(used).filter_map(|s| if let Source::Pattern(p, ..) = s { Some((Rc::as_ptr(p), p.pixels.len())) } else { None }).collect();
+        self.all.values().map(|b| b.out.pixels.len() + clips(b)).sum::<usize>() + patterns.values().sum::<usize>()
     }
 
     fn add_source(&mut self, id: u32, source: Source) {
@@ -1170,6 +1173,12 @@ mod tests {
         let many: String = (10..20).map(|i| format!("pattern {i} 1 repeat 1 0 0 1 0 0 @ 1 fill-rect 0 0 1 1 ")).collect();
         run(&mut boards, &many);
         assert!(boards.used() <= MAX_ALL && boards.sources.len() == 1);
+        // Neither if they replace each other, but are still in use.
+        let mut others = Boards::default();
+        assert!(others.add(1, 4000, 2000));
+        run(&mut others, &"pattern 9 1 repeat 1 0 0 1 0 0 @ 1 fill-with 9 save fill-rect 0 0 1 1 ".repeat(10));
+        let kept: alloc::collections::BTreeSet<_> = others.all[&1].saved.iter().filter_map(|s| if let Source::Pattern(p, ..) = &s.fill { Some(Rc::as_ptr(p)) } else { None }).collect();
+        assert!(others.used() <= MAX_ALL && (1..=MAX_ALL / 8_000_000).contains(&kept.len()), "{}", kept.len());
         run(&mut boards, &format!("@ 2 begin rect 0 0 9 9 {}", "save clip x ".repeat(30)));
         assert!(boards.used() <= MAX_ALL && !boards.add(3, 4000, 4000));
         run(&mut boards, &format!("@ 1 begin {}{}", "rect 0 0 9 9 ".repeat(100_000), "( ".repeat(1000)));

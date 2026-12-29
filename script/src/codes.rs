@@ -52,6 +52,9 @@ pub mod ask {
     /// Sound: element, then `load`, an address and perhaps the bytes themselves (a character
     /// for each), `play`, `pause`, `seek` and milliseconds, or `volume` and percent.
     pub const MEDIA: i32 = 24;
+    /// To a page around or within this one: `parent`, `top` or an element, the origin that it
+    /// must have (`*` for any), and the message.
+    pub const POST: i32 = 25;
     /// From the engine: the address of a module, and its text.
     pub const RESOLVE: i32 = 100;
     pub const MODULE: i32 = 101;
@@ -95,4 +98,7 @@ pub mod tell {
     /// and `1` if it goes on, `ended`, `failed` and why, or `refused`: the user did nothing yet.
     /// Times are in milliseconds.
     pub const MEDIA: i32 = 21;
+    /// `load` and an element: the page in it is there. Or `message`, from where (as in
+    /// [`super::ask::POST`], empty if it is no neighbour), its origin, and the message.
+    pub const POSTED: i32 = 22;
 }

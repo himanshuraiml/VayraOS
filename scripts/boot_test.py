@@ -2999,6 +2999,80 @@ def web_sound(tmp, start):
             yield "a page may forbid sound", says("pressed") == "NotSupportedError"
 
 
+def web_frames(tmp, start):
+    """Pages within a page. The page starts at (0, 114)."""
+    with Site(tmp) as site:
+        page = lambda name, text, **headers: (site.pages.__setitem__(name, ("text/html", text.replace("OTHER", other).encode())), site.headers.__setitem__(name, headers))
+        # Another site for the Browser: the same computer under another number.
+        other = f"http://10.0.2.2:{site.serve()}"
+        frame = lambda name, src, y, more="": f"<iframe id={name} src='{src}' {more} style='position:absolute;left:0;top:{y}px;width:200px;height:100px;border:0'></iframe>"
+        page("/in", """<body style="margin:0;background:#0000ff"><div id=d style="width:100px;height:50px;background:#ffff00"></div><div style="height:500px;background:#00ffff"></div><script>
+            console.log('in', self !== top, parent === top, location.pathname, innerWidth, innerHeight);
+            try { parent.document } catch (e) { console.log('stranger', e.name) }
+            onmessage = (e) => { console.log('in got', e.data.n, e.origin === new URL(document.referrer || e.origin).origin, e.source === parent); e.source.postMessage({ back: e.data.n + 1 }, e.origin) };
+            document.getElementById('d').onclick = (e) => { e.target.style.background = '#ff0000'; console.log('in click', e.clientX, e.clientY); parent.postMessage('clicked', '*') };
+            parent.postMessage('not for you', 'https://wrong.example');</script>""")
+        page("/never", "<body style='margin:0;background:#ff00ff'><script>console.log('never')</script>", **{"X-Frame-Options": "DENY"})
+        page("/not-here", "<body style='margin:0;background:#ff00ff'><script>console.log('never')</script>", **{"Content-Security-Policy": "frame-ancestors https://a.example"})
+        page("/sand", "<body style='margin:0;background:#008000'><script>console.log('never')</script>")
+        page("/field", "<body style='margin:0'><input id=i style='width:180px;height:40px;margin:0'><script>document.getElementById('i').oninput = (e) => console.log('typed', e.target.value)</script>")
+        page("/links", "<body style='margin:0'><a id=l href=/arrived style='display:block;width:200px;height:100px;background:#ff8000'>x</a>")
+        page("/arrived", "<body style='margin:0;background:#800080'>")
+        page("/self", "<body style='margin:0;background:#808000'><iframe src=/self></iframe><script>console.log('self')</script>")
+        page("/frames", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/never", 100) + frame("c", "/not-here", 200)
+             + frame("s", "/sand", 300, "sandbox") + frame("f", "/field", 400) + frame("l", "/links", 200).replace("left:0", "left:300px")
+             + "<iframe srcdoc=\"<body style='margin:0;background:#c0c0c0'><script>parent.postMessage('doc ' + (origin === parent.origin2), '*'); console.log('doc', origin)</script>\" style='position:absolute;left:300px;top:0;width:200px;height:100px;border:0'></iframe>"
+             + "<iframe src=/hidden style='display:none'></iframe>"
+             + """<script>const a = document.getElementById('a');
+                a.onload = () => { console.log('loaded'); a.contentWindow.postMessage({ n: 41 }, 'OTHER'); a.contentWindow.postMessage({ n: 1 }, 'https://wrong.example') };
+                onmessage = (e) => console.log('out got', JSON.stringify(e.data), e.origin === 'OTHER', e.source === a.contentWindow);</script>""")
+        page("/hidden", "<script>console.log('hidden runs')</script>")
+        page("/closed", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/arrived", 100), **{"Content-Security-Policy": "frame-src 'self'"})
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def go(to):
+                s.press("ctrl", "l")
+                s.keyboard(f"{to}\n")
+
+            shows = lambda x, y, color: s.see(lambda p: all(abs(a - b) < 4 for a, b in zip(pixel(p, x, y + 114), color)), 20)
+            go(f"{site.plain}/frames")
+            said = s.until("[page] out got {\"back\":42} true true", 40)
+            yield "a page and one within it talk", "[page] in true true /in 200 100" in said and "[page] in got 41 true true" in said and "[page] in got 1 " not in said and "not for you" not in said
+            yield "but cannot reach into each other", "[page] stranger SecurityError" in said
+            yield "it is shown", shows(50, 25, (255, 255, 0)) and shows(150, 25, (0, 0, 255)) and shows(50, 80, (0, 255, 255)) and shows(250, 80, (255, 255, 255))
+            yield "some sites do not want that", s.see(lambda p: pixel(p, 150, 314 - 10) != (255, 0, 255) and pixel(p, 150, 404) != (255, 0, 255))
+            yield "one without scripts", shows(100, 350, (0, 128, 0))
+            yield "text of the page itself", shows(400, 50, (192, 192, 192))
+            s.click(50, 139)
+            said += s.until("[page] out got \"clicked\" true true", 20)
+            yield "a click reaches it", re.search(r"in click 50 2[45]", said) is not None and shows(80, 5, (255, 0, 0))
+            yield "one that is not seen has its scripts, too", "[page] hidden runs" in said
+            for down in (True, False):
+                s.events(("btn", {"button": "wheel-down", "down": down}))
+            yield "the wheel moves only that page", shows(50, 5, (0, 255, 255)) and shows(400, 5, (192, 192, 192)) and shows(100, 350, (0, 128, 0))
+            s.click(100, 534)
+            s.keyboard("ab")
+            s.until("[page] typed ab", 10)
+            yield "writing in it", True
+            s.settle("web-frames")
+            s.click(400, 364)
+            yield "a link in it stays in it", shows(320, 210, (128, 0, 128)) and shows(400, 50, (192, 192, 192))
+            yield "nothing ran that must not", "[page] never" not in said
+            go(f"{site.plain}/closed")
+            yield "a page decides what is in it", shows(100, 150, (128, 0, 128)) and shows(50, 80, (255, 255, 255))
+            go(f"{site.plain}/self")
+            s.until("[page] self", 20)
+            time.sleep(2)
+            yield "a page is not within itself", site.asked.count("/self") == 1
+            go(f"{site.plain}/arrived")
+            shows(100, 50, (128, 0, 128))
+            yield "the programs end with the page", s.run("ps").count("webscript") == 0
+
+
 def free_kib(s):
     return int(re.search(r"(\d+) KiB free", s.run("free"))[1])
 
@@ -4765,6 +4839,7 @@ if __name__ == "__main__":
         "web-rules": (storage, "the mouse on pages, and what sites allow", web_rules),
         "web-live": (storage, "connections of pages that stay open", web_live),
         "web-canvas": (storage, "pictures that scripts draw", web_canvas),
+        "web-frames": (storage, "pages within a page", web_frames),
         "web-sound": (storage, "sound in web pages", web_sound),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),

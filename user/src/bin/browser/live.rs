@@ -111,6 +111,13 @@ impl Live {
         self.pump();
     }
 
+    /// What another page says. If the program does not read it, it is lost.
+    pub fn post(&mut self, text: String) {
+        if self.waiting.iter().map(|w| w.1.len()).sum::<usize>() + text.len() <= MAX_HELD {
+            self.send(tell::POSTED as u8, text);
+        }
+    }
+
     pub fn tell(&mut self, what: i32, text: String) {
         if what == tell::MOVE && self.waiting.back().is_some_and(|w| w.0 == what as u8) {
             self.waiting.pop_back(); // Only the newest place matters.

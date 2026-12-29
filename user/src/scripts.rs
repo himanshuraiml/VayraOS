@@ -25,7 +25,8 @@ pub const DRAWN: u8 = 204;
 /// What fits into a message.
 const SHORT: usize = 4000;
 
-/// `begin`: address, width and height of the window, cookies, count of what is stored, its
+/// `begin`: address, width and height of the window, policy, cookies,
+/// how many pages are around it, count of what is stored, its
 /// names and values, and the HTML.
 /// `zone`: minutes from UTC.
 pub fn start(begin: &str, zone: i32, reports: Cap) -> Result<u64, SysError> {
