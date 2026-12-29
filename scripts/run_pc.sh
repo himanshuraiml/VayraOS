@@ -39,6 +39,7 @@ qemu-system-x86_64 -machine q35 -accel "$accel" -cpu max -smp 4 -m "${MEMORY:-2G
     -drive "if=pflash,format=raw,unit=1,file=$settings" \
     -device qemu-xhci ${stick[@]+"${stick[@]}"} \
     -drive "file=$DATA,if=none,format=raw,id=data" -device ide-hd,drive=data,bus=ide.0,bootindex=1 \
+    -audiodev "${SOUND:-coreaudio},id=sound" -device ich9-intel-hda -device hda-output,audiodev=sound \
     -netdev user,id=n -device e1000e,netdev=n
 
 if [ ${#stick[@]} -gt 0 ] && grep -aq "Starting anew." "$log"; then

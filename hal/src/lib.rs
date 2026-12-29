@@ -33,6 +33,7 @@ pub mod install;
 pub mod journal;
 pub mod ipv6;
 pub mod keyboard;
+pub mod hda;
 pub mod heap;
 pub mod highlight;
 pub mod http;

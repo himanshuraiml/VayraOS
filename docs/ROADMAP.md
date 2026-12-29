@@ -330,7 +330,7 @@ only passes unit tests does not count.
 - Our own code finds the packets in WebM and MP4 files (`media/src/webm.rs`, `mp4.rs`). `websound`, started by
   the Browser, loads the file and plays the sound; `decoder`, started by `websound` or Videos, gets packets and gives
   pictures, and can do nothing else. The sound is the clock, and pictures that come too late are left out
-  (`user/src/movie.rs`). Without sound, as on PCs, a film has its own clock.
+  (`user/src/movie.rs`). Without sound a film has its own clock.
 - `opus/` holds the decoder of libopus 1.6.1 (`libopus/`, unchanged, BSD licence, without what makes such sound),
   in plain C. It runs in `decoder` as well, also for Music and `play`; our own code takes the packets out of OGG
   and WebM files (`media/src/opus.rs`).
@@ -364,6 +364,9 @@ only passes unit tests does not count.
   is off while nothing plays. Apps can play without asking, but only the desktop changes the volume.
 - `media/` reads files in small parts, so a long song needs no more memory than a short one. MP3 is
   decoded by the crate `nanomp3`, which has no unsafe code; FLAC by `media/src/flac.rs`.
+- PCs have a controller for sound that is the same for all makers ("HD Audio", `kernel/src/arch/x86_64/sound.rs`), and
+  behind it a chip that every maker builds differently. `hal/src/hda.rs` asks the chip what it has, looks for the
+  ways to loudspeakers and headphones, and switches them on. While headphones are plugged in, the speakers are off.
 
 ### Fonts
 
@@ -403,9 +406,11 @@ only passes unit tests does not count.
 
 ## Known limits
 
-- PC: UEFI only, "Secure Boot" must be off. No NVMe drives, no Wi-Fi, no sound, no Realtek network cards. USB
+- PC: UEFI only, "Secure Boot" must be off. No NVMe drives, no Wi-Fi, no Realtek network cards. USB
   hubs, USB drives and USB 2 controllers without xHCI are not used. A drive in RAID mode is not seen.
   Old Intel processors are not protected against Meltdown.
+- Sound on PCs was only heard in QEMU so far. Some laptops need secret settings for their chip, or have speakers that
+  are not connected in the usual way (SoundWire, I2S), and stay silent. No sound over HDMI, USB or Bluetooth, and no microphone.
 - An installation takes the whole drive; there is no way to keep another system on it.
 - Summer time is not added by itself, and the clock of the computer is taken as world time (UTC). Windows
   keeps local time there, so the clock may be wrong by the time zone.

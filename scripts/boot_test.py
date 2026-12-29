@@ -1767,7 +1767,7 @@ def page(s, name):
 def settings_pages(tmp, start):
     """The pages of Settings, wallpapers, and what the mouse looks like."""
     disk = new_disk(tmp, 32)
-    card = ["-audiodev", "none,id=s", "-device", "virtio-sound-device,audiodev=s"]
+    card = sound_card(f"{tmp}/heard.wav")
     settings = lambda s: s.content("/System/settings").split()
 
     def shape(s, x, y):
@@ -1809,14 +1809,13 @@ def settings_pages(tmp, start):
         yield "wallpaper of the theme", s.see(lambda p: sum(pixel(p, 60, 100)) > 500)
         s.settle("settings-light-wallpaper")
         page(s, "volume")
-        if not PC:  # It has no sound yet.
-            s.click(809, 186)
-            s.settle("settings-sound")
-            loud = next((int(v[7:]) for v in settings(s) if v.startswith("volume=")), 0)
-            yield f"volume with the mouse: {loud}", 75 <= loud <= 85
-            s.press("left")
-            s.settle()
-            yield "and with keys", f"volume={loud - 5}" in settings(s)
+        s.click(809, 186)
+        s.settle("settings-sound")
+        loud = next((int(v[7:]) for v in settings(s) if v.startswith("volume=")), 0)
+        yield f"volume with the mouse: {loud}", 75 <= loud <= 85
+        s.press("left")
+        s.settle()
+        yield "and with keys", f"volume={loud - 5}" in settings(s)
         s.press("down")  # Password
         s.keyboard("one")
         s.settle("settings-keys")
@@ -2480,11 +2479,17 @@ def browser(tmp, start):
         yield "nothing crashed", "browser" in s.run("ps") and s.run("uname") != ""
 
 
+def sound_card(heard, chip="hda-output"):
+    """What is heard is written to a file. A PC has a controller with a chip behind it,
+    and before that one of no use, as many have for the sound of a screen."""
+    device = ["-device", "intel-hda", "-device", "ich9-intel-hda,id=hda", "-device", f"{chip},audiodev=s,bus=hda.0"] if PC else ["-device", "virtio-sound-device,audiodev=s"]
+    return ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16", *device]
+
+
 def sound(tmp, start):
     """QEMU writes what is heard to a file."""
     heard = f"{tmp}/heard.wav"
-    card = ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
-            "-device", "virtio-sound-device,audiodev=s"]
+    card = sound_card(heard)
     noise = random.Random(5).randbytes(48000 * 4)  # One second; no part of it comes twice.
     quiet = bytes(b for v in struct.unpack("<96000h", noise) for b in struct.pack("<h", v // 8))
     wav = lambda data: (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16)
@@ -2913,8 +2918,7 @@ def web_canvas(tmp, start):
 def web_sound(tmp, start):
     """What a page lets one hear; QEMU writes it to a file. The page starts at (0, 114)."""
     heard = f"{tmp}/heard.wav"
-    card = ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
-            "-device", "virtio-sound-device,audiodev=s"]
+    card = sound_card(heard, "hda-micro")
 
     def tone(seconds, level):
         data = struct.pack("<2h", level, level) * 24 + struct.pack("<2h", -level, -level) * 24
@@ -3091,8 +3095,7 @@ def videos(tmp, start):
     """The same film in Videos, with subtitles and with Opus sound: two seconds each of red, green and blue."""
     sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
     heard = f"{tmp}/heard.wav"
-    card = [] if PC else ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
-                          "-device", "virtio-sound-device,audiodev=s"]
+    card = sound_card(heard)
     with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
         site.pages = {"/a.webm": ("video/webm", sample("opus.webm")), "/b.mp4": ("video/mp4", sample("colours.mp4")),
                       "/old.mp4": ("video/mp4", sample("h264.mp4")),
@@ -3191,8 +3194,6 @@ def videos(tmp, start):
         yield "Files opens films", shows("green", 8)
         s.press("alt", "f4")
         s.running("video", 0)
-        if PC:
-            return
         s.command("quit")
         s.p.wait()
         with open(heard, "rb") as f:
@@ -5181,12 +5182,12 @@ if __name__ == "__main__":
         "memory-gap": (separate_memory,),
     }
     if PC:
-        # Without old state, a phone, sound, and more than one level of the processor.
+        # Without old state, a phone, and more than one level of the processor.
         jobs["usb"] = (storage, "USB keyboards and mice", usb_input)
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
-        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "web-sound", "splash", "link-desktops", "old-disk"]:
+        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "splash", "link-desktops", "old-disk"]:
             del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:

@@ -183,6 +183,9 @@ pub fn start_devices(machine: &Machine) -> Devices {
             if unsafe { xhci::start(&d) } {
                 found.input_events |= 1 << xhci::EVENT;
             }
+        } else if sound::is_known(&d) && !found.has_sound {
+            found.has_sound = unsafe { sound::start(&d) };
+            kprintln!("[sound] ready={}", found.has_sound);
         } else if net::is_known(&d) && found.network.is_none() {
             found.network = unsafe { net::Receiver::start(&d) };
             match &found.network {
