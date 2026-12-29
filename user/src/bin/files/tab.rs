@@ -44,6 +44,7 @@ pub enum FileKind {
     Text,
     Code,
     Audio,
+    Film,
     Image,
     Archive,
     Config,
@@ -64,7 +65,8 @@ impl FileKind {
             "rs" | "c" | "h" | "cpp" | "py" | "js" | "ts" | "sh" | "css" | "xml" | "asm" | "s" => {
                 Self::Code
             }
-            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "m4b" | "aac" | "mid" => Self::Audio,
+            "wav" | "mp3" | "ogg" | "flac" | "opus" | "m4a" | "m4b" | "aac" | "mid" => Self::Audio,
+            "webm" | "mkv" | "mp4" | "m4v" | "mov" => Self::Film,
             "png" | "jpg" | "jpeg" | "bmp" | "gif" | "svg" | "webp" | "ico" => Self::Image,
             "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "bz2" => Self::Archive,
             "toml" | "json" | "yaml" | "yml" | "ini" | "cfg" | "conf" => Self::Config,
@@ -78,6 +80,7 @@ impl FileKind {
             Self::Text => 0x60_A5FA,
             Self::Code => 0xA7_8BFA,
             Self::Audio => 0xF4_72B6,
+            Self::Film => 0xF8_7171,
             Self::Image => 0x34_D399,
             Self::Archive => 0xFB_BF24,
             Self::Config => 0xFB_923C,

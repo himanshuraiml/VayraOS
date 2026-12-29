@@ -222,7 +222,7 @@ fn run(address: &str, extras: Extras, data: &[u8], to: Cap) -> Result<(), String
     } else {
         Remote::of(data)
     };
-    let mut film = Film::open(file)?;
+    let mut film = Film::open(file, None)?;
     let length = film.length_ms().unwrap_or(UNKNOWN);
     let (w, h) = film.size().unwrap_or((0, 0));
     to.send(&[&[report::READY], &length.to_le_bytes()[..], &w.to_le_bytes(), &h.to_le_bytes()].concat()).map_err(gone)?;
@@ -243,7 +243,7 @@ fn run(address: &str, extras: Extras, data: &[u8], to: Cap) -> Result<(), String
         let mut buf = [0; MAX_MESSAGE];
         let mut news = false;
         match receive_any(inbox, film.reports().unwrap_or(inbox), &mut buf, Wait::Ms(wait)) {
-            Ok((r, true)) => film.says(&buf[..r.len], r.cap),
+            Ok((r, true)) => film.says(&buf[..r.len], r.cap, r.sender),
             Ok((r, false)) => {
                 if let Some(cap) = r.cap {
                     let _ = cap.close();

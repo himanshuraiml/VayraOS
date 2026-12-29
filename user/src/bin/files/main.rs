@@ -451,6 +451,7 @@ impl Files {
             let folder = parent(&path);
             let (app, args) = match () {
                 _ if sound::is_sound(&path) => ("music", &[&*path][..]),
+                _ if movie::is_film(&path) => ("video", &[&*path][..]),
                 _ if is_picture(&path) => ("view", &[&*path][..]),
                 _ if Format::of(&path).is_some() => ("archive", &[&*path, &*folder][..]),
                 _ => ("edit", &[&*path][..]),

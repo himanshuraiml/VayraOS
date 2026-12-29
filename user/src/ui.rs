@@ -122,6 +122,8 @@ pub struct Ui {
     pub area: Rect,
     pub event: Event,
     pub quit: bool,
+    /// It covers the whole screen (see [`Self::set_full`]).
+    pub full: bool,
     /// Keys such as Ctrl that were held at the last mouse event.
     pub modifiers: i32,
     /// After how long something that nobody sees should sleep.
@@ -183,6 +185,7 @@ fn open_and_run(
         area: Rect::default(),
         event: Event::None,
         quit: false,
+        full: false,
         sleeps: false,
         modifiers: 0,
         sleep_after_ms: 300_000,
@@ -282,6 +285,7 @@ impl Ui {
         match m.first().copied().unwrap_or(0) {
             event::RESIZE => {
                 self.theme = theme(c as usize);
+                self.full = d != 0;
                 let area = Rect::new(0, 0, a, b);
                 return Ok(core::mem::replace(&mut self.area, area) != area);
             }
@@ -420,6 +424,18 @@ impl Ui {
                 let _ = server.send(&encode(request::TITLE, &[], title.as_bytes()));
             }
         }
+    }
+
+    /// Covers the whole screen, or not any more. The user can also end it.
+    pub fn set_full(&mut self, on: bool) {
+        if let Some(server) = env::windows().filter(|_| on != self.full) {
+            let _ = server.send(&encode(request::FULL, &[on as i32], &[]));
+        }
+    }
+
+    /// After a message (see [`App::message`]): nothing looks different now.
+    pub fn is_unchanged(&mut self) {
+        self.unchanged = true;
     }
 
     /// Hides the event from what is drawn next, such as everything behind a dialog.

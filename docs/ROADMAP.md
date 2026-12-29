@@ -159,7 +159,7 @@ only passes unit tests does not count.
 - [x] "Continue" opens the page on the other device at the same place
 - [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
 - [x] Sound: a driver for the sound card, a server that mixes what programs play (`soundd`), volume in
-      Settings and with the volume keys, the app Music and the command `play` for MP3, AAC, FLAC, OGG and WAV files, with
+      Settings and with the volume keys, the app Music and the command `play` for MP3, AAC, FLAC, OGG, Opus and WAV files, with
       title, artist and picture
 - [x] Logging in to websites: cookies and forms that send data. You stay logged in after a restart if the
       site wants that; the start page lists the sites and logs out of all of them
@@ -183,6 +183,7 @@ only passes unit tests does not count.
 - [x] Shell with pipes, redirection, patterns, history, completion, variables, aliases and scripts
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
 - [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, rar, tar, tar.gz), opened from Files
+- [x] Videos: films in AV1, VP8 and VP9 with subtitles, also on the whole screen
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -318,7 +319,7 @@ only passes unit tests does not count.
 ### Programs in C
 
 - `clib/` is a very small C library for free C code: memory, text and mathematics, and no way to files, windows
-  or the network. The script engine, the readers for `rar` and the decoders for films use it.
+  or the network. The script engine, the readers for `rar` and the decoders for films and Opus use it.
 - `rar/` holds the two readers for `rar` of libarchive 3.8.12 (`libarchive/`, unchanged, BSD licence). `c/bridge.c`
   stands in for the rest of it, and `c/rar4.c` and `c/rar5.c` compare a checksum that they forget.
 - The reader runs in a program of its own (`unrar`) that can only ask for the bytes of the archive. What it
@@ -327,9 +328,21 @@ only passes unit tests does not count.
   libvpx 1.17.0 for VP8 and VP9 (`libvpx/`), both BSD licence. Their fast code for ARM is used; on PCs it is
   only C. `scripts/vpx_headers.py` copies libvpx and writes the headers that its own build would make.
 - Our own code finds the packets in WebM and MP4 files (`media/src/webm.rs`, `mp4.rs`). `websound`, started by
-  the Browser, loads the file and plays the sound; `webvideo`, started by `websound`, gets packets and gives
+  the Browser, loads the file and plays the sound; `decoder`, started by `websound` or Videos, gets packets and gives
   pictures, and can do nothing else. The sound is the clock, and pictures that come too late are left out
   (`user/src/movie.rs`). Without sound, as on PCs, a film has its own clock.
+- `opus/` holds the decoder of libopus 1.6.1 (`libopus/`, unchanged, BSD licence, without what makes such sound),
+  in plain C. It runs in `decoder` as well, also for Music and `play`; our own code takes the packets out of OGG
+  and WebM files (`media/src/opus.rs`).
+
+### Videos
+
+- Shows films from Documents and those opened in Files, also on the whole screen (F, or a double click). Space
+  pauses, left and right go 10 seconds (with Shift 60), up and down change the volume, M turns the sound off, N
+  and P go to the next and previous film, S hides the subtitles, Esc goes back.
+- Subtitles come from a file next to the film with the same name (`.srt` or `.vtt`).
+- An app asks the window server for the whole screen (`request::FULL`). The user always gets out: the Super key,
+  Alt+Tab and every new window end it.
 
 ### Scripts
 
@@ -398,8 +411,9 @@ only passes unit tests does not count.
   keeps local time there, so the clock may be wrong by the time zone.
 
 - Films: AV1, VP8 and VP9 in WebM or MP4. Of H.264 and H.265, which most MP4 files have, only the sound is
-  played: they are covered by patents. The sound of WebM films is played if it is Vorbis, not yet Opus, which
-  most have. They play only in pages: no app opens a film from a disk, and none fills the screen.
+  played: they are covered by patents. Films in pages cannot fill the screen.
+- Videos: subtitles that are inside of a film are not shown, and there is no choice between several sounds, no
+  other speed and no list of films to play one after the other. There is one window.
 - Browser: no AVIF pictures. Of colours that flow into each other, only the first is shown behind
   elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
   hand that are fully outside. Pictures that are part of the address (`data:`) are not shown.
@@ -407,7 +421,7 @@ only passes unit tests does not count.
   with no. Dates and numbers are written in English. `:focus` and `:active` never apply, and on pages that take
   long to arrange `:hover` does not either. Of the headers of an answer, scripts see only the kind of its content.
 - Canvas: no filters or `letterSpacing`, about 30 pictures a second, and no touch events or held keys.
-- Sound and films in pages: MP3, AAC, FLAC, OGG Vorbis and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
+- Sound and films in pages: MP3, AAC, FLAC, OGG Vorbis, Opus and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
   and no other speed. At most 6 for each page.
 - Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
   other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep
@@ -422,7 +436,7 @@ only passes unit tests does not count.
   and scripts cannot look into a chosen file, so sites that send files with scripts do not work yet.
 - Chinese, Arabic and emoji are missing everywhere.
 
-- Music plays no Opus or ALAC files, and "high efficiency" AAC files without their highest tones. There is no
+- Music plays no ALAC files, and "high efficiency" AAC files without their highest tones. There is no
   recording. Lengths of some MP3 and AAC files are estimates. The codes of AAC
   (`media/src/aac_codes.rs`) come from Symphonia, Mozilla Public License 2.0.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.

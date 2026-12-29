@@ -1008,8 +1008,8 @@ const heard = new Map();
 const mediaOf = (n) => { let m = n._$m; if (!m) hide(n, { _$m: m = { url: '', gone: false, at: 0, since: 0, on: false, paused: true, ended: false, length: NaN, size: [0, 0], volume: 1, muted: n._$a.has('muted'), rate: 1, ready: 0, error: null, done: [] } }); return m; };
 const playable = (type) => {
   type = String(type).toLowerCase();
-  if (/^audio\/(mpeg|mp3|wav|wave|x-wav|flac|x-flac|aac|aacp|x-m4a)\b/.test(type)) return 'probably';
-  if (/^audio\/(mp4|ogg|webm)\b|^video\/(mp4|webm)\b|^application\/ogg/.test(type)) { const codecs = /codecs\s*=\s*["']?([^"']*)/.exec(type)?.[1]; return codecs === undefined ? 'maybe' : codecs.split(',').every((c) => /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|flac)$|^(vp8|vp9|vp09|vp08|av01)(\.|$)/.test(c.trim())) ? 'probably' : ''; }
+  if (/^audio\/(mpeg|mp3|wav|wave|x-wav|flac|x-flac|aac|aacp|x-m4a|opus)\b/.test(type)) return 'probably';
+  if (/^audio\/(mp4|ogg|webm)\b|^video\/(mp4|webm)\b|^application\/ogg/.test(type)) { const codecs = /codecs\s*=\s*["']?([^"']*)/.exec(type)?.[1]; return codecs === undefined ? 'maybe' : codecs.split(',').every((c) => /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|opus|flac)$|^(vp8|vp9|vp09|vp08|av01)(\.|$)/.test(c.trim())) ? 'probably' : ''; }
   return '';
 };
 const mediaUrl = (n) => {

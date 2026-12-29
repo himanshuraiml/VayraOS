@@ -95,8 +95,11 @@ pub struct Window {
     cursors: Vec<(Rect, Cursor)>,
     /// Since when nobody can see it, or when it was last asked to sleep.
     hidden_at: Option<u64>,
-    /// It covers the whole screen, with nothing in front of it: Setup.
+    /// It covers the whole screen, and where it was before.
     full: bool,
+    before: Rect,
+    /// It is always in front of everything else.
+    is_setup: bool,
     /// Whether what is typed goes into a text.
     typing: bool,
     /// It wants to know where the mouse is.
@@ -777,8 +780,30 @@ impl Desktop {
         if !w.resizing && w.asked != (area.w, area.h) {
             w.asked = (area.w, area.h);
             w.resizing = true;
-            w.send(encode(event::RESIZE, &[area.w, area.h, theme], &[]));
+            w.send(encode(event::RESIZE, &[area.w, area.h, theme, w.full as i32], &[]));
         }
+    }
+
+    /// Makes it cover the whole screen, or be a window again.
+    fn set_full(&mut self, i: usize, on: bool) {
+        let (full, work, phone) = (self.full_area(), self.work_area(), self.phone);
+        let w = &mut self.windows[i];
+        if w.full == on || w.is_setup {
+            return;
+        }
+        w.full = on;
+        let frame = if on {
+            w.before = w.frame;
+            full
+        } else if phone || w.maximized {
+            work
+        } else {
+            w.before
+        };
+        w.frame = frame;
+        self.ask_size(i);
+        self.screen.add_damage(self.screen.area);
+        self.grab = None;
     }
 
     fn toggle_maximized(&mut self, i: usize) {
@@ -888,14 +913,14 @@ impl Desktop {
         let info = app(name)?;
         let mut single = self.phone && args.is_empty()
             || matches!(info.name, "settings" | "calc" | "activity")
-            || args.is_empty() && info.name == "music";
+            || args.is_empty() && matches!(info.name, "music" | "video");
         single &= state.is_none();
         if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
             self.raise(i);
             return None;
         }
         // Nobody wants to hear two songs at once.
-        if let Some(i) = self.windows.iter().position(|w| info.name == "music" && w.app == name) {
+        if let Some(i) = self.windows.iter().position(|w| matches!(info.name, "music" | "video") && w.app == name) {
             self.close(i);
         }
         self.start(info, args, opened, state)
@@ -1096,6 +1121,10 @@ impl Desktop {
     /// Something else may have opened a window.
     fn keep_full_in_front(&mut self) {
         let last = self.windows.len().saturating_sub(1);
+        // Others give way.
+        while let Some(i) = self.windows.iter().position(|w| w.full && !w.is_setup).filter(|i| *i != last || self.launcher.is_some() || self.panel.open.is_some()) {
+            self.set_full(i, false);
+        }
         if let Some(i) = self.windows.iter().position(|w| w.full).filter(|i| *i != last) {
             let w = self.windows.remove(i);
             self.windows.push(w);
@@ -1200,6 +1229,8 @@ impl Desktop {
                 self.windows[i].cursors = parts.collect();
             }
             (request::FOLLOW, Some(i), _) => self.windows[i].follows = a != 0,
+            // Only what the user is looking at may cover the rest.
+            (request::FULL, Some(i), _) if a == 0 || self.focused == Some(sender) => self.set_full(i, a != 0),
             (request::WALLPAPER, ..) if self.is_app(sender, "Settings") => self.set_wallpaper(),
             (request::THEME, ..) => self.set_theme(a.max(0) as usize),
             (request::ZONE, ..) if time::ZONES.contains(&a) => {
@@ -1340,6 +1371,8 @@ impl Desktop {
             typing: false,
             follows: false,
             full,
+            before: frame,
+            is_setup: full,
         });
         if full {
             self.screen.add_damage(self.screen.area);
@@ -1734,6 +1767,10 @@ impl Desktop {
             return self.lock_key(code);
         }
         let modifiers = self.keyboard.modifiers();
+        let is_setup = self.windows.last().is_some_and(|w| w.is_setup);
+        if !is_setup && self.is_full() && (code == keys::SUPER || code == keys::TAB && modifiers & ALT != 0) {
+            self.set_full(self.windows.len() - 1, false);
+        }
         match code {
             keys::SPACE if self.super_held => {
                 self.set_launcher(None);
@@ -1745,7 +1782,7 @@ impl Desktop {
                 self.keys.hidden = self.keys.shown;
                 return;
             }
-            _ if self.is_full() => {}
+            _ if is_setup => {}
             keys::SUPER => return self.toggle_launcher(),
             keys::L if self.super_held => {
                 self.set_launcher(None);

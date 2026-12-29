@@ -215,7 +215,7 @@ pub fn spare(all: &[Media]) -> Option<usize> {
 /// Whether there is any use in loading something of this kind.
 fn is_known(kind: &str) -> bool {
     let kind = kind.to_ascii_lowercase();
-    !["opus", "avc1", "avc3", "hvc1", "hev1", "application/", "mpegurl"].iter().any(|k| kind.contains(k))
+    !["avc1", "avc3", "hvc1", "hev1", "application/", "mpegurl"].iter().any(|k| kind.contains(k))
 }
 
 /// The address of what an element plays, as the page says it.

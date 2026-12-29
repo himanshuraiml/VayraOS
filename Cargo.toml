@@ -9,6 +9,7 @@ members = [
     "clib",
     "rar",
     "video",
+    "opus",
     "vault",
     "link",
     "web",
@@ -20,7 +21,7 @@ members = [
 exclude = ["user"]
 
 # Host tests run cleanly on `abi`, `hal` and `vault`; `kernel` targets `aarch64-unknown-none`.
-default-members = ["abi", "hal", "archive", "clib", "rar", "video", "vault", "link", "web", "media", "picture", "script"]
+default-members = ["abi", "hal", "archive", "clib", "rar", "video", "opus", "vault", "link", "web", "media", "picture", "script"]
 
 [profile.dev]
 panic = "abort"

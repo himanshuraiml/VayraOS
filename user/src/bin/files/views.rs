@@ -753,6 +753,7 @@ pub fn draw_inspector(ui: &mut Ui, r: Rect, tab: &Tab) {
 
             let hint = match item.kind {
                 FileKind::Audio => "Double-click to play in Music",
+                FileKind::Film => "Double-click to play in Videos",
                 FileKind::Image if pictures::is_picture(&item.entry.name) => "Double-click to see it in Pictures",
                 FileKind::Archive if Format::of(&item.entry.name).is_some() => "Double-click to look inside",
                 _ => "",

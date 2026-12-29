@@ -679,6 +679,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "vayra_clib",
+ "vayra_media",
+]
+
+[[package]]
 name = "vayra_picture"
 version = "0.1.0"
 dependencies = [

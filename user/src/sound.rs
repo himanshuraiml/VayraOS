@@ -170,6 +170,16 @@ pub struct File {
     size: u64,
 }
 
+impl File {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let stat = trees::say(path, files::stat(path))?;
+        if stat.kind != files::Kind::File {
+            return Err(alloc::format!("{path}: is a folder"));
+        }
+        Ok(Self { path: path.into(), size: stat.size })
+    }
+}
+
 impl Source for File {
     fn size(&self) -> u64 {
         self.size
@@ -205,12 +215,7 @@ const FILL_MS: u64 = 50;
 
 impl Player {
     pub fn open(path: &str) -> Result<Self, String> {
-        let stat = trees::say(path, files::stat(path))?;
-        if stat.kind != files::Kind::File {
-            return Err(alloc::format!("{path}: is a folder"));
-        }
-        let file = File { path: path.into(), size: stat.size };
-        let sound = vayra_media::Sound::open(file).map_err(|e| alloc::format!("{path}: {e}"))?;
+        let sound = vayra_media::Sound::open_with(File::open(path)?, &opus::start).map_err(|e| alloc::format!("{path}: {e}"))?;
         Self::of(sound)
     }
 }
@@ -327,5 +332,5 @@ impl Output {
 /// Whether a file can probably be played, by its name.
 pub fn is_sound(name: &str) -> bool {
     let end = name.rsplit('.').next().unwrap_or("");
-    ["mp3", "m4a", "m4b", "aac", "flac", "ogg", "wav"].iter().any(|e| end.eq_ignore_ascii_case(e))
+    ["mp3", "m4a", "m4b", "aac", "flac", "ogg", "opus", "wav"].iter().any(|e| end.eq_ignore_ascii_case(e))
 }

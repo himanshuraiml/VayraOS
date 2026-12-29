@@ -949,7 +949,7 @@ class Desktop(Shell):
 
     def open(self, app):
         """Starts an app from the dock and waits for its window."""
-        self.click(426 + 54 * APPS.index(app), 681)
+        self.click(399 + 54 * APPS.index(app), 681)
         self.running(app)
         self.settle()
 
@@ -962,7 +962,7 @@ class Desktop(Shell):
             time.sleep(0.1)
 
 
-APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music"]
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music", "video"]
 
 
 def pixel(rows, x, y):
@@ -1824,7 +1824,7 @@ def settings_pages(tmp, start):
         s.keyboard("disk")
         s.settle("settings-search")
         s.press("esc")
-        s.click(426, 681)
+        s.click(399, 681)
         s.settle("kit-launcher")
         s.press("esc")
 
@@ -1928,7 +1928,7 @@ def login(tmp, start):
         s.screenshot("wrong-password")
         yield "a wrong password is refused", pixel(wrong, 475, 681) == pixel(locked, 475, 681)
         # Nothing behind the lock screen can be used.
-        s.click(426 + 54 * APPS.index("term"), 681)
+        s.click(399 + 54 * APPS.index("term"), 681)
         s.press("meta_l")
         s.press("esc")
         s.keyboard("first pass\n")
@@ -2360,7 +2360,7 @@ def window_handling(tmp, start):
         yield "double click maximizes", all(big[y][:30] != empty[y][:30] for y in range(100, 600, 50))
         s.click(20 + 22, 50)
         yield "a window can be minimized", s.see(lambda p: p[100:600] == empty[100:600])
-        s.click(426 + 54 * 4, 681)
+        s.click(399 + 54 * 4, 681)
         s.move(5, 5)
         yield "the dock brings it back", s.see(lambda p: p[200:600] == big[200:600])
         s.open("activity")
@@ -2491,6 +2491,7 @@ def sound(tmp, start):
                         + b"data" + struct.pack("<I", len(data)) + data)
     song = open("media/src/samples/cbr.mp3", "rb").read()
     others = {name: open(f"media/src/samples/{name}", "rb").read() for name in ["tone.ogg", "tone.m4a"]}
+    others["tone.opus"] = open("opus/src/samples/tone.ogg", "rb").read()
 
     def growing(for_seconds=0.7):
         size = os.path.getsize(heard)
@@ -2514,7 +2515,7 @@ def sound(tmp, start):
         for name in others:
             s.run(f"get {site.plain}/{name} /{name}")
             yield f"play {name}", s.run(f"play /{name}") == ""
-        yield "what cannot be played", "not an MP3, AAC, FLAC, OGG or WAV file" in s.run("play /System/settings")
+        yield "what cannot be played", "not an MP3, AAC, FLAC, OGG, Opus or WAV file" in s.run("play /System/settings")
         lies = s.run("badapp noise")
         yield f"a program gets only so much: {lies!r}", lies == "4 opened\n"
         yield "the server survives lies", "soundd" in s.run("ps")
@@ -2561,8 +2562,8 @@ def sound(tmp, start):
         yield "the sound is not changed or interrupted", part in all_heard
         after = all_heard[all_heard.find(part) + len(part) + 9600:]
         pairs = [p for p in struct.iter_unpack("<hh", after) if any(p)]
-        # Together with the OGG and M4A files, which are as long.
-        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 8.7 < len(pairs) / 48000 < 9.3
+        # Together with the OGG and M4A files, which are as long, and the one with Opus.
+        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 10.7 < len(pairs) / 48000 < 11.3
         middle = pairs[48000:96000]
         tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000)
                                           for i, p in enumerate(middle))) * 2 / max(1, len(middle)) / 32768
@@ -2932,6 +2933,7 @@ def web_sound(tmp, start):
 
     with Site(tmp) as site:
         site.pages["/parts/long.wav"] = "audio/wav", tone(60, 8000)
+        site.pages["/opus.ogg"] = "audio/ogg", open("opus/src/samples/tone.ogg", "rb").read()
         site.pages["/song.mp3"] = "audio/mpeg", open("media/src/samples/cbr.mp3", "rb").read()
         site.pages["/sound"] = "text/html", b"""<body style="margin:0;background:#fff"><div id=go style="width:200px;height:100px;background:#0000ff"></div>
             <audio id=own controls src=/parts/long.wav style="display:block;margin:0"></audio><script>
@@ -2940,7 +2942,8 @@ def web_sound(tmp, start):
             for (const t of ['playing', 'pause', 'ended', 'loadedmetadata']) a.addEventListener(t, () => console.log('event', t, a.duration, Math.round(a.currentTime)));
             const missing = new Audio('/none.mp3'); missing.onerror = () => console.log('missing', missing.error.code);
             const steps = [() => a.play().then(say('pressed'), say('pressed')), () => { a.volume = 0.5; console.log('softer') }, () => a.pause(), () => { a.currentTime = 58.5; a.play() },
-                async () => { const blob = await (await fetch('/song.mp3')).blob(), b = new Audio(URL.createObjectURL(blob)); b.onended = () => console.log('blob ended', b.duration > 0.1); b.play() }];
+                async () => { const blob = await (await fetch('/song.mp3')).blob(), b = new Audio(URL.createObjectURL(blob)); b.onended = () => console.log('blob ended', b.duration > 0.1); b.play() },
+                () => { const o = new Audio('/opus.ogg'); o.canPlayType('audio/ogg; codecs=opus') || console.log('no opus'); o.onplaying = () => console.log('opus plays', o.duration); o.onended = () => console.log('opus ended'); o.play() }];
             document.getElementById('go').onclick = () => steps[step++]?.();</script>"""
         site.pages["/silent"] = site.pages["/sound"]
         site.headers["/silent"] = {"Content-Security-Policy": "media-src 'none'"}
@@ -2985,6 +2988,10 @@ def web_sound(tmp, start):
             yield f"for that it asks for the end only: {parts}", any(a > 10_000_000 for a, _ in parts) and len(parts) < 5
             s.click(100, 164)
             yield "a sound that a script has loaded", says("blob ended") == "true"
+            s.click(100, 164)
+            out = says("opus plays")
+            yield f"Opus is heard: {out}", out.startswith("2") and loud(1)
+            s.until("[page] opus ended", 10)
             time.sleep(1)
             s.screenshot("web-sound-controls")
             s.click(20, 234)
@@ -3077,7 +3084,124 @@ def web_films(tmp, start):
             s.keyboard(f"{site.plain}/\n")
             time.sleep(4 if PC else 2)
             out = s.run("ps")
-            yield "leaving the page ends them all", "websound" not in out and "webvideo" not in out
+            yield "leaving the page ends them all", "websound" not in out and "decoder" not in out
+
+
+def videos(tmp, start):
+    """The same film in Videos, with subtitles and with Opus sound: two seconds each of red, green and blue."""
+    sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
+    heard = f"{tmp}/heard.wav"
+    card = [] if PC else ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
+                          "-device", "virtio-sound-device,audiodev=s"]
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
+        site.pages = {"/a.webm": ("video/webm", sample("opus.webm")), "/b.mp4": ("video/mp4", sample("colours.mp4")),
+                      "/old.mp4": ("video/mp4", sample("h264.mp4")),
+                      "/a.srt": ("text/plain", b"1\n00:00:00,000 --> 00:01:00,000\n<i>Red, green</i>\nand blue\n")}
+        s.until("Desktop ready.")
+        for name in ["a.webm", "a.srt", "b.mp4", "old.mp4"]:
+            s.run(f"get {site.plain}/{name} /Documents/{name}")
+        slow = 4 if PC else 1
+
+        def color(p, x=560, y=200):
+            """Which one the film has now, if it is one of the three."""
+            p = pixel(p, x, y)
+            return next((name for i, name in enumerate(["red", "green", "blue"]) if p[i] > 200 and sum(p) - p[i] < 60), p)
+
+        shows = lambda name, timeout=5: s.see(lambda p: color(p) == name, timeout * slow)
+        # The window starts at (136, 78) and is 860 wide; the controls are at its bottom.
+        bar = lambda part: (150 + int(832 * part), 540)
+        play, speaker, to_list, full = (149 + 42, 572), (149 + 42 * 3, 572), (858, 572), (950, 572)
+        texts = lambda p: sum(row.count(b"\xff\xff\xff") for row in p[430:510])
+        s.open("video")
+        s.settle("videos-list")
+        s.press("ret")
+        began, order = time.time(), []
+        while time.time() < began + 20 * slow and order[-1:] != ["blue"]:
+            now = color(s.screenshot("videos-window"))
+            if now in ("red", "green", "blue") and order[-1:] != [now]:
+                order.append(now)
+                turned = time.time() - began
+        yield f"a film plays: {order}", order == ["red", "green", "blue"]
+        yield f"at the right speed: blue after {turned:.1f} s", 3 < turned < 6 * slow
+        s.settle()
+        yield "subtitles are shown, without what is not text", texts(s.screenshot()) > 200
+        s.press("s")
+        yield "or not", s.see(lambda p: texts(p) == 0)
+        time.sleep(2)
+        s.press("spc")
+        yield "after its end it starts again", shows("red")
+        s.press("spc")
+        still = s.settle()
+        time.sleep(1.5)
+        yield "pause", s.screenshot()[80:600] == still[80:600]
+        s.click(*bar(0.5))
+        yield "a click below it goes to a place, also in a pause", shows("green")
+        s.press("right")
+        yield "keys as well", shows("blue")
+        s.press("left")
+        yield "and back", shows("red")
+        # The mouse is moved along the bar with the button down.
+        s.move(*bar(0.1))
+        s.button(True)
+        for part in (0.3, 0.6, 0.9):
+            s.move(*bar(part))
+        s.button(False)
+        yield "or pulling it", shows("blue")
+        s.press("home")
+        yield "to the start", shows("red")
+
+        corner = lambda p: (color(p, 5, 5), color(p, 1270, 5))
+        s.press("f")
+        yield "the whole screen", s.see(lambda p: corner(p) == ("red", "red"), 5 * slow)
+        s.press("spc")
+        s.move(700, 300)
+        s.screenshot("videos-full")
+        hidden = lambda p: color(p, 5, 700) == color(p, 640, 715) == color(p, 703, 306) in ("red", "green", "blue")
+        yield "nothing but the film after a while", s.see(hidden, 6 * slow)
+        s.screenshot("videos-only")
+        s.move(600, 300)
+        yield "the mouse brings the controls back", s.see(lambda p: not hidden(p), 5)
+        s.press("esc")
+        yield "Esc ends it", s.see(lambda p: color(p, 5, 5) not in ("red", "green", "blue") and p[5] == still[5], 5 * slow)
+        s.running("video")
+        s.click(560, 250, times=2)
+        yield "a double click also shows it on the whole screen", s.see(lambda p: corner(p)[0] in ("red", "green", "blue"), 5 * slow)
+        s.press("alt", "tab")
+        yield "another window ends it", s.see(lambda p: p[5] == still[5], 5 * slow)
+        s.press("alt", "tab") if color(s.screenshot()) not in ("red", "green", "blue") else None
+        s.click(*to_list)
+        s.settle("videos-list-again")
+        out = s.run("ps")
+        yield "back in the list nothing is decoded", "decoder" not in out and " video" in out
+        s.click(300, 183, times=2)
+        yield "AV1, without sound", shows("green", 8)
+        s.press("n")
+        yield "a film that cannot be shown says why", s.see(lambda p: sum(r > 230 and 170 < g < 200 and b < 60 for r, g, b in (pixel(p, x, y) for y in range(98, 114) for x in range(150, 620))) > 100, 5 * slow)
+        s.settle("videos-refused")
+        s.press("alt", "f4")
+        s.running("video", 0)
+        out = s.run("ps")
+        yield "closing it ends everything", "decoder" not in out
+        s.open("files")
+        s.click(500, 223, times=2)  # a.srt or a.webm
+        s.settle()
+        s.press("alt", "f4")
+        s.click(500, 253, times=2)
+        s.running("video")
+        yield "Files opens films", shows("green", 8)
+        s.press("alt", "f4")
+        s.running("video", 0)
+        if PC:
+            return
+        s.command("quit")
+        s.p.wait()
+        with open(heard, "rb") as f:
+            pairs = [p for p in struct.iter_unpack("<hh", f.read()[44:]) if any(p)]
+        yield f"Opus was heard: {len(pairs) / 48000:.1f} s", len(pairs) > 6 * 48000
+        part = pairs[48000:72000]
+        tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000) for i, p in enumerate(part))) * 2 / len(part) / 32768
+        levels = [tone(c, f) for c, f in [(0, 440), (1, 660), (0, 660), (1, 440)]]
+        yield f"with its own tones left and right: {[round(l, 3) for l in levels]}", min(levels[:2]) > 0.05 and max(levels[2:]) < 0.01
 
 
 def web_frames(tmp, start):
@@ -3550,7 +3674,7 @@ def web_sleep(tmp, start):
             s.press("end")
             yield "at its end", shows(s, GREEN)
             s.running("webscript")
-            dock = 426 + 54 * APPS.index("browser"), 681
+            dock = 399 + 54 * APPS.index("browser"), 681
             s.click(*dock)  # Minimizes it.
             s.running("browser", 0)
             s.running("webscript", 0)
@@ -3658,7 +3782,7 @@ def web_tabs(tmp, start):
             s.press("ctrl", "shift", "t")
             yield "and open again", shows(s, PINK)
             s.settle()
-            s.click(426 + 54 * APPS.index("browser"), 681)  # Minimizes it.
+            s.click(399 + 54 * APPS.index("browser"), 681)  # Minimizes it.
             s.running("browser", 0, 20)
             asked = len(site.asked)
             s.open("browser")
@@ -4653,7 +4777,7 @@ def turning_off(tmp, start):
         s.settle()
 
         def shut_down():
-            s.click(426, 681)
+            s.click(399, 681)
             s.settle("power-launcher")
             s.click(765, 605)
 
@@ -4957,7 +5081,7 @@ def screens(tmp, start):
             s.until("Desktop ready.")
             shown = s.settle(f"screen-{size[0]}")
             yield f"{size}: {len(shown[0]) // 3} x {len(shown)}", (len(shown[0]) // 3, len(shown)) == size
-            s.click(size[0] // 2 - 214 + 54 * APPS.index("edit"), size[1] - 39)
+            s.click(size[0] // 2 - 241 + 54 * APPS.index("edit"), size[1] - 39)
             s.running("edit")
             s.settle()
             before = s.settle()
@@ -5034,6 +5158,7 @@ if __name__ == "__main__":
         "web-canvas": (storage, "pictures that scripts draw", web_canvas),
         "web-frames": (storage, "pages within a page", web_frames),
         "web-sound": (storage, "sound in web pages", web_sound),
+        "videos": (storage, "the app for films", videos),
         "web-films": (storage, "films in web pages", web_films),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),

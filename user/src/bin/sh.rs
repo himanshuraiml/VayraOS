@@ -42,7 +42,7 @@ const PROGRAMS: &[&str] = &[
     "activity", "archive", "browser", "calc", "cat", "check", "cp", "crash", "df", "echo", "edit",
     "files", "free", "get", "grep", "head", "hello", "link", "ls", "mkdir", "music", "mv", "net",
     "notify", "play", "ps", "rm", "settings", "sh", "sleep", "sort", "sum", "sync", "tail", "tar", "term",
-    "touch", "uname", "unzip", "view", "wc", "zip",
+    "touch", "uname", "unzip", "video", "view", "wc", "zip",
 ];
 /// Runs whenever somebody starts to type commands.
 const PROFILE: &str = "/Documents/.profile";

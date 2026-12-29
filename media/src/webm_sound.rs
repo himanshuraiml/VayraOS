@@ -1,4 +1,4 @@
-//! The sound of WebM files.
+//! The sound of WebM files that is Vorbis.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,14 +32,18 @@ fn heads(config: &[u8]) -> Option<[&[u8]; 3]> {
     (*count == 2).then_some([first, second, third])
 }
 
+/// The first sound of a file, and what kind it is.
+pub fn open(source: &mut impl Source) -> Result<(webm::Webm, webm::Track), String> {
+    let (webm, track) = webm::Webm::open(source, webm::SOUND)?.ok_or("there is no sound in this file")?;
+    match &track.codec[..] {
+        _ if track.is_wrapped => Err("the sound of this film is protected".into()),
+        "A_VORBIS" | "A_OPUS" => Ok((webm, track)),
+        _ => Err("this film contains another kind of sound, only Opus and Vorbis can be played".into()),
+    }
+}
+
 impl Webm {
-    pub fn open(source: &mut impl Source) -> Result<(Self, Facts), String> {
-        let (webm, track) = webm::Webm::open(source, webm::SOUND)?.ok_or("there is no sound in this file")?;
-        match &track.codec[..] {
-            _ if track.is_wrapped => return Err("the sound of this film is protected".into()),
-            "A_VORBIS" => {}
-            other => return Err(alloc::format!("this film contains {} sound, only Vorbis can be played", if other == "A_OPUS" { "Opus" } else { "another kind of" })),
-        }
+    pub fn new(webm: webm::Webm, track: webm::Track) -> Result<(Self, Facts), String> {
         let packets = heads(&track.config).and_then(|h| Packets::new(h[0], h[2])).ok_or("this WebM file is damaged")?;
         let rate = packets.rate;
         let length = webm.length.map(|ms| ms.saturating_mul(rate as u64) / 1000);

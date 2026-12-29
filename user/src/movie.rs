@@ -1,4 +1,4 @@
-//! Playing films: the sound with a [`Player`], the pictures with `webvideo`, which decodes them
+//! Playing films: the sound with a [`Player`], the pictures with `decoder`, which decodes them
 //! with large code from elsewhere and can do nothing else. What time it is, the sound says; a
 //! film without any has its own clock.
 
@@ -13,9 +13,9 @@ use vayra_media::{Codec, Movie, Packet, Sound, Source};
 use crate::env::{pipe, Command};
 use crate::scripts::send_bytes;
 use crate::sound::Player;
-use crate::{free_memory, kill, time_ms, wait, Cap, SysError};
+use crate::{free_memory, kill, opus, time_ms, unmap, wait, Cap, SysError};
 
-/// To `webvideo`.
+/// To `decoder`.
 pub mod order {
     /// A [`super::Job`] and the packet.
     pub const PACKET: u8 = 1;
@@ -23,7 +23,7 @@ pub mod order {
     pub const LOOK: u8 = 2;
 }
 
-/// From `webvideo`.
+/// From `decoder`.
 pub mod report {
     /// Generation (`u32`), time (`u64`), width and height (`u32`). Attached: the pixels.
     pub const PICTURE: u8 = 1;
@@ -81,6 +81,8 @@ const AT_LEAST_MS: u64 = 250;
 const QUIET_MS: u64 = 1000;
 /// Until it is said how large the film is shown.
 const USUAL_SIZE: (u32, u32) = (1280, 720);
+/// Of one picture.
+const MAX_PIXELS: usize = 4096 * 2304;
 
 /// A picture, `0xFFRRGGBB` for each pixel, in shared memory.
 pub struct Shown {
@@ -95,29 +97,53 @@ impl Shown {
     }
 }
 
+impl Shown {
+    /// Its pixels, if there is memory for them. Nothing about them is trusted.
+    pub fn read(&self, to: &mut Vec<u32>) -> Option<()> {
+        let count = usize::try_from(self.bytes() / 4).ok().filter(|c| (1..=MAX_PIXELS).contains(c))?;
+        if to.len() < count && free_memory() < count as u64 * 8 {
+            return None;
+        }
+        let (at, size) = self.pixels.map_raw(false).ok()?;
+        if count * 4 <= size {
+            to.resize(count, 0);
+            unsafe { core::ptr::copy_nonoverlapping(at as *const u32, to.as_mut_ptr(), count) };
+        }
+        unsafe { unmap(at) }.ok()?;
+        (count * 4 <= size).then_some(())
+    }
+}
+
+/// Whether a file can probably be shown, by its name.
+pub fn is_film(name: &str) -> bool {
+    let end = name.rsplit('.').next().unwrap_or("");
+    ["webm", "mkv", "mp4", "m4v", "mov"].iter().any(|e| end.eq_ignore_ascii_case(e))
+}
+
 impl Drop for Shown {
     fn drop(&mut self) {
         let _ = self.pixels.close();
     }
 }
 
-/// The decoder. It ends with this.
-struct Decoder {
+/// Reports of a decoder: where it sends them, and where they are received.
+pub type Pipe = (Cap, Cap);
+
+/// The program that decodes. It ends with this.
+pub(crate) struct Decoder {
     pid: u64,
-    reports: Cap,
-    orders: Cap,
+    pub(crate) reports: Cap,
+    pub(crate) orders: Cap,
+    /// The reports go elsewhere, too.
+    is_shared: bool,
 }
 
 impl Decoder {
-    fn start(codec: Codec) -> Result<Self, SysError> {
-        let (theirs, reports) = pipe()?;
+    /// `kind`: what it decodes; `detail`: what it has to know. `pipe`: use this one.
+    pub(crate) fn start(kind: &str, detail: Option<String>, given: Option<Pipe>) -> Result<Self, SysError> {
+        let (theirs, reports) = given.map_or_else(pipe, Ok)?;
         let (orders, inbox) = pipe()?;
-        let args = [match codec {
-            Codec::Av1 => "av1",
-            Codec::Vp8 => "vp8",
-            Codec::Vp9 => "vp9",
-        }
-        .into()];
+        let args: Vec<String> = [kind.into()].into_iter().chain(detail).collect();
         let command = Command {
             console: Some(theirs),
             inbox: Some(inbox),
@@ -126,23 +152,29 @@ impl Decoder {
             sound: None,
             link: None,
             windows: None,
-            ..Command::new("webvideo", &args)
+            ..Command::new("decoder", &args)
         };
         let pid = command.start();
         // From here on only the program has these, so its end is noticed.
-        let _ = (theirs.close(), inbox.close());
-        if pid.is_err() {
-            let _ = (reports.close(), orders.close());
+        let _ = inbox.close();
+        if given.is_none() {
+            let _ = theirs.close();
         }
-        Ok(Self { pid: pid?, reports, orders })
+        let own = Self { pid: *pid.as_ref().unwrap_or(&0), reports, orders, is_shared: given.is_some() };
+        pid.map(|_| own)
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let _ = kill(self.pid);
-        let _ = wait(self.pid);
-        let _ = (self.reports.close(), self.orders.close());
+        if self.pid != 0 {
+            let _ = kill(self.pid);
+            let _ = wait(self.pid);
+        }
+        let _ = self.orders.close();
+        if !self.is_shared {
+            let _ = self.reports.close();
+        }
     }
 }
 
@@ -169,9 +201,14 @@ struct Pictures<S> {
 }
 
 impl<S: Source> Pictures<S> {
-    fn open(mut source: S) -> Result<Option<Self>, String> {
+    fn open(mut source: S, pipe: Option<Pipe>) -> Result<Option<Self>, String> {
         let Some(movie) = Movie::open(&mut source)? else { return Ok(None) };
-        let decoder = Decoder::start(movie.codec).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))?;
+        let kind = match movie.codec {
+            Codec::Av1 => "av1",
+            Codec::Vp8 => "vp8",
+            Codec::Vp9 => "vp9",
+        };
+        let decoder = Decoder::start(kind, None, pipe).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))?;
         Ok(Some(Self {
             movie,
             source,
@@ -354,10 +391,11 @@ pub struct Film<S> {
 }
 
 impl<S: Source> Film<S> {
-    pub fn open(source: S) -> Result<Self, String> {
+    /// `pipe`: where decoders report, for programs that listen to it all the time.
+    pub fn open(source: S, pipe: Option<Pipe>) -> Result<Self, String> {
         let source = Shared(Rc::new(RefCell::new(source)));
-        let pictures = Pictures::open(source.clone());
-        let sound = Sound::open(source).and_then(Player::of);
+        let pictures = Pictures::open(source.clone(), pipe);
+        let sound = Sound::open_with(source, &opus::start).and_then(Player::of);
         let (sound, pictures, lacks) = match (sound, pictures) {
             (Ok(sound), Ok(pictures)) => (Some(sound), pictures, None),
             (Ok(sound), Err(why)) => (Some(sound), None, Some(why)),
@@ -473,9 +511,10 @@ impl<S: Source> Film<S> {
         Some(self.pictures.as_ref()?.decoder.as_ref()?.reports)
     }
 
-    /// Something came from there.
-    pub fn says(&mut self, message: &[u8], cap: Option<Cap>) {
-        match (&mut self.pictures, cap) {
+    /// Something came from there. Others may have sent it, such as the decoder before.
+    pub fn says(&mut self, message: &[u8], cap: Option<Cap>, sender: u64) {
+        let pictures = self.pictures.as_mut().filter(|p| p.decoder.as_ref().is_some_and(|d| d.pid == sender));
+        match (pictures, cap) {
             (Some(p), cap) => p.says(message, cap),
             (None, Some(cap)) => drop(cap.close()),
             _ => {}

@@ -25,6 +25,7 @@ pub mod splash;
 pub mod sync;
 pub mod thread;
 pub mod tls;
+pub mod opus;
 pub mod pictures;
 pub mod services;
 pub mod settings;

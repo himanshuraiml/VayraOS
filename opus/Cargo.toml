@@ -1,0 +1,14 @@
+[package]
+name = "vayra_opus"
+version = "0.1.0"
+edition = "2021"
+description = "Decodes Opus sound, with libopus."
+
+[dependencies]
+vayra_clib = { path = "../clib" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+vayra_media = { path = "../media" }

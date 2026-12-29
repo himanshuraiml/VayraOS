@@ -5,6 +5,7 @@ pub mod fonts;
 pub mod kit;
 pub mod theme;
 
+use alloc::vec::Vec;
 use new_os_hal::text::is_mark;
 
 use aa_font::{AaGlyph, HD_ATLAS, HD_GLYPHS, UI_ATLAS, UI_GLYPHS};
@@ -292,11 +293,14 @@ impl Canvas {
         }
         // Where a quarter and three quarters of each pixel fall in the picture.
         let at = |i: i32, part: i64, from: i32, to: i32| ((i as i64 * 4 + part) * from as i64 / (to as i64 * 4)) as usize;
+        let seen = r.x.max(self.clip.x)..r.right().min(self.clip.right());
+        // The same in each row.
+        let columns: Vec<(u32, u32)> = seen.map(|x| (at(x - r.x, 1, w, r.w) as u32, at(x - r.x, 3, w, r.w) as u32)).collect();
         for y in r.y.max(self.clip.y)..r.bottom().min(self.clip.bottom()) {
             let rows = [1, 3].map(|part| &pixels[at(y - r.y, part, h, r.h) * w as usize..][..w as usize]);
-            let (start, line) = self.row(r.x, r.right(), y);
-            for (x, p) in (start - r.x..).zip(line) {
-                let (a, b) = (at(x, 1, w, r.w), at(x, 3, w, r.w));
+            let (_, line) = self.row(r.x, r.right(), y);
+            for ((a, b), p) in columns.iter().zip(line) {
+                let (a, b) = (*a as usize, *b as usize);
                 let color = if r.w == w && r.h == h {
                     rows[0][a]
                 } else {
@@ -512,7 +516,27 @@ impl Canvas {
         self.outline(r, radius, theme.border);
         let side = r.w * 30 / 52;
         let inner = Rect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
+        if icon == Icon::Videos {
+            return self.film(inner, main, accent);
+        }
         self.symbol(inner, icon.symbol(), main, accent);
+    }
+
+    /// A screen with the sign for playing; the kit has none.
+    pub fn film(&mut self, r: Rect, main: u32, accent: u32) {
+        let screen = Rect::new(r.x, r.y + r.h / 8, r.w, r.h - r.h / 4);
+        for i in 0..(r.w / 12).max(1) {
+            self.outline(screen.inset(i), (r.w / 6 - i).max(0), main);
+        }
+        self.play_sign(Rect::new(r.x + r.w * 3 / 8, r.y + r.h * 5 / 16, r.w * 3 / 8, r.h * 3 / 8), accent);
+    }
+
+    /// A triangle that points to the right.
+    pub fn play_sign(&mut self, r: Rect, color: u32) {
+        for y in 0..r.h {
+            let from_edge = y.min(r.h - 1 - y);
+            self.fill(Rect::new(r.x, r.y + y, ((2 * from_edge + 1) * r.w / r.h).max(1), 1), color);
+        }
     }
 
     /// A small colored tile with a white symbol, for lists.
@@ -535,6 +559,7 @@ pub enum Icon {
     Settings,
     Browser,
     Music,
+    Videos,
     Pictures,
     Archive,
 }
@@ -550,6 +575,7 @@ impl Icon {
             Icon::Activity => "activity",
             Icon::Browser => "browser",
             Icon::Music => "music",
+            Icon::Videos => "videos",
             Icon::Settings => "settings",
             Icon::Pictures => "pictures",
             Icon::Archive => "archive",

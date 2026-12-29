@@ -1,5 +1,6 @@
-//! `webvideo`: decodes the pictures of a film for another program (see `vayra_user::movie`). It
-//! has no access to files, windows, sound or the network.
+//! `decoder`: decodes the pictures of a film (see `vayra_user::movie`) or Opus sound (see
+//! `vayra_user::opus`) for another program. It has no access to files, windows, sound or the
+//! network.
 #![no_std]
 #![no_main]
 
@@ -8,7 +9,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use vayra_user::movie::{order, report, Job, PICTURE_LEN};
-use vayra_user::scripts::read_bytes;
+use vayra_user::opus;
+use vayra_user::scripts::{read_bytes, send_bytes};
 use vayra_user::*;
 use vayra_video::{Codec, Decoder, Picture};
 
@@ -16,6 +18,9 @@ entry!(main);
 
 fn main(_: u64) -> u32 {
     let (Some(to), Some(from)) = (env::console(), env::inbox()) else { return 1 };
+    if env::args().get(1).is_some_and(|a| a == "opus") {
+        return env::args().get(2).and_then(|head| sound(head, to, from)).map_or(1, |_| 0);
+    }
     let codec = match env::args().get(1).map(|a| &a[..]) {
         Some("av1") => Codec::Av1,
         Some("vp8") => Codec::Vp8,
@@ -66,4 +71,29 @@ fn show(picture: &Picture, job: &Job, pixels: &mut Vec<u32>, to: Cap) -> Result<
     let sent = to.send_with(&message, theirs);
     theirs.close()?;
     sent
+}
+
+/// `head`: what the file says about its sound, as hexadecimal numbers.
+fn sound(head: &str, to: Cap, from: Cap) -> Option<()> {
+    let head: Vec<u8> = (0..head.len() / 2).filter_map(|i| u8::from_str_radix(head.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    let mut decoder = vayra_opus::Decoder::new(&head)?;
+    let mut buf = [0; MAX_MESSAGE];
+    let mut pairs = Vec::new();
+    while let Ok(received) = from.receive(&mut buf) {
+        let message = read_bytes(&buf[..received.len], received.cap);
+        if let Some(cap) = received.cap {
+            let _ = cap.close();
+        }
+        match message? {
+            (opus::order::PACKET, packet) => {
+                pairs.clear();
+                decoder.read(&packet, &mut pairs);
+                let bytes: Vec<u8> = pairs.iter().flatten().flat_map(|s: &i16| s.to_le_bytes()).collect();
+                send_bytes(to, opus::order::PACKET, &bytes, true).ok()?;
+            }
+            (opus::order::RESTART, _) => decoder.restart(),
+            _ => {}
+        }
+    }
+    Some(())
 }

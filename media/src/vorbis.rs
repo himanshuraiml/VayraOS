@@ -648,7 +648,7 @@ pub fn comments(source: &mut impl Source) -> Result<Vec<u8>, String> {
     let (mut ogg, mut packet) = (Ogg::open(source)?, Vec::new());
     ogg.packet(source, &mut packet)?;
     ogg.packet(source, &mut packet)?;
-    Ok(packet.strip_prefix(b"\x03vorbis").unwrap_or(&[]).to_vec())
+    Ok(packet.strip_prefix(b"\x03vorbis").or(packet.strip_prefix(b"OpusTags")).unwrap_or(&[]).to_vec())
 }
 
 impl Packets {
@@ -775,8 +775,7 @@ impl Vorbis {
         let (mut ogg, mut packet) = (Ogg::open(source)?, Vec::new());
         ogg.packet(source, &mut packet)?.ok_or_else(damaged)?;
         if !packet.starts_with(b"\x01vorbis") {
-            let kind = if packet.starts_with(b"OpusHead") { "Opus" } else { "another kind of sound" };
-            return Err(alloc::format!("this OGG file contains {kind}, only Vorbis can be played"));
+            return Err("this OGG file contains another kind of sound, only Opus and Vorbis can be played".into());
         }
         let first = core::mem::take(&mut packet);
         ogg.packet(source, &mut packet)?;

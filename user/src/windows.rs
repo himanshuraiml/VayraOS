@@ -68,11 +68,13 @@ pub mod request {
     pub const TYPING: u8 = 25;
     /// 1 if the app wants to know where the mouse is over its window, 0 if not any more.
     pub const FOLLOW: u8 = 26;
+    /// 1 to cover the whole screen, 0 to be a window again.
+    pub const FULL: u8 = 27;
 }
 
 /// From the server to an app.
 pub mod event {
-    /// New width and height of the content, number of the theme.
+    /// New width and height of the content, number of the theme, 1 if it covers the screen.
     pub const RESIZE: u8 = 1;
     /// evdev code, character or 0, modifiers.
     pub const KEY: u8 = 2;
@@ -135,7 +137,7 @@ pub const DOWNLOADS: &str = "/Documents/Downloads";
 pub const CHOOSE: &str = "--choose";
 
 /// How many of [`APPS`] are in the dock. The others open files, from Files.
-pub const DOCK_APPS: usize = 8;
+pub const DOCK_APPS: usize = 9;
 
 /// What the mouse can look like. The names are those of the brand kit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +154,12 @@ pub enum Cursor {
     Wait,
     Crosshair,
     NotAllowed,
+    /// Nothing is seen of it.
+    Hidden,
 }
 
 impl Cursor {
-    pub const ALL: [(Self, &'static str); 12] = [
+    pub const ALL: [(Self, &'static str); 13] = [
         (Self::Default, "default"),
         (Self::Text, "text"),
         (Self::Pointer, "pointer"),
@@ -168,6 +172,7 @@ impl Cursor {
         (Self::Wait, "wait"),
         (Self::Crosshair, "crosshair"),
         (Self::NotAllowed, "not-allowed"),
+        (Self::Hidden, "hidden"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -188,7 +193,7 @@ impl Cursor {
 pub const MAX_CURSORS: usize = 100;
 
 /// Programs with windows.
-pub const APPS: [AppInfo; 10] = [
+pub const APPS: [AppInfo; 11] = [
     AppInfo {
         name: "files",
         title: "Files",
@@ -249,6 +254,14 @@ pub const APPS: [AppInfo; 10] = [
         name: "music",
         title: "Music",
         icon: Icon::Music,
+        continues: false,
+        keeps_data: false,
+        access: access(FileAccess::Documents, false),
+    },
+    AppInfo {
+        name: "video",
+        title: "Videos",
+        icon: Icon::Videos,
         continues: false,
         keeps_data: false,
         access: access(FileAccess::Documents, false),

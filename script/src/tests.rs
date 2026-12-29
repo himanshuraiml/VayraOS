@@ -532,8 +532,8 @@ fn pictures_to_draw() {
 
 #[test]
 fn sound() {
-    let mut p = Page::new("<audio id=a loop><source src=x.webm type='audio/webm; codecs=opus'><source src=x.mp3 type='audio/mpeg'></audio><script>a = document.getElementById('a'); for (const t of ['playing', 'timeupdate', 'pause', 'ended', 'error', 'canplaythrough']) a.addEventListener(t, () => console.log(t, a.currentTime.toFixed(0), a.paused));
-        console.log(a.paused, a.duration, a.canPlayType('audio/mpeg'), a.canPlayType('audio/ogg; codecs=opus') === ''); a.volume = 0.5; const say = (w) => (e) => console.log(w, e?.name); a.play().then(say('plays'), say('refused'));
+    let mut p = Page::new("<audio id=a loop><source src=x.webm type='audio/webm; codecs=ec-3'><source src=x.mp3 type='audio/mpeg'></audio><script>a = document.getElementById('a'); for (const t of ['playing', 'timeupdate', 'pause', 'ended', 'error', 'canplaythrough']) a.addEventListener(t, () => console.log(t, a.currentTime.toFixed(0), a.paused));
+        console.log(a.paused, a.duration, a.canPlayType('audio/mpeg'), a.canPlayType('audio/ogg; codecs=ec-3') === ''); a.volume = 0.5; const say = (w) => (e) => console.log(w, e?.name); a.play().then(say('plays'), say('refused'));
         document.onclick = () => a.play().then(say('plays'), say('refused'));</script>");
     let key = p.key("a");
     let asked = |p: &Page| p.asked(ask::MEDIA);
@@ -566,7 +566,7 @@ fn sound() {
 
 #[test]
 fn films() {
-    let mut p = Page::new("<video id=v><source src=x.mp4 type='video/mp4'><source src=y.webm type='video/webm; codecs=&quot;vp9, vorbis&quot;'></video><video id=w><source src=h.webm type='video/webm; codecs=opus'><source src=h.mp4 type='video/mp4; codecs=avc1.42E01E'></video><script>
+    let mut p = Page::new("<video id=v><source src=x.mp4 type='video/mp4'><source src=y.webm type='video/webm; codecs=&quot;vp9, vorbis&quot;'></video><video id=w><source src=h.webm type='video/webm; codecs=ec-3'><source src=h.mp4 type='video/mp4; codecs=avc1.42E01E'></video><script>
         [v, w] = document.querySelectorAll('video'); v.addEventListener('resize', () => console.log(v.videoWidth, v.videoHeight, v.duration)); v.muted = true;
         console.log(v.videoWidth, ...['video/webm', 'video/webm; codecs=\"vp8, vorbis\"', 'video/mp4; codecs=\"av01.0.05M.08, mp4a.40.2\"', 'video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"', 'video/x-matroska'].map((t) => v.canPlayType(t) || 'no')); v.play(); w.play()</script>");
     let [v, w] = ["v", "w"].map(|id| p.key(id));
