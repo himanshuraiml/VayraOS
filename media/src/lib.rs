@@ -1,4 +1,4 @@
-//! Reads sound files (MP3, AAC, FLAC, OGG and WAV) and brings them to the format of the sound server:
+//! Reads sound files (MP3, AAC, FLAC, OGG and WAV) and the sound of films (WebM and MP4), and brings them to the format of the sound server:
 //! 48 kHz, left and right, 16 bits. Only small parts of a file are in memory at a time.
 //!
 //! Files come from strangers: whatever they contain, reading ends, does not panic and needs
@@ -11,6 +11,7 @@ extern crate alloc;
 mod aac;
 mod aac_codes;
 mod flac;
+mod movie;
 mod mp3;
 mod mp4;
 mod ogg;
@@ -18,7 +19,10 @@ mod rate;
 mod tags;
 mod vorbis;
 mod wav;
+mod webm;
+mod webm_sound;
 
+pub use movie::{Codec, Movie, Packet};
 pub use tags::{tags, Tags};
 
 use alloc::string::String;
@@ -67,6 +71,7 @@ enum Decoder {
     // Large, and there is only one of it.
     Vorbis(alloc::boxed::Box<vorbis::Vorbis>),
     Wav(wav::Wav),
+    Webm(alloc::boxed::Box<webm_sound::Webm>),
 }
 
 pub struct Sound<S> {
@@ -89,6 +94,9 @@ impl<S: Source> Sound<S> {
         } else if start.starts_with(b"OggS") {
             let (d, f) = vorbis::Vorbis::open(&mut source)?;
             (Decoder::Vorbis(alloc::boxed::Box::new(d)), f)
+        } else if webm::is_webm(&start) {
+            let (d, f) = webm_sound::Webm::open(&mut source)?;
+            (Decoder::Webm(alloc::boxed::Box::new(d)), f)
         } else if let Some(at) = flac::start(&mut source)? {
             let (d, f) = flac::Flac::open(&mut source, at)?;
             (Decoder::Flac(d), f)
@@ -131,6 +139,7 @@ impl<S: Source> Sound<S> {
             Decoder::Flac(d) => d.seek(&mut self.source, to),
             Decoder::Vorbis(d) => d.seek(&mut self.source, to),
             Decoder::Wav(d) => d.seek(to),
+            Decoder::Webm(d) => d.seek(&mut self.source, to),
         };
         self.converter = Converter::new(self.facts.rate);
     }
@@ -145,6 +154,7 @@ impl<S: Source> Sound<S> {
             Decoder::Flac(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
             Decoder::Vorbis(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
             Decoder::Wav(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
+            Decoder::Webm(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
         };
         self.position += self.decoded.len() as u64;
         if rate != self.converter.from {

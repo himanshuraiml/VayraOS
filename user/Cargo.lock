@@ -1009,6 +1009,7 @@ dependencies = [
  "vayra_rar",
  "vayra_script",
  "vayra_vault",
+ "vayra_video",
  "vayra_web",
  "webpki-roots",
  "zune-core",
@@ -1027,6 +1028,14 @@ dependencies = [
  "new_os_hal",
  "xts-mode",
  "zeroize",
+]
+
+[[package]]
+name = "vayra_video"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "vayra_clib",
 ]
 
 [[package]]

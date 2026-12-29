@@ -1,5 +1,5 @@
-//! Between the Browser and `websound`, which loads and plays the sound of an `<audio>` or
-//! `<video>` of a page.
+//! Between the Browser and `websound`, which loads and plays an `<audio>` or `<video>` of a
+//! page.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,7 +12,8 @@ use crate::{share, Cap, Rights, SysError};
 pub mod report {
     /// Attached: how to reach the program.
     pub const HELLO: u8 = 200;
-    /// Its length in milliseconds, or [`super::UNKNOWN`].
+    /// Its length in milliseconds, or [`super::UNKNOWN`], and width and height of its pictures
+    /// (`u32`), 0 without any.
     pub const READY: u8 = 201;
     /// What is heard now in milliseconds, and 1 if it goes on.
     pub const TIME: u8 = 202;
@@ -22,6 +23,10 @@ pub mod report {
     pub const FAILED: u8 = 204;
     /// Where the server says that it is.
     pub const MOVED: u8 = 205;
+    /// Width and height (`u32`). Attached: the pixels. The next one comes after `order::SEEN`.
+    pub const PICTURE: u8 = 206;
+    /// Why it has no pictures, or no sound.
+    pub const LACKS: u8 = 207;
 }
 
 pub const UNKNOWN: u64 = u64::MAX;
@@ -34,17 +39,31 @@ pub mod order {
     pub const SEEK: u8 = 2;
     /// 0 to 100.
     pub const VOLUME: u8 = 3;
+    /// The last picture was seen.
+    pub const SEEN: u8 = 4;
+    /// Width and height (`u32`) in which the pictures are shown.
+    pub const SIZE: u8 = 5;
 }
 
 /// Something that the program reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Report {
     Hello,
-    Ready(Option<u64>),
+    Ready(Option<u64>, Option<(u32, u32)>),
     Time(u64, bool),
     Ended,
     Failed(String),
     Moved(String),
+    Picture(u32, u32),
+    Lacks(String),
+}
+
+/// Of a picture.
+const MAX_SIDE: u32 = 16_384;
+
+pub fn pair(data: &[u8]) -> Option<(u32, u32)> {
+    let half = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    Some((half(0)?, half(4)?))
 }
 
 /// Nothing in a message is trusted.
@@ -56,11 +75,19 @@ pub fn read(message: &[u8]) -> Option<Report> {
     let time = |ms: u64| ms.min(1 << 40);
     Some(match *what {
         report::HELLO => Report::Hello,
-        report::READY => Report::Ready(number().filter(|n| *n != UNKNOWN).map(time)),
+        report::READY => {
+            let size = rest.get(8..).and_then(pair).filter(|s| (1..=MAX_SIDE).contains(&s.0) && (1..=MAX_SIDE).contains(&s.1));
+            Report::Ready(number().filter(|n| *n != UNKNOWN).map(time), size)
+        }
         report::TIME => Report::Time(time(number()?), rest.get(8) == Some(&1)),
         report::ENDED => Report::Ended,
         report::FAILED => Report::Failed(text()),
         report::MOVED => Report::Moved(text()),
+        report::PICTURE => {
+            let (w, h) = pair(rest).filter(|s| s.0 <= MAX_SIDE && s.1 <= MAX_SIDE)?;
+            Report::Picture(w, h)
+        }
+        report::LACKS => Report::Lacks(text()),
         _ => return None,
     })
 }

@@ -3,7 +3,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=c");
     cc::Build::new()
-        .file("c/libc.c")
+        .files(["c/libc.c", "c/setjmp.S"])
         .include("c")
         .std("c11")
         .flag("-U__linux__")

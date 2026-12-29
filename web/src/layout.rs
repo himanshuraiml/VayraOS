@@ -1476,7 +1476,18 @@ impl<'a> Layout<'a> {
             "svg" => Some(self.images.get(&n).copied().unwrap_or((24, 24))),
             "audio" => Some((300, 40)),
             "iframe" => Some((300, 150)),
-            "canvas" | "video" => {
+            "video" => {
+                let side = |name| doc.attr(n, name).and_then(|v| v.trim().parse::<i32>().ok()).filter(|v| (0..=16_000).contains(v));
+                let own = self.images.get(&n).copied().filter(|own| own.0 > 0 && own.1 > 0);
+                let (w, h) = own.unwrap_or((300, 150));
+                Some(match (side("width"), side("height")) {
+                    (Some(w), Some(h)) => (w, h),
+                    (Some(to), None) => (to, own.map_or(150, |_| (to as i64 * h as i64 / w as i64) as i32)),
+                    (None, Some(to)) => (own.map_or(300, |_| (to as i64 * w as i64 / h as i64) as i32), to),
+                    (None, None) => (w, h),
+                })
+            }
+            "canvas" => {
                 let side = |name, usual| doc.attr(n, name).and_then(|v| v.trim().parse::<i32>().ok()).filter(|v| (0..=16_000).contains(v)).unwrap_or(usual);
                 Some((side("width", 300), side("height", 150)))
             }

@@ -124,6 +124,8 @@ extern "C" fn vs_no_free(_: *mut u8) {}
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use std::vec::Vec;
     use super::*;
 
     #[test]
@@ -141,6 +143,25 @@ mod tests {
             vs_free(core::ptr::null_mut());
             assert!(vs_malloc(usize::MAX - 3).is_null());
             assert!(vs_calloc(usize::MAX / 2, 3).is_null());
+        }
+    }
+
+    extern "C" {
+        fn vs_qsort(all: *mut core::ffi::c_void, count: usize, size: usize, compare: extern "C" fn(&u32, &u32) -> i32);
+    }
+
+    extern "C" fn compare(a: &u32, b: &u32) -> i32 {
+        a.cmp(b) as i32
+    }
+
+    #[test]
+    fn sorting_puts_everything_in_order() {
+        for count in 0..70u32 {
+            let mut all: Vec<u32> = (0..count).map(|i| i.wrapping_mul(2654435761) >> 27).collect();
+            let mut right = all.clone();
+            right.sort();
+            unsafe { vs_qsort(all.as_mut_ptr().cast(), all.len(), 4, compare) };
+            assert_eq!(all, right);
         }
     }
 }

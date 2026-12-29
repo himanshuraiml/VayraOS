@@ -3005,6 +3005,81 @@ def web_sound(tmp, start):
             yield "a page may forbid sound", says("pressed") == "NotSupportedError"
 
 
+def web_films(tmp, start):
+    """Films in a page: two seconds each of red, green and blue. The page starts at (0, 114)."""
+    sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
+    damaged = bytearray(sample("colours.webm"))
+    where = random.Random(5)
+    for _ in range(300):
+        damaged[where.randrange(600, len(damaged))] = where.randrange(256)
+    with Site(tmp) as site:
+        site.pages["/a.webm"] = "video/webm", sample("colours.webm")
+        site.pages["/a.mp4"] = "video/mp4", sample("colours.mp4")
+        site.pages["/old.mp4"] = "video/mp4", sample("h264.mp4")
+        site.pages["/bad.webm"] = "video/webm", bytes(damaged)
+        # A click on `go` plays or pauses, one next to it goes to a place.
+        site.pages["/film"] = "text/html", b"""<body style="margin:0;background:#fff"><div style="display:flex"><div id=go style="width:200px;height:100px;background:#888"></div><div id=to style="width:200px;height:100px;background:#444"></div></div>
+            <video id=v preload=auto src=/a.webm style="display:block"></video><video id=w muted autoplay loop width=320 src=/a.mp4 style="display:block"></video><script>
+            const v = document.getElementById('v'), w = document.getElementById('w'), old = document.createElement('video'), bad = document.createElement('video');
+            for (const t of ['loadedmetadata', 'playing', 'pause', 'ended']) v.addEventListener(t, () => console.log('film', t, v.videoWidth, v.videoHeight, v.duration.toFixed(1), v.currentTime.toFixed(0)));
+            w.addEventListener('playing', () => console.log('silent one plays', w.videoWidth));
+            old.onerror = () => console.log('old one', old.error.code); old.preload = 'auto'; old.src = '/old.mp4';
+            bad.onended = bad.onerror = (e) => console.log('bad one is over', e.type);
+            document.getElementById('go').onclick = () => v.paused ? v.play() : v.pause();
+            document.getElementById('to').onclick = () => { v.currentTime = 2.5; bad.src = '/bad.webm'; bad.play().catch(() => { }); };</script>"""
+        with start(new_disk(tmp, 16), tmp, network=NETWORK, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def says(what, timeout=60 if PC else 20):
+                """What comes after `what` in its line."""
+                s.until(f"[page] {what}", timeout)
+                return s.until("\n", 5).strip()
+
+            def color(rows, y):
+                """Which one the film at this height has now, if it is one of the three."""
+                p = pixel(rows, 80, y)
+                return next((name for i, name in enumerate(["red", "green", "blue"]) if p[i] > 200 and sum(p) - p[i] < 60), p)
+
+            first, second = 114 + 100 + 45, 114 + 190 + 60
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/film\n")
+            out = says("film loadedmetadata")
+            yield f"a page knows the size of a film: {out}", out == "160 90 6.0 0"
+            yield "its first picture is there before it plays", s.see(lambda rows: color(rows, first) == "red", 10)
+            yield "others stay as they are", s.see(lambda rows: pixel(rows, 180, first) == (255, 255, 255))
+            seen = set()
+            yield "one without sound plays by itself, again and again", s.see(lambda rows: seen.add(color(rows, second)) or {"red", "green", "blue"} <= seen, 40 if PC else 15)
+            s.screenshot("web-films")
+            s.click(100, 164)
+            out = says("film playing")
+            started, order = time.time(), []
+            while time.time() < started + (60 if PC else 20) and order[-1:] != ["blue"]:
+                now = color(s.screenshot(), first)
+                if order[-1:] != [now]:
+                    order.append(now)
+                    turned = time.time() - started
+            yield f"a click plays it: {order}", order == ["red", "green", "blue"]
+            yield f"at the right speed: blue after {turned:.1f} s", 3 < turned < (9 if PC else 5.5)
+            out = says("film ended")
+            yield f"it goes on when its sound is over: {out}", out == "160 90 6.0 6"
+            s.click(300, 164)
+            yield "a script goes to a place in it", s.see(lambda rows: color(rows, first) == "green", 20 if PC else 5)
+            s.until("[page] bad one is over", 90 if PC else 30)
+            yield "a damaged film ends as well", True
+            s.click(100, 164)
+            says("film playing")
+            s.click(100, 164)
+            says("film pause")
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/\n")
+            time.sleep(4 if PC else 2)
+            out = s.run("ps")
+            yield "leaving the page ends them all", "websound" not in out and "webvideo" not in out
+
+
 def web_frames(tmp, start):
     """Pages within a page. The page starts at (0, 114)."""
     with Site(tmp) as site:
@@ -4959,6 +5034,7 @@ if __name__ == "__main__":
         "web-canvas": (storage, "pictures that scripts draw", web_canvas),
         "web-frames": (storage, "pages within a page", web_frames),
         "web-sound": (storage, "sound in web pages", web_sound),
+        "web-films": (storage, "films in web pages", web_films),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),

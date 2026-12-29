@@ -1,5 +1,5 @@
-//! Sound of a page, seen from the Browser: for each element a program of its own (`websound`)
-//! loads and plays it.
+//! Sound and films of a page, seen from the Browser: for each element a program of its own
+//! (`websound`) loads and plays it.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -11,9 +11,13 @@ use vayra_user::media::{order, Report};
 use vayra_user::*;
 use vayra_web::Document;
 
+use crate::page::Picture;
+
 /// Programs of one page at the same time.
 pub const MAX_MEDIA: usize = 6;
 const MAX_MOVED: usize = 10;
+/// Pixels of a picture of a film.
+const MAX_PIXELS: usize = 4096 * 2304;
 
 pub struct Media {
     pub pid: u64,
@@ -33,6 +37,11 @@ pub struct Media {
     pub ready: bool,
     pub ended: bool,
     pub muted: bool,
+    /// The film as it is now, and why it has no pictures or no sound.
+    pub picture: Option<Picture>,
+    pub lacks: Option<String>,
+    /// How large it is shown.
+    size: (i32, i32),
     volume: u8,
     used: u64,
 }
@@ -53,6 +62,9 @@ impl Media {
             ready: false,
             ended: false,
             muted: false,
+            picture: None,
+            lacks: None,
+            size: (0, 0),
             volume: 100,
             used: time_ms(),
         }
@@ -62,6 +74,7 @@ impl Media {
     pub fn move_to(&mut self, pid: u64, url: Url) -> bool {
         self.close();
         (self.pid, self.url, self.moved) = (pid, Some(url), self.moved + 1);
+        self.size = (0, 0);
         self.moved <= MAX_MOVED
     }
 
@@ -111,6 +124,36 @@ impl Media {
         self.order(Vec::from([order::VOLUME, if self.muted { 0 } else { self.volume }]));
     }
 
+    /// Nothing can be heard of it, whatever it plays.
+    pub fn is_silent(&self) -> bool {
+        self.muted || self.volume == 0
+    }
+
+    /// How large it is on the screen: nobody has to make larger pictures.
+    pub fn set_size(&mut self, w: i32, h: i32) {
+        if core::mem::replace(&mut self.size, (w, h)) != (w, h) {
+            self.order([&[order::SIZE], &(w.max(1) as u32).to_le_bytes()[..], &(h.max(1) as u32).to_le_bytes()].concat());
+        }
+    }
+
+    /// Nothing about it is trusted.
+    fn take(&mut self, w: usize, h: usize, pixels: Cap) -> Option<()> {
+        let count = w.checked_mul(h).filter(|c| (1..=MAX_PIXELS).contains(c))?;
+        let mut picture = self.picture.take().filter(|p| p.pixels.len() == count);
+        if picture.is_none() && free_memory() < count as u64 * 4 + crate::LEAST_FREE {
+            return None;
+        }
+        let picture = picture.get_or_insert_with(|| Picture { pixels: alloc::vec![0; count], w: 0, h: 0 });
+        (picture.w, picture.h) = (w as i32, h as i32);
+        let (at, size) = pixels.map_raw(false).ok()?;
+        if count * 4 <= size {
+            unsafe { core::ptr::copy_nonoverlapping(at as *const u32, picture.pixels.as_mut_ptr(), count) };
+        }
+        unsafe { unmap(at) }.ok()?;
+        self.picture = Some(core::mem::replace(picture, Picture { pixels: Vec::new(), w: 0, h: 0 }));
+        Some(())
+    }
+
     pub fn mute(&mut self, on: bool) {
         self.muted = on;
         self.set_volume(self.volume);
@@ -132,9 +175,21 @@ impl Media {
                 }
                 None
             }
-            Report::Ready(length) => {
+            Report::Ready(length, size) => {
                 (self.length, self.ready) = (*length, true);
-                Some(format!("ready\0{}", length.map_or(String::new(), |l| format!("{l}"))))
+                let (w, h) = size.unwrap_or((0, 0));
+                Some(format!("ready\0{}\0{w}\0{h}", length.map_or(String::new(), |l| format!("{l}"))))
+            }
+            Report::Picture(w, h) => {
+                cap.and_then(|cap| self.take(*w as usize, *h as usize, cap));
+                self.order(Vec::from([order::SEEN]));
+                None
+            }
+            Report::Lacks(why) => {
+                let why: String = why.chars().filter(|c| !c.is_control()).collect();
+                println!("[page] is not complete: {why}");
+                self.lacks = Some(why);
+                None
             }
             Report::Time(ms, playing) => {
                 (self.at, self.playing) = ((*ms, time_ms()), *playing);
@@ -160,14 +215,17 @@ pub fn spare(all: &[Media]) -> Option<usize> {
 /// Whether there is any use in loading something of this kind.
 fn is_known(kind: &str) -> bool {
     let kind = kind.to_ascii_lowercase();
-    !["webm", "opus", "application/", "mpegurl"].iter().any(|k| kind.contains(k))
+    !["opus", "avc1", "avc3", "hvc1", "hev1", "application/", "mpegurl"].iter().any(|k| kind.contains(k))
 }
 
 /// The address of what an element plays, as the page says it.
 pub fn address(doc: &Document, n: usize) -> Option<String> {
     let of = |n: usize| doc.attr(n, "src").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let sources = || doc.nodes[n].children.iter().copied().filter(|c| doc.tag(*c) == "source");
-    of(n).or_else(|| sources().filter(|c| is_known(doc.attr(*c, "type").unwrap_or(""))).find_map(of))
+    // What is only called MP4 often has pictures that cannot be shown.
+    let kind = |c: &usize| doc.attr(*c, "type").unwrap_or("").trim();
+    let known = || sources().filter(|c| is_known(kind(c)));
+    of(n).or_else(|| known().filter(|c| kind(c) != "video/mp4").find_map(of)).or_else(|| known().find_map(of))
 }
 
 /// `1:05`

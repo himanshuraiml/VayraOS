@@ -318,11 +318,18 @@ only passes unit tests does not count.
 ### Programs in C
 
 - `clib/` is a very small C library for free C code: memory, text and mathematics, and no way to files, windows
-  or the network. The script engine and the readers for `rar` use it.
+  or the network. The script engine, the readers for `rar` and the decoders for films use it.
 - `rar/` holds the two readers for `rar` of libarchive 3.8.12 (`libarchive/`, unchanged, BSD licence). `c/bridge.c`
   stands in for the rest of it, and `c/rar4.c` and `c/rar5.c` compare a checksum that they forget.
 - The reader runs in a program of its own (`unrar`) that can only ask for the bytes of the archive. What it
   answers is checked by the program that asked: names, sizes and order.
+- `video/` holds the decoders for films, unchanged and without what makes films: dav1d 1.6.0 for AV1 (`dav1d/`) and
+  libvpx 1.17.0 for VP8 and VP9 (`libvpx/`), both BSD licence. Their fast code for ARM is used; on PCs it is
+  only C. `scripts/vpx_headers.py` copies libvpx and writes the headers that its own build would make.
+- Our own code finds the packets in WebM and MP4 files (`media/src/webm.rs`, `mp4.rs`). `websound`, started by
+  the Browser, loads the file and plays the sound; `webvideo`, started by `websound`, gets packets and gives
+  pictures, and can do nothing else. The sound is the clock, and pictures that come too late are left out
+  (`user/src/movie.rs`). Without sound, as on PCs, a film has its own clock.
 
 ### Scripts
 
@@ -390,14 +397,17 @@ only passes unit tests does not count.
 - Summer time is not added by itself, and the clock of the computer is taken as world time (UTC). Windows
   keeps local time there, so the clock may be wrong by the time zone.
 
-- Browser: of videos only the sound is played, with their first picture if the page has one. No AVIF pictures. Of colours that flow into each other, only the first is shown behind
+- Films: AV1, VP8 and VP9 in WebM or MP4. Of H.264 and H.265, which most MP4 files have, only the sound is
+  played: they are covered by patents. The sound of WebM films is played if it is Vorbis, not yet Opus, which
+  most have. They play only in pages: no app opens a film from a disk, and none fills the screen.
+- Browser: no AVIF pictures. Of colours that flow into each other, only the first is shown behind
   elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
   hand that are fully outside. Pictures that are part of the address (`data:`) are not shown.
 - Scripts: no workers, `EventSource`, WebGL or Web Audio. Questions of a page (`confirm`) are answered
   with no. Dates and numbers are written in English. `:focus` and `:active` never apply, and on pages that take
   long to arrange `:hover` does not either. Of the headers of an answer, scripts see only the kind of its content.
 - Canvas: no filters or `letterSpacing`, about 30 pictures a second, and no touch events or held keys.
-- Sound in pages: MP3, AAC, FLAC, OGG Vorbis and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
+- Sound and films in pages: MP3, AAC, FLAC, OGG Vorbis and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
   and no other speed. At most 6 for each page.
 - Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
   other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep

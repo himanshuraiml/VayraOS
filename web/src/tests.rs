@@ -336,6 +336,11 @@ fn images() {
     assert_eq!(field("<iframe src=a>old</iframe>"), Some((300, 150)));
     assert_eq!(field("<iframe width=200 height=3 src=a></iframe>"), Some((200, 3)));
     assert_eq!(field("<video width=200 height=100><source src=a>old</video>"), Some((200, 100)));
+    // Once it is known how large a film is.
+    let film = |html: &str| page_with(html, 400, &[(3, (320, 180))]).1.items.iter().find_map(|i| if let Item::Field { rect, .. } = i { Some((rect.w, rect.h)) } else { None });
+    for (html, size) in [("<video src=a>", (320, 180)), ("<video src=a width=160>", (160, 90)), ("<video src=a height=90>", (160, 90)), ("<video src=a width=50 height=50>", (50, 50)), ("<video src=a style='width:32px'>", (32, 18))] {
+        assert_eq!(film(html), Some(size), "{html}");
+    }
 }
 
 fn nothing(_: usize) -> Option<String> {

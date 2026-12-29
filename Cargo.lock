@@ -720,6 +720,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_video"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "vayra_clib",
+ "vayra_media",
+]
+
+[[package]]
 name = "vayra_web"
 version = "0.1.0"
 dependencies = [

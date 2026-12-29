@@ -16,6 +16,7 @@ pub mod http;
 pub mod link;
 pub mod load;
 pub mod media;
+pub mod movie;
 pub mod scripts;
 pub mod sockets;
 pub mod net;

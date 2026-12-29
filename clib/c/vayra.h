@@ -44,6 +44,8 @@ double strtod(const char *, char **);
 #define realloc vs_realloc
 #define free vs_free
 #endif
+#define qsort vs_qsort
+void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 #define abort vs_abort
 #define exit(n) vs_abort()
 #define alloca __builtin_alloca
@@ -66,6 +68,8 @@ typedef struct vs_file FILE;
 #define fputc(c, f) ((void)0)
 #define fwrite(p, s, n, f) ((size_t)(n))
 #define fflush(f) ((void)0)
+#define fopen(name, mode) ((FILE *)0)
+#define fclose(f) ((void)0)
 int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf, 3, 4)));
 int vsnprintf(char *, size_t, const char *, va_list);
 
@@ -122,6 +126,8 @@ double vs_modf(double, double *);
 #define modf vs_modf
 #define lrint(x) ((long)vs_rint(x))
 #define abs(x) __builtin_abs(x)
+#define labs(x) __builtin_labs(x)
+#define llabs(x) __builtin_llabs(x)
 
 #define PRId64 "lld"
 #define PRIu64 "llu"

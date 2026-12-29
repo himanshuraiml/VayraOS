@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 31] = [
+const APPS: [&str; 32] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
-    "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "soundd", "play", "music", "view",
+    "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "webvideo", "soundd", "play", "music", "view",
     "archive", "unrar", "setup",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
@@ -77,6 +77,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../archive/src");
     println!("cargo:rerun-if-changed=../clib");
     println!("cargo:rerun-if-changed=../rar");
+    println!("cargo:rerun-if-changed=../video");
     println!("cargo:rerun-if-changed=../vault/src");
     println!("cargo:rerun-if-changed=../link/src");
     println!("cargo:rerun-if-changed=../web/src");

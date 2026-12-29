@@ -1,6 +1,7 @@
 /* What libarchive's own `config.h` would say, for the few files of it that are used here. */
 #pragma once
 #include "vayra.h"
+#include "errno.h"
 
 #define HAVE_INTTYPES_H 1
 #define HAVE_STDINT_H 1
@@ -21,13 +22,8 @@
 #define HAVE_DECL_INTMAX_MAX 1
 #define HAVE_DECL_INTMAX_MIN 1
 
-#define ENOMEM 12
-#define EINVAL 22
-
 enum { SEEK_SET, SEEK_CUR, SEEK_END };
 enum { S_IRUSR = 0400, S_IWUSR = 0200, S_IXUSR = 0100, S_IRGRP = 040, S_IXGRP = 010, S_IROTH = 04, S_IXOTH = 01 };
-/* Set by nothing here. */
-#define errno 0
 
 typedef int64_t off_t;
 typedef uint64_t dev_t;

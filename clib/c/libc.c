@@ -133,3 +133,22 @@ int snprintf(char *to, size_t size, const char *f, ...) {
     va_end(args);
     return n;
 }
+
+static void swap(char *a, char *b, size_t size) {
+    for (; size; size--, a++, b++) { char c = *a; *a = *b; *b = c; }
+}
+
+/* By heap: it needs no memory and never takes long. */
+void qsort(void *all, size_t count, size_t size, int (*compare)(const void *, const void *)) {
+    char *base = all;
+    size_t start = count / 2, end = count;
+    while (end > 1) {
+        if (start) start--;
+        else swap(base, base + --end * size, size);
+        for (size_t i = start, child; (child = 2 * i + 1) < end; i = child) {
+            if (child + 1 < end && compare(base + child * size, base + (child + 1) * size) < 0) child++;
+            if (compare(base + i * size, base + child * size) >= 0) break;
+            swap(base + i * size, base + child * size, size);
+        }
+    }
+}

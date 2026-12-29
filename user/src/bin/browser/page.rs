@@ -95,6 +95,8 @@ pub struct View {
     drawn: BTreeMap<u32, Drawn>,
     /// What scripts have drawn, for the elements with these numbers.
     canvases: BTreeMap<u32, Picture>,
+    /// How large films are, as their files say it.
+    films: BTreeMap<u32, (i32, i32)>,
     /// Addresses of pictures that were asked for.
     asked: BTreeSet<String>,
     /// What the user entered.
@@ -165,6 +167,7 @@ impl View {
             natural: Vec::new(),
             drawn: BTreeMap::new(),
             canvases: BTreeMap::new(),
+            films: BTreeMap::new(),
             fields: BTreeMap::new(),
             files: BTreeMap::new(),
             version: 0,
@@ -339,6 +342,13 @@ impl View {
         self.size.1 = 0;
     }
 
+    /// The size of a film is known now.
+    pub fn add_film(&mut self, key: u32, size: (i32, i32)) {
+        if self.films.insert(key, size) != Some(size) {
+            self.size.1 = 0;
+        }
+    }
+
     pub fn picture(&self, node: usize) -> Option<&Picture> {
         if self.doc.tag(node) == "canvas" {
             return self.canvases.get(self.keys.get(node)?);
@@ -442,6 +452,8 @@ impl View {
         (self.doc, self.keys) = (doc, keys);
         let left: BTreeSet<u32> = (0..self.keys.len()).filter(|n| self.doc.tag(*n) == "canvas").map(|n| self.keys[n]).collect();
         self.canvases.retain(|k, _| left.contains(k));
+        let keys: BTreeSet<u32> = self.keys.iter().copied().collect();
+        self.films.retain(|k, _| keys.contains(k));
         if let Some(n) = self.over.and_then(|k| self.node(k)) {
             self.doc.over = self.doc.chain(n);
         }
@@ -513,6 +525,7 @@ impl View {
         if let Some(styles) = &self.styles {
             let size_of = |n: usize| match self.doc.tag(n) {
                 "img" => self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied(),
+                "video" => self.films.get(self.keys.get(n)?).copied().or_else(|| self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied()),
                 "svg" => Some(vayra_picture::svg::size(&self.doc, n)).map(|(w, h)| (w as i32, h as i32)),
                 _ => None,
             };

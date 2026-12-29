@@ -1,5 +1,5 @@
-//! `websound`: loads and plays the sound of an `<audio>` or `<video>` of a page. Started by the
-//! Browser only; it has no access to files.
+//! `websound`: loads and plays an `<audio>` or `<video>` of a page. Started by the Browser only; it
+//! has no access to files.
 #![no_std]
 #![no_main]
 
@@ -10,10 +10,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vayra_media::{Sound, Source};
+use vayra_media::Source;
 use vayra_user::http::{self, Download, Extras, Url};
-use vayra_user::media::{order, report, UNKNOWN};
-use vayra_user::sound::Player;
+use vayra_user::media::{order, pair, report, UNKNOWN};
+use vayra_user::movie::Film;
 use vayra_user::*;
 
 entry!(main);
@@ -222,17 +222,29 @@ fn run(address: &str, extras: Extras, data: &[u8], to: Cap) -> Result<(), String
     } else {
         Remote::of(data)
     };
-    let mut player = Player::of(Sound::open(file)?)?;
-    let length = player.length_ms().unwrap_or(UNKNOWN);
-    to.send(&[&[report::READY], &length.to_le_bytes()[..]].concat()).map_err(gone)?;
-    let mut told = 0;
+    let mut film = Film::open(file)?;
+    let length = film.length_ms().unwrap_or(UNKNOWN);
+    let (w, h) = film.size().unwrap_or((0, 0));
+    to.send(&[&[report::READY], &length.to_le_bytes()[..], &w.to_le_bytes(), &h.to_le_bytes()].concat()).map_err(gone)?;
+    let (mut told, mut looked) = (0, time_ms());
     let mut ended = false;
+    // The Browser has not looked at the last picture yet.
+    let mut unseen = false;
     loop {
-        let playing = player.playing();
+        if let Some(why) = film.lacks.take() {
+            let words: Vec<u8> = why.bytes().take(500).collect();
+            to.send(&[&[report::LACKS], &words[..]].concat()).map_err(gone)?;
+        }
+        let wait = match film.next_in() {
+            Some(ms) if film.playing() && !unseen => ms.min(FILL_MS),
+            _ if film.playing() => FILL_MS,
+            _ => LOOK_MS,
+        };
         let mut buf = [0; MAX_MESSAGE];
         let mut news = false;
-        match inbox.receive_within(&mut buf, if playing { FILL_MS } else { LOOK_MS }) {
-            Ok(r) => {
+        match receive_any(inbox, film.reports().unwrap_or(inbox), &mut buf, Wait::Ms(wait)) {
+            Ok((r, true)) => film.says(&buf[..r.len], r.cap),
+            Ok((r, false)) => {
                 if let Some(cap) = r.cap {
                     let _ = cap.close();
                 }
@@ -240,29 +252,52 @@ fn run(address: &str, extras: Extras, data: &[u8], to: Cap) -> Result<(), String
                 match buf[..r.len] {
                     [order::PLAY, on] => {
                         if on == 1 && core::mem::take(&mut ended) {
-                            player.seek_ms(0)?;
+                            film.seek_ms(0)?;
                         }
-                        player.play(on == 1)?;
+                        film.play(on == 1)?;
                     }
                     [order::SEEK, ref ms @ ..] => {
                         ended = false;
-                        player.seek_ms(ms.first_chunk().map_or(0, |b| u64::from_le_bytes(*b)))?;
+                        film.seek_ms(ms.first_chunk().map_or(0, |b| u64::from_le_bytes(*b)))?;
                     }
-                    [order::VOLUME, percent] => player.set_volume(percent)?,
+                    [order::VOLUME, percent] => film.set_volume(percent)?,
+                    [order::SEEN] => (unseen, news) = (false, false),
+                    [order::SIZE, ref size @ ..] => {
+                        news = false;
+                        if let Some((w, h)) = pair(size) {
+                            film.set_size(w, h);
+                        }
+                    }
                     _ => news = false,
                 }
             }
-            Err(SysError::TimedOut) if !playing && to.try_send(&[0]) == Err(SysError::Closed) => return Ok(()),
             Err(SysError::TimedOut) => {}
             Err(_) => return Ok(()),
         }
-        if player.playing() && !player.fill()? {
-            player.play(false)?;
+        if !film.playing() && time_ms() >= looked + LOOK_MS {
+            looked = time_ms();
+            if to.try_send(&[0]) == Err(SysError::Closed) {
+                return Ok(());
+            }
+        }
+        let goes_on = film.tick()?;
+        if !unseen {
+            if let Some(picture) = film.picture() {
+                let (w, h) = picture.size;
+                match to.try_send_with(&[&[report::PICTURE], &w.to_le_bytes()[..], &h.to_le_bytes()].concat(), picture.pixels) {
+                    Ok(()) => unseen = true,
+                    Err(SysError::Closed) => return Ok(()),
+                    Err(_) => {}
+                }
+            }
+        }
+        if film.playing() && !goes_on {
+            film.play(false)?;
             ended = true;
             to.send(&[report::ENDED]).map_err(gone)?;
-        } else if news || player.playing() && time_ms() >= told + TELL_MS {
+        } else if news || film.playing() && time_ms() >= told + TELL_MS {
             told = time_ms();
-            to.send(&[&[report::TIME], &player.position_ms().to_le_bytes()[..], &[player.playing() as u8]].concat()).map_err(gone)?;
+            to.send(&[&[report::TIME], &film.position_ms().to_le_bytes()[..], &[film.playing() as u8]].concat()).map_err(gone)?;
         }
     }
 }

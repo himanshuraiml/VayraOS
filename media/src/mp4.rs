@@ -3,13 +3,17 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::webm::Block;
 use crate::{read_exactly, Source};
 
 /// Of all tables together: enough for a day.
 const MAX_PACKETS: u64 = 5 << 20;
 const MAX_BOXES: usize = 1000;
 const MAX_TEXT: u64 = 64 * 1024;
-const DAMAGED: &str = "this M4A file is damaged";
+const DAMAGED: &str = "this MP4 file is damaged";
+const NO_SOUND: &str = "there is no sound in this file";
+/// Pictures of one film: more than four hours of 60 a second.
+const MAX_PICTURES: usize = 1 << 20;
 
 type Result<T> = core::result::Result<T, String>;
 
@@ -80,28 +84,43 @@ fn table(source: &mut impl Source, at: Option<(u64, u64)>, before: u64, len: u64
     if all.len() as u64 == count * len { Ok(all) } else { Err(DAMAGED.into()) }
 }
 
-impl Mp4 {
-    pub fn open(source: &mut impl Source) -> Result<Self> {
-        let whole = (0, source.size());
-        let movie = find(source, whole, &[b"moov"])?.ok_or(DAMAGED)?;
-        for (name, from, to) in parts(source, movie.0, movie.1)? {
-            if name != *b"trak" {
-                continue;
-            }
-            let track = (from, to);
-            let kind = find(source, track, &[b"mdia", b"hdlr"])?;
-            if let Some((from, _)) = kind {
-                if read_exactly(source, from + 8, 4)? == b"soun" {
-                    return Self::track(source, movie, track);
-                }
+/// The box with everything, and the first track of a kind.
+#[allow(clippy::type_complexity)]
+fn track_of(source: &mut impl Source, wanted: &[u8; 4]) -> Result<Option<((u64, u64), (u64, u64))>> {
+    let whole = (0, source.size());
+    let movie = find(source, whole, &[b"moov"])?.ok_or(DAMAGED)?;
+    for (name, from, to) in parts(source, movie.0, movie.1)? {
+        if name != *b"trak" {
+            continue;
+        }
+        if let Some((place, _)) = find(source, (from, to), &[b"mdia", b"hdlr"])? {
+            if read_exactly(source, place + 8, 4)? == wanted {
+                return Ok(Some((movie, (from, to))));
             }
         }
-        Err("there is no sound in this file".into())
     }
+    Ok(None)
+}
 
-    fn track(source: &mut impl Source, movie: (u64, u64), track: (u64, u64)) -> Result<Self> {
+impl Mp4 {
+    pub fn open(source: &mut impl Source) -> Result<Self> {
+        let (movie, track) = track_of(source, b"soun")?.ok_or(NO_SOUND)?;
         let tables = find(source, track, &[b"mdia", b"minf", b"stbl"])?.ok_or(DAMAGED)?;
         let config = Self::config(source, tables)?;
+        let mut own = Self::places(source, tables)?;
+        own.config = config;
+        if own.sizes.is_empty() || own.chunks.is_empty() {
+            return Err(NO_SOUND.into());
+        }
+        own.edits(source, movie, track)?;
+        if own.skip == 0 && own.length.is_none() {
+            own.edits_of_itunes(source)?;
+        }
+        Ok(own)
+    }
+
+    /// Where the packets of a track are.
+    fn places(source: &mut impl Source, tables: (u64, u64)) -> Result<Self> {
         let mut get = |name| find(source, tables, &[name]);
         let (sizes_at, groups_at, near, far) = (get(b"stsz")?, get(b"stsc")?, get(b"stco")?, get(b"co64")?);
         // All can have the same size, which stands before the table then.
@@ -132,15 +151,7 @@ impl Mp4 {
             chunks.push((place, first as u32));
             first += count;
         }
-        if sizes.is_empty() || chunks.is_empty() {
-            return Err("there is no sound in this file".into());
-        }
-        let mut own = Self { config, sizes, chunks, next: 0, place: None, skip: 0, length: None };
-        own.edits(source, movie, track)?;
-        if own.skip == 0 && own.length.is_none() {
-            own.edits_of_itunes(source)?;
-        }
-        Ok(own)
+        Ok(Self { config: Vec::new(), sizes, chunks, next: 0, place: None, skip: 0, length: None })
     }
 
     /// What of the sound is really meant to be heard.
@@ -239,6 +250,92 @@ impl Mp4 {
 
     pub fn go_to(&mut self, packet: u64) {
         (self.next, self.place) = (packet as usize, None);
+    }
+}
+
+/// What a file says about its pictures.
+pub struct Kind {
+    pub kind: [u8; 4],
+    pub size: (u32, u32),
+    pub config: Vec<u8>,
+}
+
+/// The pictures of a film.
+pub struct Pictures {
+    places: Mp4,
+    /// When each is shown, in milliseconds.
+    times: Vec<u32>,
+    /// Those with which one can start, from 0 on. `None`: all.
+    keys: Option<Vec<u32>>,
+    /// In milliseconds.
+    pub length: Option<u64>,
+}
+
+impl Pictures {
+    /// `None` if it has none.
+    pub fn open(source: &mut impl Source) -> Result<Option<(Self, Kind)>> {
+        let Some((movie, track)) = track_of(source, b"vide")? else { return Ok(None) };
+        let tables = find(source, track, &[b"mdia", b"minf", b"stbl"])?.ok_or(DAMAGED)?;
+        let (from, to) = find(source, tables, &[b"stsd"])?.ok_or(DAMAGED)?;
+        let (kind, from, to) = *parts(source, from + 8, to)?.first().ok_or(DAMAGED)?;
+        let size = read_exactly(source, from + 24, 4)?;
+        let size = (number(size.get(..2).ok_or(DAMAGED)?) as u32, number(size.get(2..).ok_or(DAMAGED)?) as u32);
+        let config = match find(source, (from + 78, to), &[b"av1C"]) {
+            Ok(Some((from, to))) => read_exactly(source, from, (to - from).min(MAX_TEXT) as usize)?,
+            _ => Vec::new(),
+        };
+        let mut places = Mp4::places(source, tables)?;
+        places.edits(source, movie, track)?;
+        let count = places.sizes.len().min(MAX_PICTURES);
+        places.sizes.truncate(count);
+
+        let head = find(source, track, &[b"mdia", b"mdhd"])?.ok_or(DAMAGED)?;
+        let head = read_exactly(source, head.0, 24)?;
+        let at = if head.first() == Some(&1) { 20 } else { 12 };
+        let steps = head.get(at..at + 4).map(number).filter(|s| *s > 0).ok_or(DAMAGED)?;
+        let ms = |time: u64| (time as u128 * 1000 / steps as u128).min(u32::MAX as u128) as u32;
+        // Both say how many follow with the same value.
+        let runs = |all: Vec<u8>| all.chunks_exact(8).map(|b| (number(&b[..4]), number(&b[4..]))).collect::<Vec<_>>();
+        let lasts = find(source, tables, &[b"stts"])?;
+        let lasts = runs(table(source, lasts, 8, 8)?);
+        let later = match find(source, tables, &[b"ctts"])? {
+            Some(at) => runs(table(source, Some(at), 8, 8)?),
+            None => Vec::new(),
+        };
+        let each = |runs: Vec<(u64, u64)>| runs.into_iter().flat_map(|(count, value)| core::iter::repeat_n(value, count.min(MAX_PICTURES as u64) as usize));
+        let (mut time, mut times) = (0u64, Vec::with_capacity(count));
+        let mut later = each(later);
+        for last in each(lasts).take(count) {
+            // It may be negative.
+            let shift = later.next().unwrap_or(0) as u32 as i32 as i64;
+            times.push(ms(time.saturating_add_signed(shift).saturating_sub(places.skip)));
+            time = time.saturating_add(last);
+        }
+        let keys = match find(source, tables, &[b"stss"])? {
+            Some(at) => {
+                let mut keys: Vec<u32> = table(source, Some(at), 8, 4)?.chunks_exact(4).map(|b| (number(b) as u32).saturating_sub(1)).collect();
+                keys.sort_unstable();
+                Some(keys)
+            }
+            None => None,
+        };
+        let length = Some(ms(places.length.unwrap_or(time.saturating_sub(places.skip))) as u64).filter(|l| *l > 0);
+        Ok(Some((Self { places, times, keys, length }, Kind { kind, size, config })))
+    }
+
+    pub fn next(&mut self) -> Option<Block> {
+        let i = self.places.next;
+        let time = *self.times.get(i)? as u64;
+        let (at, len) = self.places.packet()?;
+        let is_key = self.keys.as_ref().is_none_or(|k| k.binary_search(&(i as u32)).is_ok());
+        Some(Block { time, is_key, at, len })
+    }
+
+    /// To the last one with which one can start and that is not later than this.
+    pub fn seek(&mut self, ms: u64) {
+        let i = self.times.partition_point(|t| *t as u64 <= ms).saturating_sub(1) as u32;
+        let i = self.keys.as_ref().map_or(i, |k| k.partition_point(|k| *k <= i).checked_sub(1).map_or(0, |at| k[at]));
+        self.places.go_to(i as u64);
     }
 }
 

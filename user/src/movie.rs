@@ -1,0 +1,484 @@
+//! Playing films: the sound with a [`Player`], the pictures with `webvideo`, which decodes them
+//! with large code from elsewhere and can do nothing else. What time it is, the sound says; a
+//! film without any has its own clock.
+
+use alloc::collections::VecDeque;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use vayra_media::{Codec, Movie, Packet, Sound, Source};
+
+use crate::env::{pipe, Command};
+use crate::scripts::send_bytes;
+use crate::sound::Player;
+use crate::{free_memory, kill, time_ms, wait, Cap, SysError};
+
+/// To `webvideo`.
+pub mod order {
+    /// A [`super::Job`] and the packet.
+    pub const PACKET: u8 = 1;
+    /// Nothing, only to see whether it is still there.
+    pub const LOOK: u8 = 2;
+}
+
+/// From `webvideo`.
+pub mod report {
+    /// Generation (`u32`), time (`u64`), width and height (`u32`). Attached: the pixels.
+    pub const PICTURE: u8 = 1;
+    /// A packet is dealt with.
+    pub const DONE: u8 = 2;
+}
+
+pub const PICTURE_LEN: usize = 21;
+
+/// What to do with a packet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Job {
+    /// Comes back with the picture: those from before the user went elsewhere do not count.
+    pub generation: u32,
+    /// In milliseconds.
+    pub time: u64,
+    /// Only needed for the next ones.
+    pub hidden: bool,
+    /// How large it will be shown; it need not be much larger.
+    pub size: (u32, u32),
+}
+
+const JOB_LEN: usize = 21;
+
+impl Job {
+    fn write(&self, packet: &[u8]) -> Vec<u8> {
+        let mut all = Vec::with_capacity(JOB_LEN + packet.len());
+        all.extend(self.generation.to_le_bytes());
+        all.extend(self.time.to_le_bytes());
+        all.push(self.hidden as u8);
+        all.extend((self.size.0 as u32).to_le_bytes());
+        all.extend((self.size.1 as u32).to_le_bytes());
+        all.extend_from_slice(packet);
+        all
+    }
+
+    pub fn read(content: &[u8]) -> Option<(Self, &[u8])> {
+        let (head, packet) = content.split_first_chunk::<JOB_LEN>()?;
+        let short = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let time = u64::from_le_bytes(head[4..12].try_into().ok()?);
+        Some((Self { generation: short(0), time, hidden: head[12] != 0, size: (short(13), short(17)) }, packet))
+    }
+}
+
+/// Packets that the decoder has at the same time, and pictures made in advance.
+const MAX_AT_WORK: usize = 3;
+const MAX_READY: usize = 8;
+/// Of what is made in advance.
+const MAX_BYTES: u64 = 64 << 20;
+/// This far behind, it goes on with the next picture that needs none before it.
+const FAR_BEHIND_MS: u64 = 1000;
+/// Even if it is always too slow, something is seen so often.
+const AT_LEAST_MS: u64 = 250;
+/// After so long without news it looks whether the decoder is still there.
+const QUIET_MS: u64 = 1000;
+/// Until it is said how large the film is shown.
+const USUAL_SIZE: (u32, u32) = (1280, 720);
+
+/// A picture, `0xFFRRGGBB` for each pixel, in shared memory.
+pub struct Shown {
+    time: u64,
+    pub size: (u32, u32),
+    pub pixels: Cap,
+}
+
+impl Shown {
+    fn bytes(&self) -> u64 {
+        self.size.0 as u64 * self.size.1 as u64 * 4
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        let _ = self.pixels.close();
+    }
+}
+
+/// The decoder. It ends with this.
+struct Decoder {
+    pid: u64,
+    reports: Cap,
+    orders: Cap,
+}
+
+impl Decoder {
+    fn start(codec: Codec) -> Result<Self, SysError> {
+        let (theirs, reports) = pipe()?;
+        let (orders, inbox) = pipe()?;
+        let args = [match codec {
+            Codec::Av1 => "av1",
+            Codec::Vp8 => "vp8",
+            Codec::Vp9 => "vp9",
+        }
+        .into()];
+        let command = Command {
+            console: Some(theirs),
+            inbox: Some(inbox),
+            files: None,
+            network: None,
+            sound: None,
+            link: None,
+            windows: None,
+            ..Command::new("webvideo", &args)
+        };
+        let pid = command.start();
+        // From here on only the program has these, so its end is noticed.
+        let _ = (theirs.close(), inbox.close());
+        if pid.is_err() {
+            let _ = (reports.close(), orders.close());
+        }
+        Ok(Self { pid: pid?, reports, orders })
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = kill(self.pid);
+        let _ = wait(self.pid);
+        let _ = (self.reports.close(), self.orders.close());
+    }
+}
+
+struct Pictures<S> {
+    movie: Movie,
+    source: S,
+    /// `None` once it has failed.
+    decoder: Option<Decoder>,
+    generation: u32,
+    /// The next packet, read already to know when it is.
+    ahead: Option<Packet>,
+    at_end: bool,
+    at_work: usize,
+    /// When the decoder last said something.
+    heard: u64,
+    ready: VecDeque<Shown>,
+    /// Nothing was shown since it went to another place.
+    is_new: bool,
+    /// Times of the last packet, of the last one that is to be seen, and of the last jump.
+    last: u64,
+    seen: u64,
+    jumped: u64,
+    size: (u32, u32),
+}
+
+impl<S: Source> Pictures<S> {
+    fn open(mut source: S) -> Result<Option<Self>, String> {
+        let Some(movie) = Movie::open(&mut source)? else { return Ok(None) };
+        let decoder = Decoder::start(movie.codec).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))?;
+        Ok(Some(Self {
+            movie,
+            source,
+            decoder: Some(decoder),
+            generation: 0,
+            ahead: None,
+            at_end: false,
+            at_work: 0,
+            heard: time_ms(),
+            ready: VecDeque::new(),
+            is_new: true,
+            last: 0,
+            seen: 0,
+            jumped: 0,
+            size: USUAL_SIZE,
+        }))
+    }
+
+    /// Everything was shown, or nothing more will be.
+    fn is_over(&self) -> bool {
+        self.decoder.is_none() || self.at_end && self.ahead.is_none() && self.at_work == 0 && self.ready.is_empty()
+    }
+
+    /// It is not known yet what comes next.
+    fn is_waiting(&self) -> bool {
+        self.ready.is_empty() && !self.is_over()
+    }
+
+    fn seek(&mut self, ms: u64) -> Result<(), String> {
+        self.movie.seek(&mut self.source, ms)?;
+        self.generation = self.generation.wrapping_add(1);
+        self.ready.clear();
+        (self.ahead, self.at_end, self.is_new) = (None, false, true);
+        (self.last, self.seen, self.jumped) = (ms, ms, ms);
+        Ok(())
+    }
+
+    /// Nothing in a report is trusted.
+    fn says(&mut self, message: &[u8], cap: Option<Cap>) {
+        self.heard = time_ms();
+        match message.first() {
+            Some(&report::DONE) => self.at_work = self.at_work.saturating_sub(1),
+            Some(&report::PICTURE) if message.len() == PICTURE_LEN => {
+                let short = |at: usize| u32::from_le_bytes([message[at], message[at + 1], message[at + 2], message[at + 3]]);
+                let time = short(5) as u64 | (short(9) as u64) << 32;
+                let Some(pixels) = cap else { return };
+                let picture = Shown { time, size: (short(13), short(17)), pixels };
+                if short(1) == self.generation && self.ready.len() < MAX_READY * 2 {
+                    self.ready.push_back(picture);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(cap) = cap {
+            let _ = cap.close();
+        }
+    }
+
+    /// Gives the decoder more to do. `now`: what is heard.
+    fn pump(&mut self, now: u64) -> Result<(), String> {
+        let Some(orders) = self.decoder.as_ref().map(|d| d.orders) else { return Ok(()) };
+        if self.at_work > 0 && time_ms() > self.heard + QUIET_MS {
+            self.heard = time_ms();
+            if orders.try_send(&[order::LOOK, 0]) == Err(SysError::Closed) {
+                self.decoder = None;
+                return Err("the decoder has stopped".into());
+            }
+        }
+        if now > self.last + FAR_BEHIND_MS && now > self.jumped + FAR_BEHIND_MS && !self.at_end {
+            self.jump(now)?;
+        }
+        while self.at_work < MAX_AT_WORK && self.has_room() {
+            let packet = match self.ahead.take() {
+                Some(packet) => packet,
+                None if self.at_end => break,
+                None => match self.movie.next(&mut self.source)? {
+                    Some(packet) => packet,
+                    None => {
+                        self.at_end = true;
+                        break;
+                    }
+                },
+            };
+            self.ahead = self.movie.next(&mut self.source)?;
+            self.at_end = self.ahead.is_none();
+            // Nobody would see it, as the next one is shown already.
+            let late = self.ahead.as_ref().is_some_and(|a| a.time <= now);
+            let hidden = late && (self.is_new || packet.time < self.seen + AT_LEAST_MS);
+            if !hidden {
+                self.seen = packet.time;
+            }
+            self.last = packet.time;
+            let job = Job { generation: self.generation, time: packet.time, hidden, size: self.size };
+            let data = self.movie.load(&mut self.source, &packet)?;
+            match send_bytes(orders, order::PACKET, &job.write(&data), false) {
+                Ok(()) => self.at_work += 1,
+                Err(SysError::Closed) => {
+                    self.decoder = None;
+                    return Err("the decoder has stopped".into());
+                }
+                // Damage that heals with the next complete picture.
+                Err(_) => {}
+            }
+            if self.at_work == 1 {
+                self.heard = time_ms();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether one more picture can be made in advance.
+    fn has_room(&self) -> bool {
+        let count = (self.ready.len() + self.at_work) as u64;
+        let each = self.ready.back().map_or(0, Shown::bytes);
+        // The rest of the memory is for others.
+        let most = MAX_BYTES.min((free_memory() + self.ready.len() as u64 * each) / 4);
+        count < 2 || count < MAX_READY as u64 && (count + 1) * each <= most
+    }
+
+    /// Goes on with a later packet if one can start there.
+    fn jump(&mut self, now: u64) -> Result<(), String> {
+        self.jumped = now;
+        let last = self.last;
+        self.movie.seek(&mut self.source, now)?;
+        loop {
+            self.ahead = self.movie.next(&mut self.source)?;
+            // Otherwise it stays where it was.
+            if self.ahead.as_ref().is_none_or(|a| a.time > last) {
+                self.at_end = self.ahead.is_none();
+                return Ok(());
+            }
+        }
+    }
+
+    /// The picture for this time if it is not seen yet; what is older is left out.
+    fn due(&mut self, now: u64) -> Option<Shown> {
+        while self.ready.get(1).is_some_and(|p| p.time <= now) {
+            self.ready.pop_front();
+        }
+        if self.is_new || self.ready.front()?.time <= now {
+            let picture = self.ready.pop_front()?;
+            self.is_new = false;
+            return Some(picture);
+        }
+        None
+    }
+}
+
+/// So that sound and pictures read the same file.
+struct Shared<S>(Rc<RefCell<S>>);
+
+impl<S> Clone for Shared<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S: Source> Source for Shared<S> {
+    fn size(&self) -> u64 {
+        self.0.borrow().size()
+    }
+
+    fn read(&mut self, at: u64) -> Result<Vec<u8>, String> {
+        self.0.borrow_mut().read(at)
+    }
+}
+
+/// A film, or only sound. [`Self::tick`] must be called several times a second while it plays.
+pub struct Film<S> {
+    sound: Option<Player<Shared<S>>>,
+    /// The sound can be shorter than the pictures.
+    sound_over: bool,
+    pictures: Option<Pictures<Shared<S>>>,
+    /// Without sound: where it is, and when that was.
+    clock: (u64, u64),
+    playing: bool,
+    /// Why there are no pictures, or no sound.
+    pub lacks: Option<String>,
+}
+
+impl<S: Source> Film<S> {
+    pub fn open(source: S) -> Result<Self, String> {
+        let source = Shared(Rc::new(RefCell::new(source)));
+        let pictures = Pictures::open(source.clone());
+        let sound = Sound::open(source).and_then(Player::of);
+        let (sound, pictures, lacks) = match (sound, pictures) {
+            (Ok(sound), Ok(pictures)) => (Some(sound), pictures, None),
+            (Ok(sound), Err(why)) => (Some(sound), None, Some(why)),
+            (Err(why), Ok(Some(pictures))) => (None, Some(pictures), Some(why)),
+            (Err(why), Ok(None)) | (Err(_), Err(why)) => return Err(why),
+        };
+        Ok(Self { sound, sound_over: false, pictures, clock: (0, 0), playing: false, lacks })
+    }
+
+    /// Of its pictures, if it has any.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.pictures.as_ref().map(|p| p.movie.size)
+    }
+
+    pub fn length_ms(&self) -> Option<u64> {
+        self.sound.as_ref().and_then(Player::length_ms).max(self.pictures.as_ref().and_then(|p| p.movie.length))
+    }
+
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        match &self.sound {
+            Some(sound) if !self.sound_over => sound.position_ms(),
+            _ => self.clock.0,
+        }
+    }
+
+    /// How large its pictures are shown.
+    pub fn set_size(&mut self, w: u32, h: u32) {
+        if let Some(p) = &mut self.pictures {
+            p.size = (w.clamp(1, 8192), h.clamp(1, 8192));
+        }
+    }
+
+    pub fn set_volume(&mut self, percent: u8) -> Result<(), String> {
+        self.sound.as_mut().map_or(Ok(()), |s| s.set_volume(percent))
+    }
+
+    pub fn play(&mut self, on: bool) -> Result<(), String> {
+        self.playing = on;
+        self.clock.1 = time_ms();
+        match &mut self.sound {
+            Some(sound) if !self.sound_over => sound.play(on),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
+        let ms = self.length_ms().map_or(ms, |l| ms.min(l));
+        self.clock = (ms, time_ms());
+        if let Some(sound) = &mut self.sound {
+            sound.seek_ms(ms)?;
+            let was_over = core::mem::take(&mut self.sound_over);
+            if was_over && self.playing {
+                sound.play(true)?;
+            }
+        }
+        match &mut self.pictures {
+            Some(pictures) => pictures.seek(ms),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads on. `false` once everything was heard and seen.
+    pub fn tick(&mut self) -> Result<bool, String> {
+        let now = time_ms();
+        let since = now.saturating_sub(core::mem::replace(&mut self.clock.1, now));
+        let is_waiting = self.pictures.as_ref().is_some_and(Pictures::is_waiting);
+        match &mut self.sound {
+            Some(sound) if !self.sound_over => {
+                if self.playing && !sound.fill()? {
+                    self.clock.0 = sound.position_ms();
+                    self.sound_over = true;
+                    sound.play(false)?;
+                }
+            }
+            // It waits for pictures that are not there yet.
+            _ if self.playing && !is_waiting => self.clock.0 += since,
+            _ => {}
+        }
+        let at = self.position_ms();
+        if let Some(pictures) = &mut self.pictures {
+            if let Err(why) = pictures.pump(at) {
+                // The sound can go on.
+                if self.sound.is_none() {
+                    return Err(why);
+                }
+                self.lacks = Some(why);
+                self.pictures = None;
+            }
+        }
+        let is_heard = self.sound.is_none() || self.sound_over;
+        let is_seen = self.pictures.as_ref().is_none_or(|p| p.is_over() && (self.sound.is_some() || at >= p.movie.length.unwrap_or(0).max(p.last)));
+        Ok(!(is_heard && is_seen))
+    }
+
+    /// The picture to show from now on. Those that nobody asked for in time are left out.
+    pub fn picture(&mut self) -> Option<Shown> {
+        let at = self.position_ms();
+        self.pictures.as_mut()?.due(at)
+    }
+
+    /// In how many milliseconds the next picture is to be shown.
+    pub fn next_in(&self) -> Option<u64> {
+        let next = self.pictures.as_ref()?.ready.front()?;
+        Some(next.time.saturating_sub(self.position_ms()))
+    }
+
+    /// Where the decoder reports, to be waited for together with what else can happen.
+    pub fn reports(&self) -> Option<Cap> {
+        Some(self.pictures.as_ref()?.decoder.as_ref()?.reports)
+    }
+
+    /// Something came from there.
+    pub fn says(&mut self, message: &[u8], cap: Option<Cap>) {
+        match (&mut self.pictures, cap) {
+            (Some(p), cap) => p.says(message, cap),
+            (None, Some(cap)) => drop(cap.close()),
+            _ => {}
+        }
+    }
+}

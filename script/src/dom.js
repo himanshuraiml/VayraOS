@@ -1005,16 +1005,18 @@ Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ER
 /** By element; the Browser loads and plays the sound and says how it goes on. */
 const heard = new Map();
 /** `at` is in seconds, at the time `since`; `url` what is loaded; `on` whether it is heard now. */
-const mediaOf = (n) => { let m = n._$m; if (!m) hide(n, { _$m: m = { url: '', gone: false, at: 0, since: 0, on: false, paused: true, ended: false, length: NaN, volume: 1, muted: n._$a.has('muted'), rate: 1, ready: 0, error: null, done: [] } }); return m; };
+const mediaOf = (n) => { let m = n._$m; if (!m) hide(n, { _$m: m = { url: '', gone: false, at: 0, since: 0, on: false, paused: true, ended: false, length: NaN, size: [0, 0], volume: 1, muted: n._$a.has('muted'), rate: 1, ready: 0, error: null, done: [] } }); return m; };
 const playable = (type) => {
   type = String(type).toLowerCase();
   if (/^audio\/(mpeg|mp3|wav|wave|x-wav|flac|x-flac|aac|aacp|x-m4a)\b/.test(type)) return 'probably';
-  if (/^audio\/(mp4|ogg)\b|^application\/ogg/.test(type)) { const codec = /codecs\s*=\s*"?([^"]*)/.exec(type)?.[1]; return codec === undefined ? 'maybe' : /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|flac)$/.test(codec.trim()) ? 'probably' : ''; }
+  if (/^audio\/(mp4|ogg|webm)\b|^video\/(mp4|webm)\b|^application\/ogg/.test(type)) { const codecs = /codecs\s*=\s*["']?([^"']*)/.exec(type)?.[1]; return codecs === undefined ? 'maybe' : codecs.split(',').every((c) => /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|flac)$|^(vp8|vp9|vp09|vp08|av01)(\.|$)/.test(c.trim())) ? 'probably' : ''; }
   return '';
 };
 const mediaUrl = (n) => {
   if (n._$a.get('src')) return n.src;
-  const source = n._$c.find((c) => c._$tag === 'source' && c._$a.get('src') && (!c._$a.get('type') || playable(c._$a.get('type')) || n._$tag === 'video' && /^video\/mp4/.test(c._$a.get('type'))));
+  // What is only called MP4 often has pictures that cannot be shown, but then there is still its sound.
+  const type = (c) => (c._$a.get('type') ?? '').trim(), all = n._$c.filter((c) => c._$tag === 'source' && c._$a.get('src'));
+  const source = all.find((c) => type(c) !== 'video/mp4' && (!type(c) || playable(type(c)))) ?? all.find((c) => n._$tag === 'video' && /^video\/mp4/.test(type(c)));
   return source ? absolute(source._$a.get('src')) : '';
 };
 const loudness = (n, m) => ask(ASK.MEDIA, join(n._$k, 'volume', m.muted ? 0 : Math.round(m.volume * 100)));
@@ -1075,7 +1077,8 @@ for (const [name, get, set] of [
 ]) Object.defineProperty(Media.prototype, name, { get() { return get(mediaOf(this)); }, set(v) { set?.(mediaOf(this), v, this); }, configurable: true, enumerable: true });
 const Video = kind('HTMLVideoElement', 'video', Media); kind('HTMLAudioElement', 'audio', Media);
 reflect(Video, '', 'disablePictureInPicture', 'width height', 'poster');
-hide(Video.prototype, { videoWidth: 0, videoHeight: 0, requestPictureInPicture() { return Promise.reject(problem('NotSupportedError', 'This Browser shows no films')); } });
+hide(Video.prototype, { requestPictureInPicture() { return Promise.reject(problem('NotSupportedError', 'This Browser shows films only in their page')); } });
+for (const [name, i] of [['videoWidth', 0], ['videoHeight', 1]]) Object.defineProperty(Video.prototype, name, { get() { return mediaOf(this).size[i]; }, configurable: true, enumerable: true });
 const Details = kind('HTMLDetailsElement', 'details');
 reflect(Details, 'name', 'open');
 const Dialog = kind('HTMLDialogElement', 'dialog');
@@ -2628,15 +2631,15 @@ const tell = {
     try { value = unpack(data); } catch { type = 'messageerror'; }
     send(g, type, { data: value, origin, source }, MessageEvent);
   },
-  MEDIA(key, what, a, b) {
+  MEDIA(key, what, a, b, c) {
     const n = heard.get(+key) ?? find(key);
     if (!n || !(n instanceof Media)) return;
     const m = mediaOf(n);
     // The user may have pressed its controls before a script did anything.
     if (!m.url) { m.url = mediaUrl(n); heard.set(n._$k, n); }
     if (what === 'ready') {
-      m.length = a === '' ? Infinity : +a / 1000; m.ready = 4;
-      for (const e of ['durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough']) send(n, e);
+      m.length = a === '' ? Infinity : +a / 1000; m.ready = 4; m.size = [+b || 0, +c || 0];
+      for (const e of [...(m.size[0] ? ['resize'] : []), 'durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough']) send(n, e);
     } else if (what === 'time') {
       const on = b === '1', was = m.on;
       if (Math.abs(+a / 1000 - m.at) > 0.001 || on || !m.paused) { m.at = +a / 1000; m.since = now(); }

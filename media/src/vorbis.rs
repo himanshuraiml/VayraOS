@@ -622,16 +622,22 @@ impl Setup {
     }
 }
 
-pub struct Vorbis {
-    ogg: Ogg,
+/// Decodes packets, wherever they come from.
+pub struct Packets {
+    pub rate: u32,
     setup: Setup,
     /// For short and long blocks.
     transforms: [Transform; 2],
     loudness: [f32; 256],
-    /// Where the sound begins in the file.
-    start: u64,
     /// The second half of the last block, for each channel.
     last: Vec<Vec<f32>>,
+}
+
+pub struct Vorbis {
+    ogg: Ogg,
+    packets: Packets,
+    /// Where the sound begins in the file.
+    start: u64,
     /// Samples made since the start, if that is known.
     made: Option<u64>,
     packet: Vec<u8>,
@@ -645,73 +651,37 @@ pub fn comments(source: &mut impl Source) -> Result<Vec<u8>, String> {
     Ok(packet.strip_prefix(b"\x03vorbis").unwrap_or(&[]).to_vec())
 }
 
-impl Vorbis {
-    pub fn open(source: &mut impl Source) -> Result<(Self, Facts), String> {
-        let damaged = || String::from("this OGG file is damaged");
-        let (mut ogg, mut packet) = (Ogg::open(source)?, Vec::new());
-        ogg.packet(source, &mut packet)?.ok_or_else(damaged)?;
-        let Some(head) = packet.strip_prefix(b"\x01vorbis").filter(|h| h.len() >= 23) else {
-            let kind = if packet.starts_with(b"OpusHead") { "Opus" } else { "another kind of sound" };
-            return Err(alloc::format!("this OGG file contains {kind}, only Vorbis can be played"));
-        };
+impl Packets {
+    /// `None` if these first and third packets are not right.
+    pub fn new(first: &[u8], third: &[u8]) -> Option<Self> {
+        let head = first.strip_prefix(b"\x01vorbis").filter(|h| h.len() >= 23)?;
         let channels = head[4] as usize;
         let rate = u32::from_le_bytes([head[5], head[6], head[7], head[8]]);
         let (short, long) = (head[21] & 15, head[21] >> 4);
         if !(1..=MAX_CHANNELS).contains(&channels) || !(1000..=700_000).contains(&rate) || !(6 <= short && short <= long && long <= 13) {
-            return Err(damaged());
+            return None;
         }
-        ogg.packet(source, &mut packet)?;
-        ogg.packet(source, &mut packet)?;
-        let setup = Setup::read(&packet, channels).ok_or_else(damaged)?;
-        let start = ogg.next_page();
-        let length = ogg.length(source)?;
+        let setup = Setup::read(third, channels)?;
         let mut loudness = [0.0; 256];
         // From almost nothing to 1 in equal steps for the ear.
         loudness.iter_mut().enumerate().for_each(|(i, l)| *l = libm::pow(1.0649863e-7, (255 - i) as f64 / 255.0) as f32);
-        let vorbis = Self {
-            ogg,
-            setup,
-            transforms: [Transform::new(1 << short), Transform::new(1 << long)],
-            loudness,
-            start,
-            last: Vec::new(),
-            made: Some(0),
-            packet,
-        };
-        Ok((vorbis, Facts { rate, length: length.filter(|l| *l > 0) }))
+        Some(Self { rate, setup, transforms: [Transform::new(1 << short), Transform::new(1 << long)], loudness, last: Vec::new() })
     }
 
-    pub fn seek(&mut self, source: &mut impl Source, to: u64) -> u64 {
+    /// The next one does not follow on the last one.
+    pub fn restart(&mut self) {
         self.last.clear();
-        let from = self.ogg.seek(source, self.start, to).unwrap_or_else(|_| {
-            self.ogg.go_to(self.start);
-            0
-        });
-        self.made = (from == 0).then_some(0);
-        from
     }
 
-    /// One packet. Damaged ones are left out.
-    pub fn read(&mut self, source: &mut impl Source, out: &mut Vec<Pair>) -> Result<bool, String> {
-        let Some(end) = self.ogg.packet(source, &mut self.packet)? else { return Ok(false) };
-        let before = out.len();
-        if self.block(out).is_none() {
+    /// Damaged ones give nothing.
+    pub fn read(&mut self, packet: &[u8], out: &mut Vec<Pair>) {
+        if self.block(packet, out).is_none() {
             self.last.clear();
         }
-        self.made = self.made.map(|m| m + (out.len() - before) as u64);
-        if let Some(end) = end {
-            // The last block is rarely needed up to its end.
-            let too_much = self.made.map_or(0, |m| m.saturating_sub(end.position)) as usize;
-            if end.is_last {
-                out.truncate(out.len() - too_much.min(out.len() - before));
-            }
-            self.made = Some(end.position);
-        }
-        Ok(true)
     }
 
-    fn block(&mut self, out: &mut Vec<Pair>) -> Option<()> {
-        let mut bits = Bits { data: &self.packet, at: 0 };
+    fn block(&mut self, packet: &[u8], out: &mut Vec<Pair>) -> Option<()> {
+        let mut bits = Bits { data: packet, at: 0 };
         if bits.flag()? {
             return Some(()); // Not sound.
         }
@@ -796,6 +766,53 @@ impl Vorbis {
         now.iter_mut().for_each(|n| drop(n.drain(..size / 2)));
         self.last = now;
         Some(())
+    }
+}
+
+impl Vorbis {
+    pub fn open(source: &mut impl Source) -> Result<(Self, Facts), String> {
+        let damaged = || String::from("this OGG file is damaged");
+        let (mut ogg, mut packet) = (Ogg::open(source)?, Vec::new());
+        ogg.packet(source, &mut packet)?.ok_or_else(damaged)?;
+        if !packet.starts_with(b"\x01vorbis") {
+            let kind = if packet.starts_with(b"OpusHead") { "Opus" } else { "another kind of sound" };
+            return Err(alloc::format!("this OGG file contains {kind}, only Vorbis can be played"));
+        }
+        let first = core::mem::take(&mut packet);
+        ogg.packet(source, &mut packet)?;
+        ogg.packet(source, &mut packet)?;
+        let packets = Packets::new(&first, &packet).ok_or_else(damaged)?;
+        let start = ogg.next_page();
+        let length = ogg.length(source)?;
+        let rate = packets.rate;
+        Ok((Self { ogg, packets, start, made: Some(0), packet }, Facts { rate, length: length.filter(|l| *l > 0) }))
+    }
+
+    pub fn seek(&mut self, source: &mut impl Source, to: u64) -> u64 {
+        self.packets.restart();
+        let from = self.ogg.seek(source, self.start, to).unwrap_or_else(|_| {
+            self.ogg.go_to(self.start);
+            0
+        });
+        self.made = (from == 0).then_some(0);
+        from
+    }
+
+    /// One packet. Damaged ones are left out.
+    pub fn read(&mut self, source: &mut impl Source, out: &mut Vec<Pair>) -> Result<bool, String> {
+        let Some(end) = self.ogg.packet(source, &mut self.packet)? else { return Ok(false) };
+        let before = out.len();
+        self.packets.read(&self.packet, out);
+        self.made = self.made.map(|m| m + (out.len() - before) as u64);
+        if let Some(end) = end {
+            // The last block is rarely needed up to its end.
+            let too_much = self.made.map_or(0, |m| m.saturating_sub(end.position)) as usize;
+            if end.is_last {
+                out.truncate(out.len() - too_much.min(out.len() - before));
+            }
+            self.made = Some(end.position);
+        }
+        Ok(true)
     }
 }
 

@@ -1366,10 +1366,14 @@ impl Browser {
             return;
         }
         // Nothing is heard before the user has done something on the page.
-        if what == "play" && !self.tab.live.as_ref().is_some_and(|l| l.touched) {
+        let touched = self.tab.live.as_ref().is_some_and(|l| l.touched);
+        let Some(m) = self.tab.media.iter_mut().find(|m| m.key == key) else { return };
+        if what == "play" && !touched && !m.is_silent() {
             return self.tell_media(key, "refused");
         }
-        let Some(m) = self.tab.media.iter_mut().find(|m| m.key == key) else { return };
+        if what == "volume" && !touched && m.wants && value != "0" {
+            m.play(false);
+        }
         match (what, value.parse::<u64>()) {
             ("play", _) => m.play(true),
             ("pause", _) => m.play(false),
@@ -1402,6 +1406,9 @@ impl Browser {
             }
             Some(Report::Failed(why)) => fail(self, &why),
             Some(what) => {
+                if let Report::Ready(_, Some((w, h))) = what {
+                    self.tab.view.add_film(key, (w as i32, h as i32));
+                }
                 let m = &mut self.tab.media[i];
                 let news = m.says(&what, cap);
                 if let Some(news) = news {
@@ -1459,20 +1466,40 @@ impl Browser {
         true
     }
 
-    /// A sound with its controls, or a film, of which only the sound can be played.
+    /// A sound with its controls, or a film.
     fn draw_media(&mut self, ui: &mut Ui, node: usize, r: Rect) {
         let view = &self.tab.view;
         let Some(key) = view.keys.get(node).copied() else { return };
         let is_film = view.doc.tag(node) == "video";
         if is_film {
-            ui.canvas.fill(r, 0x10_1216);
-            if let Some(p) = view.picture(node) {
-                let (w, h) = fitted(Fit::Contain, (p.w, p.h), (r.w, r.h), (r.w, r.h));
-                ui.canvas.picture(Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), &p.pixels, p.w, p.h);
-            } else if r.h > 80 {
-                ui.canvas.centered(Rect::new(r.x, r.y, r.w, r.h - 40), "This Browser plays only the sound of films", Font::Ui, 0xB0_B6BE);
+            let place = self.tab.media.iter().position(|m| m.key == key);
+            let film = place.and_then(|i| self.tab.media[i].picture.as_ref());
+            // Until it begins, the picture that the page has for it.
+            if let Some(p) = film.or_else(|| view.picture(node)) {
+                let fit = Some(view.fit(node)).filter(|f| *f != Fit::None).unwrap_or(Fit::Contain);
+                let (w, h) = fitted(fit, (p.w, p.h), (r.w, r.h), (r.w, r.h));
+                let at = Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h);
+                if at.intersect(r) != r {
+                    ui.canvas.fill(r, 0x10_1216);
+                }
+                let clip = ui.canvas.set_clip(r.intersect(ui.canvas.clip()));
+                ui.canvas.picture(at, &p.pixels, p.w, p.h);
+                ui.canvas.set_clip(clip);
+                if let Some(i) = place {
+                    self.tab.media[i].set_size(w, h);
+                }
+            } else {
+                ui.canvas.fill(r, 0x10_1216);
+                let why = place.and_then(|i| self.tab.media[i].lacks.as_deref());
+                if let Some(why) = why.filter(|_| r.h > 80) {
+                    ui.canvas.centered(Rect::new(r.x, r.y, r.w, r.h - 40), why, Font::Ui, 0xB0_B6BE);
+                }
+                if let Some(i) = place {
+                    self.tab.media[i].set_size(r.w, r.h);
+                }
             }
         }
+        let view = &self.tab.view;
         if view.doc.attr(node, "controls").is_none() {
             return;
         }
