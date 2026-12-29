@@ -193,7 +193,7 @@ impl Cursor {
 pub const MAX_CURSORS: usize = 100;
 
 /// Programs with windows.
-pub const APPS: [AppInfo; 11] = [
+pub const APPS: [AppInfo; 12] = [
     AppInfo {
         name: "files",
         title: "Files",
@@ -281,6 +281,14 @@ pub const APPS: [AppInfo; 11] = [
         continues: false,
         keeps_data: false,
         access: access(FileAccess::Documents, false),
+    },
+    AppInfo {
+        name: "pdf",
+        title: "PDF",
+        icon: Icon::Pdf,
+        continues: false,
+        keeps_data: false,
+        access: access(FileAccess::Opened, false),
     },
 ];
 

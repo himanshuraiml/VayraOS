@@ -16,8 +16,10 @@ fn main() {
     for program in ["webload", "view"] {
         println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=524288");
     }
-    // The decoders for films and Opus were made for systems that have much of it.
-    println!("cargo:rustc-link-arg-bin=decoder=--defsym=STACK_WANTED=1048576");
+    // The decoders for films and Opus, and the PDF renderer, need a 1 MiB stack.
+    for program in ["decoder", "pdfread"] {
+        println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=1048576");
+    }
     println!("cargo:rerun-if-changed=user.ld");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");

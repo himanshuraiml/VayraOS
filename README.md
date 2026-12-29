@@ -62,7 +62,7 @@ VayraOS is actively developed and already boots to a working desktop and phone l
 | :--- | :--- | :--- |
 | **Core Kernel & Multitasking** | Isolated apps, memory protection, multi-core support, IPC | Done |
 | **Crash-Safe Storage & Shell** | Copy-on-write filesystem, power-cut safety, interactive shell | Done |
-| **Desktop & Native Apps** | Window manager, laptop & phone layouts, Files, Editor, Terminal, Settings, Pictures, Archive, Music, Videos | Done |
+| **Desktop & Native Apps** | Window manager, laptop & phone layouts, Files, Editor, Terminal, Settings, Pictures, Archive, Music, Videos, PDF | Done |
 | **Networking & Security** | Encrypted storage, login lock, app permissions, HTTPS | Done |
 | **Sutra Link** | Secure pairing, file sharing, shared clipboard, continue-on-other-device | Done |
 | **Browser & Media** | Native web browser, sound, JavaScript support, tabs & sleeping pages | In Progress |

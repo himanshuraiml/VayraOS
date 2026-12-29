@@ -184,6 +184,7 @@ only passes unit tests does not count.
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
 - [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, rar, tar, tar.gz), opened from Files
 - [x] Videos: films in AV1, VP8 and VP9 with subtitles, also on the whole screen
+- [x] PDF: opens PDFs from Files; scrolling, zoom, turning, going to a page, passwords
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -336,6 +337,16 @@ only passes unit tests does not count.
 - `opus/` holds the decoder of libopus 1.6.1 (`libopus/`, unchanged, BSD licence, without what makes such sound),
   in plain C. It runs in `decoder` as well, also for Music and `play`; our own code takes the packets out of OGG
   and WebM files (`media/src/opus.rs`).
+
+### PDF
+
+`pdf` shows the pages, `pdfread` reads the file and draws them (`user/src/pdf.rs` is what they say to each other). Only
+`pdfread` contains the renderer (`pdf/`, made of the crates `hayro`; the README there says what we changed), and it
+may use nothing: no files, no network, no windows. A page that takes longer than 20 s or ends the reader is given up,
+and the others go on. A page that needs too much memory is drawn smaller and stretched.
+
+Not there yet: finding and copying text, links, forms, printing. Letters of fonts that are not in the file are missing
+if they are Chinese, Japanese, Russian or the like. Colours are not corrected by profiles, apart from CMYK.
 
 ### Videos
 
