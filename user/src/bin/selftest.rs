@@ -39,6 +39,7 @@ const THREAD_CRASH: u64 = 22;
 const THREADS_LEFT: u64 = 23;
 const USE_RETURNED: u64 = 24;
 const LARGE: u64 = 25;
+const CHURN: u64 = 26;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -93,6 +94,7 @@ fn main(arg: u64) -> u32 {
         PING => ping(1),
         STRESS => stress().is_err() as u32,
         BIG => big().is_err() as u32,
+        CHURN => churn_until_ended(),
         LARGE => (large() != Ok(true)) as u32,
         DISK_USER => disk_user().is_err() as u32,
         BLOCKED => endpoint().and_then(|e| e.receive(&mut [])).is_err() as u32,
@@ -143,7 +145,7 @@ fn main(arg: u64) -> u32 {
 type Group = fn() -> Result<bool, SysError>;
 
 /// Each runs in its own process, so whatever it leaves behind must be cleaned up.
-const GROUPS: [(&str, Group); 16] = [
+const GROUPS: [(&str, Group); 17] = [
     ("receive with a time limit; send without waiting", time_limits),
     ("a parent can end its children, nobody else", killing),
     ("messages and replies between programs", || echo_rounds(200)),
@@ -158,6 +160,7 @@ const GROUPS: [(&str, Group); 16] = [
     ("memory is returned while a program runs", returning),
     ("threads share memory, wait for each other and end", threads),
     ("threads end with their program", threads_end),
+    ("threads change memory at once, and are ended meanwhile", ended_in_the_middle),
     ("a program can both send and receive from its start", pipe_through),
     // Last, because it is left out on a single CPU.
     ("programs run on several CPUs at once", parallel),
@@ -540,6 +543,65 @@ fn threads_end() -> Result<bool, SysError> {
 }
 
 /// Passes on what arrives in the inbox.
+/// Threads that do at the same time what the kernel does partly without its lock. Returns
+/// only if something is wrong.
+fn churn_until_ended() -> u32 {
+    const SIZE: u64 = 64 * 1024;
+    const MAP: u64 = 11;
+    const UNMAP: u64 = 37;
+    static USERS: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    let Ok([place, ..]) = syscall(MAP, [SIZE, 0, 0, 0]) else { return 1 };
+    let _ = syscall(UNMAP, [place, SIZE, 0, 0]);
+    // Two want the same addresses: only one may get them, and always empty.
+    let same_place = move || loop {
+        if syscall(MAP, [SIZE, place, 0, 0]).is_ok() {
+            let first = USERS.fetch_add(1, Ordering::SeqCst) == 0;
+            let empty = (0..SIZE).step_by(4096).all(|i| unsafe {
+                let at = (place + i) as *mut u64;
+                at.read_volatile() == 0 && { at.write_volatile(1); true }
+            });
+            USERS.fetch_sub(1, Ordering::SeqCst);
+            if !first || !empty || syscall(UNMAP, [place, SIZE, 0, 0]).is_err() {
+                WRONG.store(1, Ordering::SeqCst);
+            }
+        }
+    };
+    let threads = [
+        thread::spawn(same_place),
+        thread::spawn(same_place),
+        thread::spawn(|| loop {
+            let Ok(memory) = shared_memory(SIZE as usize) else { continue };
+            if let Ok((at, _)) = memory.map_raw(true) {
+                let _ = unsafe { unmap(at) };
+            }
+            let _ = memory.close();
+        }),
+        thread::spawn(|| loop {
+            let _ = run(EXIT_7);
+        }),
+    ];
+    if threads.iter().any(|t| t.is_err()) {
+        return 1;
+    }
+    while WRONG.load(Ordering::SeqCst) == 0 {
+        sleep_ms(1);
+    }
+    2
+}
+
+fn ended_in_the_middle() -> Result<bool, SysError> {
+    let mut ok = true;
+    for round in 0..40 {
+        let child = spawn("selftest", CHURN)?;
+        sleep_ms(round % 13);
+        kill_all(child)?;
+        ok &= wait(child)? & STATUS_KILLED != 0;
+    }
+    let me = pid() as u32;
+    Ok(ok && !processes()?.iter().any(|p| p.parent == me))
+}
+
 fn two_ends() -> Result<(), SysError> {
     let to = startup_cap().ok_or(SysError::Invalid)?;
     let from = env::inbox().ok_or(SysError::Invalid)?;

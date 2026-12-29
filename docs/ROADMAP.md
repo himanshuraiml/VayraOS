@@ -406,7 +406,9 @@ only passes unit tests does not count.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
 - Archives with a password, 7z and rar cannot be opened.
 - One user. There are no separate accounts.
-- One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
+- One lock guards the lists of the kernel (programs, messages, capabilities). What takes long is done without it:
+  emptying memory, loading and clearing away programs, printing, random numbers; asking for the time needs
+  no lock at all. Many programs that only send messages still wait for each other.
 - Programs use at most 13 GiB each. One with more than 512 MiB must leave an eighth of all memory to the others.
 - Memory that a device tree marks as reserved (`/reserved-memory`) is not left out yet; real ARM devices need that.
 

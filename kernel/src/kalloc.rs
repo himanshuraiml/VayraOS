@@ -9,6 +9,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use new_os_hal::frames::{FrameAllocator, PAGE_SIZE};
 use new_os_hal::heap::Heap;
 
+use crate::arch;
 use crate::lock::IrqLock;
 
 pub static FRAMES: IrqLock<FrameAllocator<'static>> = IrqLock::new(FrameAllocator::empty());
@@ -40,6 +41,66 @@ unsafe impl GlobalAlloc for KernelHeap {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.0.lock().dealloc(ptr, layout);
+    }
+}
+
+/// Empty (zeroed) pages, taken before they are needed: that takes long and needs no kernel lock.
+/// Those that are left go back at the end.
+pub struct EmptyPages {
+    /// Each page begins with the address of the next one.
+    first: usize,
+}
+
+impl EmptyPages {
+    /// Pages that are taken or given back while others wait for the allocator.
+    const AT_ONCE: usize = 64;
+
+    /// Takes `count` pages if at least `keep` stay free after that.
+    pub fn take(count: usize, keep: usize) -> Option<Self> {
+        let mut all = Self { first: 0 };
+        let mut left = count;
+        while left > 0 {
+            let mut some = [0; Self::AT_ONCE];
+            let some = &mut some[..left.min(Self::AT_ONCE)];
+            {
+                let mut frames = FRAMES.lock();
+                if frames.free_frames() < left.saturating_add(keep) {
+                    return None;
+                }
+                some.iter_mut().for_each(|page| *page = frames.alloc().expect("counted"));
+            }
+            left -= some.len();
+            for page in some {
+                unsafe {
+                    core::ptr::write_bytes(*page as *mut u8, 0, PAGE_SIZE);
+                    *(*page as *mut usize) = all.first;
+                }
+                all.first = *page;
+                arch::while_waiting();
+            }
+        }
+        Some(all)
+    }
+
+    /// `None` when there are no more.
+    pub fn next(&mut self) -> Option<usize> {
+        let page = self.first;
+        (page != 0).then(|| unsafe {
+            self.first = core::mem::take(&mut *(page as *mut usize));
+            page
+        })
+    }
+}
+
+impl Drop for EmptyPages {
+    fn drop(&mut self) {
+        while self.first != 0 {
+            let mut frames = FRAMES.lock();
+            for _ in 0..Self::AT_ONCE {
+                let Some(page) = self.next() else { break };
+                frames.free(page);
+            }
+        }
     }
 }
 
