@@ -2,7 +2,7 @@ Vendored from [hayro](https://github.com/LaurenzV/hayro) `0.10.0` on crates.io (
 
 Changes from crates.io `hayro-interpret-0.10.0`:
 
-- `Cargo.toml`: pinned exact versions (`=x.y.z`); pointed `hayro-cmap` and `hayro-font` to `../hayro-cmap` and `../hayro-font`; disabled `std` and `unsafe` features on `hayro-syntax` (kept `images`); removed `moxcms`; enabled `libm` on `kurbo`; added `hashbrown = "=0.15.5"` and `libm = "=0.2.16"`.
+- `Cargo.toml`: pinned exact versions of the crates that belong together (common ones keep normal requirements); pointed `hayro-cmap` and `hayro-font` to `../hayro-cmap` and `../hayro-font`; disabled `std` and `unsafe` features on `hayro-syntax` (kept `images`); removed `moxcms`; enabled `libm` on `kurbo`; added `hashbrown = "0.15.5"` and `libm = "0.2.16"`.
 - `src/lib.rs`: added `#![no_std]` and `extern crate alloc;`; defined `FxHashMap` via `hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>`.
 - `src/cache.rs`: replaced `Arc<Mutex<CacheMap>>` with single-threaded `Rc<RefCell<CacheMap>>` and dropped `Send + Sync` bounds; switched `Entry` to `hashbrown::hash_map::Entry`.
 - `src/ocg.rs`: replaced `std::collections::HashSet` with `hashbrown::HashSet<_, rustc_hash::FxBuildHasher>`.

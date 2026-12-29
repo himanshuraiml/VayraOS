@@ -564,3 +564,11 @@ fn a_damaged_file_does_no_harm() {
         }
     }
 }
+
+#[test]
+fn a_font_that_begins_at_a_gigantic_code_takes_no_memory() {
+    let font = "/Resources << /Font << /F << /Type /Font /Subtype /TrueType /BaseFont /Helvetica /FirstChar 4000000000 /LastChar 4000000001 /Widths [500 500] >> >> >>";
+    let pdf = single_page("[0 0 60 60]", font, b"0 0 1 rg 0 0 60 30 re f BT /F 20 Tf 5 35 Td (A) Tj ET");
+    let page = Document::open(pdf, "").unwrap().draw(0, 1.0, 60 * 60).unwrap();
+    assert!(near(pixel(&page, 30, 45), 0x0000ff, 2));
+}

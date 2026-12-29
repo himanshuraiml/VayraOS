@@ -36,7 +36,7 @@ pub mod ui;
 pub mod unrar;
 pub mod windows;
 
-pub use heap::{map_mem, unmap_mem};
+pub use heap::{limit_heap, map_mem, unmap_mem};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub use new_os_abi::syscall::{

@@ -4230,6 +4230,13 @@ def pdfs(tmp, start):
         "c.pdf": make_endless(),
         "d.pdf": make_locked("open", "owner"),
         "e.pdf": b"%PDF-1.4 broken garbage not a real pdf",
+        "f.pdf": make_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /I 5 0 R >> >> /Contents 4 0 R >>",
+            stream_obj("", "100 0 0 100 0 0 cm /I Do"),
+            stream_obj("/Type /XObject /Subtype /Image /Width 6800 /Height 6800 /ColorSpace /DeviceGray /BitsPerComponent 1", "x"),
+        ]),
     }
     def row(p, y, x0, x1):
         return [pixel(p, xx, y) for xx in range(x0, x1, 4)]
@@ -4343,6 +4350,20 @@ def pdfs(tmp, start):
         s.running("pdfread", 0)
         s.settle("pdf-damaged")
         yield "damaged PDF shows message and ends pdfread", has_msg(s.screenshot()) and re.search(r" pdf$", s.run("ps"), re.M) is not None
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # A picture of a few bytes that needs 45 MB, nearly all there is.
+        s.click(500, 223 + 150, times=2)
+        s.running("pdf")
+        end, free = time.time() + 6, []
+        while time.time() < end:
+            free += [int(kib) for kib in re.findall(r"(\d+) KiB free", s.run("free"))]
+        yield "a picture that wants all memory leaves some for others", free and min(free) > 8 << 10
+        s.open("calc")
+        yield "the viewer is still there", re.search(r" pdf$", s.run("ps"), re.M) is not None
+        s.press("alt", "f4")
+        s.running("calc", 0)
         s.press("alt", "f4")
         s.running("pdf", 0)
 

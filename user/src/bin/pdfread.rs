@@ -105,6 +105,8 @@ fn receive_document(to: Cap, from: Cap, buf: &mut [u8]) -> Option<(Vec<u8>, Stri
 }
 
 fn main(_: u64) -> u32 {
+    // What a PDF asks for may be any number, and it is not checked everywhere.
+    limit_heap((free_memory() / 4 * 3) as usize);
     let (Some(to), Some(from)) = (env::console(), env::inbox()) else { return 1 };
     let mut buf = [0u8; MAX_MESSAGE];
     let Some((data, password)) = receive_document(to, from, &mut buf) else { return 1 };
