@@ -212,9 +212,43 @@ fn other_quality_goes_on_where_the_last_one_ended() {
 }
 
 #[test]
+fn pictures_in_another_order_than_their_times() {
+    for data in [&include_bytes!("samples/steps-h264-pieces.mp4")[..], include_bytes!("samples/steps-h265-pieces.mp4")] {
+        let mut own = feed(data);
+        assert_eq!(ranges(&own), [(80, 2080)]);
+        let mut film = movie(&own);
+        let first = packets(&mut film);
+        assert_eq!((first.len(), first[0].time), (50, 80));
+        assert!(first.windows(2).any(|w| w[1].time < w[0].time) && film.waits());
+        // The same once more, and shifted: what was there gives way.
+        own.append(data, &PLAIN).unwrap();
+        assert_eq!((ranges(&own), packets(&mut movie(&own)).len()), ([(80, 2080)].to_vec(), 50));
+        own.append(data, &Placing { offset: 2_000_000, ..PLAIN }).unwrap();
+        assert_eq!(ranges(&own), [(80, 4080)]);
+        let mut film = movie(&own);
+        let all = packets(&mut film);
+        let mut times: Vec<u64> = all.iter().map(|p| p.time).collect();
+        times.sort();
+        times.dedup();
+        assert_eq!((all.len(), times.len(), times[99]), (100, 100, 4040));
+        // Each goes on where the one with which it can start is.
+        film.seek(&mut File(Vec::new()), 1500).unwrap();
+        let next = film.next(&mut File(Vec::new())).unwrap().unwrap();
+        assert_eq!((next.time, next.is_key), (880, true));
+        own.remove(880_000, 1_680_000);
+        // What needs the ones that are gone goes as well.
+        let left = ranges(&own);
+        assert!(left.len() == 2 && left[0] == (80, 880) && left[1].0 >= 1680 && left[1].1 == 4080, "{left:?}");
+    }
+    // Here it is not said when they are decoded.
+    let own = feed(include_bytes!("samples/steps-h264.mkv"));
+    assert_eq!((ranges(&own), packets(&mut movie(&own)).len()), ([(0, 2000)].to_vec(), 50));
+}
+
+#[test]
 fn other_films_are_refused_in_pieces() {
     let mut own = Feed::new(false);
-    assert!(own.append(include_bytes!("samples/h264.mp4"), &PLAIN).unwrap_err().contains("avc1"));
+    assert!(own.append(include_bytes!("samples/old.mp4"), &PLAIN).unwrap_err().contains("mp4v"));
     assert!(Feed::new(true).append(PIECES, &PLAIN).is_err());
     assert!(Feed::new(false).append(LIVE, &PLAIN).is_err());
 }
@@ -227,13 +261,13 @@ fn damaged_pieces() {
         (n >> 33) as usize % most
     };
     for round in 0..3000 {
-        let data = [PIECES, FILM_WEBM, LIVE][round % 3];
+        let data = [PIECES, FILM_WEBM, LIVE, include_bytes!("samples/steps-h264-pieces.mp4"), include_bytes!("samples/steps-h264.mkv")][round % 5];
         let mut bad = data.to_vec();
         for _ in 0..1 + round % 20 {
             let at = random(if round % 2 == 0 { 1500 } else { data.len() });
             bad[at] = random(256) as u8;
         }
-        let mut own = Feed::new(round % 3 != 0);
+        let mut own = Feed::new(matches!(round % 5, 1 | 2 | 4));
         let placing = Placing { offset: random(9_000_000) as i64 - 4_000_000, in_sequence: round % 7 == 0, ..PLAIN };
         for part in bad.chunks(1 + random(data.len())) {
             if own.append(part, &placing).is_err() {

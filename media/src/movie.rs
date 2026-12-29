@@ -1,4 +1,4 @@
-//! Finds the pictures in the files of films: AV1, VP8 and VP9 in WebM and MP4. They are only
+//! Finds the pictures in the files of films: AV1, VP8, VP9, H.264 and H.265 in WebM and MP4. They are only
 //! taken out here; decoding them is done elsewhere.
 
 use alloc::rc::Rc;
@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use crate::mp4::{is_mp4, Pictures};
 use crate::pieces::{About, Kind};
 use crate::stream::{Place, Shared, Step};
+use crate::units::Setup;
 use crate::webm::{self, Block, Webm};
 use crate::{read_exactly, Source};
 
@@ -19,6 +20,8 @@ pub enum Codec {
     Av1,
     Vp8,
     Vp9,
+    H264,
+    H265,
 }
 
 enum Inner {
@@ -34,12 +37,12 @@ pub struct Movie {
     pub size: (u32, u32),
     /// In milliseconds.
     pub length: Option<u64>,
-    /// What comes before each picture that one can start with.
-    config: Vec<u8>,
+    setup: Setup,
     inner: Inner,
 }
 
-/// One packet, that is, mostly one picture.
+/// One packet, that is, mostly one picture. They come in the order in which they are decoded,
+/// which is not always that of their times.
 pub type Packet = Block;
 
 impl Movie {
@@ -55,14 +58,11 @@ impl Movie {
                 "V_AV1" => Codec::Av1,
                 "V_VP8" => Codec::Vp8,
                 "V_VP9" => Codec::Vp9,
-                other => return Err(unknown(match other {
-                    "V_MPEG4/ISO/AVC" => "H.264",
-                    "V_MPEGH/ISO/HEVC" => "H.265",
-                    _ => "an unknown kind",
-                })),
+                "V_MPEG4/ISO/AVC" => Codec::H264,
+                "V_MPEGH/ISO/HEVC" => Codec::H265,
+                _ => return Err(UNKNOWN.into()),
             };
-            let config = if codec == Codec::Av1 { track.config } else { Vec::new() };
-            return Ok(Some(Self::new(codec, track.size, webm.length, config, Inner::Webm(webm))));
+            return Self::new(codec, track.size, webm.length, &track.config, Inner::Webm(webm)).map(Some);
         }
         if !is_mp4(&start) {
             return Ok(None);
@@ -72,18 +72,18 @@ impl Movie {
             b"av01" => Codec::Av1,
             b"vp08" => Codec::Vp8,
             b"vp09" => Codec::Vp9,
-            b"avc1" | b"avc3" => return Err(unknown("H.264")),
-            b"hvc1" | b"hev1" => return Err(unknown("H.265")),
+            b"avc1" | b"avc3" => Codec::H264,
+            b"hvc1" | b"hev1" => Codec::H265,
             b"encv" => return Err("the pictures of this film are protected".into()),
-            _ => return Err(unknown("an unknown kind")),
+            _ => return Err(UNKNOWN.into()),
         };
-        Ok(Some(Self::new(codec, what.size, pictures.length, what.config, Inner::Mp4(pictures))))
+        Self::new(codec, what.size, pictures.length, &what.config, Inner::Mp4(pictures)).map(Some)
     }
 
     /// What is put in there while it plays. `about`: as it is at the start.
     pub fn of_stream(about: &Rc<About>, frames: Shared) -> Option<Self> {
         let Kind::Pictures(codec) = about.kind else { return None };
-        Some(Self { codec, size: about.size, length: None, config: Vec::new(), inner: Inner::Stream(frames, Place::default(), false) })
+        Some(Self { codec, size: about.size, length: None, setup: Setup::default(), inner: Inner::Stream(frames, Place::default(), false) })
     }
 
     /// What comes next has not arrived yet.
@@ -107,9 +107,9 @@ impl Movie {
         (self.codec, self.size)
     }
 
-    fn new(codec: Codec, size: (u32, u32), length: Option<u64>, config: Vec<u8>, inner: Inner) -> Self {
-        // Four bytes describe it, then comes what the decoder reads.
-        Self { codec, size, length, config: config.get(4..).unwrap_or(&[]).to_vec(), inner }
+    fn new(codec: Codec, size: (u32, u32), length: Option<u64>, config: &[u8], inner: Inner) -> Result<Self, String> {
+        let setup = Setup::of(codec, config).ok_or("what describes the pictures of this film is damaged")?;
+        Ok(Self { codec, size, length, setup, inner })
     }
 
     pub fn next(&mut self, source: &mut impl Source) -> Result<Option<Packet>, String> {
@@ -121,7 +121,7 @@ impl Movie {
                 let step = frames.next(place);
                 *waits = step == Step::Wait;
                 let Step::Take(time) = step else { return Ok(None) };
-                Ok(frames.get(time).map(|f| Block { time: time / 1000, is_key: f.is_key, at: time, len: f.data.len() }))
+                Ok(frames.get(time).map(|f| Block { time: f.shown / 1000, is_key: f.is_key, at: time, len: f.data.len() }))
             }
         }
     }
@@ -131,8 +131,7 @@ impl Movie {
         if let Inner::Stream(frames, ..) = &self.inner {
             // It can have been taken away meanwhile.
             return Ok(match frames.borrow().get(packet.at) {
-                Some(f) if f.is_key => [&f.about.config[..], &f.data].concat(),
-                Some(f) => f.data.clone(),
+                Some(f) => f.about.setup.packet(&f.data, f.is_key),
                 None => Vec::new(),
             });
         }
@@ -140,7 +139,7 @@ impl Movie {
             return Ok(Vec::new());
         }
         let data = read_exactly(source, packet.at, packet.len)?;
-        Ok(if packet.is_key && !self.config.is_empty() { [&self.config[..], &data].concat() } else { data })
+        Ok(self.setup.packet(&data, packet.is_key))
     }
 
     /// To the last picture with which one can start and that is not later than this.
@@ -159,6 +158,4 @@ impl Movie {
     }
 }
 
-fn unknown(kind: &str) -> String {
-    alloc::format!("films of the kind {kind} cannot be shown, only AV1, VP8 and VP9")
-}
+const UNKNOWN: &str = "films of this kind cannot be shown, only AV1, VP8, VP9, H.264 and H.265";

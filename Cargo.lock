@@ -513,6 +513,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
+
+[[package]]
+name = "rust_h265"
+version = "0.5.0"
+dependencies = [
+ "vayra_h265_std",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -652,6 +665,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vayra_h265_std"
+version = "0.1.0"
+
+[[package]]
 name = "vayra_link"
 version = "0.1.0"
 dependencies = [
@@ -733,6 +750,8 @@ name = "vayra_video"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "rust_h264",
+ "rust_h265",
  "vayra_clib",
  "vayra_media",
 ]

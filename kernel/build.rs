@@ -17,6 +17,8 @@ const TOOLS: [&str; 26] = [
     "uname", "net", "sum", "grep", "wc", "sort", "head", "tail", "sleep", "zip",
     "unzip", "tar", "notify",
 ];
+/// Features of `user/`.
+const CODECS: [&str; 2] = ["h264", "h265"];
 /// In the order of `new_os_abi::syscall::fonts`.
 const FONTS: [&str; 5] = [
     "LiberationSans-Regular.ttf",
@@ -90,6 +92,12 @@ fn main() {
     let target = user_target();
     let name = target.replace('-', "_");
     let headers = Path::new(&root).join("../user/c-headers");
+    // Codecs that are left out, because of their patents (see `docs/CODECS.md`).
+    println!("cargo:rerun-if-env-changed=VAYRA_WITHOUT");
+    let without = env::var("VAYRA_WITHOUT").unwrap_or_default();
+    let without: Vec<&str> = without.split([' ', ',']).filter(|w| !w.is_empty()).collect();
+    assert!(without.iter().all(|w| CODECS.contains(w)), "VAYRA_WITHOUT can only name {CODECS:?}");
+    let codecs: Vec<&str> = CODECS.into_iter().filter(|c| !without.contains(c)).collect();
     let mut cargo = Command::new(env::var("CARGO").unwrap());
     if arch == "x86_64" {
         cargo
@@ -112,6 +120,7 @@ fn main() {
     let status = cargo
         .args(["build", "--release", "--target", target, "--manifest-path"])
         .arg(Path::new(&root).join("../user/Cargo.toml"))
+        .args(["--no-default-features", "--features", &codecs.join(",")])
         .arg("--target-dir")
         .arg(&target_dir)
         .env_remove("RUSTFLAGS")

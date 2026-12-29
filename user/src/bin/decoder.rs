@@ -25,6 +25,8 @@ fn main(_: u64) -> u32 {
         Some("av1") => Codec::Av1,
         Some("vp8") => Codec::Vp8,
         Some("vp9") => Codec::Vp9,
+        Some("h264") => Codec::H264,
+        Some("h265") => Codec::H265,
         _ => return 1,
     };
     let Some(mut decoder) = Decoder::new(codec) else { return 1 };

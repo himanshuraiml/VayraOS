@@ -1,0 +1,5 @@
+[package]
+name = "vayra_h265_std"
+version = "0.1.0"
+edition = "2021"
+description = "What `rust_h265` needs of the standard library, for programs with one thread and no system."

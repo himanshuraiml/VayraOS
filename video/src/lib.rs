@@ -1,5 +1,6 @@
 //! Decodes the pictures of videos: AV1 with dav1d, VP8 and VP9 with libvpx (both BSD licence, in
-//! `dav1d/` and `libvpx/`, unchanged). They get packets and give pictures; taking a file
+//! `dav1d/` and `libvpx/`, unchanged), H.264 and H.265 with `rust_h264` and `rust_h265` (MIT
+//! licence; can be left out, see `docs/CODECS.md`). They get packets and give pictures; taking a file
 //! apart is not done here. What they read is not trusted: on VayraOS they run in a program that
 //! can do nothing else.
 #![cfg_attr(not(test), no_std)]
@@ -13,6 +14,8 @@ use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 
 mod colour;
+#[cfg(any(feature = "h264", feature = "h265"))]
+mod units;
 
 /// Pixels of the largest picture: more than "4K" has.
 pub const MAX_PIXELS: u32 = 4096 * 2304;
@@ -22,6 +25,20 @@ pub enum Codec {
     Av1,
     Vp8,
     Vp9,
+    /// Packets are "byte streams" (Annex B), each with one whole picture.
+    H264,
+    H265,
+}
+
+impl Codec {
+    /// Whether this system was built with it.
+    pub fn is_here(self) -> bool {
+        match self {
+            Codec::Av1 | Codec::Vp8 | Codec::Vp9 => true,
+            Codec::H264 => cfg!(feature = "h264"),
+            Codec::H265 => cfg!(feature = "h265"),
+        }
+    }
 }
 
 /// The packet is damaged or not supported; a later one may be fine.
@@ -58,12 +75,14 @@ extern "C" {
 enum Inner {
     Av1(*mut c_void, *mut c_void),
     Vpx(*mut c_void),
+    #[cfg(any(feature = "h264", feature = "h265"))]
+    Units(units::Units),
 }
 
 pub struct Decoder(Inner);
 
 impl Decoder {
-    /// `None` if there is not enough memory.
+    /// `None` if there is not enough memory, or it was left out.
     pub fn new(codec: Codec) -> Option<Self> {
         let inner = unsafe {
             match codec {
@@ -86,17 +105,24 @@ impl Decoder {
                     }
                     Inner::Vpx(movie)
                 }
+                #[cfg(any(feature = "h264", feature = "h265"))]
+                Codec::H264 | Codec::H265 => Inner::Units(units::Units::new(codec)?),
+                #[cfg(not(any(feature = "h264", feature = "h265")))]
+                Codec::H264 | Codec::H265 => return None,
             }
         };
         Some(Self(inner))
     }
 
-    /// Takes a packet; all pictures of the last one have to be taken out before.
+    /// Takes a packet; all pictures of the last one have to be taken out before. Its picture comes
+    /// at once, even if it is to be shown after that of a later packet.
     pub fn put(&mut self, packet: &[u8]) -> Result<(), Damaged> {
         let result = unsafe {
-            match self.0 {
-                Inner::Av1(_, movie) => va_put(movie, packet.as_ptr(), packet.len()),
-                Inner::Vpx(movie) => vv_put(movie, packet.as_ptr(), packet.len()),
+            match &mut self.0 {
+                Inner::Av1(_, movie) => va_put(*movie, packet.as_ptr(), packet.len()),
+                Inner::Vpx(movie) => vv_put(*movie, packet.as_ptr(), packet.len()),
+                #[cfg(any(feature = "h264", feature = "h265"))]
+                Inner::Units(units) => return units.put(packet),
             }
         };
         if result < 0 { Err(Damaged) } else { Ok(()) }
@@ -107,9 +133,11 @@ impl Decoder {
         let mut raw = Raw { planes: [core::ptr::null(); 3], strides: [0; 3], width: 0, height: 0, depth: 0, half_x: 0, half_y: 0, matrix: 0, full: 0 };
         loop {
             let result = unsafe {
-                match self.0 {
-                    Inner::Av1(decoder, movie) => va_next(decoder, movie, &mut raw),
-                    Inner::Vpx(movie) => vv_next(movie, &mut raw),
+                match &mut self.0 {
+                    Inner::Av1(decoder, movie) => va_next(*decoder, *movie, &mut raw),
+                    Inner::Vpx(movie) => vv_next(*movie, &mut raw),
+                    #[cfg(any(feature = "h264", feature = "h265"))]
+                    Inner::Units(units) => units.next(&mut raw) as c_int,
                 }
             };
             match result {
@@ -131,6 +159,8 @@ impl Drop for Decoder {
                     va_close(decoder);
                 }
                 Inner::Vpx(movie) => vv_close(movie),
+                #[cfg(any(feature = "h264", feature = "h265"))]
+                Inner::Units(_) => {}
             }
         }
     }
