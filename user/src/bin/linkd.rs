@@ -13,14 +13,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vayra_link::message::{safe_name, Kind, Message, CHUNK, MAX_IN_MEMORY, MAX_LABEL as LONGEST_LABEL};
+use vayra_link::folder::{Part, Unpacker};
+use vayra_link::message::{safe_name, Kind, Message, Sum, CHUNK, MAX_IN_MEMORY, MAX_LABEL as LONGEST_LABEL};
 use vayra_link::{
     new_code, Beacon, Frames, Identity, LinkError, Opening, Paired, Pairing, Partner, Session, CODE_DIGITS, PORT,
 };
 use vayra_user::files::{FileError, FsError};
-use vayra_user::link::{event, request, role, State, RECEIVED};
+use vayra_user::link::{event, request, role, State, LOST, RECEIVED};
 use vayra_user::net::{event as net_event, request as net_request};
-use vayra_user::trees::{self, free_name, say, Outcome};
+use vayra_user::trees::{self, free_folder, free_name, say, Outcome};
 use vayra_user::*;
 
 entry!(main);
@@ -31,6 +32,9 @@ const PARTNER: &str = "/System/private/partner";
 const OWN_CLIPBOARD: &str = "/System/private/own-clipboard";
 /// Name of a file until it is complete. There is one at a time.
 const PARTIAL: &str = ".part~";
+const PARTIAL_FOLDER: &str = ".folder~";
+/// After an interruption, the part that came is kept for so long.
+const KEEP_MS: u64 = 600_000;
 
 /// Strangers get this long to show that they are the partner.
 const HANDSHAKE_MS: u64 = 5000;
@@ -99,14 +103,19 @@ struct Showing {
     until: u64,
 }
 
-/// A file being sent by another program.
+/// A file or folder being sent by another program.
 struct Sending {
     owner: u64,
+    kind: Kind,
     number: u32,
     left: u64,
     /// Where to answer once there is room, or at the end.
     answer: Option<Cap>,
+    /// The other device has not said yet how much it already has.
+    starting: bool,
     ending: bool,
+    /// The other device has it.
+    done: bool,
     failed: Option<String>,
 }
 
@@ -127,9 +136,39 @@ struct Arriving {
     label: String,
     size: u64,
     got: u64,
-    /// Of a file, its path; else the content.
+    /// Of a file or folder, its place; else the content.
     path: String,
     content: Vec<u8>,
+    sum: Sum,
+    unpacker: Unpacker,
+    /// The file in the folder that is written, and how much of it is there.
+    file: (String, u64),
+}
+
+impl Arriving {
+    /// Writes the next part of a folder.
+    fn unpack(&mut self, data: &[u8]) -> Outcome {
+        let Self { path, unpacker, file, .. } = self;
+        let show = |e: FileError| format!("{e}");
+        unpacker.push(data, |part| match part {
+            Part::Folder(name) => files::make_folder(&files::join(path, name)).map_err(show),
+            Part::File(name) => {
+                *file = (files::join(path, name), 0);
+                files::create(&file.0).map_err(show)
+            }
+            Part::Data(data) => {
+                files::write(&file.0, file.1, data).map_err(show)?;
+                file.1 += data.len() as u64;
+                Ok(())
+            }
+        })
+    }
+
+    fn remove(self) {
+        if !self.path.is_empty() {
+            let _ = trees::remove(&self.path);
+        }
+    }
 }
 
 struct Server {
@@ -159,6 +198,8 @@ struct Server {
     look_at: u64,
     sharing: Vec<Sharing>,
     arriving: Vec<Arriving>,
+    /// Was arriving when the connection was lost, and until when it can go on.
+    kept: Option<(Arriving, u64)>,
 }
 
 fn main(_: u64) -> u32 {
@@ -201,6 +242,7 @@ fn run() -> Result<u32, SysError> {
         look_at: 0,
         sharing: Vec::new(),
         arriving: Vec::new(),
+        kept: None,
     };
     let mut buf = [0; MAX_MESSAGE];
     loop {
@@ -243,6 +285,9 @@ impl Server {
         if self.sending.is_some() {
             at = at.min(self.look_at);
         }
+        if let Some((_, until)) = self.kept {
+            at = at.min(until);
+        }
         if !self.events.is_empty() {
             at = at.min(now + RETRY_MS);
         }
@@ -262,6 +307,9 @@ impl Server {
         }
         if self.showing.as_ref().is_some_and(|s| s.until <= now) {
             self.showing = None;
+        }
+        if self.kept.as_ref().is_some_and(|k| k.1 <= now) {
+            self.drop_kept();
         }
         self.listen_if_wanted();
         if self.me.is_some() && self.wants_beacons() && now >= self.beacon_at {
@@ -336,7 +384,9 @@ impl Server {
 
     /// A file that was arriving when the computer was switched off.
     fn clean_up(&self) {
-        let _ = files::remove(&files::join(RECEIVED, PARTIAL));
+        for name in [PARTIAL, PARTIAL_FOLDER] {
+            let _ = trees::remove(&files::join(RECEIVED, name));
+        }
     }
 
     fn hurry(&mut self) {
@@ -628,9 +678,14 @@ impl Server {
             Stage::Linked(_) => {
                 self.sharing.clear();
                 while !self.arriving.is_empty() {
-                    self.give_up_arriving(0);
+                    if self.arriving[0].kind.is_large() && self.partner.is_some() {
+                        self.drop_kept();
+                        self.kept = Some((self.arriving.remove(0), time_ms() + KEEP_MS));
+                    } else {
+                        self.give_up_arriving(0);
+                    }
                 }
-                self.sending_failed("the connection was lost");
+                self.sending_failed(LOST);
                 self.hurry();
                 self.tell_connected();
             }
@@ -694,7 +749,7 @@ impl Server {
         match m {
             Message::Hello => {}
             Message::Start { kind, number, size, label: name } => {
-                if self.arriving.iter().any(|a| a.kind == kind) || kind != Kind::File && size > MAX_IN_MEMORY {
+                if self.arriving.iter().any(|a| a.kind == kind) || !kind.is_large() && size > MAX_IN_MEMORY {
                     return Err(LinkError::Invalid);
                 }
                 let a = Arriving {
@@ -705,12 +760,21 @@ impl Server {
                     got: 0,
                     path: String::new(),
                     content: Vec::new(),
+                    sum: Sum::default(),
+                    unpacker: Unpacker::default(),
+                    file: (String::new(), 0),
                 };
                 self.arriving.push(a);
                 let i = self.arriving.len() - 1;
-                if let Err(e) = self.prepare_file(i) {
+                if let Err(e) = self.prepare(i) {
                     self.finish_arriving(i, Err(e));
-                } else if size == 0 {
+                    return Ok(());
+                }
+                if let (true, Some(c)) = (kind.is_large(), self.linked()) {
+                    let a = &self.arriving[i];
+                    self.connections[c].say(&Message::Have { kind, number, got: a.got, sum: a.sum.now() });
+                }
+                if size == 0 {
                     self.complete(i);
                 }
             }
@@ -724,21 +788,45 @@ impl Server {
                     return Err(LinkError::Invalid);
                 }
                 let done = a.got == a.size;
-                if kind == Kind::File {
-                    if let Err(e) = files::write(&a.path, at, &data) {
-                        self.finish_arriving(i, Err(format!("{e}")));
-                        return Ok(());
+                let saved = match kind {
+                    Kind::File => files::write(&a.path, at, &data).map_err(|e| format!("{e}")),
+                    Kind::Folder => a.unpack(&data),
+                    _ => {
+                        a.content.extend_from_slice(&data);
+                        Ok(())
                     }
-                } else {
-                    a.content.extend_from_slice(&data);
+                };
+                if let Err(e) = saved {
+                    self.finish_arriving(i, Err(e));
+                    return Ok(());
+                }
+                if kind.is_large() {
+                    a.sum.add(&data);
                 }
                 if done {
                     self.complete(i);
                 }
             }
-            Message::Result(Kind::File, number, result) => {
+            Message::Have { kind, number, got, sum } => {
+                let started = |s: &&mut Sending| s.kind == kind && s.number == number && s.starting;
+                if let Some(s) = self.sending.as_mut().filter(started) {
+                    if got > s.left {
+                        return Err(LinkError::Invalid);
+                    }
+                    (s.starting, s.left) = (false, s.left - got);
+                    if let Some(to) = s.answer.take() {
+                        let _ = to.try_send(&[&[0], &got.to_le_bytes()[..], &sum].concat());
+                        let _ = to.close();
+                    }
+                }
+            }
+            Message::Result(Kind::File | Kind::Folder, number, result) => {
                 match self.sending.take_if(|s| s.number == number && s.failed.is_none()) {
                     Some(s) if result.is_none() && s.ending => answer(s.answer, ""),
+                    // It was faster than the program here, which will ask.
+                    Some(s) if result.is_none() && s.left == 0 && !s.starting => {
+                        self.sending = Some(Sending { done: true, ..s });
+                    }
                     Some(s) => {
                         self.sending = Some(s);
                         self.sending_failed(result.as_deref().unwrap_or("the other device ended it"));
@@ -759,6 +847,9 @@ impl Server {
                 if let Some(i) = self.arriving.iter().position(|a| a.kind == kind) {
                     self.give_up_arriving(i);
                 }
+                if self.kept.as_ref().is_some_and(|k| k.0.kind == kind) {
+                    self.drop_kept();
+                }
             }
             Message::Forget => {
                 let name = self.partner.as_ref().map_or(String::new(), |p| p.name.clone());
@@ -772,19 +863,28 @@ impl Server {
         Ok(())
     }
 
-    fn prepare_file(&mut self, i: usize) -> Outcome {
-        let a = &mut self.arriving[i];
-        if a.kind != Kind::File {
+    /// Makes room on the disk for something large, or goes on with what there is of it.
+    fn prepare(&mut self, i: usize) -> Outcome {
+        if !self.arriving[i].kind.is_large() {
             return Ok(());
         }
+        let new = &self.arriving[i];
+        let same = |k: &(Arriving, u64)| (k.0.kind, k.0.size, &k.0.label) == (new.kind, new.size, &new.label);
+        if let Some((old, _)) = self.kept.take_if(|k| same(k)) {
+            let number = new.number;
+            self.arriving[i] = Arriving { number, ..old };
+            return Ok(());
+        }
+        self.drop_kept();
+        let a = &mut self.arriving[i];
         let name = safe_name(&a.label).ok_or("not a valid file name")?;
         trees::make_folders(RECEIVED)?;
-        a.path = files::join(RECEIVED, PARTIAL);
+        a.path = files::join(RECEIVED, if a.kind == Kind::File { PARTIAL } else { PARTIAL_FOLDER });
         let free = files::usage().map_or(u64::MAX, |u| u.free_blocks * DISK_BLOCK as u64);
         if a.size > free {
             return Err(format!("not enough space for {name}"));
         }
-        let created = files::create(&a.path);
+        let created = if a.kind == Kind::File { files::create(&a.path) } else { files::make_folder(&a.path) };
         if created.is_err() {
             a.path.clear();
         }
@@ -794,8 +894,10 @@ impl Server {
     fn complete(&mut self, i: usize) {
         let a = &mut self.arriving[i];
         let result = match a.kind {
-            Kind::File => {
-                let to = free_name(&a.label, RECEIVED);
+            Kind::Folder if !a.unpacker.is_complete() => Err("the folder is damaged".into()),
+            Kind::File | Kind::Folder => {
+                let is_file = a.kind == Kind::File;
+                let to = if is_file { free_name(&a.label, RECEIVED) } else { free_folder(RECEIVED, &a.label) };
                 let saved = files::rename(&a.path, &to).and_then(|_| files::sync());
                 say(&to, saved).map(|_| {
                     a.path.clear(); // Not to be removed any more.
@@ -842,9 +944,12 @@ impl Server {
     }
 
     fn give_up_arriving(&mut self, i: usize) {
-        let a = self.arriving.remove(i);
-        if !a.path.is_empty() {
-            let _ = files::remove(&a.path);
+        self.arriving.remove(i).remove();
+    }
+
+    fn drop_kept(&mut self) {
+        if let Some((old, _)) = self.kept.take() {
+            old.remove();
         }
     }
 
@@ -855,7 +960,7 @@ impl Server {
         let Some(l) = self.linked() else { return };
         let c = &mut self.connections[l];
         if c.outbox.len() < FULL {
-            if let Some(s) = self.sending.as_mut().filter(|s| !s.ending && s.failed.is_none()) {
+            if let Some(s) = self.sending.as_mut().filter(|s| !s.starting && !s.ending && s.failed.is_none()) {
                 answer(s.answer.take(), "");
             }
         }
@@ -908,13 +1013,14 @@ impl Server {
         let Some(s) = self.sending.take() else { return };
         answer(s.answer, "it was cancelled");
         if let (None, Some(l)) = (s.failed, self.linked()) {
-            self.connections[l].say(&Message::Cancel(Kind::File));
+            self.connections[l].say(&Message::Cancel(s.kind));
         }
     }
 
     /// Connections may end, so their places in the list are not valid afterwards.
     fn forget_partner(&mut self) {
         self.partner = None;
+        self.drop_kept();
         // Those that are just being opened with the old partner must not become the link.
         while let Some(i) = self.connections.iter().position(|c| {
             matches!(c.stage, Stage::Connecting(None) | Stage::Opening(_) | Stage::Called | Stage::Session(_, None))
@@ -973,7 +1079,10 @@ impl Server {
                 let _ = to.close();
                 return;
             }
-            (request::SEND_START, _) => self.start_sending(data, r.sender),
+            (request::SEND_START, _) => match self.start_sending(data, r) {
+                Ok(()) => return,
+                Err(e) => Err(e),
+            },
             (request::SEND_DATA | request::SEND_END, _) => match self.go_on_sending(op, data, r) {
                 Ok(()) => return, // Answered later.
                 Err(e) => Err(e),
@@ -1086,7 +1195,10 @@ impl Server {
         Ok(())
     }
 
-    fn start_sending(&mut self, data: &[u8], owner: u64) -> Outcome {
+    fn start_sending(&mut self, data: &[u8], r: &Received) -> Outcome {
+        let owner = r.sender;
+        let (kind, data) = data.split_first().ok_or("no kind")?;
+        let kind = Kind::from_code(*kind).filter(|k| k.is_large()).ok_or("nothing that can be sent")?;
         let (size, name) = data.split_first_chunk::<8>().ok_or("no size")?;
         let name = core::str::from_utf8(name).ok().and_then(safe_name).ok_or("not a valid file name")?;
         let Some(l) = self.linked() else {
@@ -1104,13 +1216,16 @@ impl Server {
         self.cancel_sending();
         self.last_number = self.last_number.wrapping_add(1);
         let (number, size) = (self.last_number, u64::from_le_bytes(*size));
-        self.connections[l].say(&Message::Start { kind: Kind::File, number, size, label: name.into() });
+        self.connections[l].say(&Message::Start { kind, number, size, label: name.into() });
         self.sending = Some(Sending {
             owner,
+            kind,
             number,
             left: size,
-            answer: None,
+            answer: r.cap,
+            starting: true,
             ending: false,
+            done: false,
             failed: None,
         });
         self.look_at = time_ms() + LOOK_MS;
@@ -1133,10 +1248,16 @@ impl Server {
             return Err("not what was announced".into());
         }
         s.left -= data.len() as u64;
+        if s.done && ends {
+            answer(r.cap, "");
+            self.sending = None;
+            return Ok(());
+        }
         s.answer = r.cap;
         s.ending = ends;
+        let kind = s.kind;
         if let (false, Some(l)) = (ends, l) {
-            self.connections[l].say(&Message::Data(Kind::File, data.into()));
+            self.connections[l].say(&Message::Data(kind, data.into()));
         }
         Ok(())
     }

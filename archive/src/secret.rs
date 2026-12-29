@@ -204,6 +204,10 @@ impl SevenKey {
         Ok(own)
     }
 
+    pub fn work(&self) -> u64 {
+        1 << self.rounds
+    }
+
     /// Takes a while, on purpose.
     pub fn key(&self, password: &str) -> [u8; 32] {
         let mut once = self.salt.clone();
@@ -211,7 +215,7 @@ impl SevenKey {
         let end = once.len();
         once.extend([0; 8]);
         let mut hash = Sha256::new();
-        for i in 0..1u64 << self.rounds {
+        for i in 0..self.work() {
             once[end..].copy_from_slice(&i.to_le_bytes());
             hash.update(&once);
         }

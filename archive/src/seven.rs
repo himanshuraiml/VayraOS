@@ -18,6 +18,8 @@ const HEAD: usize = 32;
 /// Steps of a folder; 7-Zip itself allows not many more.
 const MAX_STEPS: usize = 8;
 const UNKNOWN: &str = "this archive is packed in a way that is not supported";
+/// Rounds for making keys, all together; 7-Zip needs a 64th of it.
+const MAX_WORK: u64 = 1 << 25;
 const NO_MEMORY: &str = "there is not enough memory to unpack this";
 
 // --- The table of contents ---
@@ -47,7 +49,7 @@ impl<'a> Table<'a> {
         Ok(high << (8 * more).min(63) | low)
     }
 
-    /// Of things each of which takes at least a bit in what follows, or is one of `most`.
+    /// How many of something there are: not more than `most`.
     fn count(&mut self, most: usize) -> Result<usize> {
         let n = self.number()?;
         if n > most as u64 { Err(DAMAGED.into()) } else { Ok(n as usize) }
@@ -59,7 +61,11 @@ impl<'a> Table<'a> {
     }
 
     fn sums(&mut self, count: usize) -> Result<Vec<Option<u32>>> {
-        let known = if self.byte()? != 0 { alloc::vec![true; count] } else { self.bits(count)? };
+        let known = match self.byte()? {
+            0 => self.bits(count)?,
+            _ if count > self.0.len() / 4 => return Err(DAMAGED.into()),
+            _ => alloc::vec![true; count],
+        };
         let sum = |known: bool| known.then(|| self.take(4).map(|b| number(b, 0, 4) as u32)).transpose();
         known.into_iter().map(sum).collect()
     }
@@ -156,11 +162,19 @@ impl Folder {
 
 /// Where the packed data is, and how to unpack it.
 fn folders(t: &mut Table) -> Result<Vec<Folder>> {
-    let most = t.0.len() * 8;
+    // Each of them takes a byte at least.
+    let most = t.0.len();
     let (mut packed, mut all) = (Vec::new(), Vec::<Folder>::new());
     let mut has_files = false;
+    let mut before = 0;
     loop {
-        match t.byte()? {
+        let id = t.byte()?;
+        // Each part comes once: many of them could fill the memory.
+        if id != 0 && id <= before {
+            return Err(DAMAGED.into());
+        }
+        before = id;
+        match id {
             0 => break,
             6 => {
                 let mut at = t.number()?.checked_add(HEAD as u64).ok_or(DAMAGED)?;
@@ -449,6 +463,10 @@ impl Shared<'_> {
         let mut keys = self.keys.borrow_mut();
         if let Some((_, key)) = keys.iter().find(|k| k.0.is_like(how)) {
             return Ok(*key);
+        }
+        // Nobody needs so many keys; an archive could keep the computer busy with them.
+        if keys.iter().map(|k| k.0.work()).sum::<u64>() + how.work() > MAX_WORK {
+            return Err(UNKNOWN.into());
         }
         let key = how.key(self.password);
         keys.push((how.clone(), key));

@@ -1031,7 +1031,6 @@ impl Files {
         let tab = self.tab();
         let some = !tab.selected.is_empty();
         let one = tab.selected.len() == 1;
-        let is_file = one && tab.current().is_some_and(|v| v.entry.stat.kind == Kind::File);
         let mut items = Vec::new();
         if tab.is_trash() {
             items.push((Act::Restore, "Restore", some));
@@ -1051,7 +1050,7 @@ impl Files {
                 items.push((Act::MoveAcross, "Move across", some));
             }
             if env::link().is_some() {
-                items.push((Act::Send, "Send", is_file && self.helper.is_none()));
+                items.push((Act::Send, "Send", one && self.helper.is_none()));
             }
         }
         const H: i32 = 27;

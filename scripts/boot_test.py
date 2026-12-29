@@ -1383,7 +1383,16 @@ def link_devices(tmp, start):
     b.run("touch /empty")
     yield "an empty file, the other way", "Sent" in b.run("link send /empty") \
         and a.run("ls /Documents/Received") == "empty\n"
-    yield "folders are refused", "is a folder" in a.run("link send /Documents")
+    for command in ["mkdir -p /trip/day/none", "touch /trip/day/empty", "echo sun > /trip/day/one.txt", "echo sea > /trip/b.txt"]:
+        a.run(command)
+    yield "a folder", "Sent trip" in a.run("link send /trip")
+    yield "arrives with all that is in it", (
+        b.run("ls /Documents/Received/trip") == "b.txt\nday/\n" and b.run("ls /Documents/Received/trip/day") == "empty\nnone/\none.txt\n"
+        and b.content("/Documents/Received/trip/day/one.txt") == "sun\n")
+    a.run("link send /trip")
+    yield "and again under another name", b.content("'/Documents/Received/trip 2/b.txt'") == "sea\n"
+    a.run("mkdir /none")
+    yield "an empty one", "Sent" in a.run("link send /none") and b.run("ls /Documents/Received/none") == ""
 
     yield "forgetting", a.run("link forget") == "" and "Not paired" in a.run("link")
     yield "holds for both", eventually(lambda: "Not paired" in b.run("link"))
@@ -1652,15 +1661,25 @@ def link_transfers(tmp, start):
         yield "ended by Ctrl-C: no remains", eventually(
             lambda: b.run("ls /Documents/Received") == "large\n")
 
-        start_sending(0.2)
+        # A folder with the file in it, which goes on where the cable was cut.
+        a.run("mkdir /all")
+        a.run("mv /large /all/large")
+        a.run("echo last > /all/z")
+        before, end = switch.passed, time.time() + 20
+        a.type("link send /all\n")
+        while switch.passed < before + size * 0.6 and time.time() < end:
+            time.sleep(0.002)
         switch.cut = True
-        yield "cable cut: the sender is told", "lost" in a.until("$ ", 60)
-        yield "the receiver keeps no part", eventually(
-            lambda: b.run("ls /Documents/Received") == "large\n", 40)
+        yield "cable cut: the sender is told", "lost" in a.until("Waiting", 60)
+        time.sleep(1)
         switch.cut = False
-        yield "connected again by itself", eventually(
-            lambda: CONNECTED in a.run("link") and CONNECTED in b.run("link"), 60)
-        yield "and it works again", "Sent" in a.run("link send /large", 60)
+        before = switch.passed
+        yield "it goes on by itself", "Sent all" in a.prompt(90)
+        rest = (switch.passed - before) / size
+        yield f"where it was: {rest:.0%} were left", rest < 0.7
+        yield "and nothing is wrong", f"{content:08x} {size} " in b.run("sum /Documents/Received/all/large") \
+            and b.content("/Documents/Received/all/z") == "last\n" and b.run("ls /Documents/Received") == "all/\nlarge\n"
+        a.run("mv /all/large /large")
         out = ""
         for _ in range(8):
             out = a.run("link send /large", 60)
@@ -3434,6 +3453,12 @@ def archives(tmp, start):
         s.type("nonsense\n")
         out = s.prompt()
         yield f"a wrong password: {out!r}", "the password is wrong" in out and "aes" not in s.run("ls").replace("aes256", "")
+        s.run("mkdir mine")
+        s.run("mkdir mine/in")
+        s.run("echo precious > mine/in/code")
+        s.run("unzip -o -P nonsense aes256.zip mine")
+        yield "a wrong password destroys nothing", s.content("/new/mine/in/code", "/new$ ") == "precious\n" \
+            and s.run("ls mine/in") == "code\n"
         for name, folder in ("aes256.zip", "aes"), ("secret-names.7z", "names"):
             s.type(f"unzip {name} {folder}\n")
             s.until("Password: ", 60)

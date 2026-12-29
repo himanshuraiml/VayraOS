@@ -125,20 +125,26 @@ impl Sink for Unpack<'_> {
             Ok(_) => return Err(format!("{path}: already exists")),
             Err(e) => return Err(format!("{path}: {e}")),
         }
-        say(&path, files::create(&path))?;
+        // What is there stays until the new one is complete.
+        let new = trees::saving_name(&path);
+        say(&path, files::create(&new))?;
         self.open = Some((path, 0));
         Ok(true)
     }
 
     fn data(&mut self, part: &[u8]) -> Outcome {
         let Some((path, at)) = &mut self.open else { return Ok(()) };
-        say(path, files::write(path, *at, part))?;
+        say(path, files::write(&trees::saving_name(path), *at, part))?;
         *at += part.len() as u64;
         Ok(())
     }
 
     fn end(&mut self) -> Outcome {
-        self.count += self.open.take().is_some() as usize;
+        if let Some((path, _)) = &self.open {
+            say(path, files::rename(&trees::saving_name(path), path))?;
+            self.count += 1;
+        }
+        self.open = None;
         Ok(())
     }
 }
@@ -159,7 +165,7 @@ pub fn extract(
     let result = read(path, password, &mut to, progress);
     // Half a file looks like a whole one.
     if let Some((unfinished, _)) = &to.open {
-        let _ = files::remove(unfinished);
+        let _ = files::remove(&trees::saving_name(unfinished));
     }
     // With only empty folders in it, it is of no use: the next try makes it again.
     if is_new && to.count == 0 && result.is_err() {

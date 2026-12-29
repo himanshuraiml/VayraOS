@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+pub mod folder;
 pub mod message;
 
 use alloc::boxed::Box;

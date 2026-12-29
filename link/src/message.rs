@@ -3,6 +3,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use blake2::{Blake2s256, Digest};
+
 use crate::MAX_CONTENT;
 
 /// Data in one message.
@@ -19,11 +21,35 @@ pub enum Kind {
     Clipboard = 2,
     /// Label: name of the app. Content: its state.
     App = 3,
+    /// Label: name of the folder. Content: see [`crate::folder`].
+    Folder = 4,
+}
+
+/// Shows that both have the same first part of something large.
+#[derive(Default, Clone)]
+pub struct Sum(Blake2s256);
+
+impl Sum {
+    pub const LEN: usize = 32;
+
+    pub fn add(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// Of everything so far; more can follow.
+    pub fn now(&self) -> [u8; Self::LEN] {
+        self.0.clone().finalize().into()
+    }
 }
 
 impl Kind {
+    /// Large ones are written to the disk, and go on where they were cut off.
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::File | Self::Folder)
+    }
+
     pub fn from_code(code: u8) -> Option<Self> {
-        [Self::File, Self::Clipboard, Self::App].into_iter().find(|k| *k as u8 == code)
+        [Self::File, Self::Clipboard, Self::App, Self::Folder].into_iter().find(|k| *k as u8 == code)
     }
 }
 
@@ -39,6 +65,9 @@ pub enum Message {
     Result(Kind, u32, Option<String>),
     /// The sender gives up on what it started.
     Cancel(Kind),
+    /// The answer to the start of something large: so much of it is here from the last time,
+    /// with this sum. The sender goes on from there, or cancels it and starts again.
+    Have { kind: Kind, number: u32, got: u64, sum: [u8; Sum::LEN] },
     /// The devices are not partners any more.
     Forget,
 }
@@ -59,6 +88,9 @@ impl Message {
             }
             Self::Cancel(kind) => Vec::from([6, *kind as u8]),
             Self::Forget => Vec::from([7]),
+            Self::Have { kind, number, got, sum } => {
+                [&[8, *kind as u8], &number.to_le_bytes()[..], &got.to_le_bytes(), sum].concat()
+            }
         }
     }
 
@@ -95,6 +127,11 @@ impl Message {
                 Self::Result(kind, number, failed.then_some(why))
             }
             6 if rest.is_empty() => Self::Cancel(kind),
+            8 => {
+                let (number, rest) = numbered()?;
+                let (got, sum) = rest.split_first_chunk()?;
+                Self::Have { kind, number, got: u64::from_le_bytes(*got), sum: sum.try_into().ok()? }
+            }
             _ => return None,
         })
     }

@@ -13,7 +13,7 @@ use vayra_user::*;
 
 entry!(main);
 
-const USAGE: &str = "Sutra Link connects your phone and your laptop.\nusage: link [show | stop | enter CODE [ADDRESS] | send FILE... | clipboard on|off | forget]";
+const USAGE: &str = "Sutra Link connects your phone and your laptop.\nusage: link [show | stop | enter CODE [ADDRESS] | send FILE|FOLDER... | clipboard on|off | forget]";
 
 fn main(_: u64) -> u32 {
     let args: Vec<&str> = env::args().iter().skip(1).map(String::as_str).collect();
@@ -55,7 +55,7 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         ["send", files @ ..] if !files.is_empty() => {
             for f in files {
-                link::send_file(&full_path(f))?;
+                link::send(&full_path(f), || println!("The connection was lost. Waiting for it ..."))?;
                 println!("Sent {}", file_name(f));
             }
         }

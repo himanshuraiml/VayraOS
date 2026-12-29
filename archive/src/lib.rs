@@ -1118,15 +1118,19 @@ mod tests {
         table.extend([0x0A, 1]);
         table.extend(crc::crc32(code).to_le_bytes());
         table.extend([0, 0, 5, 1, 0x11, 5, 0, b'a', 0, 0, 0, 0, 0]);
-        let packed = parts.concat();
-        assert!(parts.iter().all(|p| !p.is_empty()) || parts[2].is_empty());
+        let files = unpack(Format::Seven, &seven(&parts.concat(), &table)).unwrap();
+        assert!(files.len() == 1 && files[0].0.name == "a" && files[0].1 == *code);
+        // Parts of the table that come again and again would fill the memory.
+        assert!(unpack(Format::Seven, &seven(&[], &[1, 4, 8, 0, 0, 0])).is_ok());
+        assert!(unpack(Format::Seven, &seven(&[], &[1, 4, 8, 0, 8, 0, 0, 0])).is_err());
+    }
+
+    fn seven(packed: &[u8], table: &[u8]) -> Vec<u8> {
         let mut head = (packed.len() as u64).to_le_bytes().to_vec();
         head.extend((table.len() as u64).to_le_bytes());
-        head.extend(crc::crc32(&table).to_le_bytes());
+        head.extend(crc::crc32(table).to_le_bytes());
         let sum = crc::crc32(&head).to_le_bytes();
-        let all = [b"7z\xBC\xAF\x27\x1C\0\x04", &sum[..], &head, &packed, &table].concat();
-        let files = unpack(Format::Seven, &all).unwrap();
-        assert!(files.len() == 1 && files[0].0.name == "a" && files[0].1 == *code);
+        [b"7z\xBC\xAF\x27\x1C\0\x04", &sum[..], &head, packed, table].concat()
     }
 
     /// Whatever is in it: no crash, no endless work, and nothing wrong that looks right.

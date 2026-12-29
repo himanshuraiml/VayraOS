@@ -393,7 +393,8 @@ only passes unit tests does not count.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
-- Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
+- One file or folder is sent at a time. A transfer that was cut off goes on where it was within ten minutes, but
+  starts from the beginning if the receiving device was restarted.
 - IPv6 needs a router that lets computers make their own addresses; there is no DHCPv6. Packets that are too
   large for a part of the way are not made smaller, and nobody checks whether an address is taken (they are
   random, 62 bits long). The link between two devices uses IPv4.
