@@ -142,6 +142,52 @@ def boot(kernel, until, cpus=1, **options):
         budget.give(cpus)
 
 
+def patch_memory(path, change):
+    """Rewrites the start of RAM, with the device tree, of a machine that waits for a debugger
+    at the socket `path`, and lets it run."""
+    base, step = 0x40000000, 1024
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(20)
+        s.connect(path)
+
+        def ask(text):
+            s.sendall(f"${text}#{sum(text.encode()) % 256:02x}".encode())
+            answer = b""
+            while not re.search(rb"#..$", answer):
+                answer += s.recv(8192)
+            s.sendall(b"+")
+            return answer.lstrip(b"+")[1:-3].decode()
+
+        ask("?")
+        size = int(ask(f"m{base + 4:x},4"), 16)
+        old = b"".join(bytes.fromhex(ask(f"m{base + at:x},{min(step, size - at):x}")) for at in range(0, size, step))
+        new = change(old)
+        assert len(new) == len(old)
+        for at in (at for at in range(0, size, step) if old[at:at + step] != new[at:at + step]):
+            part = new[at:at + step]
+            assert ask(f"M{base + at:x},{len(part):x}:{part.hex()}") == "OK"
+        s.sendall(b"$D#44")
+        s.recv(100)
+
+
+def separate_memory():
+    """The machine tells of two blocks of memory that touch. Half of the first one is hidden
+    from the system, so there is a gap."""
+    mib = 1 << 20
+    entry = lambda start, size: struct.pack(">4I", 0, start, 0, size)
+    whole, half = entry(0x40000000, 1024 * mib), entry(0x40000000, 512 * mib)
+
+    def hide(tree):
+        assert tree.count(whole) == 1
+        return tree.replace(whole, half)
+
+    nodes = ["-object", "memory-backend-ram,id=a,size=1G", "-object", "memory-backend-ram,id=b,size=1538M",
+             "-numa", "node,memdev=a", "-numa", "node,memdev=b"]
+    wanted = ["DTB memory: base=0x40000000 size=0x20000000", "DTB memory: base=0x80000000 size=0x60200000",
+              "KiB of 2099200 KiB", "ok   more than 1 GiB of RAM in use at once"]
+    selftest(2, expect=wanted, memory="2562M", timeout=120, extra=nodes, change=hide)
+
+
 def cpu_seconds(pid):
     text = subprocess.run(["ps", "-o", "cputime=", "-p", str(pid)],
                           capture_output=True, text=True).stdout.strip()
@@ -178,11 +224,14 @@ def file_disk_args(path, log=None):
 
 
 def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), settle=0.0,
-           kind=None, idle=None, files=None):
+           kind=None, idle=None, files=None, extra=(), change=None):
     """Boots, waits for `until` in the serial log, types `keys`, returns the log."""
     with tempfile.TemporaryDirectory() as tmp:
         log_path = os.path.join(tmp, "serial.log")
-        cmd = [*machine(kernel, cpus, memory, tmp, kind), "-monitor", "stdio", "-serial", "file:" + log_path]
+        cmd = [*machine(kernel, cpus, memory, tmp, kind), "-monitor", "stdio", "-serial", "file:" + log_path, *extra]
+        if change:
+            # Short, because the names of sockets must be.
+            cmd += ["-S", "-gdb", f"unix:{tmp}/g,server=on,wait=off"]
         if disk:
             cmd += ["-drive", f"file={disk},if=none,format=raw,id=h",
                     "-device", FILE_DISK.replace("=f", "=h"), *screen(1280, 800), *devices(NETWORK), *RANDOM]
@@ -191,6 +240,9 @@ def run_vm(kernel, until, cpus, timeout=60, memory="128M", disk=None, keys=(), s
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         read = lambda: open(log_path, errors="replace").read() if os.path.exists(log_path) else ""
         try:
+            if change:
+                eventually(lambda: os.path.exists(f"{tmp}/g"))
+                patch_memory(f"{tmp}/g", change)
             end = time.time() + timeout
             while time.time() < end and p.poll() is None and not re.search(until, read()):
                 time.sleep(0.1)
@@ -4323,6 +4375,7 @@ if __name__ == "__main__":
         "other-disks": (storage, "unknown and damaged disks are left alone", other_disks),
         "memory-512M": (memory_size, "512M", "size=0x20000000"),
         "memory-6G": (memory_size, "6G", "size=0x180000000"),
+        "memory-gap": (separate_memory,),
     }
     if PC:
         # Without old state, a phone, sound, and more than one level of the processor.
@@ -4330,7 +4383,7 @@ if __name__ == "__main__":
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
-        for name in ["selftest-el2", "old-state", "mobile", "keys-on-screen", "sound", "splash", "link-desktops", "old-disk"]:
+        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "splash", "link-desktops", "old-disk"]:
             del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:

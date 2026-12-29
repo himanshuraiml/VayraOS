@@ -22,7 +22,7 @@ only passes unit tests does not count.
 - [x] Preemptive multitasking with full register save
 - [x] A crashing program is killed and cleaned up; the rest keeps running
 - [x] System calls: write, exit, yield, sleep, spawn, wait, getpid, map memory, time, free memory
-- [x] RAM size read from the device tree, up to 255 GiB (tested with 6 GiB)
+- [x] RAM size read from the device tree, up to 255 GiB (tested with 6 GiB), also in up to 16 separate blocks
 - [x] Panic messages; checksummed desktop state with fallback
 - [x] Message passing and shared memory, checked by capabilities
 - [x] Kernel heap, grown on demand
@@ -408,7 +408,7 @@ only passes unit tests does not count.
 - One user. There are no separate accounts.
 - One lock guards the kernel. Simple and correct, but it will limit speed on many CPUs.
 - Programs use at most 512 MiB each.
-- Only the first RAM bank in the device tree is used.
+- Memory that a device tree marks as reserved (`/reserved-memory`) is not left out yet; real ARM devices need that.
 
 ## Test
 

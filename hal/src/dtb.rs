@@ -129,22 +129,43 @@ fn walk<'a>(dtb: &'a [u8], mut visit: impl FnMut(Prop<'a>) -> bool) -> Result<()
     Ok(())
 }
 
-/// Finds the first `/memory` (or `/memory@...`) node and returns its `(base, size)` `reg`.
-/// Assumes standard 64-bit `#address-cells = 2`, `#size-cells = 2` (16-byte `reg` entry).
-pub fn parse_memory_region(dtb: &[u8]) -> Result<MemoryRegion, DtbError> {
-    let mut found = None;
+/// Collects the memory of all `/memory` (or `/memory@...`) nodes in `out`: in order, with
+/// blocks that touch or overlap made one. Returns how many there are; those that do not fit
+/// are left out. Assumes 64-bit `#address-cells = 2`, `#size-cells = 2` (16-byte entries).
+pub fn parse_memory(dtb: &[u8], out: &mut [MemoryRegion]) -> Result<usize, DtbError> {
+    let mut count = 0;
     walk(dtb, |p| {
-        if p.depth == 2
-            && (p.node == b"memory" || p.node.starts_with(b"memory@"))
-            && p.name == b"reg"
-        {
-            if let (Ok(base), Ok(size)) = (read_be_u64(p.data, 0), read_be_u64(p.data, 8)) {
-                found = Some(MemoryRegion { base, size });
+        if p.depth == 2 && (p.node == b"memory" || p.node.starts_with(b"memory@")) && p.name == b"reg" {
+            for entry in p.data.chunks_exact(16) {
+                if let (Ok(base), Ok(size)) = (read_be_u64(entry, 0), read_be_u64(entry, 8)) {
+                    count = add_memory(out, count, base, size.min(u64::MAX - base));
+                }
             }
         }
-        found.is_some()
+        false
     })?;
-    found.ok_or(DtbError::MemoryNodeNotFound)
+    if count == 0 { Err(DtbError::MemoryNodeNotFound) } else { Ok(count) }
+}
+
+/// Adds one block to the first `count`, which are in order and apart. Returns the new count.
+fn add_memory(all: &mut [MemoryRegion], mut count: usize, mut base: u64, mut size: u64) -> usize {
+    if size == 0 {
+        return count;
+    }
+    while let Some(i) = all[..count].iter().position(|r| r.base <= base + size && base <= r.base + r.size) {
+        let end = (base + size).max(all[i].base + all[i].size);
+        base = base.min(all[i].base);
+        size = end - base;
+        all.copy_within(i + 1..count, i);
+        count -= 1;
+    }
+    if count == all.len() {
+        return count;
+    }
+    let at = all[..count].iter().position(|r| r.base > base).unwrap_or(count);
+    all.copy_within(at..count, at + 1);
+    all[at] = MemoryRegion { base, size };
+    count + 1
 }
 
 /// Fills `out` with each CPU's hardware id (`MPIDR` affinity) and returns how many fit.
@@ -212,22 +233,30 @@ mod tests {
     }
 
     fn build_test_dtb(base: u64, size: u64) -> Vec<u8> {
+        dtb_with_memory(&[&[(base, size)]])
+    }
+
+    /// One node for each list of blocks.
+    fn dtb_with_memory(nodes: &[&[(u64, u64)]]) -> Vec<u8> {
         let mut struct_blk = Vec::new();
         // Root node ""
         push_be_u32(&mut struct_blk, FDT_BEGIN_NODE);
         struct_blk.push(0);
         pad4(&mut struct_blk);
-        // Child node "memory@40000000"
-        push_be_u32(&mut struct_blk, FDT_BEGIN_NODE);
-        struct_blk.extend_from_slice(b"memory@40000000\0");
-        pad4(&mut struct_blk);
-        // Property "reg" (offset 0 in string block)
-        push_be_u32(&mut struct_blk, FDT_PROP);
-        push_be_u32(&mut struct_blk, 16);
-        push_be_u32(&mut struct_blk, 0);
-        push_be_u64(&mut struct_blk, base);
-        push_be_u64(&mut struct_blk, size);
-        push_be_u32(&mut struct_blk, FDT_END_NODE);
+        for blocks in nodes {
+            push_be_u32(&mut struct_blk, FDT_BEGIN_NODE);
+            struct_blk.extend_from_slice(b"memory@40000000\0");
+            pad4(&mut struct_blk);
+            // Property "reg" (offset 0 in string block)
+            push_be_u32(&mut struct_blk, FDT_PROP);
+            push_be_u32(&mut struct_blk, 16 * blocks.len() as u32);
+            push_be_u32(&mut struct_blk, 0);
+            for (base, size) in *blocks {
+                push_be_u64(&mut struct_blk, *base);
+                push_be_u64(&mut struct_blk, *size);
+            }
+            push_be_u32(&mut struct_blk, FDT_END_NODE);
+        }
         push_be_u32(&mut struct_blk, FDT_END_NODE);
         push_be_u32(&mut struct_blk, FDT_END);
 
@@ -254,28 +283,39 @@ mod tests {
 
     #[test]
     fn parses_valid_memory_node() {
-        let dtb = build_test_dtb(0x4000_0000, 0x0800_0000);
-        let region = parse_memory_region(&dtb).expect("valid DTB should parse");
-        assert_eq!(
-            region,
-            MemoryRegion {
-                base: 0x4000_0000,
-                size: 0x0800_0000,
-            }
-        );
+        assert_eq!(memory(&build_test_dtb(0x4000_0000, 0x0800_0000)), Ok(vec![(0x4000_0000, 0x0800_0000)]));
+    }
+
+    fn memory(dtb: &[u8]) -> Result<Vec<(u64, u64)>, DtbError> {
+        let mut out = [MemoryRegion { base: 0, size: 0 }; 3];
+        let n = parse_memory(dtb, &mut out)?;
+        Ok(out[..n].iter().map(|r| (r.base, r.size)).collect())
+    }
+
+    #[test]
+    fn memory_in_several_blocks_is_put_in_order() {
+        let found = |nodes: &[&[(u64, u64)]]| memory(&dtb_with_memory(nodes));
+        assert_eq!(found(&[&[(0x900, 0x100), (0x100, 0x100)], &[(0x400, 0x100)]]),
+            Ok(vec![(0x100, 0x100), (0x400, 0x100), (0x900, 0x100)]));
+        // What touches or overlaps is one block, also if the last one closes a gap.
+        assert_eq!(found(&[&[(0x100, 0x100)], &[(0x300, 0x100)], &[(0x180, 0x190)]]), Ok(vec![(0x100, 0x300)]));
+        // Empty ones and those too many are left out; one at the very end does not wrap.
+        assert_eq!(found(&[&[(1, 1), (0, 0), (4, 1), (7, 1), (10, 1)]]), Ok(vec![(1, 1), (4, 1), (7, 1)]));
+        assert_eq!(found(&[&[(u64::MAX - 9, 100)]]), Ok(vec![(u64::MAX - 9, 9)]));
+        assert_eq!(found(&[&[(5, 0)]]), Err(DtbError::MemoryNodeNotFound));
     }
 
     #[test]
     fn rejects_invalid_magic() {
         let bad = [0u8; 40];
-        assert_eq!(parse_memory_region(&bad), Err(DtbError::InvalidMagic));
+        assert_eq!(memory(&bad), Err(DtbError::InvalidMagic));
     }
 
     #[test]
     fn rejects_truncated_buffer() {
         let mut dtb = build_test_dtb(0x4000_0000, 0x0800_0000);
         dtb.truncate(20);
-        assert_eq!(parse_memory_region(&dtb), Err(DtbError::Truncated));
+        assert_eq!(memory(&dtb), Err(DtbError::Truncated));
     }
 
     #[test]

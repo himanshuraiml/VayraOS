@@ -41,6 +41,8 @@ pub const RAM_LIMIT: usize = USER_BASE as usize;
 /// Map granularity for RAM; its end is rounded down to this.
 pub const BLOCK: usize = 0x20_0000;
 const GIB: usize = 1 << 30;
+/// How many separate blocks of memory are used.
+pub const MAX_BLOCKS: usize = 16;
 const USER_L1: usize = (USER_BASE >> 30) as usize;
 
 pub const MAIR: u64 = 0xFF << 8;
@@ -56,8 +58,8 @@ pub struct Table([u64; 512]);
 pub static mut KERNEL_L1: Table = Table([0; 512]);
 /// First GiB of RAM, which holds the kernel image.
 static mut KERNEL_L2_RAM: Table = Table([0; 512]);
-/// The last, partly filled GiB of RAM.
-static mut KERNEL_L2_TAIL: Table = Table([0; 512]);
+/// For every other GiB that is only partly RAM: at most the first and last one of each block.
+static mut KERNEL_L2_MORE: [Table; 2 * MAX_BLOCKS] = [const { Table([0; 512]) }; 2 * MAX_BLOCKS];
 
 extern "C" {
     static __kernel_start: u8;
@@ -128,30 +130,31 @@ pub fn map_firmware_table(addr: usize) -> bool {
     true
 }
 
-/// Maps `[start, end)` as kernel read/write memory, leaving existing blocks alone.
-/// `start` must be in the first GiB. Must run before any process or other CPU starts.
+/// Maps `[start, end)`, whole blocks of 2 MiB, as kernel read/write memory. Leaves what is
+/// mapped already alone. Call it at most [`MAX_BLOCKS`] times, before any process or other
+/// CPU starts.
 pub fn map_ram(start: usize, end: usize) {
-    let end = end.min(RAM_LIMIT);
-    let first_end = end.min(RAM_BASE + GIB);
-    fill_unmapped((start - RAM_BASE) / BLOCK, (first_end - RAM_BASE).div_ceil(BLOCK), KERNEL_RW);
-
-    let (l1, tail) = unsafe {
-        (
-            &mut *core::ptr::addr_of_mut!(KERNEL_L1),
-            &mut *core::ptr::addr_of_mut!(KERNEL_L2_TAIL),
-        )
-    };
-    let mut gib = RAM_BASE + GIB;
-    while gib < end {
-        l1.0[gib / GIB] = if end - gib >= GIB {
-            gib as u64 | KERNEL_RW
+    let l1 = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_L1) };
+    let mut at = start;
+    while at < end.min(RAM_LIMIT) {
+        let next = (at / GIB + 1) * GIB;
+        let entry = &mut l1.0[at / GIB];
+        if *entry & VALID == 0 && at % GIB == 0 && next <= end {
+            *entry = at as u64 | KERNEL_RW;
         } else {
-            for i in 0..(end - gib) / BLOCK {
-                tail.0[i] = (gib + i * BLOCK) as u64 | KERNEL_RW;
+            if *entry & VALID == 0 {
+                let more = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_L2_MORE) };
+                let unused = more.iter().find(|t| t.0.iter().all(|e| *e == 0)).expect("a table for each end");
+                *entry = unused as *const Table as u64 | TABLE_OR_PAGE;
             }
-            tail as *const Table as u64 | TABLE_OR_PAGE
-        };
-        gib += GIB;
+            let l2 = unsafe { table((*entry & ADDR_MASK) as usize) };
+            for block in (at..next.min(end)).step_by(BLOCK) {
+                if l2[block % GIB / BLOCK] & VALID == 0 {
+                    l2[block % GIB / BLOCK] = block as u64 | KERNEL_RW;
+                }
+            }
+        }
+        at = next;
     }
     publish();
 }
