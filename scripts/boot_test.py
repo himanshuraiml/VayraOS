@@ -1737,11 +1737,13 @@ def link_transfers(tmp, start):
             and b.content("/Documents/Received/all/z") == "last\n" and b.run("ls /Documents/Received") == "all/\nlarge\n"
         # Another device in the meantime must not get the rest.
         before, end = switch.passed, time.time() + 20
+        switch.wait = 0.003  # Else a slow computer has all of it before it forgets.
         a.type("link send /all\n")
         while switch.passed < before + size * 0.3 and time.time() < end:
             time.sleep(0.002)
         b.run("link forget")
         yield "nothing is sent on after the pairing has ended", "pairing has ended" in a.prompt(60)
+        switch.wait = 0
         eventually(lambda: "Not paired" in a.run("link"))
         yield "nor kept", "~" not in b.run("ls /Documents/Received") and "Paired with" in pair(b, a) and linked(a, b)
         a.run("mv /all/large /large")

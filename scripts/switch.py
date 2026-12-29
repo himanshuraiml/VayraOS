@@ -21,6 +21,7 @@ class Switch:
         self.cards, self.uplinks = [], []
         self.where = {}  # Address -> port
         self.passed, self.cut = 0, False
+        self.wait = 0  # Seconds for each large frame: a slow cable.
         self.listeners = [self.listen(path, self.cards), self.listen(path + ".up", self.uplinks)]
 
     def listen(self, path, ports):
@@ -58,6 +59,8 @@ class Switch:
 
     def forward(self, port, frame):
         to, sender = frame[4:10], frame[10:16]
+        if self.wait and len(frame) > 1000:
+            time.sleep(self.wait)
         with self.lock:
             connected = self.cards + self.uplinks[:1]
             if len(frame) < 18 or self.cut or port not in connected:
