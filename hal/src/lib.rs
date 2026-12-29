@@ -32,6 +32,7 @@ pub mod fuzz;
 pub mod gpt;
 pub mod install;
 pub mod journal;
+pub mod ipv6;
 pub mod keyboard;
 pub mod heap;
 pub mod highlight;

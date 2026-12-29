@@ -37,7 +37,7 @@ fn is_rule(rule: &str) -> bool {
 }
 
 fn is_address(host: &str) -> bool {
-    host.rsplit('.').next().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+    host.starts_with('[') || host.rsplit('.').next().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The part of a host name that belongs to one owner: `example.co.uk` for
@@ -423,7 +423,7 @@ mod tests {
         for (host, owner) in [
             ("www.example.com", "example.com"), ("example.com", "example.com"), ("com", "com"),
             ("a.b.example.co.uk", "example.co.uk"), ("co.uk", "co.uk"), ("me.github.io", "me.github.io"),
-            ("x.me.github.io", "me.github.io"), ("github.io", "github.io"), ("10.0.2.2", "10.0.2.2"),
+            ("x.me.github.io", "me.github.io"), ("github.io", "github.io"), ("10.0.2.2", "10.0.2.2"), ("[fd00::1.2.3.4]", "[fd00::1.2.3.4]"), ("[::1]", "[::1]"),
             ("a.b.ck", "a.b.ck"), ("x.a.b.ck", "a.b.ck"), ("www.ck", "www.ck"), ("x.www.ck", "www.ck"),
             ("x.unknownending", "x.unknownending"), ("localhost", "localhost"),
         ] {

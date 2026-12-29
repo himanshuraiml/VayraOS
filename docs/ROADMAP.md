@@ -77,7 +77,7 @@ only passes unit tests does not count.
 
 ## Stage 4 checklist
 
-- [x] Network server (`netd`): address by DHCP, names, up to 10 TCP connections; the only user of the network card
+- [x] Network server (`netd`): address by DHCP and from IPv6 routers, names, up to 10 TCP connections; the only user of the network card
 - [x] HTTP and HTTPS downloads: `get URL [FILE]` in the shell; `net` shows the connection
 - [x] Random numbers from the hardware source; without one there is no network and no encryption
 - [x] New disks are encrypted; a password protects the disk, the desktop and the serial port
@@ -90,6 +90,11 @@ only passes unit tests does not count.
 
 - TLS 1.2 and 1.3 come from `rustls` and `ring`, TCP/IP from `smoltcp`: no home-made cryptography.
 - Encryption happens inside the app that downloads, so `netd` never sees the content.
+- With IPv6 every computer can be reached from the whole world. So `netd` drops everything that begins a
+  connection from outside, or could hide that. The second half of the addresses is random and new after every
+  start, so it does not tell which computer this is.
+- If a name has addresses of both kinds, IPv6 is tried first, and IPv4 as well if there is no answer after a
+  quarter of a second. What routers say is read in `hal/src/ipv6.rs`.
 - `get` saves under a temporary name. The file appears under its own name only once it is complete.
 - A secure address never leads to one that is not secure. Plain `http` works, with a warning.
 
@@ -388,7 +393,10 @@ only passes unit tests does not count.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
 - Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
-- There is no IPv6 yet. Connections end when `netd` is started again.
+- IPv6 needs a router that lets computers make their own addresses; there is no DHCPv6. Packets that are too
+  large for a part of the way are not made smaller, and nobody checks whether an address is taken (they are
+  random, 62 bits long). The link between two devices uses IPv4.
+- Connections end when `netd` is started again.
 - Disks from Stage 3 keep working but are not encrypted and cannot have a password.
 - Changes to the disk are noticed only if there is a password, and not if the *whole* disk is put back as it
   was at an earlier time: that needs a chip that remembers.

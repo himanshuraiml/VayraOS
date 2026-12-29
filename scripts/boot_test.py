@@ -12,7 +12,9 @@ import base64, codecs, hashlib, io
 import cmath, gzip, http.server, json, os, random, re, select, socket, socketserver, ssl, struct, subprocess, sys
 import shutil, tarfile, tempfile, threading, time, uuid, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
+from ipaddress import ip_address
 
+from internet import GUEST4, Internet
 from switch import Switch, cables
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -968,7 +970,7 @@ class Site:
         self.servers.append(server)
         return server.server_address[1]
 
-    def serve(self, certificate=None):
+    def serve(self, certificate=None, six=False):
         site = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1068,7 +1070,9 @@ class Site:
             def handle_error(self, *_):
                 pass  # Guests that hang up are part of the test.
 
-        server = Server(("127.0.0.1", 0), Handler)
+        if six:
+            Server.address_family = socket.AF_INET6
+        server = Server(("::1" if six else "127.0.0.1", 0), Handler)
         if certificate:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(f"{self.tmp}/{certificate}.pem", f"{self.tmp}/{certificate}.key")
@@ -1163,6 +1167,93 @@ def downloads(tmp, start):
     with start(disk) as s:
         s.prompt()
         yield "no network card", "no network" in s.run("get example.com -")
+
+
+def six(tmp, start):
+    """The same downloads over IPv6, also where there is nothing else."""
+    disk = new_disk(tmp, 32)
+    with Site(tmp) as site:
+        site.certificate("six", "subjectAltName=IP:fec0::2", ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"])
+        plain = f"http://[fec0::2]:{site.serve(six=True)}"
+        url = f"https://[fec0::2]:{site.serve('six', six=True)}"
+        wrong = f"https://[fec0::2]:{site.serve('good', six=True)}"
+        text = site.TEXT.decode()
+        for only in False, True:
+            network = [NETWORK[0], NETWORK[1] + ",ipv4=off" * only, *NETWORK[2:]]
+            with start(disk, extra=network) as s:
+                s.prompt()
+                status = eventually(lambda: "fec0::" in (said := s.run("net")) and said)
+                own = re.findall(r"^Address  (\S+)/", status, re.M)
+                yield f"addresses {own}, not made from the number of the card", (
+                    own[:-1] == ["10.0.2.15"] * (not only) and own[-1].startswith("fec0::") and "ff:fe" not in own[-1])
+                yield "a page", text in s.run(f"get {plain}/text -")
+                if only:
+                    yield "IPv4 is not there", "not connected" in s.run(f"get {site.plain}/text -")
+                    continue
+                s.run(f"get {plain}/ca /ca")
+                yield "encrypted, for this address", s.run(f"get -c /ca {url}/moved -") == text
+                yield "the certificate is for another one", "belongs to another" in s.run(f"get -c /ca {wrong}/text -")
+                yield "large", "6 MiB" in s.run(f"get -c /ca {url}/large /large", 60)
+                yield "nobody listens", "[fec0::2]: " in s.run("get http://[fec0::2]:1/ -")
+                yield "not an address", "get: " in s.run("get http://[fec0::2/ -")
+                s.run("sync")
+
+
+def six_or_four(tmp, start):
+    """Computers with both kinds of addresses, of which one may not work."""
+    with Internet(f"{tmp}/internet") as net:
+        dead, no, fine = "2001:db8:7::dead", "2001:db8:7::9", "2001:db8:7::1"
+        net.names = {
+            "both.test": (["192.0.2.1"], [fine]), "four.test": (["192.0.2.1"], []), "six.test": ([], [fine]),
+            "dead.test": (["192.0.2.2"], [dead]), "no.test": (["192.0.2.3"], [no]), "quiet.test": (["192.0.2.4"], None),
+            "bad.test": ([], ["::1"]), "refused.test": (["192.0.2.9"], [no]),
+        }
+        net.silent, net.closed = {dead}, {no, "192.0.2.9"}
+        with start(new_disk(tmp, 16), extra=net.cable()) as s:
+            s.prompt()
+            eventually(lambda: "2001:db8:5:" in s.run("net") and GUEST4.compressed in s.run("net"))
+            asked = lambda name: s.run(f"get http://{name}/ -")
+            # First those with one kind: until both routers are known, either may be faster.
+            for name, reached, why in [
+                    ("four.test", "192.0.2.1", "only IPv4"), ("six.test", fine, "only IPv6"), ("both.test", fine, "IPv6 first"),
+                    ("dead.test", "192.0.2.2", "IPv6 does not answer"), ("no.test", "192.0.2.3", "IPv6 says no"),
+                    ("quiet.test", "192.0.2.4", "the name server is silent about IPv6")]:
+                began = time.time()
+                said = asked(name)
+                yield f"{why}: {said[-60:]!r} after {time.time() - began:.1f} s", f"reached {reached}\n" in said and time.time() - began < 4
+            wait = net.when("connect", "192.0.2.2") - net.when("connect", dead)
+            yield f"the next one is tried after {wait:.2f} s", 0.1 < wait < 2
+            yield "if the first one answers, the other is left alone", [a for _, k, a in net.seen if k == "connect"].count("192.0.2.1") == 1
+            yield "an address that leads nowhere", "no computer with this name" in asked("bad.test")
+            yield "unknown", "no computer with this name" in asked("nothing.test")
+            yield "both say no", "refused" in asked("refused.test")
+
+            own = net.guest6
+            group = (4, str(ip_address(f"ff02::1:ff{own.exploded[-7:]}")))
+            groups = lambda: [a for _, k, a in net.seen if k == "group"]
+            yield f"says that it listens to its group: {groups()}", groups() and set(groups()) == {group}
+            before = len(groups())
+            net.ask_for_groups()
+            yield "and again if asked", eventually(lambda: len(groups()) > before, 5)
+            # The link listens for the other device of the user.
+            net.visit(5390, GUEST4)
+            answered = lambda: [k for _, k, a in net.seen if a == 5390 or a == 40000]
+            yield "a visitor over IPv4 gets an answer", eventually(answered, 5)
+            count = len(answered())
+            net.visit(5390, own)
+            net.visit(80, own)
+            time.sleep(2)
+            yield "over IPv6 nobody can come in", len(answered()) == count
+            net.advise(lifetime=0)
+            time.sleep(1)
+            yield "without the router IPv4 goes on", "reached 192.0.2.1\n" in asked("both.test")
+
+    with Internet(f"{tmp}/six", four=False) as net:
+        net.names = {"both.test": (["192.0.2.1"], ["2001:db8:7::1"])}
+        with start(new_disk(tmp, 16), extra=net.cable()) as s:
+            s.prompt()
+            yield "without IPv4, names are found as well", "reached 2001:db8:7::1\n" in s.run("get http://both.test/ -")
+            yield "and only IPv6 is asked for", net.when("name", ("both.test", 1)) is None
 
 
 class Network(Switch):
@@ -4195,6 +4286,8 @@ if __name__ == "__main__":
         "keys-on-screen": (storage, "the keyboard on the screen of a phone", keys_on_screen),
         "keyboards": (storage, "Hindi, French and German keyboards", keyboards),
         "downloads": (storage, "downloads from good and bad servers", downloads),
+        "ipv6": (storage, "downloads over IPv6", six),
+        "ipv6-names": (storage, "computers with both kinds of addresses", six_or_four),
         "splash": (storage, "the picture while starting", boot_splash),
         "login": (storage, "password, lock screen and encrypted disk", login),
         "power-off": (storage, "shutting down and restarting", turning_off),

@@ -91,9 +91,9 @@ pub fn ask(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extra
 /// Like [`ask`]. `part` gives the next part of a file of the form: its number, and from where on.
 pub fn ask_with(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extras, part: Part) -> Result<Download, String> {
     let at = |e: String| format!("{}: {e}", url.host);
-    let stream = Stream::connect(&url.host, url.port, TIMEOUT_MS).map_err(|e| at(e.to_string()))?;
+    let stream = Stream::connect(url.place(), url.port, TIMEOUT_MS).map_err(|e| at(e.to_string()))?;
     let mut connection = if url.secure {
-        Connection::Secure(Secure::connect(stream, &url.host, tls::config(authority)?).map_err(at)?)
+        Connection::Secure(Secure::connect(stream, url.place(), tls::config(authority)?).map_err(at)?)
     } else {
         Connection::Plain(stream)
     };

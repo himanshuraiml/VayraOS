@@ -4,6 +4,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::net::Ipv6Addr;
 
 const MAX_URL: usize = 2000;
 /// Largest status line and headers together.
@@ -12,6 +13,7 @@ pub const MAX_HEAD: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
     pub secure: bool,
+    /// An address of IPv6 is in brackets.
     pub host: String,
     pub port: u16,
     /// Path and query, starting with `/`.
@@ -33,18 +35,28 @@ impl Url {
         let rest = rest.split('#').next()?;
         let end = rest.find(['/', '?']).unwrap_or(rest.len());
         let (place, path) = rest.split_at(end);
+        // Addresses of IPv6 are in brackets, as they have colons of their own.
+        let (address, place) = match place.strip_prefix('[') {
+            Some(rest) => {
+                let (address, port) = rest.split_once(']')?;
+                (Some(address.parse::<Ipv6Addr>().ok()?), port)
+            }
+            None => (None, place),
+        };
         let (host, port) = match place.split_once(':') {
             Some((host, port)) => (host, port.parse().ok().filter(|p| *p != 0)?),
             None => (place, if secure { 443 } else { 80 }),
         };
         // This also refuses `user@host`, which is mostly used to deceive.
         let fine = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
-        if host.is_empty() || host.len() > 253 || !host.bytes().all(fine) {
-            return None;
-        }
+        let host = match address {
+            Some(a) if host.is_empty() => format!("[{a}]"),
+            None if !host.is_empty() && host.len() <= 253 && host.bytes().all(fine) => host.to_ascii_lowercase(),
+            _ => return None,
+        };
         Some(Self {
             secure,
-            host: host.to_ascii_lowercase(),
+            host,
             port,
             path: if path.starts_with('/') { path.into() } else { format!("/{path}") },
         })
@@ -67,6 +79,11 @@ impl Url {
         };
         let path = without_dots(&path);
         Self::parse(&format!("{scheme}://{}:{}{path}", self.host, self.port))
+    }
+
+    /// The host as it is looked up: without brackets.
+    pub fn place(&self) -> &str {
+        self.host.trim_matches(['[', ']'])
     }
 
     /// The last part of the path, usable as a file name.
@@ -482,6 +499,14 @@ mod tests {
         assert_eq!(u.to_string(), "https://example.com/a/b?q=1");
         assert_eq!(u.file_name(), "b");
         assert_eq!(Url::parse("http://h:8080").unwrap().to_string(), "http://h:8080/");
+        let six = Url::parse("http://[FEC0:0::2]:8080/a").unwrap();
+        assert_eq!((six.host.as_str(), six.place(), six.port), ("[fec0::2]", "fec0::2", 8080));
+        assert!(six.request(false, &Extras::default()).contains("Host: [fec0::2]:8080\r\n"));
+        assert_eq!(six.join("b").unwrap().to_string(), "http://[fec0::2]:8080/b");
+        assert_eq!(Url::parse("https://[::1]").unwrap().origin(), "https://[::1]");
+        for bad in ["[::1", "[]", "[::g]", "[::1]x", "[::1]:0", "[::1]a:80", "[fe80::1%eth0]", "a[::1]", "::1", "[1.2.3.4]", "u@[::1]", "[[::1]]"] {
+            assert_eq!(Url::parse(bad), None, "{bad}");
+        }
         assert_eq!(Url::parse("https://h?x").unwrap().path, "/?x");
         for bad in ["ftp://h/", "https://", "https://user@h/", "https://h:0/", "https://h:99999/", "h/a b", "h/\r\nX: y", "https://h_é/"] {
             assert_eq!(Url::parse(bad), None, "{bad}");
