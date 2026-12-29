@@ -371,6 +371,26 @@ fn aac_files_go_on_anywhere() {
 
 /// Damage at any place: reading ends, and never needs a lot of memory.
 #[test]
+fn places_behind_the_end_of_a_file() {
+    let mut bad = M4A.to_vec();
+    let find = |data: &[u8], name: &[u8]| data.windows(4).rposition(|w| w == name).unwrap();
+    // Each of these gets four bytes longer.
+    for name in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stco"] {
+        let at = find(&bad, name);
+        let size = u32::from_be_bytes(bad[at - 4..at].try_into().unwrap()) + 4;
+        bad[at - 4..at].copy_from_slice(&size.to_be_bytes());
+    }
+    let at = find(&bad, b"stco");
+    bad[at..at + 4].copy_from_slice(b"co64");
+    bad.splice(at + 12..at + 16, [0xFF; 8]);
+    for last in [0xF0, 0xFF] {
+        bad[at + 19] = last;
+        let mut s = open(&bad).unwrap();
+        assert!(!matches!(s.read(&mut Vec::new()), Ok(true)));
+    }
+}
+
+#[test]
 fn damaged_aac_files() {
     let mut n = 7u64;
     let mut random = |most: usize| {

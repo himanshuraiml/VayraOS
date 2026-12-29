@@ -829,8 +829,9 @@ impl Aac {
 
     /// Some bytes of the file, fewer at its end.
     fn bytes(&mut self, source: &mut impl Source, at: u64, len: usize) -> Result<&[u8], String> {
-        let inside = |near: &(u64, Vec<u8>)| at >= near.0 && at + len as u64 <= near.0 + near.1.len() as u64;
-        if !inside(&self.near) {
+        // The place may be any number that a file says.
+        let end = at.checked_add(len as u64).filter(|_| at <= source.size()).ok_or("the file is damaged")?;
+        if at < self.near.0 || end > self.near.0 + self.near.1.len() as u64 {
             self.near = (at, read_exactly(source, at, len.max(8192))?);
         }
         let from = (at - self.near.0) as usize;

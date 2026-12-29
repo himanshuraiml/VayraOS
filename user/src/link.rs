@@ -192,7 +192,8 @@ pub fn send(path: &str, mut waiting: impl FnMut()) -> Result<(), String> {
     let mut pairing = 0;
     loop {
         match send_once(path, &mut pairing) {
-            Err(e) if e == LOST => waiting(),
+            // Before the first answer it is not known for whom it is.
+            Err(e) if e == LOST && pairing != 0 => waiting(),
             result => return result,
         }
         let end = time_ms() + WAIT_MS;
