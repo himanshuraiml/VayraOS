@@ -455,7 +455,7 @@ impl Kernel {
                     serial.write_byte(b'\r');
                 }
                 serial.write_byte(b);
-                crate::arch::while_waiting();
+                crate::arch::while_working();
             }
         });
         Ok(n as u64)

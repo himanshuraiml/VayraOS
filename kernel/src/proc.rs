@@ -68,7 +68,8 @@ pub(crate) struct Proc {
     /// For a thread: the slot of its program, which has what all threads share: memory,
     /// capabilities and children.
     pub leader: Option<usize>,
-    /// The program is ending with this status, as soon as no thread runs any more.
+    /// The program is ending with this status, as soon as no thread runs any more. It cannot
+    /// start programs or threads.
     ending: Option<u64>,
     /// The address this thread waits for (see `FutexWait`).
     pub futex: Option<u64>,
@@ -753,6 +754,9 @@ impl Kernel {
         if stack % 16 != 0 {
             return Err(SysError::Invalid);
         }
+        if self.is_ending() {
+            return Err(SysError::Denied);
+        }
         let threads = (0..MAX_PROCS).filter(|s| self.belongs_to(*s, leader)).count();
         let slot = self.procs.iter().position(Option::is_none).filter(|_| threads < MAX_THREADS);
         let slot = slot.ok_or(SysError::NoMemory)?;
@@ -997,17 +1001,23 @@ impl Kernel {
         if self.procs[slot].as_ref().expect("found").space.is_none() {
             return Ok(()); // Already ended.
         }
-        // The others first: once their parent is gone, they belong to somebody else.
-        for other in 0..MAX_PROCS {
-            let runs = self.procs[other].as_ref().filter(|p| all && p.space.is_some()).map(|p| p.pid);
-            if runs.is_some_and(|p| self.descends(p, pid)) {
-                self.end_program(other, STATUS_KILLED);
+        // All of them are marked before the first one ends: that takes a while, others use the
+        // kernel meanwhile, and a program that is ending cannot start another one. They are
+        // remembered by number, because once their parent is gone they belong to somebody else.
+        let mut doomed = [None; MAX_PROCS];
+        for (other, number) in doomed.iter_mut().enumerate() {
+            let runs = self.procs[other].as_ref().filter(|p| p.space.is_some()).map(|p| p.pid);
+            *number = runs.filter(|p| *p == pid || all && self.descends(*p, pid));
+            if number.is_some() {
+                self.procs[other].as_mut().expect("runs").ending.get_or_insert(STATUS_KILLED);
             }
         }
-        // The others may have taken a while.
-        match self.slot_of(pid).filter(|s| self.procs[*s].as_ref().is_some_and(|p| p.space.is_some())) {
-            Some(slot) => self.end_program(slot, STATUS_KILLED),
-            None => {}
+        for pid in doomed.into_iter().flatten() {
+            // It may have ended by itself meanwhile.
+            let slot = self.slot_of(pid);
+            if let Some(slot) = slot.filter(|s| self.procs[*s].as_ref().is_some_and(|p| p.space.is_some())) {
+                self.end_program(slot, STATUS_KILLED);
+            }
         }
         Ok(())
     }
@@ -1065,10 +1075,10 @@ impl Kernel {
     }
 
     /// Returns `true` if the current task ended; the caller must then switch.
-    /// Whether somebody else ended the current task while the kernel was unlocked. It ends as
-    /// soon as the system call is done.
+    /// Whether the current program is about to be ended, which others can decide while the
+    /// kernel is unlocked. It must not start anything any more.
     pub fn is_ending(&mut self) -> bool {
-        self.current_task().killed
+        self.current_proc().ending.is_some()
     }
 
     fn end_if_killed(&mut self) -> bool {

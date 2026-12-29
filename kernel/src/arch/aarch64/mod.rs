@@ -255,6 +255,10 @@ pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
 }
 
+/// During long work with interrupts masked. Here CPUs need no answers from each other.
+#[inline(always)]
+pub fn while_working() {}
+
 /// Inside every loop that waits for another CPU with interrupts masked.
 #[inline(always)]
 pub fn while_waiting() {

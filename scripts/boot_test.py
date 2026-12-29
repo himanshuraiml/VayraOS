@@ -266,6 +266,8 @@ DONE = r"selftest\] (ALL PASSED|FAILED)|PANIC"
 
 
 def selftest(cpus, verbose=False, expect=(), **options):
+    # One processor of an emulated PC needs 50 seconds, if nothing else runs.
+    options.setdefault("timeout", 180 if PC else 60)
     with tempfile.TemporaryDirectory() as tmp:
         log = boot(test_kernel, DONE, cpus=cpus, files=new_disk(tmp, 16), **options)
     if verbose:
@@ -693,7 +695,9 @@ def files_go_on(tmp, start):
                 time.sleep(random.uniform(0, 0.25))
                 before = s.text.count("fsd has stopped")
                 while s.text.count("fsd has stopped") == before:  # As soon as it runs.
-                    s.run("service restart fsd")
+                    # Not `run`: what init says may come in the middle of what is typed.
+                    s.type("service restart fsd\n")
+                    s.prompt()
             s.running("fstest", 0, 60)
             yield "nothing is lost when it is stopped as soon as it runs", (
                 "fstest: OK" in s.run("fstest verify 900") and "are lost" not in s.text)
@@ -4316,7 +4320,7 @@ if __name__ == "__main__":
                               lambda tmp, start, s=seed + i: power_cuts(tmp, start, s))
            for i in range(3)},
         "selftest-8": (selftest, 8),
-        "selftest-3G": (lambda: selftest(4, memory="3G", timeout=180 if PC else 60, expect=["ok   more than 1 GiB", "ok   one program with 1200 MiB"]),),
+        "selftest-3G": (lambda: selftest(4, memory="3G", expect=["ok   more than 1 GiB", "ok   one program with 1200 MiB"]),),
         "selftest-el2": (lambda: selftest(2, kind="virt,gic-version=3,virtualization=on"),),
         "selftest-1": (selftest, 1),
         "selftest-2": (selftest, 2),

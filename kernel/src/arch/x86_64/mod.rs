@@ -291,13 +291,19 @@ fn answer_forget() {
     }
 }
 
-/// Inside every loop that waits for another CPU with interrupts masked: the other one may
-/// be waiting for an answer from this one.
+/// Now and then during long work with interrupts masked: another CPU may be waiting for an
+/// answer from this one.
 #[inline(always)]
-pub fn while_waiting() {
+pub fn while_working() {
     if FORGET.load(Ordering::Relaxed) != 0 {
         answer_forget();
     }
+}
+
+/// Inside every loop that waits for another CPU with interrupts masked.
+#[inline(always)]
+pub fn while_waiting() {
+    while_working();
     core::hint::spin_loop();
 }
 

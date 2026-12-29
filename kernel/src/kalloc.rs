@@ -76,7 +76,7 @@ impl EmptyPages {
                     *(*page as *mut usize) = all.first;
                 }
                 all.first = *page;
-                arch::while_waiting();
+                arch::while_working();
             }
         }
         Some(all)

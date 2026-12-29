@@ -366,7 +366,7 @@ impl AddressSpace {
                 for l1_entry in table(l2).iter().filter(|e| **e & VALID != 0) {
                     let l1 = (*l1_entry & ADDR_MASK) as usize;
                     // Others may wait for an answer from this CPU.
-                    super::while_waiting();
+                    super::while_working();
                     let mut frames = FRAMES.lock();
                     for page in table(l1).iter().filter(|e| **e & (VALID | SHARED) == VALID) {
                         frames.free((*page & ADDR_MASK) as usize);

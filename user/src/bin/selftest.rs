@@ -40,6 +40,8 @@ const THREADS_LEFT: u64 = 23;
 const USE_RETURNED: u64 = 24;
 const LARGE: u64 = 25;
 const CHURN: u64 = 26;
+const REGROW: u64 = 27;
+const HEAVY: u64 = 28;
 const FAULT: u64 = 100;
 const GROUP: u64 = 200;
 const ISOLATE: u64 = 1000;
@@ -95,6 +97,13 @@ fn main(arg: u64) -> u32 {
         STRESS => stress().is_err() as u32,
         BIG => big().is_err() as u32,
         CHURN => churn_until_ended(),
+        // Clearing it away takes a while.
+        HEAVY => {
+            let _memory = map_mem(8 << 20);
+            sleep_ms(10_000);
+            0
+        }
+        REGROW => regrow(),
         LARGE => (large() != Ok(true)) as u32,
         DISK_USER => disk_user().is_err() as u32,
         BLOCKED => endpoint().and_then(|e| e.receive(&mut [])).is_err() as u32,
@@ -145,7 +154,7 @@ fn main(arg: u64) -> u32 {
 type Group = fn() -> Result<bool, SysError>;
 
 /// Each runs in its own process, so whatever it leaves behind must be cleaned up.
-const GROUPS: [(&str, Group); 17] = [
+const GROUPS: [(&str, Group); 18] = [
     ("receive with a time limit; send without waiting", time_limits),
     ("a parent can end its children, nobody else", killing),
     ("messages and replies between programs", || echo_rounds(200)),
@@ -161,6 +170,7 @@ const GROUPS: [(&str, Group); 17] = [
     ("threads share memory, wait for each other and end", threads),
     ("threads end with their program", threads_end),
     ("threads change memory at once, and are ended meanwhile", ended_in_the_middle),
+    ("nothing escapes when a program is ended with all it started", none_escapes),
     ("a program can both send and receive from its start", pipe_through),
     // Last, because it is left out on a single CPU.
     ("programs run on several CPUs at once", parallel),
@@ -590,6 +600,50 @@ fn churn_until_ended() -> u32 {
     2
 }
 
+/// Starts a new program as soon as one of its own is ended.
+fn regrow() -> u32 {
+    for _ in 0..6 {
+        core::mem::forget(thread::spawn(|| loop {
+            let _ = run(HEAVY);
+        }));
+    }
+    loop {
+        sleep_ms(1000);
+    }
+}
+
+/// What this program was left with after it ended others. Those that ran on another CPU may
+/// need a moment to end; one that escaped stays for 10 seconds.
+fn left_after_ending() -> Result<Vec<u32>, SysError> {
+    let me = pid() as u32;
+    let start = time_ms();
+    loop {
+        let left: Vec<u32> = processes()?.iter().filter(|p| p.parent == me).map(|p| p.pid).collect();
+        if left.is_empty() || time_ms() - start > 3000 {
+            return Ok(left);
+        }
+        sleep_ms(1);
+    }
+}
+
+fn none_escapes() -> Result<bool, SysError> {
+    let mut escaped = 0;
+    for round in 0..30 {
+        let child = spawn("selftest", REGROW)?;
+        sleep_ms(10 + round % 7);
+        kill_all(child)?;
+        wait(child)?;
+        for p in left_after_ending()? {
+            escaped += 1;
+            let _ = kill_all(p as u64);
+        }
+    }
+    if escaped > 0 {
+        println!("[selftest]      {escaped} escaped");
+    }
+    Ok(escaped == 0)
+}
+
 fn ended_in_the_middle() -> Result<bool, SysError> {
     let mut ok = true;
     for round in 0..40 {
@@ -598,8 +652,7 @@ fn ended_in_the_middle() -> Result<bool, SysError> {
         kill_all(child)?;
         ok &= wait(child)? & STATUS_KILLED != 0;
     }
-    let me = pid() as u32;
-    Ok(ok && !processes()?.iter().any(|p| p.parent == me))
+    Ok(ok && left_after_ending()?.is_empty())
 }
 
 fn two_ends() -> Result<(), SysError> {
