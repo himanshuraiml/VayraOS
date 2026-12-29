@@ -264,7 +264,8 @@ fn dock(d: &Desktop, c: &mut Canvas) {
     c.round_alpha(area, 18, d.theme.bar, 225);
     c.outline(area, 18, d.theme.border);
     c.icon(d.dock_icon(0), Icon::Launcher, d.theme);
-    for (i, app) in APPS[..DOCK_APPS].iter().enumerate() {
+    let shown = DOCK_APPS.min(APPS.len());
+    for (i, app) in APPS[..shown].iter().enumerate() {
         let r = d.dock_icon(i + 1);
         c.icon(r, app.icon, d.theme);
         if d.windows.iter().any(|w| w.app == app.name) {
@@ -290,7 +291,8 @@ fn launcher(d: &Desktop, c: &mut Canvas) {
         c.round(area, 18, t.bar);
         c.outline(area, 18, t.border);
     }
-    for (i, app) in APPS[..DOCK_APPS].iter().enumerate() {
+    let shown = DOCK_APPS.min(APPS.len());
+    for (i, app) in APPS[..shown].iter().enumerate() {
         let cell = d.launcher_cell(i);
         if d.launcher == Some(i) && !d.phone {
             c.round(cell.inset(4), 12, t.accent_soft);
@@ -300,9 +302,10 @@ fn launcher(d: &Desktop, c: &mut Canvas) {
         let color = if d.phone { WHITE } else { t.text };
         c.centered(label, app.title, Font::Ui, color);
     }
+    let shown = DOCK_APPS.min(APPS.len());
     for (i, name) in EXITS.iter().enumerate() {
         let r = d.launcher_exit(i);
-        c.round(r, 10, if d.launcher == Some(DOCK_APPS + i) { t.accent_soft } else { t.card });
+        c.round(r, 10, if d.launcher == Some(shown + i) { t.accent_soft } else { t.card });
         c.outline(r, 10, t.border);
         c.centered(r, name, Font::Ui, t.text);
     }

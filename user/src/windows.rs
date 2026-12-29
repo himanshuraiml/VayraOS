@@ -136,8 +136,8 @@ pub const DOWNLOADS: &str = "/Documents/Downloads";
 /// Files is started with this when the user is to choose a file.
 pub const CHOOSE: &str = "--choose";
 
-/// How many of [`APPS`] are in the dock. The others open files, from Files.
-pub const DOCK_APPS: usize = 9;
+/// Maximum number of [`APPS`] shown in the dock and launcher.
+pub const DOCK_APPS: usize = 20;
 
 /// What the mouse can look like. The names are those of the brand kit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

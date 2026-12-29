@@ -605,7 +605,8 @@ impl Desktop {
     }
 
     fn dock_area(&self) -> Rect {
-        let w = (DOCK_APPS as i32 + 1) * 54 + 14;
+        let shown = DOCK_APPS.min(APPS.len());
+        let w = (shown as i32 + 1) * 54 + 14;
         let s = self.screen.area;
         Rect::new((s.w - w) / 2, s.h - DOCK + 4, w, DOCK - 8)
     }
@@ -626,7 +627,8 @@ impl Desktop {
             return self.work_area();
         }
         let s = self.screen.area;
-        let h = DOCK_APPS.div_ceil(3) as i32 * 112 + 28 + EXIT + 6;
+        let shown = DOCK_APPS.min(APPS.len());
+        let h = shown.div_ceil(3) as i32 * 112 + 28 + EXIT + 6;
         Rect::new((s.w - 400) / 2, s.h - DOCK - 10 - h, 400, h)
     }
 
@@ -1673,7 +1675,8 @@ impl Desktop {
             if self.dock_icon(0).contains(x, y) {
                 self.toggle_launcher();
             }
-            let app = (0..DOCK_APPS).find(|i| self.dock_icon(i + 1).contains(x, y));
+            let shown = DOCK_APPS.min(APPS.len());
+            let app = (0..shown).find(|i| self.dock_icon(i + 1).contains(x, y));
             if let Some(i) = app {
                 self.press_dock(APPS[i].name);
             }
@@ -1690,7 +1693,8 @@ impl Desktop {
             return self.continue_elsewhere();
         }
         if self.launcher.is_some() {
-            match (0..DOCK_APPS).find(|i| self.launcher_cell(*i).contains(x, y)) {
+            let shown = DOCK_APPS.min(APPS.len());
+            match (0..shown).find(|i| self.launcher_cell(*i).contains(x, y)) {
                 Some(i) => self.launch(APPS[i].name, &[], &[]),
                 None if (0..EXITS.len()).any(|i| self.launcher_exit(i).contains(x, y)) => {
                     let i = (0..EXITS.len()).find(|i| self.launcher_exit(*i).contains(x, y));
@@ -1807,18 +1811,19 @@ impl Desktop {
             return self.panel_key(code);
         }
         if let Some(selected) = self.launcher {
-            let last = DOCK_APPS - 1;
+            let shown = DOCK_APPS.min(APPS.len());
+            let last = shown - 1;
             let to = match code {
-                key::ENTER if selected > last => return self.leave(selected - DOCK_APPS),
+                key::ENTER if selected > last => return self.leave(selected - shown),
                 key::ENTER => return self.launch(APPS[selected].name, &[], &[]),
                 key::ESC if !self.phone => None,
                 key::LEFT => Some(selected.saturating_sub(1)),
                 key::RIGHT => Some((selected + 1).min(last + EXITS.len())),
-                key::UP if selected > last => Some((selected - DOCK_APPS + last / 3 * 3).min(last)),
+                key::UP if selected > last => Some((selected - shown + last / 3 * 3).min(last)),
                 key::UP => Some(if selected >= 3 { selected - 3 } else { selected }),
                 key::DOWN => Some(match selected {
                     s if s + 3 <= last => s + 3,
-                    s if s <= last => DOCK_APPS + s % 3,
+                    s if s <= last => shown + s % 3,
                     s => s,
                 }),
                 _ => Some(selected),

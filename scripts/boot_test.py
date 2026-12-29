@@ -949,7 +949,7 @@ class Desktop(Shell):
 
     def open(self, app):
         """Starts an app from the dock and waits for its window."""
-        self.click(399 + 54 * APPS.index(app), 681)
+        self.click(*dock_icon(app))
         self.running(app)
         self.settle()
 
@@ -962,7 +962,12 @@ class Desktop(Shell):
             time.sleep(0.1)
 
 
-APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music", "video"]
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music", "video", "view", "archive"]
+
+
+def dock_icon(app, w=1280, h=720):
+    """The middle of an app's icon. The dock is in the middle of the screen."""
+    return w // 2 + 29 - 27 * len(APPS) + 54 * APPS.index(app), h - 39
 
 
 def pixel(rows, x, y):
@@ -1823,7 +1828,7 @@ def settings_pages(tmp, start):
         s.keyboard("disk")
         s.settle("settings-search")
         s.press("esc")
-        s.click(399, 681)
+        s.click(*dock_icon("launcher"))
         s.settle("kit-launcher")
         s.press("esc")
 
@@ -1927,7 +1932,7 @@ def login(tmp, start):
         s.screenshot("wrong-password")
         yield "a wrong password is refused", pixel(wrong, 475, 681) == pixel(locked, 475, 681)
         # Nothing behind the lock screen can be used.
-        s.click(399 + 54 * APPS.index("term"), 681)
+        s.click(*dock_icon("term"))
         s.press("meta_l")
         s.press("esc")
         s.keyboard("first pass\n")
@@ -2359,7 +2364,7 @@ def window_handling(tmp, start):
         yield "double click maximizes", all(big[y][:30] != empty[y][:30] for y in range(100, 600, 50))
         s.click(20 + 22, 50)
         yield "a window can be minimized", s.see(lambda p: p[100:600] == empty[100:600])
-        s.click(399 + 54 * 4, 681)
+        s.click(*dock_icon("calc"))
         s.move(5, 5)
         yield "the dock brings it back", s.see(lambda p: p[200:600] == big[200:600])
         s.open("activity")
@@ -3758,7 +3763,7 @@ def web_sleep(tmp, start):
             s.press("end")
             yield "at its end", shows(s, GREEN)
             s.running("webscript")
-            dock = 399 + 54 * APPS.index("browser"), 681
+            dock = dock_icon("browser")
             s.click(*dock)  # Minimizes it.
             s.running("browser", 0)
             s.running("webscript", 0)
@@ -3866,7 +3871,7 @@ def web_tabs(tmp, start):
             s.press("ctrl", "shift", "t")
             yield "and open again", shows(s, PINK)
             s.settle()
-            s.click(399 + 54 * APPS.index("browser"), 681)  # Minimizes it.
+            s.click(*dock_icon("browser"))  # Minimizes it.
             s.running("browser", 0, 20)
             asked = len(site.asked)
             s.open("browser")
@@ -4861,7 +4866,7 @@ def turning_off(tmp, start):
         s.settle()
 
         def shut_down():
-            s.click(399, 681)
+            s.click(*dock_icon("launcher"))
             s.settle("power-launcher")
             s.click(765, 605)
 
@@ -5165,7 +5170,7 @@ def screens(tmp, start):
             s.until("Desktop ready.")
             shown = s.settle(f"screen-{size[0]}")
             yield f"{size}: {len(shown[0]) // 3} x {len(shown)}", (len(shown[0]) // 3, len(shown)) == size
-            s.click(size[0] // 2 - 241 + 54 * APPS.index("edit"), size[1] - 39)
+            s.click(*dock_icon("edit", *size))
             s.running("edit")
             s.settle()
             before = s.settle()
