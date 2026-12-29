@@ -718,6 +718,10 @@ impl Browser {
                 let here = self.now;
                 self.turn_to(i);
                 self.look_after_scripts(ui);
+                // What they want is for this tab, and nobody looks at it.
+                let wanted = self.wanted;
+                self.grant_wishes();
+                self.wanted = wanted;
                 self.turn_to(here);
             }
         }
@@ -809,7 +813,10 @@ impl Browser {
             let own = if fetch.asks { fetch.question() } else { Extras { form: fetch.form.clone(), ..fetch.extras.clone() } };
             let extras = Extras {
                 cookies: if fetch.has_cookies() && self.knows(&fetch.url) { self.jar.header(&fetch.url, kind, unix_time()) } else { String::new() },
-                origin: fetch.from.as_ref().map_or(String::new(), Url::origin),
+                origin: match &fetch.from {
+                    Some(_) if !self.rules().own => "null".into(),
+                    from => from.as_ref().map_or(String::new(), Url::origin),
+                },
                 ..own
             };
             match load::start(&fetch.url.to_string(), size, &extras, self.reports) {
@@ -2550,6 +2557,7 @@ impl Browser {
             self.look_at(i);
         }
         self.look_after_scripts(ui);
+        self.grant_wishes();
         self.look_after_tabs(ui);
         self.look_after_session(ui);
         if let Some(k) = ui.key() {

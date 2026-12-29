@@ -394,7 +394,7 @@ only passes unit tests does not count.
 - Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
   other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep
   (`localStorage`) is lost with them. With `sandbox`, scripts run only if it says both `allow-scripts` and
-  `allow-same-origin`. Text in them is not found with Ctrl+F, and passwords in them are not offered.
+  `allow-same-origin`, and new tabs are opened only with `allow-popups-to-escape-sandbox`. Text in them is not found with Ctrl+F, and passwords in them are not offered.
 - `Content-Security-Policy`: `style` attributes and `<style>` are not checked, `sandbox` in it and reports are ignored. Checks against robots (Cloudflare, for example) do not let us in.
 - Large sites need more memory with scripts: with 128 MB some are shown without them. `scripts/run.sh`
   gives the machine 4 GB. They are slow in QEMU.

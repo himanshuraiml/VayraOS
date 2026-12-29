@@ -34,13 +34,15 @@ const HIDDEN: (i32, i32) = (300, 150);
 #[derive(Clone, Copy, PartialEq)]
 pub struct Rules {
     pub scripts: bool,
+    /// It counts as a page of its own site; else as one of a site that nobody knows.
+    pub own: bool,
     pub forms: bool,
     pub popups: bool,
     /// Lead the whole tab to another page.
     pub top: bool,
 }
 
-pub const ALL: Rules = Rules { scripts: true, forms: true, popups: true, top: true };
+pub const ALL: Rules = Rules { scripts: true, own: true, forms: true, popups: true, top: true };
 
 impl Rules {
     fn of(doc: &Document, n: usize, around: Rules) -> Self {
@@ -50,8 +52,10 @@ impl Rules {
             // Without `allow-same-origin` it would have to be a stranger to its own site, which
             // is not possible here.
             scripts: around.scripts && has("allow-scripts") && has("allow-same-origin"),
+            own: around.own && has("allow-same-origin"),
             forms: around.forms && has("allow-forms"),
-            popups: around.popups && has("allow-popups"),
+            // A tab of its own knows nothing of these rules.
+            popups: around.popups && has("allow-popups") && has("allow-popups-to-escape-sandbox"),
             top: around.top && (has("allow-top-navigation") || has("allow-top-navigation-by-user-activation")),
         }
     }
@@ -87,9 +91,10 @@ pub enum Wish {
     Open(Option<Url>, String),
 }
 
-/// Whether a server may know who the user is: not if a page of another site is around.
+/// Whether a server may know who the user is: not if a page of another site is around, or one
+/// that must not act for its site.
 pub fn knows(around: &[(Tab, usize)], url: &Url) -> bool {
-    around.iter().all(|(t, _)| t.view.url.as_ref().is_some_and(|u| cookies::site(&u.host) == cookies::site(&url.host)))
+    around.iter().all(|(t, i)| t.frames[*i].rules.own && t.view.url.as_ref().is_some_and(|u| cookies::site(&u.host) == cookies::site(&url.host)))
 }
 
 impl Tab {
@@ -116,6 +121,11 @@ impl Tab {
             return Some(Vec::new());
         }
         self.frames.iter().enumerate().find_map(|(i, f)| Some([&[i], &f.tab.as_ref()?.path_to(is_it)?[..]].concat()))
+    }
+
+    pub fn forget_choosing(&mut self) {
+        self.choosing = None;
+        self.frames.iter_mut().filter_map(|f| f.tab.as_deref_mut()).for_each(Tab::forget_choosing);
     }
 
     fn end(self) {

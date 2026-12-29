@@ -547,6 +547,8 @@ impl Browser {
 
     /// Lets the user choose a file for a field of the page.
     pub fn choose_file(&mut self, node: usize) {
+        // Only one can be meant: a page that asked before must not get this file.
+        self.tabs.iter_mut().chain(self.around.iter_mut().map(|a| &mut a.0)).chain([&mut self.tab]).for_each(crate::Tab::forget_choosing);
         self.tab.choosing = Some(self.tab.view.keys[node]);
         // Else the page could go to sleep meanwhile.
         self.tab.unique = true;

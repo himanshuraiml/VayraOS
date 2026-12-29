@@ -993,6 +993,7 @@ class Site:
         self.headers = {}
         self.moved = {}
         self.uploads = []
+        self.said = []
         ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
         with open(f"{tmp}/openssl.cnf", "w") as f:  # The usual one makes everybody an authority.
             f.write("[req]\ndistinguished_name=name\n[name]\n")
@@ -1047,6 +1048,9 @@ class Site:
             def do_POST(self):
                 self.close_connection = True
                 data = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/posted":
+                    site.said.append((self.headers.get("Origin", ""), self.headers.get("Cookie", "")))
+                    return self.answer(200, b"sent", **{"Content-Type": "text/html"})
                 if self.path == "/upload":
                     site.uploads.append((self.headers["Content-Type"], data))
                     return self.answer(200, b"<body bgcolor=#0000ff>", **{"Content-Type": "text/html"})
@@ -3026,6 +3030,8 @@ def web_frames(tmp, start):
              + """<script>const a = document.getElementById('a');
                 a.onload = () => { console.log('loaded'); a.contentWindow.postMessage({ n: 41 }, 'OTHER'); a.contentWindow.postMessage({ n: 1 }, 'https://wrong.example') };
                 onmessage = (e) => console.log('out got', JSON.stringify(e.data), e.origin === 'OTHER', e.source === a.contentWindow);</script>""")
+        page("/form", "<body style='margin:0'><form method=post action=/posted><input type=hidden name=a value=b><button style='position:absolute;left:0;top:0;width:200px;height:100px'>Go</button></form>")
+        page("/boxed", "<body style='margin:0'><script>document.cookie = 'who=me'</script>" + frame("p", "/form", 0, "sandbox=allow-forms") + frame("q", "/form", 100), )
         page("/hidden", "<script>console.log('hidden runs')</script>")
         page("/closed", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/arrived", 100), **{"Content-Security-Policy": "frame-src 'self'"})
         with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
@@ -3064,6 +3070,13 @@ def web_frames(tmp, start):
             yield "nothing ran that must not", "[page] never" not in said
             go(f"{site.plain}/closed")
             yield "a page decides what is in it", shows(100, 150, (128, 0, 128)) and shows(50, 80, (255, 255, 255))
+            go(f"{site.plain}/boxed")
+            s.settle()
+            time.sleep(1)
+            for y in (164, 264):
+                s.click(100, y)
+                time.sleep(1.5)
+            yield f"one in a sandbox cannot act for the user: {site.said}", site.said == [("null", ""), (site.plain, "who=me")]
             go(f"{site.plain}/self")
             s.until("[page] self", 20)
             time.sleep(2)

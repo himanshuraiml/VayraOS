@@ -117,7 +117,7 @@ impl Url {
         line("Cookie", &extras.cookies);
         if let Some(form) = &extras.form {
             line("Origin", &extras.origin);
-            line("Referer", &if extras.origin.is_empty() { String::new() } else { format!("{}/", extras.origin) });
+            line("Referer", &if matches!(extras.origin.as_str(), "" | "null") { String::new() } else { format!("{}/", extras.origin) });
             line("Content-Type", &form.kind);
             line("Content-Length", &form.len().to_string());
         } else if extras.raw {
