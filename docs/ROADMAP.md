@@ -159,7 +159,7 @@ only passes unit tests does not count.
 - [x] "Continue" opens the page on the other device at the same place
 - [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
 - [x] Sound: a driver for the sound card, a server that mixes what programs play (`soundd`), volume in
-      Settings and with the volume keys, the app Music and the command `play` for MP3, FLAC, OGG and WAV files, with
+      Settings and with the volume keys, the app Music and the command `play` for MP3, AAC, FLAC, OGG and WAV files, with
       title, artist and picture
 - [x] Logging in to websites: cookies and forms that send data. You stay logged in after a restart if the
       site wants that; the start page lists the sites and logs out of all of them
@@ -388,8 +388,9 @@ only passes unit tests does not count.
   and scripts cannot look into a chosen file, so sites that send files with scripts do not work yet.
 - Chinese, Arabic and emoji are missing everywhere.
 
-- Music plays no AAC or Opus files. There is no recording, and no sound in the
-  Browser. Lengths of some MP3 files are estimates.
+- Music plays no Opus or ALAC files, and "high efficiency" AAC files without their highest tones. There is no
+  recording, and no sound in the Browser. Lengths of some MP3 and AAC files are estimates. The codes of AAC
+  (`media/src/aac_codes.rs`) come from Symphonia, Mozilla Public License 2.0.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.

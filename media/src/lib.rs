@@ -1,4 +1,4 @@
-//! Reads sound files (MP3, FLAC, OGG and WAV) and brings them to the format of the sound server:
+//! Reads sound files (MP3, AAC, FLAC, OGG and WAV) and brings them to the format of the sound server:
 //! 48 kHz, left and right, 16 bits. Only small parts of a file are in memory at a time.
 //!
 //! Files come from strangers: whatever they contain, reading ends, does not panic and needs
@@ -8,8 +8,11 @@
 
 extern crate alloc;
 
+mod aac;
+mod aac_codes;
 mod flac;
 mod mp3;
+mod mp4;
 mod ogg;
 mod rate;
 mod tags;
@@ -58,6 +61,7 @@ struct Facts {
 }
 
 enum Decoder {
+    Aac(alloc::boxed::Box<aac::Aac>),
     Mp3(mp3::Mp3),
     Flac(flac::Flac),
     // Large, and there is only one of it.
@@ -88,6 +92,8 @@ impl<S: Source> Sound<S> {
         } else if let Some(at) = flac::start(&mut source)? {
             let (d, f) = flac::Flac::open(&mut source, at)?;
             (Decoder::Flac(d), f)
+        } else if let Some((d, f)) = aac::Aac::open(&mut source, tags::id3_size(&start).unwrap_or(0))? {
+            (Decoder::Aac(alloc::boxed::Box::new(d)), f)
         } else {
             let (d, f) = mp3::Mp3::open(&mut source)?;
             (Decoder::Mp3(d), f)
@@ -120,6 +126,7 @@ impl<S: Source> Sound<S> {
         let Some(length) = self.facts.length else { return };
         let to = ((to as u128 * self.facts.rate as u128 / RATE as u128) as u64).min(length);
         self.position = match &mut self.decoder {
+            Decoder::Aac(d) => d.seek(to),
             Decoder::Mp3(d) => d.seek(to, length),
             Decoder::Flac(d) => d.seek(&mut self.source, to),
             Decoder::Vorbis(d) => d.seek(&mut self.source, to),
@@ -133,6 +140,7 @@ impl<S: Source> Sound<S> {
     pub fn read(&mut self, out: &mut Vec<Pair>) -> Result<bool, String> {
         self.decoded.clear();
         let (more, rate) = match &mut self.decoder {
+            Decoder::Aac(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
             Decoder::Mp3(d) => d.read(&mut self.source, &mut self.decoded)?,
             Decoder::Flac(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),
             Decoder::Vorbis(d) => (d.read(&mut self.source, &mut self.decoded)?, self.facts.rate),

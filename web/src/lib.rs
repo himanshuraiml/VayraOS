@@ -117,6 +117,8 @@ fn kind_of(file: &str) -> &'static str {
         "pdf" => "application/pdf",
         "zip" => "application/zip",
         "mp3" => "audio/mpeg",
+        "m4a" | "m4b" => "audio/mp4",
+        "aac" => "audio/aac",
         "ogg" => "audio/ogg",
         "wav" => "audio/wav",
         _ => "application/octet-stream",

@@ -32,6 +32,7 @@ const PARTNER: &str = "/System/private/partner";
 const OWN_CLIPBOARD: &str = "/System/private/own-clipboard";
 /// Name of a file until it is complete. There is one at a time.
 const PARTIAL: &str = ".part~";
+const ENDED: &str = "the pairing has ended";
 const PARTIAL_FOLDER: &str = ".folder~";
 /// After an interruption, the part that came is kept for so long.
 const KEEP_MS: u64 = 600_000;
@@ -183,6 +184,8 @@ struct Server {
     trouble: String,
     load_at: u64,
     partner: Option<Partner>,
+    /// Another number for each partner, so that nothing goes on to the wrong one.
+    pairing: u32,
     clipboard: bool,
     connections: Vec<Connection>,
     last_label: u32,
@@ -227,6 +230,11 @@ fn run() -> Result<u32, SysError> {
         trouble: String::new(),
         load_at: 0,
         partner: None,
+        pairing: {
+            let mut random = [0; 4];
+            let _ = source(&mut random);
+            u32::from_le_bytes(random)
+        },
         clipboard: true,
         connections: Vec::new(),
         last_label: DATAGRAMS,
@@ -642,6 +650,7 @@ impl Server {
             Err(e) => format!("Paired until the next start: {e}"),
         };
         self.partner = Some(partner);
+        self.pairing = self.pairing.wrapping_add(1);
     }
 
     /// Something not allowed arrived, or a wrong code.
@@ -685,7 +694,7 @@ impl Server {
                         self.give_up_arriving(0);
                     }
                 }
-                self.sending_failed(LOST);
+                self.sending_failed(if self.partner.is_some() { LOST } else { ENDED });
                 self.hurry();
                 self.tell_connected();
             }
@@ -815,7 +824,7 @@ impl Server {
                     }
                     (s.starting, s.left) = (false, s.left - got);
                     if let Some(to) = s.answer.take() {
-                        let _ = to.try_send(&[&[0], &got.to_le_bytes()[..], &sum].concat());
+                        let _ = to.try_send(&[&[0], &got.to_le_bytes()[..], &self.pairing.max(1).to_le_bytes(), &sum].concat());
                         let _ = to.close();
                     }
                 }
@@ -1020,6 +1029,7 @@ impl Server {
     /// Connections may end, so their places in the list are not valid afterwards.
     fn forget_partner(&mut self) {
         self.partner = None;
+        self.pairing = self.pairing.wrapping_add(1);
         self.drop_kept();
         // Those that are just being opened with the old partner must not become the link.
         while let Some(i) = self.connections.iter().position(|c| {
@@ -1169,7 +1179,7 @@ impl Server {
             let mut c = self.connections.remove(l);
             c.until = Some(time_ms() + HANDSHAKE_MS);
             c.stage = Stage::Leaving;
-            self.sending_failed("the pairing has ended");
+            self.sending_failed(ENDED);
             self.sharing.clear();
             while !self.arriving.is_empty() {
                 self.give_up_arriving(0);
@@ -1199,7 +1209,11 @@ impl Server {
         let owner = r.sender;
         let (kind, data) = data.split_first().ok_or("no kind")?;
         let kind = Kind::from_code(*kind).filter(|k| k.is_large()).ok_or("nothing that can be sent")?;
-        let (size, name) = data.split_first_chunk::<8>().ok_or("no size")?;
+        let (size, data) = data.split_first_chunk::<8>().ok_or("no size")?;
+        let (pairing, name) = data.split_first_chunk::<4>().ok_or("no pairing")?;
+        if ![0, self.pairing.max(1)].contains(&u32::from_le_bytes(*pairing)) {
+            return Err(ENDED.into());
+        }
         let name = core::str::from_utf8(name).ok().and_then(safe_name).ok_or("not a valid file name")?;
         let Some(l) = self.linked() else {
             return Err(match &self.partner {

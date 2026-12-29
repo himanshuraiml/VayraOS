@@ -64,7 +64,7 @@ impl FileKind {
             "rs" | "c" | "h" | "cpp" | "py" | "js" | "ts" | "sh" | "css" | "xml" | "asm" | "s" => {
                 Self::Code
             }
-            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" | "mid" => Self::Audio,
+            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "m4b" | "aac" | "mid" => Self::Audio,
             "png" | "jpg" | "jpeg" | "bmp" | "gif" | "svg" | "webp" | "ico" => Self::Image,
             "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "bz2" => Self::Archive,
             "toml" | "json" | "yaml" | "yml" | "ini" | "cfg" | "conf" => Self::Config,

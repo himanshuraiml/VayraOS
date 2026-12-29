@@ -37,8 +37,9 @@ pub mod request {
     pub const FORGET: u8 = 6;
     /// 1 or 0: whether the clipboard is shared.
     pub const SHARE_CLIPBOARD: u8 = 7;
-    /// Kind (a large one), size (`u64`), then a name. The answer is a text if it failed, or else
-    /// 0, how much the other device already has (`u64`), and the sum of that.
+    /// Kind (a large one), size (`u64`), the pairing it is for (`u32`, 0 for any), then a name.
+    /// The answer is a text if it failed, or else 0, how much the other device already has
+    /// (`u64`), the pairing, and the sum of what it has.
     pub const SEND_START: u8 = 8;
     pub const SEND_DATA: u8 = 9;
     /// Answered when the other device has all of it.
@@ -187,8 +188,10 @@ fn items(path: &str, name: String, all: &mut Vec<Item>) -> Result<(), String> {
 /// Sends a file or a folder; returns when the other device has saved it. If the connection is
 /// lost, it waits and goes on where it was; `waiting` is called then.
 pub fn send(path: &str, mut waiting: impl FnMut()) -> Result<(), String> {
+    // What was begun for one device never goes on to another.
+    let mut pairing = 0;
     loop {
-        match send_once(path) {
+        match send_once(path, &mut pairing) {
             Err(e) if e == LOST => waiting(),
             result => return result,
         }
@@ -202,7 +205,7 @@ pub fn send(path: &str, mut waiting: impl FnMut()) -> Result<(), String> {
     }
 }
 
-fn send_once(path: &str) -> Result<(), String> {
+fn send_once(path: &str, pairing: &mut u32) -> Result<(), String> {
     let is_folder = trees::say(path, files::stat(path))?.kind == files::Kind::Dir;
     let mut all = Vec::new();
     if is_folder {
@@ -216,12 +219,16 @@ fn send_once(path: &str) -> Result<(), String> {
         size += head + item.size.unwrap_or(0);
     }
     let kind = if is_folder { Kind::Folder } else { Kind::File };
-    let start = [&[request::SEND_START, kind as u8], &size.to_le_bytes()[..], files::file_name(path).as_bytes()].concat();
-    let start = || {
+    let mut start = || {
+        let name = files::file_name(path).as_bytes();
+        let numbers = [&size.to_le_bytes()[..], &pairing.to_le_bytes()].concat();
+        let start = [&[request::SEND_START, kind as u8], &numbers[..], name].concat();
         let mut buf = [0; 1024];
         let n = env::request(env::link().ok_or(NONE)?, &start, &mut buf).map_err(|_| NONE)?;
         let known = buf[..n].strip_prefix(&[0]).and_then(|b| b.split_first_chunk::<8>());
-        let (got, sum) = known.ok_or_else(|| String::from_utf8_lossy(&buf[..n]).into_owned())?;
+        let known = known.and_then(|(got, rest)| Some((got, rest.split_first_chunk::<4>()?)));
+        let (got, (own, sum)) = known.ok_or_else(|| String::from_utf8_lossy(&buf[..n]).into_owned())?;
+        *pairing = u32::from_le_bytes(*own);
         Ok::<_, String>((u64::from_le_bytes(*got), Vec::from(sum)))
     };
     let (mut got, sum) = start()?;

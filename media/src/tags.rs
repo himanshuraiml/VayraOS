@@ -3,7 +3,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{flac, vorbis, read_exactly, Source};
+use crate::{flac, mp4, vorbis, read_exactly, Source};
 
 const MAX_PICTURE: u64 = 4 << 20;
 const MAX_TEXT: u64 = 64 * 1024;
@@ -31,6 +31,16 @@ pub fn tags(source: &mut impl Source) -> Tags {
         Ok(Some(at)) => from_flac(source, at, &mut tags),
         _ if read_exactly(source, 0, 4).is_ok_and(|s| s == b"OggS") => {
             vorbis::comments(source).map(|data| comments(&data, &mut tags))
+        }
+        _ if read_exactly(source, 0, 8).is_ok_and(|s| mp4::is_mp4(&s)) => {
+            let text = |data: Vec<u8>| String::from_utf8_lossy(&data).into_owned();
+            mp4::tags(source, MAX_PICTURE, |name, data| match name {
+                b"\xA9nam" => tags.title = text(data),
+                b"\xA9ART" => tags.artist = text(data),
+                b"\xA9alb" => tags.album = text(data),
+                b"covr" => tags.picture = data,
+                _ => {}
+            })
         }
         _ => from_id3(source, &mut tags),
     };

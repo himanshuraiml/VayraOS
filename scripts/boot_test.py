@@ -1679,6 +1679,15 @@ def link_transfers(tmp, start):
         yield f"where it was: {rest:.0%} were left", rest < 0.7
         yield "and nothing is wrong", f"{content:08x} {size} " in b.run("sum /Documents/Received/all/large") \
             and b.content("/Documents/Received/all/z") == "last\n" and b.run("ls /Documents/Received") == "all/\nlarge\n"
+        # Another device in the meantime must not get the rest.
+        before, end = switch.passed, time.time() + 20
+        a.type("link send /all\n")
+        while switch.passed < before + size * 0.3 and time.time() < end:
+            time.sleep(0.002)
+        b.run("link forget")
+        yield "nothing is sent on after the pairing has ended", "pairing has ended" in a.prompt(60)
+        eventually(lambda: "Not paired" in a.run("link"))
+        yield "nor kept", "~" not in b.run("ls /Documents/Received") and "Paired with" in pair(b, a) and linked(a, b)
         a.run("mv /all/large /large")
         out = ""
         for _ in range(8):
@@ -2423,7 +2432,7 @@ def sound(tmp, start):
     wav = lambda data: (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16)
                         + b"data" + struct.pack("<I", len(data)) + data)
     song = open("media/src/samples/cbr.mp3", "rb").read()
-    ogg = open("media/src/samples/tone.ogg", "rb").read()
+    others = {name: open(f"media/src/samples/{name}", "rb").read() for name in ["tone.ogg", "tone.m4a"]}
 
     def growing(for_seconds=0.7):
         size = os.path.getsize(heard)
@@ -2432,7 +2441,7 @@ def sound(tmp, start):
 
     with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
         site.pages = {"/noise.wav": ("audio/wav", wav(quiet)), "/song.mp3": ("audio/mpeg", song),
-                      "/tone.ogg": ("audio/ogg", ogg),
+                      **{f"/{name}": ("audio/any", data) for name, data in others.items()},
                       "/long.wav": ("audio/wav", wav(bytes(48000 * 4 * 9)))}
         s.until("Desktop ready.")
         s.run("mkdir /Documents/Album")
@@ -2444,9 +2453,10 @@ def sound(tmp, start):
         began = time.time()
         yield "play", s.run("play /Documents/a.wav") == ""
         yield "it takes as long as the sound", 0.8 < time.time() - began < 6
-        s.run(f"get {site.plain}/tone.ogg /tone.ogg")
-        yield "play an OGG file", s.run("play /tone.ogg") == ""
-        yield "what cannot be played", "not an MP3, FLAC, OGG or WAV file" in s.run("play /System/settings")
+        for name in others:
+            s.run(f"get {site.plain}/{name} /{name}")
+            yield f"play {name}", s.run(f"play /{name}") == ""
+        yield "what cannot be played", "not an MP3, AAC, FLAC, OGG or WAV file" in s.run("play /System/settings")
         lies = s.run("badapp noise")
         yield f"a program gets only so much: {lies!r}", lies == "4 opened\n"
         yield "the server survives lies", "soundd" in s.run("ps")
@@ -2493,8 +2503,8 @@ def sound(tmp, start):
         yield "the sound is not changed or interrupted", part in all_heard
         after = all_heard[all_heard.find(part) + len(part) + 9600:]
         pairs = [p for p in struct.iter_unpack("<hh", after) if any(p)]
-        # Together with the OGG file, which is as long.
-        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 5.8 < len(pairs) / 48000 < 6.2
+        # Together with the OGG and M4A files, which are as long.
+        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 8.7 < len(pairs) / 48000 < 9.3
         middle = pairs[48000:96000]
         tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000)
                                           for i, p in enumerate(middle))) * 2 / max(1, len(middle)) / 32768

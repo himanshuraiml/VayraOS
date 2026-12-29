@@ -511,7 +511,7 @@ impl Mapping {
 }
 
 /// Turns frequencies into sound (an inverse MDCT), for blocks of one size.
-struct Transform {
+pub struct Transform {
     /// Of the block; there are half as many frequencies.
     size: usize,
     turns: Vec<[f32; 2]>,
@@ -532,7 +532,7 @@ fn times(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 }
 
 impl Transform {
-    fn new(size: usize) -> Self {
+    pub fn new(size: usize) -> Self {
         let quarter = size / 4;
         let sine = |x: f64| libm::sin(x * core::f64::consts::FRAC_PI_2);
         let window = |i: usize| {
@@ -548,7 +548,7 @@ impl Transform {
         }
     }
 
-    fn run(&mut self, from: &[f32], out: &mut Vec<f32>) {
+    pub fn run(&mut self, from: &[f32], out: &mut Vec<f32>) {
         let (half, quarter) = (self.size / 2, self.size / 4);
         let shift = usize::BITS - quarter.trailing_zeros();
         for i in 0..quarter {

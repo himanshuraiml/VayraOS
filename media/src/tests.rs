@@ -316,6 +316,94 @@ fn ogg_files_sound_as_with_other_programs() {
     assert!(close(level(0, 400.0), level(0, 300.0) * 0.7) && level(0, 700.0) < 0.005);
 }
 
+const M4A: &[u8] = include_bytes!("samples/tone.m4a");
+const RICH: &[u8] = include_bytes!("samples/rich.m4a");
+const ADTS: &[u8] = include_bytes!("samples/tone.aac");
+const SIX_M4A: &[u8] = include_bytes!("samples/six.m4a");
+
+#[test]
+fn aac_files_sound_as_with_other_programs() {
+    // The first channel, made with ffmpeg. Sudden sounds, noise and tones are in it.
+    let other: Vec<i16> = include_bytes!("samples/rich.pcm").chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let own = rest(&mut open(RICH).unwrap());
+    assert!(own.len() >= 24_000 && own.len() <= other.len(), "{} {}", own.len(), other.len());
+    let most = own.iter().zip(&other).map(|(a, b)| (a[0] as i32 - *b as i32).abs()).max().unwrap();
+    assert!(most <= 2, "{most}");
+    assert!(own.iter().any(|p| p[0].abs() > 3000));
+
+    for (data, exact) in [(M4A, true), (ADTS, false)] {
+        let mut s = open(data).unwrap();
+        let all = rest(&mut s);
+        assert!(all.len().abs_diff(3 * RATE as usize) <= if exact { 20 } else { 3000 }, "{}", all.len());
+        assert!(s.length().unwrap().abs_diff(all.len() as u64) <= if exact { 20 } else { 3000 });
+        let part = &all[RATE as usize / 2..RATE as usize * 5 / 2];
+        assert!(close(tone(part, 0, 440.0), 0.5) && close(tone(part, 1, 660.0), 0.5));
+        assert!(tone(part, 0, 660.0) < 0.01 && tone(part, 1, 440.0) < 0.01);
+    }
+    let six = rest(&mut open(SIX_M4A).unwrap());
+    let level = |c, f| tone(&six, c, f);
+    assert!(level(0, 300.0) > 0.05 && level(0, 500.0) < 0.005 && level(1, 500.0) > 0.05 && level(1, 300.0) < 0.005);
+    assert!(close(level(0, 400.0), level(0, 300.0) * 0.7) && level(0, 700.0) < 0.005);
+
+    let tags = tags(&mut File(M4A.to_vec()));
+    assert_eq!((&*tags.title, &*tags.artist, &*tags.album), ("Ein St\u{FC}ck", "Somebody", "हिन्दी"));
+    assert!(tags.picture.starts_with(b"\x89PNG"));
+    let alac = open(include_bytes!("samples/alac.m4a")).err().unwrap();
+    assert!(alac.contains("alac, only AAC"), "{alac}");
+}
+
+#[test]
+fn aac_files_go_on_anywhere() {
+    let whole = rest(&mut open(M4A).unwrap());
+    for to in [0, 20_000, 70_000, 143_000, 10_000_000] {
+        let mut s = open(M4A).unwrap();
+        s.seek(to);
+        let at = s.position() as usize;
+        let part = rest(&mut s);
+        assert!(at.abs_diff((to as usize).min(whole.len())) <= 2, "{to}: {at}");
+        assert!(part.len().abs_diff(whole.len() - at) <= 2, "{to}: {}", part.len());
+    }
+    // Without a table, the place is only about right.
+    let mut s = open(ADTS).unwrap();
+    s.seek(96_000);
+    assert!(rest(&mut s).len().abs_diff(51_000) < 6000);
+}
+
+/// Damage at any place: reading ends, and never needs a lot of memory.
+#[test]
+fn damaged_aac_files() {
+    let mut n = 7u64;
+    let mut random = |most: usize| {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 33) as usize % most
+    };
+    for data in [M4A, RICH, ADTS, SIX_M4A] {
+        // The tables of an M4A file are at its end.
+        let tables = data.windows(4).rposition(|w| w == b"moov").unwrap_or(0);
+        for round in 0..200 {
+            let mut bad = data.to_vec();
+            for _ in 0..1 + round % 20 {
+                let at = if round % 2 == 0 { tables + random(data.len() - tables) } else { random(data.len()) };
+                bad[at] = random(256) as u8;
+            }
+            if round % 10 == 0 {
+                bad.truncate(random(data.len()));
+            }
+            tags(&mut File(bad.clone()));
+            if let Ok(mut s) = open(&bad) {
+                s.seek(s.length().unwrap_or(0) / 2);
+                let mut out = Vec::new();
+                for _ in 0..400 {
+                    out.clear();
+                    if !s.read(&mut out).unwrap_or(false) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn ogg_files_go_on_anywhere() {
     let whole = rest(&mut open(TONE).unwrap());
