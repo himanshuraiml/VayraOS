@@ -5,6 +5,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use vayra_link::folder;
+use vayra_link::message::{Kind, Sum, CHUNK};
+
 use crate::files;
 use crate::*;
 
@@ -34,7 +37,9 @@ pub mod request {
     pub const FORGET: u8 = 6;
     /// 1 or 0: whether the clipboard is shared.
     pub const SHARE_CLIPBOARD: u8 = 7;
-    /// Size (`u64`), then a name.
+    /// Kind (a large one), size (`u64`), the pairing it is for (`u32`, 0 for any), then a name.
+    /// The answer is a text if it failed, or else 0, how much the other device already has
+    /// (`u64`), the pairing, and the sum of what it has.
     pub const SEND_START: u8 = 8;
     pub const SEND_DATA: u8 = 9;
     /// Answered when the other device has all of it.
@@ -150,25 +155,142 @@ pub fn grant(role: u32) -> Option<Cap> {
     env::request_cap(env::link()?, &[request::GRANT, role as u8], &mut [0; 1]).ok()?.cap
 }
 
-/// Sends a file; returns when the other device has saved it.
-pub fn send_file(path: &str) -> Result<(), String> {
+/// Why sending ended, if it can go on later.
+pub const LOST: &str = "the connection was lost";
+/// So long it waits for the other device to come back.
+const WAIT_MS: u64 = 120_000;
+
+/// A file, or something in a folder: its place, the name there, and the size of a file.
+struct Item {
+    path: String,
+    name: String,
+    size: Option<u64>,
+}
+
+fn items(path: &str, name: String, all: &mut Vec<Item>) -> Result<(), String> {
     let stat = trees::say(path, files::stat(path))?;
-    if stat.kind != files::Kind::File {
-        return Err(format!("{path}: is a folder; only files can be sent"));
+    let is_file = stat.kind == files::Kind::File;
+    if !name.is_empty() {
+        all.push(Item { path: path.into(), name: name.clone(), size: is_file.then_some(stat.size) });
     }
-    let name = files::file_name(path).as_bytes();
-    tell(request::SEND_START, &[&stat.size.to_le_bytes(), name].concat())?;
-    let mut at = 0;
-    while at < stat.size {
-        let data = trees::say(path, files::read(path, at))?;
-        if data.is_empty() {
-            return Err(format!("{path}: became shorter while it was sent"));
+    if !is_file {
+        let mut inside = trees::say(path, files::list(path))?;
+        // Always in the same order, so that it can go on after an interruption.
+        inside.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in inside {
+            let inner = if name.is_empty() { e.name.clone() } else { format!("{name}/{}", e.name) };
+            items(&files::join(path, &e.name), inner, all)?;
         }
-        let left = (stat.size - at).min(data.len() as u64) as usize;
-        for part in data[..left].chunks(4096) {
+    }
+    Ok(())
+}
+
+/// Sends a file or a folder; returns when the other device has saved it. If the connection is
+/// lost, it waits and goes on where it was; `waiting` is called then.
+pub fn send(path: &str, mut waiting: impl FnMut()) -> Result<(), String> {
+    // What was begun for one device never goes on to another.
+    let mut pairing = 0;
+    loop {
+        match send_once(path, &mut pairing) {
+            // Before the first answer it is not known for whom it is.
+            Err(e) if e == LOST && pairing != 0 => waiting(),
+            result => return result,
+        }
+        let end = time_ms() + WAIT_MS;
+        while !state()?.connected {
+            if time_ms() > end {
+                return Err(LOST.into());
+            }
+            sleep_ms(500);
+        }
+    }
+}
+
+fn send_once(path: &str, pairing: &mut u32) -> Result<(), String> {
+    let is_folder = trees::say(path, files::stat(path))?.kind == files::Kind::Dir;
+    let mut all = Vec::new();
+    if is_folder {
+        items(path, String::new(), &mut all)?;
+    } else {
+        items(path, files::file_name(path).into(), &mut all)?;
+    }
+    let mut size = 0;
+    for item in &all {
+        let head = if is_folder { head(item)?.len() as u64 } else { 0 };
+        size += head + item.size.unwrap_or(0);
+    }
+    let kind = if is_folder { Kind::Folder } else { Kind::File };
+    let mut start = || {
+        let name = files::file_name(path).as_bytes();
+        let numbers = [&size.to_le_bytes()[..], &pairing.to_le_bytes()].concat();
+        let start = [&[request::SEND_START, kind as u8], &numbers[..], name].concat();
+        let mut buf = [0; 1024];
+        let n = env::request(env::link().ok_or(NONE)?, &start, &mut buf).map_err(|_| NONE)?;
+        let known = buf[..n].strip_prefix(&[0]).and_then(|b| b.split_first_chunk::<8>());
+        let known = known.and_then(|(got, rest)| Some((got, rest.split_first_chunk::<4>()?)));
+        let (got, (own, sum)) = known.ok_or_else(|| String::from_utf8_lossy(&buf[..n]).into_owned())?;
+        *pairing = u32::from_le_bytes(*own);
+        Ok::<_, String>((u64::from_le_bytes(*got), Vec::from(sum)))
+    };
+    let (mut got, sum) = start()?;
+    if got > 0 {
+        // Only if what is there is the beginning of this.
+        let mut own = Sum::default();
+        let mut left = got;
+        let read = content(&all, is_folder, &mut |data| {
+            let len = left.min(data.len() as u64) as usize;
+            own.add(&data[..len]);
+            left -= len as u64;
+            Ok(left > 0)
+        });
+        if read.is_err() || own.now()[..] != sum[..] {
+            got = start()?.0; // The second time, from the beginning.
+        }
+    }
+    let mut waiting = Vec::new();
+    content(&all, is_folder, &mut |data| {
+        let known = got.min(data.len() as u64);
+        got -= known;
+        waiting.extend_from_slice(&data[known as usize..]);
+        let full = waiting.len() / CHUNK * CHUNK;
+        for part in waiting[..full].chunks(CHUNK) {
             tell(request::SEND_DATA, part)?;
         }
-        at += left as u64;
+        waiting.drain(..full);
+        Ok(true)
+    })?;
+    if !waiting.is_empty() {
+        tell(request::SEND_DATA, &waiting)?;
     }
     tell(request::SEND_END, &[])
+}
+
+fn head(item: &Item) -> Result<Vec<u8>, String> {
+    folder::head(&item.name, item.size).ok_or_else(|| format!("{}: the name is not allowed or too long", item.path))
+}
+
+/// Hands on everything that is sent, until `take` has enough.
+fn content(
+    all: &[Item],
+    is_folder: bool,
+    take: &mut dyn FnMut(&[u8]) -> Result<bool, String>,
+) -> Result<(), String> {
+    for item in all {
+        if is_folder && !take(&head(item)?)? {
+            return Ok(());
+        }
+        let (mut at, size) = (0, item.size.unwrap_or(0));
+        while at < size {
+            let data = trees::say(&item.path, files::read(&item.path, at))?;
+            if data.is_empty() {
+                return Err(format!("{}: became shorter while it was sent", item.path));
+            }
+            let left = (size - at).min(data.len() as u64) as usize;
+            if !take(&data[..left])? {
+                return Ok(());
+            }
+            at += left as u64;
+        }
+    }
+    Ok(())
 }

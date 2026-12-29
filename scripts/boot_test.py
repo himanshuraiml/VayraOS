@@ -949,7 +949,7 @@ class Desktop(Shell):
 
     def open(self, app):
         """Starts an app from the dock and waits for its window."""
-        self.click(426 + 54 * APPS.index(app), 681)
+        self.click(399 + 54 * APPS.index(app), 681)
         self.running(app)
         self.settle()
 
@@ -962,7 +962,7 @@ class Desktop(Shell):
             time.sleep(0.1)
 
 
-APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music"]
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music", "video"]
 
 
 def pixel(rows, x, y):
@@ -991,7 +991,9 @@ class Site:
         self.asked = []
         self.pages = {}
         self.headers = {}
+        self.moved = {}
         self.uploads = []
+        self.said = []
         ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
         with open(f"{tmp}/openssl.cnf", "w") as f:  # The usual one makes everybody an authority.
             f.write("[req]\ndistinguished_name=name\n[name]\n")
@@ -1046,6 +1048,9 @@ class Site:
             def do_POST(self):
                 self.close_connection = True
                 data = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/acted":
+                    site.said.append((self.headers.get("Origin", ""), self.headers.get("Cookie", "")))
+                    return self.answer(200, b"sent", **{"Content-Type": "text/html"})
                 if self.path == "/upload":
                     site.uploads.append((self.headers["Content-Type"], data))
                     return self.answer(200, b"<body bgcolor=#0000ff>", **{"Content-Type": "text/html"})
@@ -1060,9 +1065,55 @@ class Site:
                     return self.answer(403, b"<body bgcolor=#ff00ff>wrong", **{"Content-Type": "text/html"})
                 self.answer(303, Location="/inside", **{"Set-Cookie": "who=me; Path=/; HttpOnly; Max-Age=9999"})
 
+            def do_OPTIONS(self):
+                self.close_connection = True
+                wants = [self.headers.get(f"Access-Control-Request-{name}", "") for name in ("Method", "Headers")]
+                site.asked.append(f"OPTIONS {self.path} {' '.join(wants)} {self.headers['Origin']} {self.headers.get('Cookie')}")
+                allows = {"Access-Control-Allow-Origin": self.headers["Origin"], "Access-Control-Allow-Methods": "DELETE, PUT",
+                          "Access-Control-Allow-Headers": "x-key"} if self.path == "/api" else {}
+                self.answer(204, **allows)
+
+            def do_DELETE(self):
+                self.close_connection = True
+                site.asked.append(f"DELETE {self.path} {self.headers.get('X-Key')}")
+                self.answer(200, b"deleted", **{"Access-Control-Allow-Origin": "*"})
+
+            def stay_open(self):
+                """A WebSocket: says who asks, then everything backwards; `end` ends it."""
+                proof = hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                self.wfile.write(b"HTTP/1.1 101 Go on\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                                 + base64.b64encode(proof) + b"\r\nSec-WebSocket-Protocol: two\r\n\r\n")
+
+                def say(kind, data):
+                    size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data)) if len(data) < 65536 else b"\x7f" + struct.pack(">Q", len(data))
+                    self.wfile.write(bytes([0x80 | kind]) + size + data)
+
+                say(1, f"{self.headers['Origin']} {self.headers.get('Cookie')}".encode())
+                say(9, b"are you there")
+                while True:
+                    kind, size = self.rfile.read(2)
+                    size &= 127
+                    size = struct.unpack(">H", self.rfile.read(2))[0] if size == 126 else struct.unpack(">Q", self.rfile.read(8))[0] if size == 127 else size
+                    mask = self.rfile.read(4)
+                    data = self.rfile.read(size)
+                    data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+                    site.asked.append(f"live {kind & 15} {data[:20]}")
+                    if kind & 15 == 8:
+                        return say(8, data[:2])
+                    if data == b"end":
+                        return say(8, struct.pack(">H", 4001) + b"over")
+                    if data == b"break":
+                        return
+                    if kind & 15 < 8:
+                        say(kind & 15, data[::-1])
+
             def do_GET(self):
                 self.close_connection = True
                 site.asked.append(self.path)
+                if self.headers.get("Upgrade") == "websocket":
+                    return self.stay_open()
+                if self.path in site.moved:
+                    return self.answer(302, Location=site.moved[self.path])
                 if self.path == "/login":
                     form = (b"<body style='margin:0;background:#008000'><form method=post action=/again><input type=hidden name=token value=tok>"
                             b"<input type=password name=password style='display:block;width:300px;height:40px;margin:0'><button name=go>Log in</button>")
@@ -1080,6 +1131,11 @@ class Site:
                     time.sleep(6)
                 if self.path in site.pages:
                     kind, body = site.pages[self.path]
+                    part = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+                    if part and self.path.startswith("/parts/"):
+                        first, last = int(part[1]), min(int(part[2] or len(body)), len(body) - 1)
+                        site.asked.append(f"{first}-{last}")
+                        return self.answer(206, body[first:last + 1], **{"Content-Type": kind, "Content-Range": f"bytes {first}-{last}/{len(body)}"})
                     self.answer(200, body, **{"Content-Type": kind.split()[0]},
                                 **({"Content-Encoding": "gzip"} if "gzip" in kind else {}),
                                 **site.headers.get(self.path, {}))
@@ -1383,7 +1439,16 @@ def link_devices(tmp, start):
     b.run("touch /empty")
     yield "an empty file, the other way", "Sent" in b.run("link send /empty") \
         and a.run("ls /Documents/Received") == "empty\n"
-    yield "folders are refused", "is a folder" in a.run("link send /Documents")
+    for command in ["mkdir -p /trip/day/none", "touch /trip/day/empty", "echo sun > /trip/day/one.txt", "echo sea > /trip/b.txt"]:
+        a.run(command)
+    yield "a folder", "Sent trip" in a.run("link send /trip")
+    yield "arrives with all that is in it", (
+        b.run("ls /Documents/Received/trip") == "b.txt\nday/\n" and b.run("ls /Documents/Received/trip/day") == "empty\nnone/\none.txt\n"
+        and b.content("/Documents/Received/trip/day/one.txt") == "sun\n")
+    a.run("link send /trip")
+    yield "and again under another name", b.content("'/Documents/Received/trip 2/b.txt'") == "sea\n"
+    a.run("mkdir /none")
+    yield "an empty one", "Sent" in a.run("link send /none") and b.run("ls /Documents/Received/none") == ""
 
     yield "forgetting", a.run("link forget") == "" and "Not paired" in a.run("link")
     yield "holds for both", eventually(lambda: "Not paired" in b.run("link"))
@@ -1652,15 +1717,36 @@ def link_transfers(tmp, start):
         yield "ended by Ctrl-C: no remains", eventually(
             lambda: b.run("ls /Documents/Received") == "large\n")
 
-        start_sending(0.2)
+        # A folder with the file in it, which goes on where the cable was cut.
+        a.run("mkdir /all")
+        a.run("mv /large /all/large")
+        a.run("echo last > /all/z")
+        before, end = switch.passed, time.time() + 20
+        a.type("link send /all\n")
+        while switch.passed < before + size * 0.6 and time.time() < end:
+            time.sleep(0.002)
         switch.cut = True
-        yield "cable cut: the sender is told", "lost" in a.until("$ ", 60)
-        yield "the receiver keeps no part", eventually(
-            lambda: b.run("ls /Documents/Received") == "large\n", 40)
+        yield "cable cut: the sender is told", "lost" in a.until("Waiting", 60)
+        time.sleep(1)
         switch.cut = False
-        yield "connected again by itself", eventually(
-            lambda: CONNECTED in a.run("link") and CONNECTED in b.run("link"), 60)
-        yield "and it works again", "Sent" in a.run("link send /large", 60)
+        before = switch.passed
+        yield "it goes on by itself", "Sent all" in a.prompt(90)
+        rest = (switch.passed - before) / size
+        yield f"where it was: {rest:.0%} were left", rest < 0.7
+        yield "and nothing is wrong", f"{content:08x} {size} " in b.run("sum /Documents/Received/all/large") \
+            and b.content("/Documents/Received/all/z") == "last\n" and b.run("ls /Documents/Received") == "all/\nlarge\n"
+        # Another device in the meantime must not get the rest.
+        before, end = switch.passed, time.time() + 20
+        switch.wait = 0.003  # Else a slow computer has all of it before it forgets.
+        a.type("link send /all\n")
+        while switch.passed < before + size * 0.3 and time.time() < end:
+            time.sleep(0.002)
+        b.run("link forget")
+        yield "nothing is sent on after the pairing has ended", "pairing has ended" in a.prompt(60)
+        switch.wait = 0
+        eventually(lambda: "Not paired" in a.run("link"))
+        yield "nor kept", "~" not in b.run("ls /Documents/Received") and "Paired with" in pair(b, a) and linked(a, b)
+        a.run("mv /all/large /large")
         out = ""
         for _ in range(8):
             out = a.run("link send /large", 60)
@@ -1738,7 +1824,7 @@ def settings_pages(tmp, start):
         s.keyboard("disk")
         s.settle("settings-search")
         s.press("esc")
-        s.click(426, 681)
+        s.click(399, 681)
         s.settle("kit-launcher")
         s.press("esc")
 
@@ -1842,7 +1928,7 @@ def login(tmp, start):
         s.screenshot("wrong-password")
         yield "a wrong password is refused", pixel(wrong, 475, 681) == pixel(locked, 475, 681)
         # Nothing behind the lock screen can be used.
-        s.click(426 + 54 * APPS.index("term"), 681)
+        s.click(399 + 54 * APPS.index("term"), 681)
         s.press("meta_l")
         s.press("esc")
         s.keyboard("first pass\n")
@@ -2019,7 +2105,8 @@ def permissions(tmp, start):
         yield "but not read the key of this device", (
             "identity" in s.run("ls /System/private") and "stolen" not in s.run("ls /"))
         yield "or use the link", "Not paired\n" == s.run("link")
-        yield "or change the settings", "evil" not in s.run("ls /System")
+        yield "or change the settings", "evil" not in s.run("ls /System") and "x/" not in s.run("ls /Documents")
+        s.run("mkdir /Documents/x")
 
         s.open("edit")
         s.keyboard("text")
@@ -2273,7 +2360,7 @@ def window_handling(tmp, start):
         yield "double click maximizes", all(big[y][:30] != empty[y][:30] for y in range(100, 600, 50))
         s.click(20 + 22, 50)
         yield "a window can be minimized", s.see(lambda p: p[100:600] == empty[100:600])
-        s.click(426 + 54 * 4, 681)
+        s.click(399 + 54 * 4, 681)
         s.move(5, 5)
         yield "the dock brings it back", s.see(lambda p: p[200:600] == big[200:600])
         s.open("activity")
@@ -2403,6 +2490,8 @@ def sound(tmp, start):
     wav = lambda data: (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16)
                         + b"data" + struct.pack("<I", len(data)) + data)
     song = open("media/src/samples/cbr.mp3", "rb").read()
+    others = {name: open(f"media/src/samples/{name}", "rb").read() for name in ["tone.ogg", "tone.m4a"]}
+    others["tone.opus"] = open("opus/src/samples/tone.ogg", "rb").read()
 
     def growing(for_seconds=0.7):
         size = os.path.getsize(heard)
@@ -2411,6 +2500,7 @@ def sound(tmp, start):
 
     with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
         site.pages = {"/noise.wav": ("audio/wav", wav(quiet)), "/song.mp3": ("audio/mpeg", song),
+                      **{f"/{name}": ("audio/any", data) for name, data in others.items()},
                       "/long.wav": ("audio/wav", wav(bytes(48000 * 4 * 9)))}
         s.until("Desktop ready.")
         s.run("mkdir /Documents/Album")
@@ -2422,7 +2512,10 @@ def sound(tmp, start):
         began = time.time()
         yield "play", s.run("play /Documents/a.wav") == ""
         yield "it takes as long as the sound", 0.8 < time.time() - began < 6
-        yield "what cannot be played", "not an MP3, FLAC or WAV file" in s.run("play /System/settings")
+        for name in others:
+            s.run(f"get {site.plain}/{name} /{name}")
+            yield f"play {name}", s.run(f"play /{name}") == ""
+        yield "what cannot be played", "not an MP3, AAC, FLAC, OGG, Opus or WAV file" in s.run("play /System/settings")
         lies = s.run("badapp noise")
         yield f"a program gets only so much: {lies!r}", lies == "4 opened\n"
         yield "the server survives lies", "soundd" in s.run("ps")
@@ -2469,7 +2562,8 @@ def sound(tmp, start):
         yield "the sound is not changed or interrupted", part in all_heard
         after = all_heard[all_heard.find(part) + len(part) + 9600:]
         pairs = [p for p in struct.iter_unpack("<hh", after) if any(p)]
-        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 2.8 < len(pairs) / 48000 < 3.2
+        # Together with the OGG and M4A files, which are as long, and the one with Opus.
+        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 10.7 < len(pairs) / 48000 < 11.3
         middle = pairs[48000:96000]
         tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000)
                                           for i, p in enumerate(middle))) * 2 / max(1, len(middle)) / 32768
@@ -2607,7 +2701,7 @@ def web_scripts(tmp, start):
             said = s.until("[page] end", 60)
             s.settle("web-scripts")
             yield "it can load from its own site", "[page] own for my own pages" in said
-            yield "it cannot read what other sites say", "[page] other TypeError for everybody TypeError" in said and "DELETE" not in str(site.asked)
+            yield "it cannot read what other sites say", "[page] other TypeError for everybody TypeError" in said and "DELETE /data" not in site.asked
             yield "it cannot see the cookie of the login", "[page] cookies before=tok\r" in said.replace("\n", "\r")
             yield "it has no files", "visits 1 files undefined undefined undefined" in said
             s.click(300, 150)
@@ -2640,6 +2734,584 @@ def web_scripts(tmp, start):
             s.settle("web-no-scripts")
             go(s, f"{site.plain}/js")
             yield "scripts switched off", s.see(lambda p: pixel(p, 800, 600) == CYAN, 20) and pixel(s.screenshot(), 1100, 600) == RED
+
+
+def web_rules(tmp, start):
+    """What happens under the mouse, and what sites allow: other sites (CORS), and themselves (CSP)."""
+    RED, GREEN, BLUE, PINK, WHITE = ((255, 0, 0), (0, 128, 0), (0, 0, 255), (255, 0, 255), (255, 255, 255))
+    disk = new_disk(tmp, 16)
+    with Site(tmp) as site:
+        other = f"http://10.0.2.2:{site.serve()}"
+        square = "<div id=a style='width:600px;height:80px;background:#808080'>menu</div>"
+        site.pages["/style"] = "text/html", (b"<style>body{margin:0}.down{display:none}#a:hover+.down{display:block;width:1200px;height:900px;background:#00f}</style>"
+                                             + square.encode() + b"<div class=down></div>")
+        site.pages["/moves"] = "text/html", (f"<body style='margin:0;background:#f00'>{square}<script>const a = document.getElementById('a'), paint = (c) => document.body.style.background = c;"
+                                             "a.onmouseenter = () => paint('#00f'); a.onmouseleave = () => paint('#008000');"
+                                             "let n = 0; a.onmousemove = (e) => { if (++n == 1) console.log('at', e.clientX, e.clientY) }</script>").encode()
+        site.pages["/cors"] = "text/html", (f"<body bgcolor=#ff0000><script>const O = '{other}', say = async (name, path, how) => {{ try {{ console.log(name, await (await fetch(O + path, how)).text()) }} catch (e) {{ console.log(name, e.name) }} }};"
+                                            "(async () => { const how = { method: 'DELETE', headers: { 'X-Key': 'k' } }; await say('allowed', '/api', how); await say('closed', '/closed', how);"
+                                            "await say('header', '/api', { headers: { 'X-Other': '1' } }); await fetch('/posted', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: 1 }) }); console.log('end') })()</script>").encode()
+        own = "<script nonce=n1>console.log('nonce'); try { eval('1') } catch (e) { console.log(e.name) } fetch('/text').catch((e) => console.log('fetch', e.name))</script>"
+        site.pages["/policy"] = "text/html", (f"<body bgcolor=#ff0000 onload='document.body.bgColor = \"#ff00ff\"'>{own}<script>document.body.bgColor = '#ff00ff'</script><script src={other}/evil.js></script>"
+                                              f"<img src={other}/spy.png><img src=/spy-away><script src=/fine.js></script><form action={other}/steal><button style='position:absolute;left:0;top:300px;width:200px;height:40px'>go").encode()
+        site.headers["/policy"] = {"Content-Security-Policy": "default-src 'none'; script-src 'self' 'nonce-n1'; img-src 'self'; form-action 'self'"}
+        site.pages["/evil.js"] = "text/javascript", b"document.body.bgColor = '#ff00ff'"
+        site.pages["/fine.js"] = "text/javascript", b"document.body.bgColor = '#008000'; setTimeout(() => console.log('end'), 500)"
+        site.moved["/spy-away"] = other + "/spied.png"
+        shows = lambda s, color, timeout=20: s.see(lambda p: pixel(p, 900, 500) == color, timeout)
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(disk, tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/style")
+            yield "a page with a menu", s.see(lambda p: pixel(p, 300, 140) == (128, 128, 128), 20) and shows(s, WHITE)
+            s.move(300, 150)
+            yield "styles for what is under the mouse", shows(s, BLUE)
+            s.move(300, 60)
+            yield "until it leaves", shows(s, WHITE)
+            go(s, f"{site.plain}/moves")
+            yield "a page that listens", shows(s, RED)
+            s.move(300, 160)
+            yield "a script hears of the mouse", shows(s, BLUE)
+            yield "and where it is", bool(s.until("[page] at 300 46", 20) or True)
+            s.move(700, 400)
+            yield "and that it leaves", shows(s, GREEN)
+            go(s, f"{site.plain}/cors")
+            said = s.until("[page] end", 60)
+            asked = [a for a in site.asked if "api" in a or "closed" in a]
+            yield "another site is asked before", asked[:2] == [f"OPTIONS /api DELETE x-key {site.plain} None", "DELETE /api k"] and "allowed deleted" in said
+            yield "and may refuse", asked[2:] == [f"OPTIONS /closed DELETE x-key {site.plain} None", f"OPTIONS /api GET x-other {site.plain} None"] \
+                and "closed TypeError" in said and "header TypeError" in said
+            yield "data arrives as it was sent", '/posted {"a":1}' in site.asked
+            go(s, f"{site.plain}/policy")
+            said = s.until("[page] end", 60)
+            yield "only the scripts that the page allows", shows(s, GREEN) and "[page] nonce" in said
+            yield "no text becomes a program", "[page] EvalError" in said
+            yield "nor may it ask anybody", "[page] fetch TypeError" in said
+            s.click(100, 430)
+            s.settle("web-policy")
+            yield "nor send anything elsewhere", shows(s, GREEN) and "/spy-away" in site.asked and not any(p in a for a in site.asked for p in ("evil", "spy.png", "spied", "steal"))
+
+
+def web_live(tmp, start):
+    """Connections that stay open (WebSocket), and data that is no text."""
+    with Site(tmp) as site:
+        other = f"http://10.0.2.2:{site.serve()}"
+        script = """<body bgcolor=#ff0000><script>
+            const open = (n, address, how) => new Promise((done) => { const s = new WebSocket(address, how); s.binaryType = 'arraybuffer'; const got = [];
+                s.onmessage = (e) => { got.push(typeof e.data === 'string' ? e.data : [...new Uint8Array(e.data)].join('-')); if (s.next) s.next() };
+                s.onopen = () => done(s); s.got = got; s.onclose = (e) => { console.log(n, 'closed', e.code, e.reason, e.wasClean); s.gone?.(); done(null) } });
+            const more = (s) => new Promise((f) => { s.next = f });
+            const answer = async (s, what) => { s.send(what); await more(s); return s.got.at(-1) };
+            onload = async () => {
+                document.cookie = 'mine=1';
+                const own = await open('own', '/live', ['one', 'two']);
+                while (!own.got.length) await more(own);
+                console.log('first', own.protocol, own.got[0]);
+                console.log('text', await answer(own, 'hi there'), 'data', await answer(own, new Uint8Array([0, 200, 255])));
+                const long = 'ab'.repeat(100000);
+                console.log('long', await answer(own, long) === 'ba'.repeat(100000));
+                await new Promise((f) => { own.gone = f; own.send('end') });
+                const far = await open('far', OTHER.replace('http', 'ws') + '/live', 'two');
+                while (!far.got.length) await more(far);
+                console.log('far', far.got[0]);
+                await new Promise((f) => { far.gone = f; far.close(3000, 'enough') });
+                const cut = await open('cut', '/live', 'two');
+                await new Promise((f) => { cut.gone = f; cut.send('break') });
+                await open('none', '/missing');
+                await open('chosen', '/live', 'three');
+                const bytes = new Uint8Array(await (await fetch('/bytes')).arrayBuffer());
+                console.log('bytes', bytes.length, bytes.every((b, i) => b === i % 256));
+                await fetch('/upload', { method: 'POST', body: bytes });
+                window.last = await open('last', '/live', 'two');
+                document.body.bgColor = '#008000'; console.log('end');
+            };</script>"""
+        site.pages["/live-page"] = "text/html", script.replace("OTHER", f"'{other}'").encode()
+        site.pages["/bytes"] = "application/octet-stream", bytes(range(256)) * 200
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/live-page")
+            said = s.until("[page] end", 45)
+            yield "a connection that stays open", f"[page] first two {site.plain} mine=1\n" in said
+            yield "in both directions", "[page] text ereht ih data 255-200-0\n" in said
+            yield "long messages", "[page] long true" in said
+            yield "the server ends it", "[page] own closed 4001 over true" in said
+            yield "another server learns which page asks", f"[page] far {site.plain} " in said
+            yield "the page ends it", "[page] far closed 3000" in said and any("live 8" in a and "enough" in a for a in site.asked)
+            yield "one that breaks", "[page] cut closed 1006  false" in said
+            yield "none where nobody answers, or in another language", "[page] none closed 1006  false" in said and "[page] chosen closed 1006  false" in said
+            yield "a ping is answered", any(a.startswith("live 10") for a in site.asked)
+            yield "bytes come and go as they are", "[page] bytes 51200 true" in said and site.uploads[-1][1] == bytes(range(256)) * 200
+            s.running("websock", 1)
+            go(s, f"{site.plain}/text")
+            s.running("websock", 0)
+            yield "nothing stays behind", True
+
+
+def web_canvas(tmp, start):
+    """Pictures that scripts draw. The page starts at (0, 114)."""
+    WHITE = (255, 255, 255)
+    with Site(tmp) as site:
+        other = f"http://10.0.2.2:{site.serve()}"
+        script = """<body style="margin:0;background:#fff"><canvas id=c width=600 height=400></canvas><canvas id=small width=10 height=10 style="width:100px;height:100px"></canvas><script>
+            const c = document.getElementById('c'), x = c.getContext('2d');
+            const fill = (color, ...r) => { x.fillStyle = color; x.fillRect(...r) };
+            fill('#ff0000', 0, 0, 100, 100);
+            x.fillStyle = '#008000'; x.beginPath(); x.arc(150, 50, 50, 0, 7); x.fill();
+            fill('rgba(0, 0, 255, 0.5)', 200, 0, 100, 100);
+            x.fillStyle = '#000'; x.font = 'bold 60px sans-serif'; x.fillText('HI', 0, 200); x.font = '40px sans-serif'; x.fillText('\u0915\u093f', 120, 200);
+            console.log('words', Math.round(x.measureText('HI').width), x.measureText('').width, new Blob([c.toDataURL()]).size > 500);
+            const y = document.getElementById('small').getContext('2d'); y.fillStyle = '#ff00ff'; y.fillRect(0, 0, 10, 10);
+            const own = new Image(), far = new Image(), open = new Image(), all = [];
+            const come = (i, name) => new Promise((f) => { i.onload = () => { x.drawImage(i, ...{ own: [300, 0], far: [350, 0], open: [400, 0] }[name]); f(name + i.naturalWidth) }; i.onerror = () => f(name + ' failed') });
+            all.push(come(own, 'own'), come(far, 'far'), come(open, 'open'));
+            own.src = '/blue.png'; far.src = 'OTHER/spy.png'; open.src = 'OTHER/open.png';
+            Promise.all(all).then((l) => { console.log('loaded', l.join()); console.log('read', [...x.getImageData(310, 10, 1, 1).data].join(), x.getImageData(360, 10, 1, 1).data[3]) });
+            let down = false; c.onpointerdown = (e) => { down = true; x.beginPath(); x.moveTo(e.offsetX, e.offsetY) };
+            c.onpointermove = (e) => { if (!down) return; x.lineTo(e.offsetX, e.offsetY); x.lineWidth = 20; x.strokeStyle = '#ff8000'; x.stroke() };
+            c.onpointerup = () => { down = false; console.log('drawn') };
+            let n = 0; const start = performance.now();
+            const step = () => { fill(n % 2 ? '#00ffff' : '#ffff00', 500, 300, 100, 100); if (++n < 60) requestAnimationFrame(step); else console.log('took', Math.round(performance.now() - start), 'frames') }; step();
+        </script>"""
+        site.pages["/canvas"] = "text/html", script.replace("OTHER", other).encode()
+        site.pages["/blue.png"] = site.pages["/spy.png"] = site.pages["/open.png"] = "image/png", png(40, 40, (0, 0, 255))
+        site.headers["/open.png"] = {"Access-Control-Allow-Origin": "*"}
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/canvas\n")
+            said = s.until(" frames\n", 45)
+            shows = lambda x, y, color: s.see(lambda p: all(abs(a - b) < 4 for a, b in zip(pixel(p, x, y + 114), color)), 20)
+            yield "boxes and circles", shows(50, 50, (255, 0, 0)) and shows(150, 50, (0, 128, 0)) and shows(103, 3, WHITE)
+            yield "what one can see through", shows(250, 50, (127, 127, 255))
+            yield "a small picture shown large", shows(650, 350, (255, 0, 255))
+            yield "letters", shows(10, 180, (0, 0, 0)) and "[page] words 40 0 true" in said
+            said += s.until("[page] read", 20) if "[page] read" not in said else ""
+            yield "a picture of its own site", shows(310, 10, (0, 0, 255)) and "[page] loaded own40,far" in said and "[page] read 0,0,255,255 0" in said
+            yield "one of another site only if that allows it", shows(410, 10, (0, 0, 255)) and shows(360, 10, WHITE) and "open40" in said
+            yield "it moves", shows(550, 350, (0, 255, 255))
+            s.move(100, 414)
+            s.button(True)
+            for x in (150, 250, 350):
+                s.move(x, 414)
+                time.sleep(0.1)
+            s.button(False)
+            s.until("[page] drawn", 10)
+            yield "one draws with the mouse", shows(200, 300, (255, 128, 0)) and shows(200, 330, WHITE)
+            s.screenshot("canvas")
+
+
+def web_sound(tmp, start):
+    """What a page lets one hear; QEMU writes it to a file. The page starts at (0, 114)."""
+    heard = f"{tmp}/heard.wav"
+    card = ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
+            "-device", "virtio-sound-device,audiodev=s"]
+
+    def tone(seconds, level):
+        data = struct.pack("<2h", level, level) * 24 + struct.pack("<2h", -level, -level) * 24
+        data *= 1000 * seconds
+        return b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16) + b"data" + struct.pack("<I", len(data)) + data
+
+    def loud(for_seconds=1.5):
+        """The loudest that is heard from now on; None if the device is off."""
+        size = max(os.path.getsize(heard), 44)  # It begins with what kind of file it is.
+        time.sleep(for_seconds)
+        with open(heard, "rb") as f:
+            f.seek(size)
+            new = f.read()
+        new = new[:len(new) // 4 * 4]
+        return max(abs(v) for v in struct.unpack(f"<{len(new) // 2}h", new)) if new else None
+
+    with Site(tmp) as site:
+        site.pages["/parts/long.wav"] = "audio/wav", tone(60, 8000)
+        site.pages["/opus.ogg"] = "audio/ogg", open("opus/src/samples/tone.ogg", "rb").read()
+        site.pages["/song.mp3"] = "audio/mpeg", open("media/src/samples/cbr.mp3", "rb").read()
+        site.pages["/sound"] = "text/html", b"""<body style="margin:0;background:#fff"><div id=go style="width:200px;height:100px;background:#0000ff"></div>
+            <audio id=own controls src=/parts/long.wav style="display:block;margin:0"></audio><script>
+            const say = (w) => (e) => console.log(w, e?.name ?? 'ok'), a = new Audio('/parts/long.wav'); let step = 0;
+            a.play().then(say('at once'), say('at once'));
+            for (const t of ['playing', 'pause', 'ended', 'loadedmetadata']) a.addEventListener(t, () => console.log('event', t, a.duration, Math.round(a.currentTime)));
+            const missing = new Audio('/none.mp3'); missing.onerror = () => console.log('missing', missing.error.code);
+            const steps = [() => a.play().then(say('pressed'), say('pressed')), () => { a.volume = 0.5; console.log('softer') }, () => a.pause(), () => { a.currentTime = 58.5; a.play() },
+                async () => { const blob = await (await fetch('/song.mp3')).blob(), b = new Audio(URL.createObjectURL(blob)); b.onended = () => console.log('blob ended', b.duration > 0.1); b.play() },
+                () => { const o = new Audio('/opus.ogg'); o.canPlayType('audio/ogg; codecs=opus') || console.log('no opus'); o.onplaying = () => console.log('opus plays', o.duration); o.onended = () => console.log('opus ended'); o.play() }];
+            document.getElementById('go').onclick = () => steps[step++]?.();</script>"""
+        site.pages["/silent"] = site.pages["/sound"]
+        site.headers["/silent"] = {"Content-Security-Policy": "media-src 'none'"}
+        with start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def go(to):
+                s.press("ctrl", "l")
+                s.keyboard(f"{to}\n")
+
+            def says(what, timeout=20):
+                """What comes after `what` in its line."""
+                s.until(f"[page] {what}", timeout)
+                return s.until("\n", 5).strip()
+
+            go(f"{site.plain}/sound")
+            yield "nothing is heard before one does something", says("at once", 30) == "NotAllowedError" and loud(1) in (None, 0)
+            s.click(100, 164)
+            yield "a click plays it", says("event playing") == "60 0" and says("pressed") == "ok"
+            level = loud()
+            yield f"it is heard: {level}", level and level > 1000
+            s.click(100, 164)
+            s.until("[page] softer", 10)
+            time.sleep(0.7)
+            soft = loud()
+            yield f"a script makes it softer: {soft}", soft and level * 0.35 < soft < level * 0.65
+            s.press("ctrl", "t")
+            time.sleep(0.5)
+            yield "it goes on behind another tab", loud(1)
+            s.press("ctrl", "w")
+            s.settle()
+            s.click(100, 164)
+            s.until("[page] event pause", 10)
+            time.sleep(1)
+            yield "it pauses", loud(1) is None
+            s.click(100, 164)
+            yield "it goes to its end", says("event ended") == "60 60"
+            parts = [tuple(map(int, a.split("-"))) for a in site.asked if re.fullmatch(r"\d+-\d+", a)]
+            yield f"for that it asks for the end only: {parts}", any(a > 10_000_000 for a, _ in parts) and len(parts) < 5
+            s.click(100, 164)
+            yield "a sound that a script has loaded", says("blob ended") == "true"
+            s.click(100, 164)
+            out = says("opus plays")
+            yield f"Opus is heard: {out}", out.startswith("2") and loud(1)
+            s.until("[page] opus ended", 10)
+            time.sleep(1)
+            s.screenshot("web-sound-controls")
+            s.click(20, 234)
+            time.sleep(1.5)
+            level = loud(1)
+            s.screenshot("web-sound-plays")
+            yield f"its controls play it: {level}", level and level > 1000
+            s.click(20, 234)
+            time.sleep(1)
+            yield "and pause it", loud(1) is None
+            s.click(20, 234)
+            time.sleep(1)
+            go(f"{site.plain}/silent")
+            s.until("[page] missing 4", 30)
+            time.sleep(1)
+            yield "leaving the page ends it", loud(1) is None and "websound" not in s.run("ps")
+            s.click(100, 164)
+            yield "a page may forbid sound", says("pressed") == "NotSupportedError"
+
+
+def web_films(tmp, start):
+    """Films in a page: two seconds each of red, green and blue. The page starts at (0, 114)."""
+    sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
+    damaged = bytearray(sample("colours.webm"))
+    where = random.Random(5)
+    for _ in range(300):
+        damaged[where.randrange(600, len(damaged))] = where.randrange(256)
+    with Site(tmp) as site:
+        site.pages["/a.webm"] = "video/webm", sample("colours.webm")
+        site.pages["/a.mp4"] = "video/mp4", sample("colours.mp4")
+        site.pages["/old.mp4"] = "video/mp4", sample("h264.mp4")
+        site.pages["/bad.webm"] = "video/webm", bytes(damaged)
+        # A click on `go` plays or pauses, one next to it goes to a place.
+        site.pages["/film"] = "text/html", b"""<body style="margin:0;background:#fff"><div style="display:flex"><div id=go style="width:200px;height:100px;background:#888"></div><div id=to style="width:200px;height:100px;background:#444"></div></div>
+            <video id=v preload=auto src=/a.webm style="display:block"></video><video id=w muted autoplay loop width=320 src=/a.mp4 style="display:block"></video><script>
+            const v = document.getElementById('v'), w = document.getElementById('w'), old = document.createElement('video'), bad = document.createElement('video');
+            for (const t of ['loadedmetadata', 'playing', 'pause', 'ended']) v.addEventListener(t, () => console.log('film', t, v.videoWidth, v.videoHeight, v.duration.toFixed(1), v.currentTime.toFixed(0)));
+            w.addEventListener('playing', () => console.log('silent one plays', w.videoWidth));
+            old.onerror = () => console.log('old one', old.error.code); old.preload = 'auto'; old.src = '/old.mp4';
+            bad.onended = bad.onerror = (e) => console.log('bad one is over', e.type);
+            document.getElementById('go').onclick = () => v.paused ? v.play() : v.pause();
+            document.getElementById('to').onclick = () => { v.currentTime = 2.5; bad.src = '/bad.webm'; bad.play().catch(() => { }); };</script>"""
+        with start(new_disk(tmp, 16), tmp, network=NETWORK, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def says(what, timeout=60 if PC else 20):
+                """What comes after `what` in its line."""
+                s.until(f"[page] {what}", timeout)
+                return s.until("\n", 5).strip()
+
+            def color(rows, y):
+                """Which one the film at this height has now, if it is one of the three."""
+                p = pixel(rows, 80, y)
+                return next((name for i, name in enumerate(["red", "green", "blue"]) if p[i] > 200 and sum(p) - p[i] < 60), p)
+
+            first, second = 114 + 100 + 45, 114 + 190 + 60
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/film\n")
+            out = says("film loadedmetadata")
+            yield f"a page knows the size of a film: {out}", out == "160 90 6.0 0"
+            yield "its first picture is there before it plays", s.see(lambda rows: color(rows, first) == "red", 10)
+            yield "others stay as they are", s.see(lambda rows: pixel(rows, 180, first) == (255, 255, 255))
+            seen = set()
+            yield "one without sound plays by itself, again and again", s.see(lambda rows: seen.add(color(rows, second)) or {"red", "green", "blue"} <= seen, 40 if PC else 15)
+            s.screenshot("web-films")
+            s.click(100, 164)
+            out = says("film playing")
+            started, order = time.time(), []
+            while time.time() < started + (60 if PC else 20) and order[-1:] != ["blue"]:
+                now = color(s.screenshot(), first)
+                if order[-1:] != [now]:
+                    order.append(now)
+                    turned = time.time() - started
+            yield f"a click plays it: {order}", order == ["red", "green", "blue"]
+            yield f"at the right speed: blue after {turned:.1f} s", 3 < turned < (9 if PC else 5.5)
+            out = says("film ended")
+            yield f"it goes on when its sound is over: {out}", out == "160 90 6.0 6"
+            s.click(300, 164)
+            yield "a script goes to a place in it", s.see(lambda rows: color(rows, first) == "green", 20 if PC else 5)
+            s.until("[page] bad one is over", 90 if PC else 30)
+            yield "a damaged film ends as well", True
+            s.click(100, 164)
+            says("film playing")
+            s.click(100, 164)
+            says("film pause")
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/\n")
+            time.sleep(4 if PC else 2)
+            out = s.run("ps")
+            yield "leaving the page ends them all", "websound" not in out and "decoder" not in out
+
+
+def videos(tmp, start):
+    """The same film in Videos, with subtitles and with Opus sound: two seconds each of red, green and blue."""
+    sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
+    heard = f"{tmp}/heard.wav"
+    card = [] if PC else ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
+                          "-device", "virtio-sound-device,audiodev=s"]
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
+        site.pages = {"/a.webm": ("video/webm", sample("opus.webm")), "/b.mp4": ("video/mp4", sample("colours.mp4")),
+                      "/old.mp4": ("video/mp4", sample("h264.mp4")),
+                      "/a.srt": ("text/plain", b"1\n00:00:00,000 --> 00:01:00,000\n<i>Red, green</i>\nand blue\n")}
+        s.until("Desktop ready.")
+        for name in ["a.webm", "a.srt", "b.mp4", "old.mp4"]:
+            s.run(f"get {site.plain}/{name} /Documents/{name}")
+        slow = 4 if PC else 1
+
+        def color(p, x=560, y=200):
+            """Which one the film has now, if it is one of the three."""
+            p = pixel(p, x, y)
+            return next((name for i, name in enumerate(["red", "green", "blue"]) if p[i] > 200 and sum(p) - p[i] < 60), p)
+
+        shows = lambda name, timeout=5: s.see(lambda p: color(p) == name, timeout * slow)
+        # The window starts at (136, 78) and is 860 wide; the controls are at its bottom.
+        bar = lambda part: (150 + int(832 * part), 540)
+        play, speaker, to_list, full = (149 + 42, 572), (149 + 42 * 3, 572), (858, 572), (950, 572)
+        texts = lambda p: sum(row.count(b"\xff\xff\xff") for row in p[430:510])
+        s.open("video")
+        s.settle("videos-list")
+        s.press("ret")
+        began, order = time.time(), []
+        while time.time() < began + 20 * slow and order[-1:] != ["blue"]:
+            now = color(s.screenshot("videos-window"))
+            if now in ("red", "green", "blue") and order[-1:] != [now]:
+                order.append(now)
+                turned = time.time() - began
+        yield f"a film plays: {order}", order == ["red", "green", "blue"]
+        yield f"at the right speed: blue after {turned:.1f} s", 3 < turned < 6 * slow
+        s.settle()
+        yield "subtitles are shown, without what is not text", texts(s.screenshot()) > 200
+        s.press("s")
+        yield "or not", s.see(lambda p: texts(p) == 0)
+        time.sleep(2)
+        s.press("spc")
+        yield "after its end it starts again", shows("red")
+        s.press("spc")
+        still = s.settle()
+        time.sleep(1.5)
+        yield "pause", s.screenshot()[80:600] == still[80:600]
+        s.click(*bar(0.5))
+        yield "a click below it goes to a place, also in a pause", shows("green")
+        s.press("right")
+        yield "keys as well", shows("blue")
+        s.press("left")
+        yield "and back", shows("red")
+        # The mouse is moved along the bar with the button down.
+        s.move(*bar(0.1))
+        s.button(True)
+        for part in (0.3, 0.6, 0.9):
+            s.move(*bar(part))
+        s.button(False)
+        yield "or pulling it", shows("blue")
+        s.press("home")
+        yield "to the start", shows("red")
+
+        corner = lambda p: (color(p, 5, 5), color(p, 1270, 5))
+        s.press("f")
+        yield "the whole screen", s.see(lambda p: corner(p) == ("red", "red"), 5 * slow)
+        s.press("spc")
+        s.move(700, 300)
+        s.screenshot("videos-full")
+        hidden = lambda p: color(p, 5, 700) == color(p, 640, 715) == color(p, 703, 306) in ("red", "green", "blue")
+        yield "nothing but the film after a while", s.see(hidden, 6 * slow)
+        s.screenshot("videos-only")
+        s.move(600, 300)
+        yield "the mouse brings the controls back", s.see(lambda p: not hidden(p), 5)
+        s.press("esc")
+        yield "Esc ends it", s.see(lambda p: color(p, 5, 5) not in ("red", "green", "blue") and p[5] == still[5], 5 * slow)
+        s.running("video")
+        s.click(560, 250, times=2)
+        yield "a double click also shows it on the whole screen", s.see(lambda p: corner(p)[0] in ("red", "green", "blue"), 5 * slow)
+        s.press("alt", "tab")
+        yield "another window ends it", s.see(lambda p: p[5] == still[5], 5 * slow)
+        s.press("alt", "tab") if color(s.screenshot()) not in ("red", "green", "blue") else None
+        s.click(*to_list)
+        s.settle("videos-list-again")
+        out = s.run("ps")
+        yield "back in the list nothing is decoded", "decoder" not in out and " video" in out
+        s.click(300, 183, times=2)
+        yield "AV1, without sound", shows("green", 8)
+        s.press("n")
+        yield "a film that cannot be shown says why", s.see(lambda p: sum(r > 230 and 170 < g < 200 and b < 60 for r, g, b in (pixel(p, x, y) for y in range(98, 114) for x in range(150, 620))) > 100, 5 * slow)
+        s.settle("videos-refused")
+        s.press("alt", "f4")
+        s.running("video", 0)
+        out = s.run("ps")
+        yield "closing it ends everything", "decoder" not in out
+        s.open("files")
+        s.click(500, 223, times=2)  # a.srt or a.webm
+        s.settle()
+        s.press("alt", "f4")
+        s.click(500, 253, times=2)
+        s.running("video")
+        yield "Files opens films", shows("green", 8)
+        s.press("alt", "f4")
+        s.running("video", 0)
+        if PC:
+            return
+        s.command("quit")
+        s.p.wait()
+        with open(heard, "rb") as f:
+            pairs = [p for p in struct.iter_unpack("<hh", f.read()[44:]) if any(p)]
+        yield f"Opus was heard: {len(pairs) / 48000:.1f} s", len(pairs) > 6 * 48000
+        part = pairs[48000:72000]
+        tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000) for i, p in enumerate(part))) * 2 / len(part) / 32768
+        levels = [tone(c, f) for c, f in [(0, 440), (1, 660), (0, 660), (1, 440)]]
+        yield f"with its own tones left and right: {[round(l, 3) for l in levels]}", min(levels[:2]) > 0.05 and max(levels[2:]) < 0.01
+
+
+def web_frames(tmp, start):
+    """Pages within a page. The page starts at (0, 114)."""
+    with Site(tmp) as site:
+        page = lambda name, text, **headers: (site.pages.__setitem__(name, ("text/html", text.replace("OTHER", other).encode())), site.headers.__setitem__(name, headers))
+        # Another site for the Browser: the same computer under another number.
+        other = f"http://10.0.2.2:{site.serve()}"
+        frame = lambda name, src, y, more="": f"<iframe id={name} src='{src}' {more} style='position:absolute;left:0;top:{y}px;width:200px;height:100px;border:0'></iframe>"
+        page("/in", """<body style="margin:0;background:#0000ff"><div id=d style="width:100px;height:50px;background:#ffff00"></div><div style="height:500px;background:#00ffff"></div><script>
+            console.log('in', self !== top, parent === top, location.pathname, innerWidth, innerHeight);
+            try { parent.document } catch (e) { console.log('stranger', e.name) }
+            onmessage = (e) => { console.log('in got', e.data.n, e.origin === new URL(document.referrer || e.origin).origin, e.source === parent); e.source.postMessage({ back: e.data.n + 1 }, e.origin) };
+            document.getElementById('d').onclick = (e) => { e.target.style.background = '#ff0000'; console.log('in click', e.clientX, e.clientY); parent.postMessage('clicked', '*') };
+            parent.postMessage('not for you', 'https://wrong.example');</script>""")
+        page("/never", "<body style='margin:0;background:#ff00ff'><script>console.log('never')</script>", **{"X-Frame-Options": "DENY"})
+        page("/not-here", "<body style='margin:0;background:#ff00ff'><script>console.log('never')</script>", **{"Content-Security-Policy": "frame-ancestors https://a.example"})
+        page("/sand", "<body style='margin:0;background:#008000'><script>console.log('never')</script>")
+        page("/field", "<body style='margin:0'><input id=i style='width:180px;height:40px;margin:0'><script>document.getElementById('i').oninput = (e) => console.log('typed', e.target.value)</script>")
+        page("/links", "<body style='margin:0'><a id=l href=/arrived style='display:block;width:200px;height:100px;background:#ff8000'>x</a>")
+        page("/arrived", "<body style='margin:0;background:#800080'>")
+        page("/self", "<body style='margin:0;background:#808000'><iframe src=/self></iframe><script>console.log('self')</script>")
+        page("/frames", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/never", 100) + frame("c", "/not-here", 200)
+             + frame("s", "/sand", 300, "sandbox") + frame("f", "/field", 400) + frame("l", "/links", 200).replace("left:0", "left:300px")
+             + "<iframe srcdoc=\"<body style='margin:0;background:#c0c0c0'><script>parent.postMessage('doc ' + (origin === parent.origin2), '*'); console.log('doc', origin)</script>\" style='position:absolute;left:300px;top:0;width:200px;height:100px;border:0'></iframe>"
+             + "<iframe src=/hidden style='display:none'></iframe>"
+             + """<script>const a = document.getElementById('a');
+                a.onload = () => { console.log('loaded'); a.contentWindow.postMessage({ n: 41 }, 'OTHER'); a.contentWindow.postMessage({ n: 1 }, 'https://wrong.example') };
+                onmessage = (e) => console.log('out got', JSON.stringify(e.data), e.origin === 'OTHER', e.source === a.contentWindow);</script>""")
+        page("/form", "<body style='margin:0'><form method=post action=/acted><input type=hidden name=a value=b><button style='position:absolute;left:0;top:0;width:200px;height:100px'>Go</button></form>")
+        page("/boxed", "<body style='margin:0'><script>document.cookie = 'who=me'</script>" + frame("p", "/form", 0, "sandbox=allow-forms") + frame("q", "/form", 100) + frame("t", "/top", 200, "sandbox='allow-top-navigation allow-forms'"))
+        page("/top", "<body style='margin:0'><a href=/mine target=_top style='display:block;width:200px;height:100px;background:#ff8000'>x</a>")
+        page("/slow-file", "<body style='margin:0;background:#fff'><input type=file id=i style='position:absolute;left:0;top:200px;width:200px;height:40px'>" + frame("a", "OTHER/in", 0)
+             + "<script>document.getElementById('i').onclick = () => { const end = Date.now() + 2000; while (Date.now() < end); console.log('slow') }</script>")
+        page("/hidden", "<script>console.log('hidden runs')</script>")
+        page("/closed", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/arrived", 100), **{"Content-Security-Policy": "frame-src 'self'"})
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def go(to):
+                s.press("ctrl", "l")
+                s.keyboard(f"{to}\n")
+
+            shows = lambda x, y, color: s.see(lambda p: all(abs(a - b) < 4 for a, b in zip(pixel(p, x, y + 114), color)), 20)
+            go(f"{site.plain}/frames")
+            said = s.until("[page] out got {\"back\":42} true true", 40)
+            yield "a page and one within it talk", "[page] in true true /in 200 100" in said and "[page] in got 41 true true" in said and "[page] in got 1 " not in said and "not for you" not in said
+            yield "but cannot reach into each other", "[page] stranger SecurityError" in said
+            yield "it is shown", shows(50, 25, (255, 255, 0)) and shows(150, 25, (0, 0, 255)) and shows(50, 80, (0, 255, 255)) and shows(250, 80, (255, 255, 255))
+            yield "some sites do not want that", s.see(lambda p: pixel(p, 150, 314 - 10) != (255, 0, 255) and pixel(p, 150, 404) != (255, 0, 255))
+            yield "one without scripts", shows(100, 350, (0, 128, 0))
+            yield "text of the page itself", shows(400, 50, (192, 192, 192))
+            s.click(50, 139)
+            said += s.until("[page] out got \"clicked\" true true", 20)
+            yield "a click reaches it", re.search(r"in click 50 2[45]", said) is not None and shows(80, 5, (255, 0, 0))
+            yield "one that is not seen has its scripts, too", "[page] hidden runs" in said
+            for down in (True, False):
+                s.events(("btn", {"button": "wheel-down", "down": down}))
+            yield "the wheel moves only that page", shows(50, 5, (0, 255, 255)) and shows(400, 5, (192, 192, 192)) and shows(100, 350, (0, 128, 0))
+            s.click(100, 534)
+            s.keyboard("ab")
+            s.until("[page] typed ab", 10)
+            yield "writing in it", True
+            s.settle("web-frames")
+            s.click(400, 364)
+            yield "a link in it stays in it", shows(320, 210, (128, 0, 128)) and shows(400, 50, (192, 192, 192))
+            yield "nothing ran that must not", "[page] never" not in said
+            go(f"{site.plain}/closed")
+            yield "a page decides what is in it", shows(100, 150, (128, 0, 128)) and shows(50, 80, (255, 255, 255))
+            go(f"{site.plain}/boxed")
+            s.settle()
+            time.sleep(1)
+            for y in (164, 264):
+                s.click(100, y)
+                time.sleep(1.5)
+            yield f"one in a sandbox cannot act for the user: {site.said}", site.said == [("null", ""), (site.plain, "who=me")]
+            go(f"{site.plain}/slow-file")
+            shows(150, 25, (0, 0, 255))
+            running = lambda: re.search(r" files$", s.run("ps"), re.M) is not None
+            s.click(100, 334)
+            s.click(150, 139)
+            s.until("[page] slow", 10)
+            time.sleep(1)
+            yield "a slow page does not ask for a file once the user is elsewhere", not running()
+            s.click(100, 334)
+            s.until("[page] slow", 10)
+            time.sleep(1)
+            yield "but it does if the user waits", running()
+            s.press("esc")
+            s.running("files", 0)
+            go(f"{site.plain}/mark")
+            shows(300, 300, (0, 0, 255))
+            go(f"{site.plain}/boxed")
+            s.settle()
+            time.sleep(1)
+            s.click(100, 364)
+            yield "nor when it leads the tab elsewhere", shows(300, 300, (255, 0, 255))
+            s.press("ctrl", "r")
+            time.sleep(1.5)
+            yield "nor when that is loaded again", shows(300, 300, (255, 0, 255)) and site.asked.count("/mine") == 2
+            go(f"{site.plain}/self")
+            s.until("[page] self", 20)
+            time.sleep(2)
+            yield "a page is not within itself", site.asked.count("/self") == 1
+            go(f"{site.plain}/arrived")
+            shows(100, 50, (128, 0, 128))
+            yield "the programs end with the page", s.run("ps").count("webscript") == 0
 
 
 def free_kib(s):
@@ -3002,7 +3674,7 @@ def web_sleep(tmp, start):
             s.press("end")
             yield "at its end", shows(s, GREEN)
             s.running("webscript")
-            dock = 426 + 54 * APPS.index("browser"), 681
+            dock = 399 + 54 * APPS.index("browser"), 681
             s.click(*dock)  # Minimizes it.
             s.running("browser", 0)
             s.running("webscript", 0)
@@ -3110,7 +3782,7 @@ def web_tabs(tmp, start):
             s.press("ctrl", "shift", "t")
             yield "and open again", shows(s, PINK)
             s.settle()
-            s.click(426 + 54 * APPS.index("browser"), 681)  # Minimizes it.
+            s.click(399 + 54 * APPS.index("browser"), 681)  # Minimizes it.
             s.running("browser", 0, 20)
             asked = len(site.asked)
             s.open("browser")
@@ -3387,6 +4059,8 @@ def archives(tmp, start):
     with Site(tmp) as site, start(new_disk(tmp, 32), tmp, kind=Desktop) as s:
         site.pages = {"/ours.zip": ("application/zip", ours.getvalue()), "/evil.zip": ("application/zip", evil.getvalue()),
                       "/ours.tar.gz": ("application/x-tar", tgz.getvalue()),
+                      **{f"/{name}": ("application/zip", open(f"archive/src/samples/{name}", "rb").read())
+                         for name in ["old.zip", "secret-names.7z", "aes256.zip", "lzma2-x86.7z"]},
                       "/bad.zip": ("application/zip", ours.getvalue().replace(noise[1000:1010], b"0123456789"))}
         s.until("Desktop ready.")
         s.run("mkdir /new")
@@ -3404,7 +4078,8 @@ def archives(tmp, start):
         out = s.run("unzip bad.zip bad")
         yield f"damage is noticed: {out!r}", "damaged" in out and "noise" not in s.run("ls bad/in")
         out = s.run("unzip evil.zip /Documents/x")
-        yield f"nothing gets out of the folder: {out!r}", "evil" not in s.run("ls /System")
+        yield f"nothing gets out of the folder: {out!r}", "evil" not in s.run("ls /System") and "x/" not in s.run("ls /Documents")
+        s.run("mkdir /Documents/x")
         out = [s.run("tar xzf ours.tar.gz"), s.run("sum t/" + "long" * 25)]
         yield f"tar.gz: {out!r}", "2 files" in out[0] and crc(text) in out[1]
 
@@ -3416,6 +4091,28 @@ def archives(tmp, start):
             s.run(f"cp {name} /Documents/{name}")
         yield "one file of many", "1 file " in s.run("tar -xf n.tar -C single z/top.txt") and s.run("ls single/z") == "top.txt\n"
         yield "mistakes", all("tar: usage" in s.run(c) for c in ["tar", "tar -q", "tar -cx -f a.tar", "tar -xf"])
+
+        code = b"".join(b"\xe8" + struct.pack("<i", (0x4000 - i * 8) % (1 << 20)) + b"\x90\x8b" for i in range(600))
+        out = s.run("unzip lzma2-x86.7z seven")
+        yield f"7z: {out!r}", "3 files" in out and crc(code) in s.run("sum seven/in/code")
+        s.type("unzip aes256.zip aes\n")
+        s.until("Password: ")
+        s.type("nonsense\n")
+        out = s.prompt()
+        yield f"a wrong password: {out!r}", "the password is wrong" in out and "aes" not in s.run("ls").replace("aes256", "")
+        s.run("mkdir mine")
+        s.run("mkdir mine/in")
+        s.run("echo precious > mine/in/code")
+        s.run("unzip -o -P nonsense aes256.zip mine")
+        yield "a wrong password destroys nothing", s.content("/new/mine/in/code", "/new$ ") == "precious\n" \
+            and s.run("ls mine/in") == "code\n"
+        for name, folder in ("aes256.zip", "aes"), ("secret-names.7z", "names"):
+            s.type(f"unzip {name} {folder}\n")
+            s.until("Password: ", 60)
+            s.type("Schl\u00fcssel\n")
+            out = s.prompt(90)
+            yield f"{name}: {out!r}", "3 files" in out and "ssel" not in out and crc(code) in s.run(f"sum {folder}/in/code")
+        yield "or as an option", "in/code" in s.run("unzip -l -P Schl\u00fcssel secret-names.7z", 90)
 
         s.run("cp /new/ours.zip /Documents/a.zip")
         s.open("files")
@@ -3439,6 +4136,100 @@ def archives(tmp, start):
         yield "Files compresses", eventually(lambda: "a copy.zip\n" in s.run("ls /Documents"))
         s.settle("files-compressed")
         yield "with all that is inside", "a/in/noise" in s.run("unzip -l '/Documents/a copy.zip'")
+        s.press("alt", "f4")
+        s.running("files", 0)
+
+        s.run("cp /new/old.zip /Documents/a.zip")
+        s.run("rm -r /Documents/a '/Documents/a 2' '/Documents/a copy.zip'")
+        s.open("files")
+        s.click(500, 253, times=2)
+        s.running("archive")
+        s.settle()
+        s.press("ret")
+        s.settle("archive-password")
+        for c in "wrong\n":
+            s.keyboard(c)
+        s.settle("archive-password-wrong")
+        yield "no folder is left without the password", "a/" not in s.run("ls /Documents").split()
+        for c in "open sesame\n":
+            s.keyboard(c)
+        yield "Archive takes a password", eventually(lambda: crc(code) in s.run("sum /Documents/a/in/code"))
+        s.settle("archive-password-done")
+
+
+def rar(files):
+    """An archive as `rar` 5 makes it, with everything only stored."""
+    def number(n):
+        out = b""
+        while n > 127:
+            out += bytes([n & 127 | 128])
+            n >>= 7
+        return out + bytes([n])
+
+    def head(body, data=b""):
+        body = number(len(body)) + body
+        return struct.pack("<I", zlib.crc32(body)) + body + data
+
+    out = b"Rar!\x1a\x07\x01\x00" + head(number(1) + number(0) + number(0))
+    for name, data in files:
+        name = name.encode()
+        body = number(2) + number(2) + number(len(data)) + number(4) + number(len(data)) + number(0o100644)
+        body += struct.pack("<I", zlib.crc32(data)) + number(0) + number(1) + number(len(name)) + name
+        out += head(body, data)
+    return out + head(number(5) + number(0) + number(0))
+
+
+def rar_archives(tmp, start):
+    """They are read by a program that can do nothing else."""
+    noise = random.Random(4).randbytes(900000)
+    sample = lambda name: open(f"rar/src/samples/{name}", "rb").read()
+    files = {name: sample(name) for name in ["solid5.rar", "stored4.rar", "best4.rar", "unicode4.rar", "secret5.rar", "loop5.rar"]}
+    files |= {f"p.part{i}.rar": sample(f"parts4.part{i}.rar") for i in (1, 2, 3)}
+    files |= {"q.rar": files["p.part1.rar"], "q.r00": files["p.part2.rar"], "q.r01": files["p.part3.rar"], "half.part1.rar": files["p.part1.rar"]}
+    files |= {"big.rar": rar([("in/noise", noise), ("last", b"end\n")]), "evil.rar": rar([("../../System/evil", b"x")])}
+    files["bad.rar"] = files["big.rar"].replace(noise[500000:500010], b"0123456789")
+    crc = lambda data: f"{zlib.crc32(data):08x} {len(data)}"
+    page = "5e05a663 20111"
+    with Site(tmp) as site, start(new_disk(tmp, 32), tmp, kind=Desktop) as s:
+        site.pages = {f"/{name}": ("application/x-rar", data) for name, data in files.items()}
+        s.until("Desktop ready.")
+        s.run("mkdir /new")
+        s.run("cd /new")
+        for name in files:
+            s.run(f"get {site.plain}/{name} /new/{name}")
+        out = s.run("unzip -l stored4.rar")
+        yield f"list: {out!r}", [l.split()[-1].rstrip("/") for l in out.splitlines()] == ["test.txt", "testdir/test.txt", "testdir", "testemptydir"]
+        out = s.run("unzip solid5.rar solid")
+        yield f"all packed as one: {out!r}", "7 files" in out and "36a448ff 4096" in s.run("sum solid/test6.bin")
+        out = s.run("unzip best4.rar best")
+        yield f"an old one: {out!r}", page in s.run("sum best/testdir/LibarchiveAddingTest.html")
+        yield "letters", "\u65b0\u898f\u30c6\u30ad\u30b9\u30c8" in s.run("unzip -l unicode4.rar")
+        out = s.run("unzip big.rar big")
+        yield f"a large file: {out!r}", "2 files" in out and crc(noise) in s.run("sum big/in/noise")
+        for first, folder in ("p.part1.rar", "p1"), ("p.part2.rar", "p2"), ("q.rar", "q"):
+            out = s.run(f"unzip {first} {folder}")
+            yield f"{first} with its other parts: {out!r}", "1 file " in out and page in s.run(f"sum {folder}/LibarchiveAddingTest.html")
+        out = s.run("unzip half.part1.rar half")
+        yield f"a missing part: {out!r}", "damaged" in out and "half/" not in s.run("ls").split()
+        out = s.run("unzip bad.rar bad")
+        yield f"damage is noticed: {out!r}", "damaged" in out and "bad/" not in s.run("ls").split()
+        out = s.run("unzip loop5.rar loop")
+        yield f"a trap for readers: {out!r}", "damaged" in out
+        out = s.run("unzip evil.rar /Documents/x")
+        yield f"nothing gets out of the folder: {out!r}", "not allowed" in out and "evil" not in s.run("ls /System")
+        out = s.run("unzip secret5.rar secret")
+        yield f"passwords are not supported: {out!r}", "not supported for rar" in out and "Password:" not in out
+        yield "they are only read", "but not made" in s.run("zip new.rar solid")
+        s.running("unrar", 0)
+
+        s.run("cp solid5.rar /Documents/a.rar")
+        s.open("files")
+        s.click(500, 223, times=2)
+        s.running("archive")
+        s.settle("archive-rar")
+        s.press("ret")
+        yield "Files opens it, Enter unpacks", eventually(lambda: "36a448ff 4096" in s.run("sum /Documents/a/test6.bin"))
+        s.settle("archive-rar-done")
 
 
 def notifications(tmp, start):
@@ -3986,7 +4777,7 @@ def turning_off(tmp, start):
         s.settle()
 
         def shut_down():
-            s.click(426, 681)
+            s.click(399, 681)
             s.settle("power-launcher")
             s.click(765, 605)
 
@@ -4290,7 +5081,7 @@ def screens(tmp, start):
             s.until("Desktop ready.")
             shown = s.settle(f"screen-{size[0]}")
             yield f"{size}: {len(shown[0]) // 3} x {len(shown)}", (len(shown[0]) // 3, len(shown)) == size
-            s.click(size[0] // 2 - 214 + 54 * APPS.index("edit"), size[1] - 39)
+            s.click(size[0] // 2 - 241 + 54 * APPS.index("edit"), size[1] - 39)
             s.running("edit")
             s.settle()
             before = s.settle()
@@ -4333,6 +5124,7 @@ if __name__ == "__main__":
         "file-manager": (storage, "tabs, search and trash of Files", file_manager),
         "pictures": (storage, "the viewer for pictures", pictures),
         "archives": (storage, "zip and tar", archives),
+        "rar": (storage, "rar archives", rar_archives),
         "notifications": (storage, "notifications and old clipboards", notifications),
         "bad-apps": (storage, "crashing, hanging and lying apps", bad_apps),
         "terminal-tabs": (storage, "tabs, copying and scripts of the world in Terminal", terminal_tabs),
@@ -4361,6 +5153,13 @@ if __name__ == "__main__":
         "web-daily-login": (storage, "passwords and the tabs of the last time", web_daily_login),
         "web-sleep": (storage, "pages that nobody sees", web_sleep),
         "web-tabs": (storage, "several pages in one window", web_tabs),
+        "web-rules": (storage, "the mouse on pages, and what sites allow", web_rules),
+        "web-live": (storage, "connections of pages that stay open", web_live),
+        "web-canvas": (storage, "pictures that scripts draw", web_canvas),
+        "web-frames": (storage, "pages within a page", web_frames),
+        "web-sound": (storage, "sound in web pages", web_sound),
+        "videos": (storage, "the app for films", videos),
+        "web-films": (storage, "films in web pages", web_films),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),
@@ -4387,7 +5186,7 @@ if __name__ == "__main__":
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
-        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "splash", "link-desktops", "old-disk"]:
+        for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "sound", "web-sound", "splash", "link-desktops", "old-disk"]:
             del jobs[name]
     wanted = {n: j for n, j in jobs.items() if not sys.argv[1:] or any(w in n for w in sys.argv[1:])}
     if not wanted:

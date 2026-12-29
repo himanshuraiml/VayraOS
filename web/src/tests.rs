@@ -327,6 +327,20 @@ fn images() {
     assert_eq!(image("<body style=margin:0><img src=a>", &[(3, (800, 400))]), Some((400, 200)));
     assert_eq!(image("<img src=a alt=words>", &[]), None);
     assert_eq!(plain(&page("<img src=a alt=words>")), "words");
+    assert_eq!(image("<canvas>not shown</canvas>", &[]), Some((300, 150)));
+    assert_eq!(image("<canvas width=600 height=30 style='width:200px'>", &[]), Some((200, 10)));
+    assert_eq!(plain(&page("a<canvas>b</canvas>c")), "ac");
+    let field = |html: &str| page(html).items.iter().find_map(|i| if let Item::Field { rect, .. } = i { Some((rect.w, rect.h)) } else { None });
+    assert_eq!(field("<audio controls src=a>old</audio>"), Some((300, 40)));
+    assert_eq!(field("<audio src=a>old</audio>"), None);
+    assert_eq!(field("<iframe src=a>old</iframe>"), Some((300, 150)));
+    assert_eq!(field("<iframe width=200 height=3 src=a></iframe>"), Some((200, 3)));
+    assert_eq!(field("<video width=200 height=100><source src=a>old</video>"), Some((200, 100)));
+    // Once it is known how large a film is.
+    let film = |html: &str| page_with(html, 400, &[(3, (320, 180))]).1.items.iter().find_map(|i| if let Item::Field { rect, .. } = i { Some((rect.w, rect.h)) } else { None });
+    for (html, size) in [("<video src=a>", (320, 180)), ("<video src=a width=160>", (160, 90)), ("<video src=a height=90>", (160, 90)), ("<video src=a width=50 height=50>", (50, 50)), ("<video src=a style='width:32px'>", (32, 18))] {
+        assert_eq!(film(html), Some(size), "{html}");
+    }
 }
 
 fn nothing(_: usize) -> Option<String> {
@@ -610,4 +624,23 @@ fn grids_as_wide_as_needed() {
     // Equal shares are all as wide as the widest needs.
     let p = page("<div style='display:flex'><div style='display:grid;grid-template-columns:1fr 1fr;gap:4px'><b>ab</b><b>label</b></div><p>next</p></div>");
     assert_eq!((at(&p, "label").0, at(&p, "next").0), (44, 84));
+}
+
+#[test]
+fn under_the_mouse() {
+    let mut doc = Document::parse("<style>.menu ul{display:none}.menu:hover ul{display:block}a:not(:hover){color:red}</style><div class=menu id=m><b>Menu</b><ul><li>one</ul></div><a href=/x>x</a><p>y");
+    let mut sheet = css::Sheet::default();
+    sheet.add(&doc.text(doc.find("style").unwrap()), 400);
+    assert!(sheet.has_hover());
+    let texts = |doc: &Document| {
+        let styles = style::Styles::new(doc, &sheet, 400, 300);
+        layout(doc, &styles, &Default::default(), &Even, 400).items.iter().filter(|i| matches!(i, Item::Text { .. })).count()
+    };
+    let (b, p) = (doc.find("b").unwrap(), doc.find("p").unwrap());
+    assert!(sheet.hover_matters(&doc, &doc.chain(b)) && !sheet.hover_matters(&doc, &doc.chain(p)));
+    let before = texts(&doc);
+    doc.over = doc.chain(b);
+    assert!(texts(&doc) > before);
+    doc.over = doc.chain(p);
+    assert_eq!(texts(&doc), before);
 }

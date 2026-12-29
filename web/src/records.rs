@@ -39,7 +39,7 @@ impl Document {
     /// The document and the numbers of its nodes. Whoever wrote the text may want to do
     /// harm: `None` if it is not in order.
     pub fn from_records(text: &str) -> Option<(Self, Vec<u32>)> {
-        let mut doc = Self { nodes: Vec::from([Node::default()]) };
+        let mut doc = Self { nodes: Vec::from([Node::default()]), over: Vec::new() };
         let mut keys = Vec::from([0]);
         let mut depths = Vec::from([0]);
         let mut parts = text.split('\0');

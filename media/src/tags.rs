@@ -3,7 +3,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{flac, read_exactly, Source};
+use crate::{flac, mp4, vorbis, read_exactly, Source};
 
 const MAX_PICTURE: u64 = 4 << 20;
 const MAX_TEXT: u64 = 64 * 1024;
@@ -29,6 +29,19 @@ pub fn tags(source: &mut impl Source) -> Tags {
     let mut tags = Tags::default();
     let _ = match flac::start(source) {
         Ok(Some(at)) => from_flac(source, at, &mut tags),
+        _ if read_exactly(source, 0, 4).is_ok_and(|s| s == b"OggS") => {
+            vorbis::comments(source).map(|data| comments(&data, &mut tags))
+        }
+        _ if read_exactly(source, 0, 8).is_ok_and(|s| mp4::is_mp4(&s)) => {
+            let text = |data: Vec<u8>| String::from_utf8_lossy(&data).into_owned();
+            mp4::tags(source, MAX_PICTURE, |name, data| match name {
+                b"\xA9nam" => tags.title = text(data),
+                b"\xA9ART" => tags.artist = text(data),
+                b"\xA9alb" => tags.album = text(data),
+                b"covr" => tags.picture = data,
+                _ => {}
+            })
+        }
         _ => from_id3(source, &mut tags),
     };
     for text in [&mut tags.title, &mut tags.artist, &mut tags.album] {
@@ -49,39 +62,69 @@ fn piece(rest: &mut &[u8]) -> Option<String> {
 fn from_flac(source: &mut impl Source, at: u64, tags: &mut Tags) -> Result<(), String> {
     for (kind, at, len) in flac::parts(source, at)?.0 {
         match kind {
-            4 => {
-                let data = read_exactly(source, at, len.min(MAX_TEXT) as usize)?;
-                let mut rest = &data[..];
-                piece(&mut rest); // The program that made the file.
-                rest = rest.get(4..).unwrap_or(&[]);
-                while let Some(line) = piece(&mut rest) {
-                    let Some((name, value)) = line.split_once('=') else { continue };
-                    let to = match name.to_ascii_lowercase().as_str() {
-                        "title" => &mut tags.title,
-                        "artist" => &mut tags.artist,
-                        "album" => &mut tags.album,
-                        _ => continue,
-                    };
-                    if to.is_empty() {
-                        *to = value.into();
-                    }
-                }
-            }
+            4 => comments(&read_exactly(source, at, len.min(MAX_TEXT) as usize)?, tags),
             6 if tags.picture.is_empty() && len < MAX_PICTURE => {
-                let data = read_exactly(source, at, len as usize)?;
-                let number = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
-                let find = || {
-                    let kind_end = 8usize.checked_add(number(4)?)?;
-                    let text_end = kind_end.checked_add(4)?.checked_add(number(kind_end)?)?;
-                    let from = text_end.checked_add(20)?;
-                    data.get(from..from.checked_add(number(text_end + 16)?)?)
-                };
-                tags.picture = find().unwrap_or(&[]).to_vec();
+                tags.picture = picture(&read_exactly(source, at, len as usize)?);
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Lines like `TITLE=...`, as in FLAC and OGG files.
+fn comments(data: &[u8], tags: &mut Tags) {
+    let mut rest = data;
+    piece(&mut rest); // The program that made the file.
+    rest = rest.get(4..).unwrap_or(&[]);
+    while let Some(line) = piece(&mut rest) {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let to = match name.to_ascii_lowercase().as_str() {
+            "title" => &mut tags.title,
+            "artist" => &mut tags.artist,
+            "album" => &mut tags.album,
+            "metadata_block_picture" if tags.picture.is_empty() => {
+                tags.picture = picture(&base64(value));
+                continue;
+            }
+            _ => continue,
+        };
+        if to.is_empty() {
+            *to = value.into();
+        }
+    }
+}
+
+fn base64(text: &str) -> Vec<u8> {
+    let (mut out, mut all, mut bits) = (Vec::with_capacity(text.len() / 4 * 3), 0u32, 0);
+    for b in text.bytes() {
+        let n = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        (all, bits) = (all << 6 | n as u32, bits + 6);
+        if bits >= 8 {
+            bits -= 8;
+            out.push((all >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// The picture in a block that also describes it.
+fn picture(data: &[u8]) -> Vec<u8> {
+    let number = |at: usize| data.get(at..at.checked_add(4)?).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
+    let find = || {
+        let kind_end = 8usize.checked_add(number(4)?)?;
+        let text_end = kind_end.checked_add(4)?.checked_add(number(kind_end)?)?;
+        let from = text_end.checked_add(20)?;
+        data.get(from..from.checked_add(number(text_end + 16)?)?)
+    };
+    find().unwrap_or(&[]).to_vec()
 }
 
 /// Text in one of the four encodings; the first byte says which.

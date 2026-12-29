@@ -1,10 +1,13 @@
-// The page as scripts see it: a function of `ask` and `run` from `c/bridge.c`. Gives back the
+// The page as scripts see it: a function of `ask`, `run` and `bytes` from `c/bridge.c`. Gives back the
 // function that gets the events. Nothing here is a protection: the Browser checks what comes
 // out of this program. Texts with several parts have a zero character between them.
-(function (ask, run) {
+(function (ask, run, bytes) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
-  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18 };
+  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20, DRAW: 21, BOARD: 22, WAIT: 23, MEDIA: 24, POST: 25 };
+// What the page says about itself (`Content-Security-Policy`); `policed` if it does.
+let policed = false;
+const allowed = (what, of = '', nonce = '', added = false) => !policed || ask(ASK.ALLOWED, join(what, of, nonce, added ? 1 : 0)) === '1' || (log('refused by the policy of the page:', what, of.slice(0, 200)), false);
 const g = globalThis;
 const cut = (text) => String(text).replaceAll('\0', '');
 const join = (...parts) => parts.map(cut).join('\0');
@@ -106,7 +109,7 @@ const handlerOf = (target, type) => {
   const text = target._$a?.get(name);
   if (text === undefined) return null;
   let f = null;
-  try { f = run(`(function (event) { with (this.ownerDocument) { with (this) {\n${text}\n} } })`, documentUrl(), false); } catch (e) { fault(e); }
+  if (allowed('handler', text)) try { f = run(`(function (event) { with (this.ownerDocument) { with (this) {\n${text}\n} } })`, documentUrl(), false); } catch (e) { fault(e); }
   (target._$on ??= new Map()).set(type, f);
   return f;
 };
@@ -433,7 +436,8 @@ const compile = (text) => {
       case 'focus-within': return (n) => n.contains(document.activeElement);
       case 'link': case 'any-link': return (n) => n._$tag === 'a' && n.hasAttribute('href');
       case 'defined': return (n) => !n._$tag.includes('-') || !!n._$custom;
-      case 'hover': case 'active': case 'visited': case 'target': case 'invalid': case 'autofill': case '-webkit-autofill': case 'fullscreen': case 'modal': case 'popover-open': case 'indeterminate': return () => false;
+      case 'hover': return (n) => !!over && n.contains(over);
+      case 'active': case 'visited': case 'target': case 'invalid': case 'autofill': case '-webkit-autofill': case 'fullscreen': case 'modal': case 'popover-open': case 'indeterminate': return () => false;
       case 'valid': return () => true;
       default: throw wrong();
     }
@@ -720,7 +724,9 @@ class Element extends Node {
     if (oldValue !== v || observers.size) note('attributes', this, { attributeName: k, oldValue });
     if (this._$custom) this._$told(k, oldValue, v);
     if (k === 'src' && this._$tag === 'script' && !booting && this.isConnected) startScript(this);
-    if (k === 'src' && this._$tag === 'img' && !booting && oldValue !== v) setTimeout(() => send(this, 'load'), 20);
+    if (k === 'src' && this._$tag === 'img' && !booting && oldValue !== v) loadPicture(this);
+    if (k === 'src' && !booting && (this._$tag === 'audio' || this._$tag === 'video') && this.preload !== 'none') setTimeout(() => loadMedia(this, false), 0);
+    if ((k === 'width' || k === 'height') && this._$tag === 'canvas') surfaces.get(this)?.reset(this.width, this.height);
   }
   _$told(k, a, b) { if (this.constructor.observedAttributes?.includes(k)) attempt(() => this.attributeChangedCallback?.(k, a, b, null)); }
   removeAttribute(k) {
@@ -846,11 +852,13 @@ class HTMLElement extends Element {
 }
 reflect(HTMLElement, 'title lang dir accessKey role ariaLabel=aria-label ariaExpanded=aria-expanded ariaHidden=aria-hidden nonce', 'hidden inert autofocus');
 for (const type of ('click dblclick mousedown mouseup mousemove mouseover mouseout mouseenter mouseleave keydown keyup keypress input change submit reset focus blur load error scroll wheel ' +
-  'touchstart touchend touchmove touchcancel pointerdown pointerup pointermove contextmenu select toggle paste copy cut drag dragstart dragend dragover drop transitionend animationend abort').split(' ')) {
+  'touchstart touchend touchmove touchcancel pointerdown pointerup pointermove pointerover pointerout pointerenter pointerleave contextmenu select toggle paste copy cut drag dragstart dragend dragover drop transitionend animationend abort ' +
+  'play playing pause ended timeupdate loadstart loadedmetadata loadeddata canplay canplaythrough durationchange volumechange ratechange seeking seeked waiting stalled suspend progress emptied').split(' ')) {
   const value = { get() { return handlerOf(this, type) ?? null; }, set(f) { (this._$on ??= new Map()).set(type, typeof f === 'function' ? f : null); }, configurable: true, enumerable: true };
   Object.defineProperty(Element.prototype, 'on' + type, value);
 }
 
+reflect(HTMLElement, 'nonce');
 const kinds = {};
 const kind = (name, tags, base = HTMLElement) => { const Kind = { [name]: class extends base { } }[name]; for (const t of tags.split(' ').filter(Boolean)) kinds[t] = Kind; hide(g, { [name]: Kind }); return Kind; };
 for (const [name, tags] of Object.entries({ Div: 'div', Span: 'span', Paragraph: 'p', Heading: 'h1 h2 h3 h4 h5 h6', UList: 'ul', OList: 'ol', LI: 'li', Body: 'body', Head: 'head', Html: 'html',
@@ -862,6 +870,7 @@ reflect(Anchor, 'target rel download hreflang type ping referrerPolicy', '', '',
 addressParts(Anchor);
 Object.defineProperty(Anchor.prototype, 'text', { get() { return textOf(this); }, set(v) { setText(this, v); } });
 Anchor.prototype.toString = function () { return this.href; };
+reflect(kinds.body, 'bgColor text link vLink aLink background');
 reflect(kind('HTMLMetaElement', 'meta'), 'name content httpEquiv=http-equiv');
 const Link = kind('HTMLLinkElement', 'link');
 reflect(Link, 'rel type media as crossOrigin', 'disabled', '', 'href');
@@ -901,12 +910,15 @@ const Image = kind('HTMLImageElement', 'img');
 reflect(Image, 'alt srcset sizes loading decoding crossOrigin useMap referrerPolicy fetchPriority', 'isMap', '', 'src');
 for (const side of ['width', 'height']) {
   const at = side === 'width' ? 2 : 3;
-  Object.defineProperty(Image.prototype, side, { get() { return this._$box?.[at] ?? (parseInt(this._$a.get(side)) || 0); }, set(v) { this.setAttribute(side, v); }, configurable: true });
-  Object.defineProperty(Image.prototype, side === 'width' ? 'naturalWidth' : 'naturalHeight', { get() { return this[side] || 1; } });
+  Object.defineProperty(Image.prototype, side, { get() { return this._$box?.[at] ?? (parseInt(this._$a.get(side)) || this._$pic?.surface?.[side[0]] || 0); }, set(v) { this.setAttribute(side, v); }, configurable: true });
+  Object.defineProperty(Image.prototype, side === 'width' ? 'naturalWidth' : 'naturalHeight', { get() { return this._$pic?.surface?.[side[0]] ?? (this[side] || 1); } });
 }
-Object.defineProperty(Image.prototype, 'complete', { get() { return true; } });
+Object.defineProperty(Image.prototype, 'complete', { get() { return !this._$pic?.waits; } });
 Object.defineProperty(Image.prototype, 'currentSrc', { get() { return this.src; } });
-Image.prototype.decode = () => Promise.resolve();
+Image.prototype.decode = function () {
+  if (!this._$pic?.waits) return Promise.resolve();
+  return new Promise((yes, no) => { this.addEventListener('load', () => yes(), { once: true }); this.addEventListener('error', () => no(problem('EncodingError', 'This picture cannot be shown')), { once: true }); });
+};
 const Script = kind('HTMLScriptElement', 'script');
 reflect(Script, 'type charset crossOrigin integrity event', 'defer noModule', '', 'src');
 Object.defineProperty(Script.prototype, 'async', { get() { return this._$a.has('async') || !!this._$made; }, set(v) { this._$made = false; this.toggleAttribute('async', !!v); } });
@@ -916,15 +928,157 @@ const Template = kind('HTMLTemplateElement', 'template');
 Object.defineProperty(Template.prototype, 'content', { get() { return this._$content ??= new DocumentFragment(); } });
 const Frame = kind('HTMLIFrameElement', 'iframe');
 reflect(Frame, 'name width height allow loading srcdoc', 'allowFullscreen', '', 'src');
-Object.defineProperty(Frame.prototype, 'contentWindow', { get() { return null; } });
+Object.defineProperty(Frame.prototype, 'contentWindow', { get() { if (!this.isConnected) return null; if (!this._$win) hide(this, { _$win: new FrameWindow(this._$k, this) }); return this._$win; } });
+/** The window of another page around or within this one: all one can do is to write to it, and
+ *  to lead it elsewhere. `n`: its element. */
+class FrameWindow {
+  constructor(to, n) { hide(this, { _$to: to, _$n: n }); }
+  postMessage(data, target = '/') {
+    if (target && typeof target === 'object') target = target.targetOrigin ?? '/';
+    if (target === '/') target = here.origin;
+    else if (target !== '*') try { target = new URL(target).origin; } catch { throw problem('SyntaxError', `'${target}' is not a valid origin`); }
+    // The page in it may only come with what has changed.
+    if (this._$n) flush();
+    ask(ASK.POST, join(this._$to, target) + '\0' + pack(data));
+  }
+  get self() { return this; } get window() { return this; } get frames() { return this; } get length() { return 0; } get closed() { return !!this._$n && !this._$n.isConnected; } get opener() { return null; }
+  get parent() { return this._$n ? g : g.top; } get top() { return g.top; }
+  get location() { const to = (a) => this.location = a; return { assign: to, replace: to, get href() { throw foreign(); }, set href(a) { to(a); }, toString() { throw foreign(); } }; }
+  set location(a) { if (this._$n) this._$n.src = absolute(a); else open(a, 3); }
+  focus() { } blur() { } close() { }
+}
+const foreign = () => problem('SecurityError', 'This belongs to another page');
+for (const name of ['document', 'localStorage', 'sessionStorage', 'history', 'navigator', 'frameElement', 'origin', 'name', 'addEventListener']) Object.defineProperty(FrameWindow.prototype, name, { get() { throw foreign(); } });
+/** What a page says to another as text: a list of values that name each other by number. */
+const views = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView];
+const pack = (v) => {
+  const all = [], seen = new Map();
+  const put = (v) => {
+    if (typeof v === 'function' || typeof v === 'symbol' || v instanceof EventTarget) throw problem('DataCloneError', 'This cannot be sent');
+    if (seen.has(v)) return seen.get(v);
+    const at = all.push(0) - 1;
+    seen.set(v, at);
+    const kind = views.findIndex((k) => v instanceof k);
+    all[at] = v === undefined ? ['none'] : typeof v === 'bigint' ? ['big', String(v)] : typeof v === 'number' && !Number.isFinite(v) ? ['number', String(v)] : v === null || typeof v !== 'object' ? ['is', v]
+      : v instanceof Date ? ['date', +v] : v instanceof RegExp ? ['pattern', v.source, v.flags] : v instanceof Error ? ['error', String(v.name), String(v.message)]
+      : v instanceof ArrayBuffer ? ['bytes', bytes(1, new Uint8Array(v))] : kind >= 0 ? ['view', kind, put(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))]
+      : v instanceof Map ? ['map', ...[...v].flat().map(put)] : v instanceof Set ? ['set', ...[...v].map(put)]
+      : Array.isArray(v) ? ['list', ...Array.from(v, put)] : ['object', ...Object.keys(v).flatMap((k) => [k, put(v[k])])];
+    return at;
+  };
+  put(v);
+  return JSON.stringify(all);
+};
+/** Another page may have written it, so nothing in it is trusted. */
+const unpack = (text) => {
+  const all = JSON.parse(text), made = new Map();
+  const get = (at) => {
+    if (made.has(at)) return made.get(at);
+    const [what, ...rest] = all[at], keep = (v) => { made.set(at, v); return v; };
+    switch (what) {
+      case 'none': return undefined;
+      case 'big': return BigInt(rest[0]);
+      case 'number': return Number(rest[0]);
+      case 'is': return typeof rest[0] === 'object' ? null : rest[0];
+      case 'date': return keep(new Date(rest[0]));
+      case 'pattern': return keep(new RegExp(String(rest[0]), String(rest[1])));
+      case 'error': { const E = { TypeError, RangeError, SyntaxError, ReferenceError }[rest[0]] ?? Error; return keep(new E(rest[1])); }
+      case 'bytes': return keep(bytes(0, String(rest[0])).buffer);
+      case 'view': return keep(new views[rest[0]](get(rest[1])));
+      case 'map': { const m = keep(new Map()); for (let i = 0; i < rest.length; i += 2) m.set(get(rest[i]), get(rest[i + 1])); return m; }
+      case 'set': { const s = keep(new Set()); for (const i of rest) s.add(get(i)); return s; }
+      case 'list': { const l = keep([]); for (const i of rest) l.push(get(i)); return l; }
+      case 'object': { const o = keep({}); for (let i = 0; i < rest.length; i += 2) Object.defineProperty(o, rest[i], { value: get(rest[i + 1]), writable: true, enumerable: true, configurable: true }); return o; }
+    }
+    throw new TypeError('This is no message');
+  };
+  return get(0);
+};
 Object.defineProperty(Frame.prototype, 'contentDocument', { get() { return null; } });
 const Canvas = kind('HTMLCanvasElement', 'canvas');
-reflect(Canvas, '', '', 'width height');
-Object.assign(Canvas.prototype, { getContext() { return null; }, toDataURL() { return 'data:,'; } });
+for (const [side, usual] of [['width', 300], ['height', 150]]) Object.defineProperty(Canvas.prototype, side, { get() { const n = parseInt(this._$a.get(side)); return n >= 0 ? n : usual; }, set(v) { this.setAttribute(side, Math.max(0, v | 0)); }, configurable: true, enumerable: true });
 const Media = kind('HTMLMediaElement', '');
-reflect(Media, 'preload crossOrigin', 'autoplay loop controls muted playsInline', '', 'src');
-Object.assign(Media.prototype, { play() { return Promise.reject(problem('NotSupportedError', 'The Browser plays no media yet')); }, pause() { }, load() { }, canPlayType() { return ''; }, paused: true, ended: false, currentTime: 0, duration: NaN, volume: 1, readyState: 0, buffered: { length: 0 } });
-kind('HTMLVideoElement', 'video', Media); kind('HTMLAudioElement', 'audio', Media);
+reflect(Media, 'preload crossOrigin', 'autoplay loop controls defaultMuted=muted playsInline', '', 'src');
+class TimeRanges { constructor(end) { hide(this, { _$e: end }); this.length = end > 0 ? 1 : 0; } start(i) { if (i || !this.length) throw problem('IndexSizeError', 'There is no such part'); return 0; } end(i) { this.start(i); return this._$e; } }
+class MediaError { constructor(code, message) { this.code = code; this.message = message; } }
+Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
+/** By element; the Browser loads and plays the sound and says how it goes on. */
+const heard = new Map();
+/** `at` is in seconds, at the time `since`; `url` what is loaded; `on` whether it is heard now. */
+const mediaOf = (n) => { let m = n._$m; if (!m) hide(n, { _$m: m = { url: '', gone: false, at: 0, since: 0, on: false, paused: true, ended: false, length: NaN, size: [0, 0], volume: 1, muted: n._$a.has('muted'), rate: 1, ready: 0, error: null, done: [] } }); return m; };
+const playable = (type) => {
+  type = String(type).toLowerCase();
+  if (/^audio\/(mpeg|mp3|wav|wave|x-wav|flac|x-flac|aac|aacp|x-m4a|opus)\b/.test(type)) return 'probably';
+  if (/^audio\/(mp4|ogg|webm)\b|^video\/(mp4|webm)\b|^application\/ogg/.test(type)) { const codecs = /codecs\s*=\s*["']?([^"']*)/.exec(type)?.[1]; return codecs === undefined ? 'maybe' : codecs.split(',').every((c) => /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|opus|flac)$|^(vp8|vp9|vp09|vp08|av01)(\.|$)/.test(c.trim())) ? 'probably' : ''; }
+  return '';
+};
+const mediaUrl = (n) => {
+  if (n._$a.get('src')) return n.src;
+  // What is only called MP4 often has pictures that cannot be shown, but then there is still its sound.
+  const type = (c) => (c._$a.get('type') ?? '').trim(), all = n._$c.filter((c) => c._$tag === 'source' && c._$a.get('src'));
+  const source = all.find((c) => type(c) !== 'video/mp4' && (!type(c) || playable(type(c)))) ?? all.find((c) => n._$tag === 'video' && /^video\/mp4/.test(type(c)));
+  return source ? absolute(source._$a.get('src')) : '';
+};
+const loudness = (n, m) => ask(ASK.MEDIA, join(n._$k, 'volume', m.muted ? 0 : Math.round(m.volume * 100)));
+const silence = (n, m, why) => { m.on = false; for (const [, no] of m.done.splice(0)) no(why); };
+/** `again`: also if it is loaded already. */
+const loadMedia = (n, again) => {
+  const m = mediaOf(n), url = mediaUrl(n);
+  if (!url || !again && m.url === url && !m.gone) return m;
+  silence(n, m, problem('AbortError', 'Something else is loaded'));
+  if (!m.gone) Object.assign(m, { at: 0, ended: false, paused: true });
+  Object.assign(m, { url, gone: false, length: NaN, ready: 0, error: null });
+  heard.set(n._$k, n);
+  let data = '';
+  if (/^(data|blob):/i.test(url)) {
+    const own = /^data:/i.test(url) ? fromDataUrl(url) : blobs.get(url)?._$d;
+    data = own?.length ? '\0' + bytes(1, asBytes(own)) : null;
+  }
+  send(n, 'loadstart');
+  if (data === null) { setTimeout(() => tell.MEDIA(n._$k, 'failed', 'there is nothing in it'), 0); return m; }
+  ask(ASK.MEDIA, join(n._$k, 'load', url) + data);
+  if (m.volume !== 1 || m.muted) loudness(n, m);
+  if (m.at) ask(ASK.MEDIA, join(n._$k, 'seek', Math.round(m.at * 1000)));
+  return m;
+};
+const mediaNow = (m) => { const at = m.at + (m.on ? Math.min(1, (now() - m.since) / 1000) : 0); return m.length ? Math.min(at, m.length) : at; };
+hide(Media.prototype, {
+  play() {
+    const m = loadMedia(this, !!mediaOf(this).error);
+    if (!m.url) return Promise.reject(problem('NotSupportedError', 'There is nothing to play'));
+    if (m.ended) { m.at = 0; m.ended = false; }
+    if (m.paused) { m.paused = false; setTimeout(() => { if (!m.paused) send(this, 'play'); }, 0); }
+    ask(ASK.MEDIA, join(this._$k, 'play'));
+    return m.on ? Promise.resolve() : new Promise((yes, no) => m.done.push([yes, no]));
+  },
+  pause() {
+    const m = mediaOf(this);
+    if (m.paused) return;
+    m.at = mediaNow(m); m.paused = true;
+    silence(this, m, problem('AbortError', 'It was paused'));
+    ask(ASK.MEDIA, join(this._$k, 'pause'));
+    setTimeout(() => { send(this, 'timeupdate'); send(this, 'pause'); }, 0);
+  },
+  load() { loadMedia(this, true); }, fastSeek(t) { this.currentTime = t; }, canPlayType: playable, addTextTrack() { return { cues: [], addCue() { }, mode: 'disabled' }; }, captureStream() { throw problem('NotSupportedError', 'This Browser records nothing'); }, setSinkId() { return Promise.resolve(); },
+  HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4, NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+});
+for (const [name, get, set] of [
+  ['currentTime', (m) => mediaNow(m), (m, v, n) => {
+    if (!Number.isFinite(v = +v)) throw new TypeError('The time must be a number');
+    m.at = Math.max(0, m.length ? Math.min(v, m.length) : v); m.since = now(); m.ended = false;
+    if (m.url && !m.gone) ask(ASK.MEDIA, join(n._$k, 'seek', Math.round(m.at * 1000)));
+    setTimeout(() => { send(n, 'seeking'); send(n, 'timeupdate'); send(n, 'seeked'); }, 0);
+  }],
+  ['volume', (m) => m.volume, (m, v, n) => { v = +v; if (!(v >= 0 && v <= 1)) throw problem('IndexSizeError', 'It must be between 0 and 1'); if (v === m.volume) return; m.volume = v; loudness(n, m); setTimeout(() => send(n, 'volumechange'), 0); }],
+  ['muted', (m) => m.muted, (m, v, n) => { if (!!v === m.muted) return; m.muted = !!v; loudness(n, m); setTimeout(() => send(n, 'volumechange'), 0); }],
+  ['playbackRate', (m) => m.rate, (m, v, n) => { m.rate = +v; setTimeout(() => send(n, 'ratechange'), 0); }], ['defaultPlaybackRate', () => 1, () => { }], ['preservesPitch', () => true, () => { }],
+  ['duration', (m) => m.length], ['paused', (m) => m.paused], ['ended', (m) => m.ended], ['readyState', (m) => m.ready], ['error', (m) => m.error], ['seeking', () => false], ['currentSrc', (m) => m.url], ['networkState', (m) => m.error ? 3 : m.url ? 1 : 0],
+  ['buffered', (m) => new TimeRanges(m.ready ? m.length : 0)], ['seekable', (m) => new TimeRanges(m.ready ? m.length : 0)], ['played', (m) => new TimeRanges(m.at)], ['textTracks', () => []], ['audioTracks', () => []], ['videoTracks', () => []],
+]) Object.defineProperty(Media.prototype, name, { get() { return get(mediaOf(this)); }, set(v) { set?.(mediaOf(this), v, this); }, configurable: true, enumerable: true });
+const Video = kind('HTMLVideoElement', 'video', Media); kind('HTMLAudioElement', 'audio', Media);
+reflect(Video, '', 'disablePictureInPicture', 'width height', 'poster');
+hide(Video.prototype, { requestPictureInPicture() { return Promise.reject(problem('NotSupportedError', 'This Browser shows films only in their page')); } });
+for (const [name, i] of [['videoWidth', 0], ['videoHeight', 1]]) Object.defineProperty(Video.prototype, name, { get() { return mediaOf(this).size[i]; }, configurable: true, enumerable: true });
 const Details = kind('HTMLDetailsElement', 'details');
 reflect(Details, 'name', 'open');
 const Dialog = kind('HTMLDialogElement', 'dialog');
@@ -1108,7 +1262,7 @@ class URL {
   toJSON() { return this.href; }
   static canParse(a, b) { try { new URL(a, b); return true; } catch { return false; } }
   static parse(a, b) { try { return new URL(a, b); } catch { return null; } }
-  static createObjectURL() { return 'blob:null'; }
+  static createObjectURL(b) { const url = `blob:${here.origin}/${g.crypto.randomUUID()}`; blobs.set(url, b); return url; }
   static revokeObjectURL() { }
 }
 const tidy = (path) => {
@@ -1144,17 +1298,18 @@ class URLSearchParams {
 }
 let here = null;
 const documentUrl = () => here?.href ?? 'about:blank';
-const baseUrl = () => { const b = document.querySelector('base[href]'); try { return b ? new URL(b._$a.get('href'), here) : here; } catch { return here; } };
+const baseUrl = () => { const b = document.querySelector('base[href]'); try { const to = b ? new URL(b._$a.get('href'), here) : here; return !b || allowed('base', to.href) ? to : here; } catch { return here; } };
 const absolute = (a) => { try { return new URL(a, baseUrl()).href; } catch { return String(a); } };
 
 /** `replace`: true for the same entry of the history, 2 for a tab of its own. */
 const open = (address, replace) => {
   let to;
   try { to = new URL(address, baseUrl()); } catch { throw problem('SyntaxError', `'${address}' is not a valid address`); }
-  if (to._$protocol === 'javascript:') return void runText(decodeURIComponent(to.href.slice(11)));
-  if (replace !== 2 && to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
+  if (to._$protocol === 'javascript:') return void runLink(to.href);
+  if (!(replace > 1) && to.href.split('#')[0] === here.href.split('#')[0] && to._$hash) return toHash(to, replace);
   ask(ASK.OPEN, join(to.href, +replace));
 };
+const runLink = (href) => { const text = decodeURIComponent(href.slice(11)); if (allowed('handler', text)) runText(text); };
 const toHash = (to, replace) => {
   const oldURL = here.href;
   if (to.href === oldURL) return;
@@ -1250,7 +1405,7 @@ class Document extends Node {
   write(...t) { this._$write(t.join('')); } writeln(...t) { this._$write(t.join('') + '\n'); }
   _$write(html) {
     const nodes = read(html), place = current && current.isConnected ? current : null;
-    for (const n of nodes) for (const s of [n, ...below(n)]) if (s._$tag === 'script') s._$started = false;
+    for (const n of nodes) for (const s of [n, ...below(n)]) if (s._$tag === 'script') { s._$started = false; s._$own = true; }
     if (place) place.after(...nodes); else this.body?.append(...nodes);
   }
   open() { return this; } close() { }
@@ -1262,6 +1417,7 @@ class Document extends Node {
   hasStorageAccess() { return Promise.resolve(false); }
   _$copy() { return new Document(); }
 }
+for (const [name, p] of Object.entries(Object.getOwnPropertyDescriptors(Element.prototype))) if (/^on[a-z]+$/.test(name)) Object.defineProperty(Document.prototype, name, p);
 asParent(Document);
 Object.assign(Document.prototype, { compatMode: 'CSS1Compat', characterSet: 'UTF-8', charset: 'UTF-8', contentType: 'text/html', visibilityState: 'visible', hidden: false, referrer: '', designMode: 'off', fullscreenElement: null, readyState: 'loading', lastModified: '' });
 class HTMLDocument extends Document { }
@@ -1328,8 +1484,9 @@ const startScript = (n) => {
   const src = n._$a.get('src'), module = /^module$/i.test(n._$a.get('type')?.trim());
   if (src === undefined && !n._$c.length || !module && n._$a.has('nomodule')) return;
   n._$started = true;
-  if (src === undefined) return runScript(n, textOf(n), documentUrl(), module);
+  if (src === undefined) return allowed('text', textOf(n), n.nonce) ? runScript(n, textOf(n), documentUrl(), module) : undefined;
   const url = absolute(src);
+  if (!allowed('script', url, n.nonce, !n._$own)) return void setTimeout(() => send(n, 'error'), 0);
   ask(ASK.WANT, url);
   // One that a script adds does not hold up the script.
   if (booting || later.running) runNow(n, url, module); else later.push([n, url, module]);
@@ -1370,7 +1527,7 @@ const runTimers = () => {
     if (!timers.has(t.id)) continue;
     if (t.every) t.due = now() + t.every; else timers.delete(t.id);
     nesting = t.depth;
-    try { if (typeof t.f === 'function') t.f.apply(g, t.args); else runText(String(t.f)); } catch (e) { fault(e); }
+    try { if (typeof t.f === 'function') t.f.apply(g, t.args); else if (allowed('eval')) runText(String(t.f)); } catch (e) { fault(e); }
     nesting = 0;
   }
 };
@@ -1395,13 +1552,29 @@ class Headers {
   entries() { return this._$m.entries(); } keys() { return this._$m.keys(); } values() { return this._$m.values(); } [Symbol.iterator]() { return this._$m.entries(); }
   getSetCookie() { return []; }
 }
+/** Data is kept as a text or as bytes. */
+const viewOf = (b) => b instanceof Uint8Array ? b : b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+const isBinary = (b) => b instanceof ArrayBuffer || ArrayBuffer.isView(b);
+const asBytes = (d) => typeof d === 'string' ? bytes(2, d.toWellFormed()) : d;
+const asText = (d) => typeof d === 'string' ? d : bytes(3, d).replace(/^\uFEFF/, '');
+/** Of several parts: texts, bytes and blobs. */
+const gather = (parts) => {
+  parts = parts.map((p) => p instanceof Blob ? p._$d : isBinary(p) ? viewOf(p) : String(p));
+  if (parts.every((p) => typeof p === 'string')) return parts.join('');
+  parts = parts.map(asBytes);
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+};
 class Blob {
-  constructor(parts = [], o = {}) { hide(this, { _$t: parts.map((p) => p instanceof Blob ? p._$t : typeof p === 'string' ? p : bytesText(p)).join('') }); this.type = o?.type ?? ''; }
-  get size() { return new TextEncoder().encode(this._$t).length; }
-  text() { return Promise.resolve(this._$t); } arrayBuffer() { return Promise.resolve(new TextEncoder().encode(this._$t).buffer); } slice(a, b, type) { return new Blob([this._$t.slice(a, b)], { type }); }
+  constructor(parts = [], o = {}) { hide(this, { _$d: gather([...parts]) }); this.type = String(o?.type ?? '').toLowerCase(); }
+  get size() { return asBytes(this._$d).length; }
+  text() { return Promise.resolve(asText(this._$d)); } arrayBuffer() { return Promise.resolve(asBytes(this._$d).slice().buffer); } bytes() { return Promise.resolve(asBytes(this._$d).slice()); }
+  slice(a, b, type) { return new Blob([asBytes(this._$d).slice(a, b)], { type }); } stream() { return streamOf(this._$d); }
 }
-class File extends Blob { constructor(p, name, o) { super(p, o); this.name = name; this.lastModified = 0; } }
-const bytesText = (b) => b instanceof ArrayBuffer || ArrayBuffer.isView(b) ? new TextDecoder().decode(b) : String(b);
+class File extends Blob { constructor(p, name, o) { super(p, o); this.name = String(name); this.lastModified = o?.lastModified ?? Date.now(); } }
+const blobs = new Map();
 class FormData {
   constructor(form, by) {
     hide(this, { _$l: [] });
@@ -1412,7 +1585,12 @@ class FormData {
     }
   }
 }
-for (const k of ['append', 'delete', 'get', 'getAll', 'has', 'set', 'forEach', 'entries', 'keys', 'values', '_$done']) hide(FormData.prototype, { [k]: URLSearchParams.prototype[k] });
+const entry = (k, v, name) => [String(k), v instanceof Blob ? v instanceof File && name === undefined ? v : new File([v], name ?? 'blob', { type: v.type }) : String(v)];
+hide(FormData.prototype, {
+  append(k, v, name) { this._$l.push(entry(k, v, name)); },
+  set(k, v, name) { const i = this._$l.findIndex((p) => p[0] === String(k)); if (i < 0) return this.append(k, v, name); this._$l[i] = entry(k, v, name); this._$l = this._$l.filter((p, j) => j <= i || p[0] !== String(k)); },
+});
+for (const k of ['delete', 'get', 'getAll', 'has', 'forEach', 'entries', 'keys', 'values', '_$done']) hide(FormData.prototype, { [k]: URLSearchParams.prototype[k] });
 FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
 /** What is sent, and its kind. */
 const bodyOf = (b) => {
@@ -1420,17 +1598,18 @@ const bodyOf = (b) => {
   if (b instanceof URLSearchParams) return [b.toString(), 'application/x-www-form-urlencoded;charset=UTF-8'];
   if (b instanceof FormData) {
     const line = '----vayra' + g.crypto.randomUUID().replaceAll('-', ''), q = (t) => t.replace(/\r?\n/g, '%0D%0A').replaceAll('"', '%22');
-    return [b._$l.map(([k, v]) => `--${line}\r\nContent-Disposition: form-data; name="${q(k)}"\r\n\r\n${v}\r\n`).join('') + `--${line}--\r\n`, `multipart/form-data; boundary=${line}`];
+    const part = ([k, v]) => v instanceof Blob ? [`--${line}\r\nContent-Disposition: form-data; name="${q(k)}"; filename="${q(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}\r\n\r\n`, v, '\r\n'] : [`--${line}\r\nContent-Disposition: form-data; name="${q(k)}"\r\n\r\n${v}\r\n`];
+    return [gather([...b._$l.flatMap(part), `--${line}--\r\n`]), `multipart/form-data; boundary=${line}`];
   }
-  if (b instanceof Blob) return [b._$t, b.type];
-  if (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) return [bytesText(b), ''];
+  if (b instanceof Blob) return [b._$d, b.type];
+  if (isBinary(b)) return [viewOf(b).slice(), ''];
   return [String(b), 'text/plain;charset=UTF-8'];
 };
 /** `done(null)`: nothing came, or it is not for this page. */
 const load = (method, url, headers, body, credentials, done) => {
   const id = nextAsk++;
   asked.set(id, done);
-  ask(ASK.FETCH, join(id, method, url, credentials, headers.length, ...headers.flat()) + '\0' + body);
+  ask(ASK.FETCH, join(id, method, url, credentials, headers.length, ...headers.flat()) + (typeof body === 'string' ? '\0t\0' + body : '\0b\0' + bytes(1, body)));
   return () => asked.delete(id);
 };
 class Request {
@@ -1439,7 +1618,8 @@ class Request {
     this.url = from ? from.url : absolute(input);
     this.method = String(o?.method ?? from?.method ?? 'GET').toUpperCase();
     this.headers = new Headers(o?.headers ?? from?.headers);
-    this.credentials = o?.credentials ?? from?.credentials ?? 'same-origin';
+    this.credentials = String(o?.credentials ?? from?.credentials ?? 'same-origin');
+    if (!/^(omit|same-origin|include)$/.test(this.credentials)) throw new TypeError(`'${this.credentials}' is not a way to send cookies`);
     this.mode = o?.mode ?? from?.mode ?? 'cors';
     this.signal = o?.signal ?? from?.signal ?? new AbortController().signal;
     this.cache = 'default'; this.redirect = o?.redirect ?? 'follow'; this.referrer = '';
@@ -1448,20 +1628,22 @@ class Request {
   clone() { return new Request(this); }
 }
 const bodyMethods = {
-  text() { this.bodyUsed = true; return Promise.resolve(this._$text); },
-  json() { this.bodyUsed = true; return new Promise((f) => f(JSON.parse(this._$text))); },
-  arrayBuffer() { this.bodyUsed = true; return Promise.resolve(new TextEncoder().encode(this._$text).buffer); },
-  blob() { return Promise.resolve(new Blob([this._$text], { type: this.headers.get('content-type') ?? '' })); },
-  formData() { return Promise.resolve(new URLSearchParams(this._$text)); },
+  text() { this.bodyUsed = true; return Promise.resolve(asText(this._$data)); },
+  json() { this.bodyUsed = true; return new Promise((f) => f(JSON.parse(asText(this._$data)))); },
+  arrayBuffer() { this.bodyUsed = true; return Promise.resolve(asBytes(this._$data).slice().buffer); },
+  bytes() { this.bodyUsed = true; return Promise.resolve(asBytes(this._$data).slice()); },
+  blob() { this.bodyUsed = true; return Promise.resolve(new Blob([this._$data], { type: this.headers.get('content-type') ?? '' })); },
+  formData() { this.bodyUsed = true; return Promise.resolve(new URLSearchParams(asText(this._$data))); },
 };
+const streamOf = (data) => new ReadableStream({ start(c) { c.enqueue(asBytes(data).slice()); c.close(); } });
 class Response {
   constructor(body, o = {}) {
     this.status = o?.status ?? 200; this.ok = this.status >= 200 && this.status < 300; this.statusText = o?.statusText ?? '';
     this.headers = new Headers(o?.headers); this.url = o?.url ?? ''; this.redirected = false; this.type = 'basic'; this.bodyUsed = false;
-    hide(this, { _$text: bodyOf(body)[0] });
+    hide(this, { _$data: bodyOf(body)[0] });
   }
-  get body() { const text = this._$text; return new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(text)); c.close(); } }); }
-  clone() { return new Response(this._$text, this); }
+  get body() { return streamOf(this._$data); }
+  clone() { return new Response(this._$data, this); }
   static json(v, o) { return new Response(JSON.stringify(v), { ...o, headers: { 'content-type': 'application/json' } }); }
   static error() { return new Response('', { status: 0 }); }
 }
@@ -1476,9 +1658,11 @@ const fetch = (input, options) => new Promise((resolve, reject) => {
   const r = new Request(input, options), [body, type] = bodyOf(r._$body);
   if (type && !r.headers.has('content-type')) r.headers.set('content-type', type);
   if (r.signal.aborted) return reject(r.signal.reason);
-  if (/^data:/i.test(r.url)) { const [, head, data] = /^data:([^,]*),(.*)$/s.exec(r.url) ?? [, '', '']; return resolve(new Response(/;base64$/.test(head) ? atob(data) : decodeURIComponent(data), { headers: { 'content-type': head.replace(/;base64$/, '') } })); }
+  if (/^data:/i.test(r.url) && !allowed('connect', r.url.slice(0, 100))) return reject(new TypeError('Failed to fetch'));
+  if (/^blob:/i.test(r.url)) { const b = blobs.get(r.url); return b ? resolve(new Response(b, { headers: { 'content-type': b.type } })) : reject(new TypeError('Failed to fetch')); }
+  if (/^data:/i.test(r.url)) { const [, head, data] = /^data:([^,]*),(.*)$/s.exec(r.url) ?? [, '', '']; return resolve(new Response(/;base64$/.test(head) ? bytes(0, atob(data)) : decodeURIComponent(data), { headers: { 'content-type': head.replace(/;base64$/, '') } })); }
   const stop = load(r.method, r.url, [...r.headers], body, r.credentials, (a) => a
-    ? resolve(Object.assign(new Response(a.text, { status: a.status, headers: a.type ? { 'content-type': a.type } : {} }), { url: a.url, redirected: a.url !== r.url }))
+    ? resolve(Object.assign(new Response(a.data, { status: a.status, headers: a.type ? { 'content-type': a.type } : {} }), { url: a.url, redirected: a.url !== r.url }))
     : reject(new TypeError('Failed to fetch')));
   r.signal.addEventListener('abort', () => { stop(); reject(r.signal.reason); });
 });
@@ -1494,23 +1678,33 @@ class AbortController {
   abort(reason) { const s = this.signal; if (s.aborted) return; s.aborted = true; s.reason = reason ?? problem('AbortError', 'The operation was aborted'); fire(s, new Event('abort')); }
 }
 class XMLHttpRequest extends EventTarget {
-  readyState = 0; status = 0; statusText = ''; responseText = ''; responseType = ''; responseURL = ''; timeout = 0; withCredentials = false; upload = new EventTarget();
-  open(method, url, wait = true) { hide(this, { _$m: String(method).toUpperCase(), _$u: absolute(url), _$h: new Headers(), _$wait: wait }); this._$state(1); }
+  readyState = 0; status = 0; statusText = ''; responseType = ''; responseURL = ''; timeout = 0; withCredentials = false; upload = new EventTarget();
+  open(method, url, wait = true) { hide(this, { _$m: String(method).toUpperCase(), _$u: absolute(url), _$h: new Headers(), _$wait: wait, _$data: '', _$text: null, _$buffer: null }); this._$state(1); }
   setRequestHeader(k, v) { this._$h.append(k, v); }
   overrideMimeType() { }
   getResponseHeader(k) { return this._$r?.get(k) ?? null; }
   getAllResponseHeaders() { return [...(this._$r ?? [])].map(([k, v]) => `${k}: ${v}\r\n`).join(''); }
-  get response() { if (this.responseType === 'json') try { return JSON.parse(this.responseText); } catch { return null; } if (this.responseType === 'document') return parsed(this.responseText); if (this.responseType === 'arraybuffer') return new TextEncoder().encode(this.responseText).buffer; if (this.responseType === 'blob') return new Blob([this.responseText]); return this.responseText; }
+  get responseText() { return this._$text ??= asText(this._$data ?? ''); }
+  get response() {
+    if (this.readyState !== 4 && !/^(|text)$/.test(this.responseType)) return null;
+    switch (this.responseType) {
+      case 'json': try { return JSON.parse(this.responseText); } catch { return null; }
+      case 'document': return parsed(this.responseText);
+      case 'arraybuffer': return this._$buffer ??= asBytes(this._$data ?? '').slice().buffer;
+      case 'blob': return new Blob([this._$data ?? ''], { type: this.getResponseHeader('content-type') ?? '' });
+      default: return this.responseText;
+    }
+  }
   get responseXML() { return null; }
   _$state(n) { this.readyState = n; this._$say('readystatechange'); }
-  _$say(type) { const e = new ProgressEvent(type, { loaded: this.responseText.length }); fire(this, e); }
+  _$say(type) { const e = new ProgressEvent(type, { loaded: this._$data?.length ?? 0 }); fire(this, e); }
   send(body) {
     const [text, type] = bodyOf(body);
     if (type && !this._$h.has('content-type')) this._$h.set('content-type', type);
     if (!this._$wait) log('a request that holds up the page is not supported:', this._$u);
     this._$say('loadstart');
     hide(this, { _$stop: load(this._$m, this._$u, [...this._$h], text, this.withCredentials ? 'include' : 'same-origin', (a) => {
-      if (a) { this.status = a.status; this.responseText = a.text; this.responseURL = a.url; hide(this, { _$r: new Headers(a.type ? { 'content-type': a.type } : {}) }); this._$state(2); this._$state(3); }
+      if (a) { this.status = a.status; this.responseURL = a.url; hide(this, { _$data: a.data, _$r: new Headers(a.type ? { 'content-type': a.type } : {}) }); this._$state(2); this._$state(3); }
       this._$state(4); this._$say(a ? 'load' : 'error'); this._$say('loadend');
     }) });
   }
@@ -1522,26 +1716,22 @@ for (const [i, k] of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']
 
 class TextEncoder {
   get encoding() { return 'utf-8'; }
-  encode(t = '') {
-    const s = unescape(encodeURIComponent(String(t).toWellFormed())), out = new Uint8Array(s.length);
-    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
-    return out;
-  }
+  encode(t = '') { return asBytes(String(t)); }
   encodeInto(t, to) { const b = this.encode(t).subarray(0, to.length); to.set(b); return { read: t.length, written: b.length }; }
 }
 class TextDecoder {
-  constructor(name = 'utf-8') { this.encoding = String(name).toLowerCase(); }
-  decode(b) {
-    if (!b) return '';
-    const a = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    let out = '';
-    for (let i = 0; i < a.length;) {
-      const c = a[i++], n = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : -1;
-      let p = n === 0 ? c : n < 0 ? 0xFFFD : c & (0x3F >> n);
-      for (let j = 0; j < n; j++) { if ((a[i] & 0xC0) !== 0x80) { p = 0xFFFD; break; } p = p << 6 | a[i++] & 0x3F; }
-      out += String.fromCodePoint(p > 0x10FFFF ? 0xFFFD : p);
-    }
-    return out.replace(/^\uFEFF/, '');
+  constructor(name = 'utf-8', o = {}) { this.encoding = String(name).toLowerCase(); this.fatal = !!o.fatal; this.ignoreBOM = !!o.ignoreBOM; hide(this, { _$rest: null }); }
+  decode(b, o = {}) {
+    if (!b && !this._$rest) return '';
+    let a = b ? viewOf(b) : new Uint8Array();
+    if (/^(iso-8859|windows-125|latin|ascii)/.test(this.encoding)) return bytes(1, a);
+    if (this._$rest) a = asBytes(gather([this._$rest, a]));
+    hide(this, { _$rest: null });
+    // A character may be spread over two parts.
+    if (o.stream) for (let i = 1; i < 4 && i <= a.length; i++) if (a[a.length - i] >= 0xC0) { if (i < (a[a.length - i] >= 0xF0 ? 4 : a[a.length - i] >= 0xE0 ? 3 : 2)) { hide(this, { _$rest: a.slice(-i) }); a = a.subarray(0, -i); } break; }
+    const text = bytes(3, a);
+    if (this.fatal && text.includes('\uFFFD')) throw new TypeError('This is not valid text');
+    return this.ignoreBOM ? text : text.replace(/^\uFEFF/, '');
   }
 }
 const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -1858,7 +2048,37 @@ const events = { ...Object.fromEntries(['Wheel', 'Drag'].map((k) => [`${k}Event`
   CompositionEvent: eventClass('CompositionEvent', UIEvent, { data: '' }) };
 class PerformanceObserver { observe() { } disconnect() { } takeRecords() { return []; } static supportedEntryTypes = []; }
 class IntersectionObserverEntry { get intersectionRatio() { return 1; } get isIntersecting() { return true; } }
-/** A connection that stays open: there are none yet, so it ends at once. */
+/** A connection that stays open, in both directions. */
+const sockets = new Map();
+class WebSocket extends EventTarget {
+  constructor(url, protocols = []) {
+    super();
+    let to;
+    try { to = new URL(url, baseUrl()).href.replace(/^http/, 'ws'); } catch { to = ''; }
+    protocols = (Array.isArray(protocols) ? protocols : [protocols]).map(String);
+    if (!/^wss?:[^#]*$/.test(to) || new Set(protocols).size < protocols.length || protocols.some((p) => !/^[!#$%&'*+.^_`|~\w-]+$/.test(p))) throw problem('SyntaxError', `'${url}' cannot be opened`);
+    Object.assign(this, { url: to, readyState: 0, bufferedAmount: 0, protocol: '', extensions: '', binaryType: 'blob', onopen: null, onmessage: null, onerror: null, onclose: null });
+    hide(this, { _$id: nextAsk++ });
+    sockets.set(this._$id, this);
+    ask(ASK.SOCKET, join(this._$id, 'open', to, protocols.join(', ')));
+  }
+  send(data) {
+    if (this.readyState === 0) throw problem('InvalidStateError', 'The connection is not open yet');
+    if (this.readyState !== 1) return;
+    data = gather([data]);
+    ask(ASK.SOCKET, this._$id + (typeof data === 'string' ? '\0text\0' + data.toWellFormed() : '\0data\0' + bytes(1, data)));
+  }
+  close(code, reason = '') {
+    if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) throw problem('InvalidAccessError', 'This code cannot be used');
+    if (asBytes(String(reason)).length > 123) throw problem('SyntaxError', 'The reason is too long');
+    if (this.readyState > 1) return;
+    this.readyState = 2;
+    ask(ASK.SOCKET, join(this._$id, 'close', code ?? '', reason));
+  }
+  static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+}
+Object.assign(WebSocket.prototype, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+/** Something else that stays open: there is none yet, so it ends at once. */
 class Closed extends EventTarget {
   constructor(url) { super(); this.url = String(url); this.readyState = 0; this.bufferedAmount = 0; setTimeout(() => { this.readyState = this instanceof Closed && 3; send(this, 'error'); send(this, 'close', { code: 1006, reason: '', wasClean: false }, events.CloseEvent); }, 50); }
   send() { } postMessage() { } terminate() { } close() { this.readyState = 3; }
@@ -1867,24 +2087,342 @@ class Closed extends EventTarget {
 class FileReader extends EventTarget {
   result = null; readyState = 0; error = null;
   _$read(b, how) { this.readyState = 1; setTimeout(() => { this.result = how(b); this.readyState = 2; send(this, 'load', {}, ProgressEvent); send(this, 'loadend', {}, ProgressEvent); }, 0); }
-  readAsText(b) { this._$read(b, (b) => b._$t); } readAsArrayBuffer(b) { this._$read(b, (b) => new TextEncoder().encode(b._$t).buffer); } abort() { }
-  readAsDataURL(b) { this._$read(b, (b) => `data:${b.type || 'application/octet-stream'};base64,${btoa(String.fromCharCode(...new TextEncoder().encode(b._$t)))}`); }
+  readAsText(b) { this._$read(b, (b) => asText(b._$d)); } readAsArrayBuffer(b) { this._$read(b, (b) => asBytes(b._$d).slice().buffer); } abort() { }
+  readAsDataURL(b) { this._$read(b, (b) => `data:${b.type || 'application/octet-stream'};base64,${btoa(bytes(1, asBytes(b._$d)))}`); }
 }
 
 const scrollWindow = (x, y) => { if (typeof x === 'object' && x) y = x.top; if (y !== undefined) ask(ASK.SCROLL, join('', Math.max(0, Math.round(+y || 0)))); };
+// Pictures that scripts draw. They are kept outside (see `vayra_picture::canvas`), and so is all
+// that decides what is painted; here it is only written down.
+
+let nextBoard = 1, strokes = [], drawing = 0, made = 0, shownBoards = new Set();
+/** Those that have changed since the Browser got them. */
+const drawnOn = new Set();
+const surfaces = new WeakMap();
+const sendStrokes = () => { if (strokes.length) { const all = strokes.join('\0'); strokes = []; drawing = 0; ask(ASK.DRAW, all); } };
+const board = (...parts) => { sendStrokes(); return ask(ASK.BOARD, join(...parts)); };
+const dropped = new FinalizationRegistry((id) => { board('drop', id); });
+/** `on`: the element that shows it, if there is one. */
+class Surface {
+  constructor(w, h, on = null) { this.id = nextBoard++; this.on = on; this.shown = false; this.context = null; dropped.register(this, this.id); this.reset(w, h); }
+  reset(w, h) {
+    this.w = w; this.h = h;
+    // The engine does not know how much memory there is behind the numbers.
+    made += w * h;
+    if (made > 8e6) { made = 0; bytes(4, 0); }
+    this.fine = board('new', this.id, w, h) === '1';
+    this.context?._$fresh();
+    this.touch();
+  }
+  touch() { if (this.on) drawnOn.add(this); }
+}
+const surfaceOf = (c) => { let s = surfaces.get(c); if (!s) surfaces.set(c, s = new Surface(c.width, c.height, c instanceof Canvas ? c : null)); return s; };
+
+class DOMPoint { constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x, y, z, w }); } static fromPoint(p) { return new DOMPoint(p.x, p.y, p.z, p.w); } matrixTransform(m) { return DOMMatrix.fromMatrix(m).transformPoint(this); } }
+/** Only for what is flat. */
+const times = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+class DOMMatrix {
+  constructor(from) {
+    let v = [1, 0, 0, 1, 0, 0];
+    if (typeof from === 'string') { const f = /matrix\(([^)]*)\)/.exec(from); if (f) v = f[1].split(',').map(Number); }
+    else if (from?.length === 6) v = [...from]; else if (from?.length === 16) v = [0, 1, 4, 5, 12, 13].map((i) => from[i]);
+    this._$set(v);
+  }
+  _$set(v) { ['a', 'b', 'c', 'd', 'e', 'f'].forEach((k, i) => { this[k] = +v[i]; }); return this; }
+  get _$v() { return [this.a, this.b, this.c, this.d, this.e, this.f]; }
+  static fromMatrix(m = {}) { return new DOMMatrix([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]); }
+  static fromFloat32Array(v) { return new DOMMatrix(v); } static fromFloat64Array(v) { return new DOMMatrix(v); }
+  get is2D() { return true; } get isIdentity() { return this._$v.join() === '1,0,0,1,0,0'; }
+  multiplySelf(m) { return this._$set(times(this._$v, DOMMatrix.fromMatrix(m)._$v)); }
+  preMultiplySelf(m) { return this._$set(times(DOMMatrix.fromMatrix(m)._$v, this._$v)); }
+  translateSelf(x = 0, y = 0) { return this._$set(times(this._$v, [1, 0, 0, 1, x, y])); }
+  scaleSelf(x = 1, y = x) { return this._$set(times(this._$v, [x, 0, 0, y, 0, 0])); }
+  rotateSelf(d = 0) { const r = d * Math.PI / 180, c = Math.cos(r), s = Math.sin(r); return this._$set(times(this._$v, [c, s, -s, c, 0, 0])); }
+  skewXSelf(d = 0) { return this._$set(times(this._$v, [1, 0, Math.tan(d * Math.PI / 180), 1, 0, 0])); } skewYSelf(d = 0) { return this._$set(times(this._$v, [1, Math.tan(d * Math.PI / 180), 0, 1, 0, 0])); }
+  invertSelf() { const { a, b, c, d, e, f } = this, k = a * d - b * c; return this._$set(k ? [d / k, -b / k, -c / k, a / k, (c * f - d * e) / k, (b * e - a * f) / k] : [NaN, NaN, NaN, NaN, NaN, NaN]); }
+  transformPoint(p = {}) { const x = p.x ?? 0, y = p.y ?? 0; return new DOMPoint(this.a * x + this.c * y + this.e, this.b * x + this.d * y + this.f, p.z ?? 0, p.w ?? 1); }
+  toFloat64Array() { return new Float64Array([this.a, this.b, 0, 0, this.c, this.d, 0, 0, 0, 0, 1, 0, this.e, this.f, 0, 1]); } toFloat32Array() { return new Float32Array(this.toFloat64Array()); }
+  toString() { return `matrix(${this._$v.join(', ')})`; } toJSON() { return { ...this }; }
+}
+for (const k of ['multiply', 'translate', 'scale', 'rotate', 'skewX', 'skewY']) DOMMatrix.prototype[k] = function (...a) { return new DOMMatrix(this._$v)[k + 'Self'](...a); };
+DOMMatrix.prototype.inverse = function () { return new DOMMatrix(this._$v).invertSelf(); };
+for (const [k, of] of Object.entries({ m11: 'a', m12: 'b', m21: 'c', m22: 'd', m41: 'e', m42: 'f' })) Object.defineProperty(DOMMatrix.prototype, k, { get() { return this[of]; }, set(v) { this[of] = v; } });
+
+/** What draws paths: `_$p` writes down one step. Numbers that are none make it do nothing. */
+const pathSteps = {
+  _$n(name, ...n) { n = n.map(Number); if (n.every(Number.isFinite)) this._$p(name, ...n); },
+  moveTo(x, y) { this._$n('move', x, y); }, lineTo(x, y) { this._$n('line', x, y); }, closePath() { this._$p('close'); },
+  quadraticCurveTo(a, b, x, y) { this._$n('simple', a, b, x, y); }, bezierCurveTo(a, b, c, d, x, y) { this._$n('curve', a, b, c, d, x, y); },
+  arc(x, y, r, from, to, back = false) { this.ellipse(x, y, r, r, 0, from, to, back); },
+  ellipse(x, y, rx, ry, turn, from, to, back = false) { if (rx < 0 || ry < 0) throw problem('IndexSizeError', 'A radius must not be negative'); this._$n('arc', x, y, rx, ry, turn, from, to, back ? 1 : 0); },
+  arcTo(a, b, c, d, r) { if (r < 0) throw problem('IndexSizeError', 'A radius must not be negative'); this._$n('corner', a, b, c, d, r); },
+  rect(x, y, w, h) { this._$n('rect', x, y, w, h); },
+  roundRect(x, y, w, h, radii = 0) {
+    x = +x; y = +y; w = +w; h = +h;
+    if (![x, y, w, h].every(Number.isFinite)) return;
+    let all = (Array.isArray(radii) ? radii : [radii]).map((r) => typeof r === 'object' ? [+r.x || 0, +r.y || 0] : [+r || 0, +r || 0]);
+    if (!all.length || all.length > 4 || all.some((r) => r[0] < 0 || r[1] < 0)) throw new RangeError('One to four radii are needed, and none may be negative');
+    all = [all[0], all[1] ?? all[0], all[2] ?? all[0], all[3] ?? all[1] ?? all[0]];
+    if (w < 0) { x += w; w = -w; all = [all[1], all[0], all[3], all[2]]; }
+    if (h < 0) { y += h; h = -h; all = [all[3], all[2], all[1], all[0]]; }
+    const [a, b, c, d] = all, k = Math.min(1, w / (a[0] + b[0] || 1e-9), w / (c[0] + d[0] || 1e-9), h / (a[1] + d[1] || 1e-9), h / (b[1] + c[1] || 1e-9)), q = Math.PI / 2;
+    this.moveTo(x + a[0] * k, y);
+    [[x + w, y, b, 3, -1, 1], [x + w, y + h, c, 0, -1, -1], [x, y + h, d, 1, 1, -1], [x, y, a, 2, 1, 1]].forEach(([px, py, r, i, sx, sy]) => this.ellipse(px + sx * r[0] * k, py + sy * r[1] * k, r[0] * k, r[1] * k, 0, i * q, (i + 1) * q));
+    this.closePath(); this.moveTo(x, y);
+  },
+};
+class Path2D {
+  constructor(from) { hide(this, { _$l: from instanceof Path2D ? [...from._$l] : from === undefined ? [] : ['svg', cut(from)] }); }
+  _$p(...step) { this._$l.push(...step); }
+  addPath(path, m) { if (m) { const v = DOMMatrix.fromMatrix(m)._$v; if (v.every(Number.isFinite)) this._$l.push('save', 'by', ...v, ...path._$l, 'restore'); } else this._$l.push(...path._$l); }
+}
+hide(Path2D.prototype, pathSteps);
+class CanvasGradient {
+  constructor(kind, values) { values = values.map(Number); if (!values.every(Number.isFinite)) throw new TypeError('These must be numbers'); hide(this, { _$k: kind, _$v: values, _$stops: [], _$id: 0 }); }
+  addColorStop(at, color) {
+    if (!(at >= 0 && at <= 1)) throw problem('IndexSizeError', 'The place must be between 0 and 1');
+    const c = colorOf(color);
+    if (!c) throw problem('SyntaxError', `'${color}' is not a color`);
+    this._$stops.push(+at, c); this._$sent = false;
+  }
+  _$use() {
+    if (!this._$id) { hide(this, { _$id: nextBoard++ }); dropped.register(this, this._$id); }
+    if (!this._$sent) { strokes.push('gradient', this._$id, this._$k, ...this._$v, this._$stops.length / 2, ...this._$stops); hide(this, { _$sent: true }); }
+    return this._$id;
+  }
+}
+class CanvasPattern {
+  constructor(surface, how) { hide(this, { _$s: surface, _$how: how, _$id: nextBoard++, _$m: [1, 0, 0, 1, 0, 0] }); dropped.register(this, this._$id); this._$write(); }
+  _$write() { strokes.push('pattern', this._$id, this._$s.id, this._$how, ...this._$m); }
+  setTransform(m) { const v = DOMMatrix.fromMatrix(m)._$v; if (v.every(Number.isFinite)) { this._$m = v; this._$write(); } }
+  _$use() { return this._$id; }
+}
+class TextMetrics { }
+const answers = new Map();
+/** Answers that do not change. */
+const once = (...parts) => {
+  const key = parts.map(cut).join('\0');
+  let answer = answers.get(key);
+  if (answer === undefined) { if (answers.size > 2000) answers.clear(); answers.set(key, answer = ask(ASK.BOARD, key)); }
+  return answer;
+};
+const colorOf = (v) => once('color', String(v));
+class ImageData {
+  constructor(a, b, c, d) {
+    const own = typeof a === 'object';
+    const width = own ? b : a, height = own ? c ?? a.length / 4 / b : b;
+    if (!(width > 0 && height > 0)) throw problem('IndexSizeError', 'A picture needs a size');
+    if (own && a.length !== 4 * width * height) throw problem('InvalidStateError', 'The data does not fit the size');
+    Object.defineProperties(this, { width: { value: width, enumerable: true }, height: { value: height, enumerable: true }, data: { value: own ? a : new Uint8ClampedArray(4 * width * height), enumerable: true } });
+    this.colorSpace = 'srgb';
+  }
+}
+class ImageBitmap {
+  constructor(surface) { hide(this, { _$s: surface }); }
+  get width() { return this._$s?.w ?? 0; } get height() { return this._$s?.h ?? 0; }
+  close() { this._$s = null; }
+}
+const fresh = () => ({ place: [1, 0, 0, 1, 0, 0], fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, dashes: [], lineDashOffset: 0,
+  font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', imageSmoothingEnabled: true, shadowColor: 'rgba(0, 0, 0, 0)', shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0 });
+class CanvasRenderingContext2D {
+  constructor(canvas, surface, options) { hide(this, { canvas, _$s: surface, _$now: fresh(), _$saved: [], _$moved: false, _$o: { alpha: options?.alpha !== false, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false } }); this._$fresh(); }
+  _$fresh() { this._$now = fresh(); this._$saved = []; this._$moved = false; if (!this._$o.alpha) this._$p('fill-rect', 0, 0, this._$s.w, this._$s.h); }
+  _$p(...step) {
+    if (drawing !== this._$s.id) strokes.push('@', drawing = this._$s.id);
+    if (this._$moved) { this._$moved = false; strokes.push('place', ...this._$now.place); }
+    strokes.push(...step);
+    this._$s.touch();
+    if (strokes.length > 20000) sendStrokes();
+  }
+  getContextAttributes() { return { ...this._$o }; } isContextLost() { return false; }
+  save() { if (this._$saved.length < 1000) { this._$p('save'); this._$saved.push({ ...this._$now }); } }
+  restore() { const old = this._$saved.pop(); if (old) { this._$moved = false; this._$p('restore'); this._$now = old; } }
+  reset() { this._$s.reset(this._$s.w, this._$s.h); }
+  _$to(v) { if (v.every(Number.isFinite)) { this._$now.place = v; this._$moved = true; } }
+  transform(a, b, c, d, e, f) { this._$to(times(this._$now.place, [a, b, c, d, e, f].map(Number))); }
+  setTransform(a, b, c, d, e, f) { this._$to(typeof a === 'object' || a === undefined ? DOMMatrix.fromMatrix(a)._$v : [a, b, c, d, e, f].map(Number)); }
+  resetTransform() { this._$to([1, 0, 0, 1, 0, 0]); } getTransform() { return new DOMMatrix(this._$now.place); }
+  translate(x, y) { this.transform(1, 0, 0, 1, x, y); } scale(x, y) { this.transform(x, 0, 0, y, 0, 0); } rotate(r) { const c = Math.cos(r), s = Math.sin(r); this.transform(c, s, -s, c, 0, 0); }
+  beginPath() { this._$p('begin'); }
+  _$with(path, f) { if (path instanceof Path2D) { this._$p('(', ...path._$l); try { return f(); } finally { this._$p(')'); } } return f(); }
+  fill(path, rule) { this._$with(path, () => this._$p('fill', (path instanceof Path2D ? rule : path) === 'evenodd' ? 'evenodd' : 'nonzero')); }
+  stroke(path) { this._$with(path, () => this._$p('stroke')); }
+  clip(path, rule) { this._$with(path, () => this._$p('clip', (path instanceof Path2D ? rule : path) === 'evenodd' ? 'evenodd' : 'nonzero')); }
+  _$inside(line, a) { const path = a[0] instanceof Path2D ? a.shift() : null; return this._$with(path, () => { this._$p(); return board('inside', this._$s.id, +a[0], +a[1], a[2] ?? 'nonzero', line) === '1'; }); }
+  isPointInPath(...a) { return this._$inside(0, a); } isPointInStroke(...a) { return this._$inside(1, a); }
+  fillRect(x, y, w, h) { this._$n('fill-rect', x, y, w, h); } strokeRect(x, y, w, h) { this._$n('stroke-rect', x, y, w, h); } clearRect(x, y, w, h) { this._$n('clear', x, y, w, h); }
+  _$text(how, text, x, y, most) { const n = [x, y, most ?? 1e9].map(Number); if (n.every(Number.isFinite)) this._$p(how, cut(text).toWellFormed().replace(/[\t\n\v\f\r]/g, ' '), ...n); }
+  fillText(text, x, y, most) { this._$text('fill-text', text, x, y, most); } strokeText(text, x, y, most) { this._$text('stroke-text', text, x, y, most); }
+  measureText(text) {
+    const now = this._$now, [width, left, right, up, down] = (once('measure', now.font, cut(text).toWellFormed()) ?? '0 0 0 0 0').split(' ').map(Number), size = parseFloat(/([\d.]+)px/.exec(once('font', now.font) ?? '')?.[1] ?? 10);
+    const by = /^(center)$/.test(now.textAlign) ? width / 2 : /^(right|end)$/.test(now.textAlign) ? width : 0;
+    return Object.assign(new TextMetrics(), { width, actualBoundingBoxLeft: left + by, actualBoundingBoxRight: right - by, actualBoundingBoxAscent: up, actualBoundingBoxDescent: down, fontBoundingBoxAscent: size * 0.905, fontBoundingBoxDescent: size * 0.212, emHeightAscent: size * 0.8, emHeightDescent: size * 0.2, alphabeticBaseline: 0, hangingBaseline: size * 0.725, ideographicBaseline: -size * 0.212 });
+  }
+  setLineDash(l) { l = [...l].map(Number); if (l.every((n) => Number.isFinite(n) && n >= 0)) { this._$now.dashes = l.length % 2 ? [...l, ...l] : l; this._$p('dashes', l.join(' ')); } }
+  getLineDash() { return [...this._$now.dashes]; }
+  drawImage(from, ...n) {
+    const s = sourceOf(from);
+    n = n.map(Number);
+    if (![2, 4, 8].includes(n.length)) throw new TypeError('Two, four or eight numbers are needed');
+    if (!s || !n.every(Number.isFinite)) return;
+    if (n.length === 2) n.push(s.w, s.h);
+    this._$p('image', s.id, ...n.length === 8 ? n : [0, 0, s.w, s.h, ...n]);
+  }
+  createLinearGradient(a, b, c, d) { return new CanvasGradient('line', [a, b, c, d, 0, 0]); }
+  createRadialGradient(...v) { if (v[2] < 0 || v[5] < 0) throw problem('IndexSizeError', 'A radius must not be negative'); return new CanvasGradient('circles', v.slice(0, 6)); }
+  createConicGradient(from, x, y) { return new CanvasGradient('turn', [from, x, y, 0, 0, 0]); }
+  createPattern(from, how) {
+    how = how || 'repeat';
+    if (!/^(repeat|repeat-x|repeat-y|no-repeat)$/.test(how)) throw problem('SyntaxError', `'${how}' is not known`);
+    const s = sourceOf(from);
+    return s ? new CanvasPattern(s, how) : null;
+  }
+  createImageData(a, b) { return typeof a === 'object' ? new ImageData(a.width, a.height) : new ImageData(Math.abs(a | 0), Math.abs(b | 0)); }
+  getImageData(x, y, w, h) {
+    [x, y, w, h] = [x, y, w, h].map((n) => Math.trunc(+n) || 0);
+    if (!w || !h) throw problem('IndexSizeError', 'A picture needs a size');
+    if (w < 0) { x += w; w = -w; } if (h < 0) { y += h; h = -h; }
+    const data = board('get', this._$s.id, x, y, w, h);
+    if (data === null) throw new RangeError('This picture is too large');
+    return new ImageData(new Uint8ClampedArray(bytes(0, data).buffer), w, h);
+  }
+  putImageData(from, x, y, left = 0, top = 0, w = from.width, h = from.height) {
+    if (w < 0) { left += w; w = -w; } if (h < 0) { top += h; h = -h; }
+    sendStrokes();
+    const d = from.data;
+    ask(ASK.BOARD, join('put', this._$s.id, x | 0, y | 0, from.width, left, top, w, h) + '\0' + bytes(1, new Uint8Array(d.buffer, d.byteOffset, d.byteLength)));
+    this._$s.touch();
+  }
+  drawFocusIfNeeded() { } scrollPathIntoView() { }
+}
+hide(CanvasRenderingContext2D.prototype, pathSteps);
+{
+  const value = (name, read, write) => Object.defineProperty(CanvasRenderingContext2D.prototype, name, { get() { return this._$now[name]; }, set(v) { v = read(v); if (v !== undefined && v !== this._$now[name]) { this._$now[name] = v; write(this, v); } }, configurable: true, enumerable: true });
+  const number = (name, step, fits) => value(name, (v) => { v = +v; return Number.isFinite(v) && fits(v) ? v : undefined; }, (c, v) => c._$p(step, v));
+  const word = (name, step, all) => { all = all.split(' '); value(name, (v) => all.includes(String(v)) ? String(v) : undefined, (c, v) => c._$p(step, v)); };
+  const paint = (name, step) => Object.defineProperty(CanvasRenderingContext2D.prototype, name, { get() { return this._$now[name]; }, configurable: true, enumerable: true, set(v) {
+    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { this._$now[name] = v; const id = v._$use(); this._$p(step + '-with', id); return; }
+    const c = colorOf(v);
+    if (c && c !== this._$now[name]) { this._$now[name] = c; this._$p(step + '-color', c); }
+  } });
+  const shadow = (c) => { const n = c._$now; c._$p('shadow', n.shadowColor, n.shadowBlur, n.shadowOffsetX, n.shadowOffsetY); };
+  paint('fillStyle', 'fill'); paint('strokeStyle', 'stroke');
+  number('globalAlpha', 'alpha', (v) => v >= 0 && v <= 1); number('lineWidth', 'width', (v) => v > 0); number('miterLimit', 'most', (v) => v > 0); number('lineDashOffset', 'dash-start', () => true);
+  word('globalCompositeOperation', 'mode', 'source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop xor copy lighter multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion');
+  word('lineCap', 'cap', 'butt round square'); word('lineJoin', 'join', 'miter round bevel'); word('textAlign', 'align', 'start end left right center'); word('textBaseline', 'line-at', 'alphabetic top hanging middle ideographic bottom');
+  value('font', (v) => once('font', String(v)) ? String(v) : undefined, (c, v) => c._$p('font', cut(v)));
+  value('imageSmoothingEnabled', Boolean, (c, v) => c._$p('smooth', v ? 1 : 0));
+  value('shadowColor', (v) => colorOf(v) ?? undefined, shadow); value('shadowBlur', (v) => +v >= 0 && +v < 1e6 ? +v : undefined, shadow);
+  for (const k of ['shadowOffsetX', 'shadowOffsetY']) value(k, (v) => Number.isFinite(+v) ? +v : undefined, shadow);
+  for (const [k, v] of Object.entries({ imageSmoothingQuality: 'low', direction: 'ltr', filter: 'none', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto' })) CanvasRenderingContext2D.prototype[k] = v;
+}
+const pngOf = (c) => { const s = surfaceOf(c); return s.w && s.h ? board('png', s.id) : null; };
+const canvasMethods = {
+  getContext(kind, options) {
+    if (kind !== '2d') return null;
+    const s = surfaceOf(this);
+    return s.context ??= new CanvasRenderingContext2D(this, s, options);
+  },
+};
+hide(Canvas.prototype, { ...canvasMethods,
+  toDataURL() { const png = pngOf(this); return png === null ? 'data:,' : 'data:image/png;base64,' + btoa(png); },
+  toBlob(f) { const png = pngOf(this); setTimeout(() => f(png === null ? null : new Blob([bytes(0, png)], { type: 'image/png' })), 0); },
+  transferControlToOffscreen() { throw problem('NotSupportedError', 'There are no workers'); }, captureStream() { throw problem('NotSupportedError', 'This Browser records nothing'); },
+});
+class OffscreenCanvas extends EventTarget {
+  constructor(w, h) { super(); hide(this, { _$w: w >>> 0, _$h: h >>> 0 }); }
+  get width() { return this._$w; } set width(v) { this._$w = v >>> 0; surfaces.get(this)?.reset(this._$w, this._$h); }
+  get height() { return this._$h; } set height(v) { this._$h = v >>> 0; surfaces.get(this)?.reset(this._$w, this._$h); }
+  convertToBlob() { const png = pngOf(this); return png === null ? Promise.reject(problem('IndexSizeError', 'There is nothing in it')) : Promise.resolve(new Blob([bytes(0, png)], { type: 'image/png' })); }
+  transferToImageBitmap() { const s = part(surfaceOf(this)); surfaceOf(this).reset(this._$w, this._$h); return new ImageBitmap(s); }
+}
+hide(OffscreenCanvas.prototype, canvasMethods);
+/** A copy of a part of a picture. */
+const part = (s, x = 0, y = 0, w = s.w, h = s.h) => { const to = new Surface(Math.abs(w), Math.abs(h)); strokes.push('@', to.id, 'image', s.id, x, y, w, h, 0, 0, to.w, to.h); drawing = to.id; return to; };
+/** Reads a file; null if it is no picture. */
+const decoded = (data) => {
+  if (data === null) return null;
+  const s = new Surface(0, 0), size = ask(ASK.BOARD, `decode\0${s.id}\0` + bytes(1, asBytes(data)));
+  if (size === null) return null;
+  [s.w, s.h] = size.split(' ').map(Number);
+  made += s.w * s.h;
+  return s;
+};
+const fromDataUrl = (url) => { try { const at = url.indexOf(','), text = unescape(url.slice(at + 1)); return /;base64$/i.test(url.slice(0, at)) ? bytes(0, atob(text.replace(/\s/g, ''))) : bytes(0, text); } catch { return null; } };
+const pictures = new Map();
+/** The pixels of a picture from the web, which are only for this page if its server says so. */
+const pictureAt = (url, done) => {
+  let pic = pictures.get(url);
+  if (!pic) {
+    pic = { url, waits: true, surface: null, then: [], id: 0 };
+    if (pictures.size > 100) pictures.delete(pictures.keys().next().value);
+    pictures.set(url, pic);
+    const come = (data) => { pic.surface = decoded(data); pic.waits = false; if (!pic.surface) pictures.delete(url); for (const f of pic.then.splice(0)) f(); };
+    if (/^data:/i.test(url)) come(fromDataUrl(url));
+    else if (/^blob:/i.test(url)) come(blobs.get(url)?._$d ?? null);
+    else if (!allowed('picture', url)) come(null);
+    else { pic.id = nextAsk; load('GET', url, [], '', 'picture', (a) => come(a && a.status >= 200 && a.status < 300 ? a.data : null)); }
+  }
+  if (pic.waits) pic.then.push(done); else done();
+  return pic;
+};
+const hasCanvas = () => nextBoard > 1 || !!document.getElementsByTagName('canvas').length;
+const loadPicture = (img) => {
+  const url = img.src;
+  // Those on the page are loaded by the Browser.
+  if (img.isConnected || !hasCanvas()) { if (img._$pic) img._$pic = null; setTimeout(() => send(img, 'load'), 20); return; }
+  hide(img, { _$pic: { waits: true } });
+  const pic = pictureAt(url, () => setTimeout(() => {
+    if (img.src !== url) return;
+    hide(img, { _$pic: pic });
+    let own = true;
+    try { own = !/^http/.test(url) || new URL(url).origin === here.origin; } catch { }
+    if (!pic.surface && !own) log('This picture is from another site that does not allow to draw it:', url);
+    send(img, pic.surface || !own ? 'load' : 'error');
+  }, 0));
+};
+/** Where the pixels of something are, if there are any yet. */
+const sourceOf = (from) => {
+  let s = null;
+  if (from instanceof Canvas || from instanceof OffscreenCanvas) {
+    s = surfaceOf(from);
+    if (!s.w || !s.h) throw problem('InvalidStateError', 'There is nothing in it');
+  } else if (from instanceof ImageBitmap) {
+    s = from._$s;
+    if (!s) throw problem('InvalidStateError', 'It is closed');
+  } else if (from instanceof Image) {
+    if (!from._$pic && from.src) {
+      const pic = pictureAt(from.src, () => { });
+      while (pic.waits && pic.id) { const answer = ask(ASK.WAIT, String(pic.id)); if (answer === null) break; tell.ANSWER(...split(answer, counts.ANSWER)); }
+      hide(from, { _$pic: pic });
+    }
+    s = from._$pic?.surface ?? null;
+  } else if (!(from instanceof Media)) throw new TypeError('This cannot be drawn');
+  return s;
+};
+const createImageBitmap = async (from, x, y, w, h) => {
+  let s = null;
+  if (from instanceof Blob) s = decoded(from._$d);
+  else if (from instanceof ImageData) { s = new Surface(from.width, from.height); new CanvasRenderingContext2D(null, s).putImageData(from, 0, 0); }
+  else s = sourceOf(from);
+  if (!s) throw problem('InvalidStateError', 'This is no picture');
+  return new ImageBitmap(typeof x === 'number' ? part(s, x, y, w, h) : from instanceof Blob || from instanceof ImageData ? s : part(s));
+};
+
 hide(g, {
   window: g, self: g, top: g, parent: g, frames: g, opener: null, frameElement: null, length: 0, name: '', closed: false, isSecureContext: true, origin: '', document, navigator, customElements, localStorage, sessionStorage, console, crypto,
-  ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, FileReader, WebSocket: Closed, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
+  ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, FileReader, WebSocket, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
   Window: class Window { }, Navigator: class Navigator { }, Selection: class Selection { }, MutationRecord: class MutationRecord { }, DOMStringMap: class DOMStringMap { }, DataTransfer: class DataTransfer { }, FileList: class FileList { }, CustomElementRegistry: class CustomElementRegistry { },
   IntersectionObserverEntry, ResizeObserverEntry: class ResizeObserverEntry { }, SVGSVGElement: SVGElement, SVGGraphicsElement: SVGElement, MathMLElement: class MathMLElement extends Element { }, XMLDocument: Document, NodeIterator: TreeWalker,
   history: new History(), Intl, CSS: { supports: () => false, escape: (t) => String(t).replace(/[^-\w\u0080-\uFFFF]/g, '\\$&').replace(/^\d/, (d) => `\\3${d} `) },
   Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent, ErrorEvent, MessageEvent, PopStateEvent, HashChangeEvent, ProgressEvent, StorageEvent, TransitionEvent, AnimationEvent, EventTarget,
   Node, NodeList, HTMLCollection, CharacterData, Text, Comment, Attr, Element, HTMLElement, SVGElement, Document, HTMLDocument, DocumentType, DocumentFragment, ShadowRoot, DOMTokenList, CSSStyleDeclaration, DOMRect, DOMRectReadOnly: DOMRect,
+  TimeRanges, MediaError, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D: class OffscreenCanvasRenderingContext2D { }, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, ImageData, ImageBitmap, TextMetrics, createImageBitmap, DOMMatrix, DOMMatrixReadOnly: DOMMatrix, DOMPoint, DOMPointReadOnly: DOMPoint,
   MutationObserver, IntersectionObserver, ResizeObserver, DOMParser, XMLSerializer, TreeWalker, NodeFilter, Range, URL, URLSearchParams, Location, History, Headers, Request, Response, Blob, File, FormData, ReadableStream, AbortController, AbortSignal,
   XMLHttpRequest, fetch, TextEncoder, TextDecoder, btoa, atob, MessageChannel, MessagePort, BroadcastChannel, structuredClone: (v) => copy(v), matchMedia, getComputedStyle, getSelection: () => selection,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame: frame, cancelAnimationFrame: clearTimeout, requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 20 }), 50, [], false), cancelIdleCallback: clearTimeout,
   alert: say, confirm: (t) => { say(`${t} (the Browser answered no)`); return false; }, prompt: (t) => { say(t); return null; }, print() { }, stop() { }, focus() { }, blur() { }, close() { }, postMessage: (data) => { setTimeout(() => send(g, 'message', { data, origin: here.origin, source: g }, MessageEvent), 0); },
-  open: (a, name) => { if (a) open(a, /^_(self|top|parent)$/.test(name) ? false : 2); return null; }, scrollTo: scrollWindow, scroll: scrollWindow, scrollBy: (x, y) => scrollWindow(0, scroll.y + (typeof x === 'object' ? x.top : y)),
+  open: (a, name) => { if (a) open(a, name === '_self' ? false : /^_(top|parent)$/.test(name) ? 3 : 2); return null; }, scrollTo: scrollWindow, scroll: scrollWindow, scrollBy: (x, y) => scrollWindow(0, scroll.y + (typeof x === 'object' ? x.top : y)),
   reportError: fault, Option: function (text = '', value, _, selected) { const o = make('option'); o.text = text; if (value !== undefined) o.value = value; if (selected) o.selected = true; return o; },
   Image: function (w, h) { const n = make('img'); if (w) n.width = w; if (h) n.height = h; return n; }, Audio: function (src) { const n = make('audio'); if (src) n.src = src; return n; },
   screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() { } } }, devicePixelRatio: 1, screenX: 0, screenY: 0, visualViewport: Object.assign(new EventTarget(), { scale: 1, offsetTop: 0, offsetLeft: 0 }),
@@ -1900,7 +2438,22 @@ performance.timing ??= { navigationStart: Date.now() }; performance.navigation ?
 
 // What the user does.
 
-let entered = null;
+let entered = null, over = null, held = null;
+const mouseAt = (n, x, y) => {
+  const box = boxes.get(n?._$k) ?? [0, 0];
+  return { clientX: +x - scroll.x, clientY: +y - scroll.y, pageX: +x, pageY: +y, x: +x - scroll.x, y: +y - scroll.y, offsetX: +x - box[0], offsetY: +y - box[1], composed: true, view: g };
+};
+/** The page does not want that text becomes a program. */
+const noEval = () => {
+  const no = function () { throw new EvalError('refused by the policy of the page'); };
+  for (const f of [function () { }, async function () { }, function* () { }, async function* () { }]) {
+    const proto = Object.getPrototypeOf(f), F = function () { no(); };
+    F.prototype = proto;
+    Object.defineProperty(proto, 'constructor', { value: F, configurable: false, writable: false });
+    if (proto === Function.prototype) hide(g, { Function: F });
+  }
+  hide(g, { eval: no });
+};
 const focusOn = (n, tell) => {
   const old = active;
   if (old === n) return;
@@ -1932,7 +2485,7 @@ const press = (n, at) => {
   if (form && /^(submit|image)$/.test(box.type)) return (form.noValidate || box._$a.has('formnovalidate') || form.reportValidity()) && send(form, 'submit', { bubbles: true, cancelable: true, submitter: box }, SubmitEvent);
   if (box?._$tag === 'a' && box._$a.has('href')) {
     const href = box._$a.get('href').trim();
-    if (/^javascript:/i.test(href)) { runText(decodeURIComponent(href.slice(11))); return false; }
+    if (/^javascript:/i.test(href)) { runLink(href); return false; }
     if (href[0] === '#') { attempt(() => { const to = new URL(href, here); if (to._$hash) toHash(to, false); }); return href === '#'; }
   }
   return true;
@@ -1940,7 +2493,7 @@ const press = (n, at) => {
 /** What usually follows a click, if a script did it. */
 const follow = (n) => {
   const box = n.closest('input,button,a,summary');
-  if (box?._$tag === 'a' && box._$a.has('href')) open(box.href, box._$a.get('target') === '_blank' ? 2 : false);
+  if (box?._$tag === 'a' && box._$a.has('href')) open(box.href, ({ _blank: 2, _top: 3, _parent: 3 })[box._$a.get('target')] ?? false);
   else if (box?._$tag === 'summary') box._$p.toggleAttribute('open');
   else if (box?.form && /^(submit|image)$/.test(box.type)) { flush(); ask(ASK.SUBMIT, join(box.form._$k, box._$k)); }
 };
@@ -1950,7 +2503,12 @@ const follow = (n) => {
 let shownKey = 0;
 const MAX_NODES = 50000;
 const flush = () => {
-  if (!dirty) return;
+  if (dirty) sendPage();
+  sendStrokes();
+  for (const s of drawnOn) if (s.shown || s.on?.isConnected && byKey.has(s.on._$k)) { ask(ASK.BOARD, join('show', s.id, s.on._$k, s.shown ? 0 : 1)); s.shown = true; }
+  drawnOn.clear();
+};
+const sendPage = () => {
   dirty = false;
   // In pieces: a whole page at once would need many times its memory.
   let count = 0, out = [];
@@ -1969,6 +2527,7 @@ const flush = () => {
     }
     const me = ++count;
     byKey.set(n._$k, n);
+    if (tag === 'canvas') { const s = surfaces.get(n); if (s) { shownBoards.add(s); if (!s.shown) drawnOn.add(s); } }
     const attrs = [];
     for (const [k, v] of n._$a) if (k !== 'checked' && k !== 'selected' || !/^(input|option)$/.test(tag)) attrs.push(k, cut(v));
     if (tag === 'input' && n.checked) attrs.push('checked', '');
@@ -1981,8 +2540,11 @@ const flush = () => {
     if (host && ++count) return void out.push(me, nextKey++, '', cut(textOf(n)).replace(/:host\(([^()]*(?:\([^()]*\))?[^()]*)\)/g, (_, s) => (/^[\w*]/.test(s) ? '' : host._$tag) + s).replace(/:host\b(?!-)/g, host._$tag).replace(/::slotted\(([^()]*)\)/g, `${host._$tag} $1`));
     for (const c of (n._$shadow ?? n)._$c) add(c, me);
   };
-  const root = document.documentElement;
+  const root = document.documentElement, had = shownBoards;
+  shownBoards = new Set();
   if (root) add(root, 0);
+  // Those that are gone are forgotten by the Browser.
+  for (const s of had) if (!shownBoards.has(s)) { s.shown = false; drawnOn.delete(s); }
   shownKey = nextKey;
   ask(ASK.SHOW, out.join('\0'));
 };
@@ -1995,6 +2557,8 @@ const tell = {
     const parts = new Parts(text);
     here = steps[0].url = new URL(parts.next());
     scroll.w = +parts.next(); scroll.h = +parts.next();
+    const depth = +parts.next();
+    if (depth) { g.parent = new FrameWindow('parent'); g.top = depth === 1 ? g.parent : new FrameWindow('top'); }
     hide(g, { origin: here.origin, isSecureContext: here.protocol === 'https:' });
     for (let count = +parts.next(); count > 0; count--) { const k = parts.next(); localStorage._$all.set(k, parts.next()); }
     const doctype = new DocumentType();
@@ -2003,13 +2567,17 @@ const tell = {
     complete(document);
     for (const n of elementsBelow(document, () => true)) { byKey.set(n._$k, n); }
     shownKey = nextKey;
+    policed = ask(ASK.ALLOWED, 'any') === '0';
+    if (!allowed('eval')) noEval();
   },
   // The scripts of the page, now that the text of the page is no longer needed.
   RUN() {
     const scripts = elementsBelow(document, (n) => n._$tag === 'script' && (isScript(n) || n._$a.get('type') === 'importmap'));
-    for (const n of scripts) if (n._$a.has('src') && !n._$a.has('nomodule')) ask(ASK.WANT, absolute(n._$a.get('src')));
+    for (const n of scripts) n._$own = true;
+    const want = (n, name) => { const url = absolute(n._$a.get(name)); if (!policed || ask(ASK.ALLOWED, join('script', url, n.nonce)) === '1') ask(ASK.WANT, url); };
+    for (const n of scripts) if (n._$a.has('src') && !n._$a.has('nomodule')) want(n, 'src');
     // Else those that a module needs come one after the other.
-    for (const n of elementsBelow(document, (n) => n._$tag === 'link' && n._$a.get('rel') === 'modulepreload' && n._$a.has('href')).slice(0, 60)) ask(ASK.WANT, absolute(n._$a.get('href')));
+    for (const n of elementsBelow(document, (n) => n._$tag === 'link' && n._$a.get('rel') === 'modulepreload' && n._$a.has('href')).slice(0, 60)) want(n, 'href');
     dirty = true;
     // Those that may wait come after the others, as on a page that is still being read.
     const waits = (n) => n._$a.has('src') && (n._$a.has('defer') || n._$a.has('async')) || /^module$/i.test(n._$a.get('type') ?? '');
@@ -2020,16 +2588,81 @@ const tell = {
     send(document, 'DOMContentLoaded', { bubbles: true });
   },
   // When the pictures and styles would be there.
-  LOADED() { document.readyState = 'complete'; send(document, 'readystatechange'); send(g, 'load'); send(g, 'pageshow'); },
+  LOADED() {
+    for (const n of elementsBelow(document, (n) => n instanceof Media)) if (n.preload !== 'none' && (n.preload || n.autoplay)) { loadMedia(n, false); if (n.autoplay) n.play().catch(() => { }); }
+    document.readyState = 'complete'; send(document, 'readystatechange'); send(g, 'load'); send(g, 'pageshow'); },
   CLICK(key, x, y) {
     const n = find(key);
     if (!n?.isConnected) return '0';
-    const at = { clientX: +x - scroll.x, clientY: +y - scroll.y, pageX: +x, pageY: +y, x: +x - scroll.x, y: +y - scroll.y, bubbles: true, cancelable: true, composed: true, view: g };
+    const at = { ...mouseAt(n, x, y), bubbles: true, cancelable: true };
     send(n, 'pointerdown', at, PointerEvent); send(n, 'mousedown', at, MouseEvent);
     const f = n.closest('input,textarea,select,button,a');
     focusOn(f, false);
     send(n, 'pointerup', at, PointerEvent); send(n, 'mouseup', at, MouseEvent);
     return press(n, at) ? '1' : '0';
+  },
+  MOVE(key, x, y) {
+    const n = (key && find(key)) || null, old = over?.isConnected ? over : null;
+    const at = mouseAt(n, x, y), up = { ...at, bubbles: true, cancelable: true };
+    // For the mouse, and for what stands for any pointer.
+    const both = (n, type, how) => { send(n, 'pointer' + type, how, PointerEvent); send(n, 'mouse' + type, how, MouseEvent); };
+    const around = (n, not) => { const all = []; for (; n && n !== document && !n.contains(not); n = n.parentElement) all.push(n); return all; };
+    over = n;
+    if (n !== old) {
+      if (old) { both(old, 'out', { ...up, relatedTarget: n }); for (const o of around(old, n)) both(o, 'leave', { ...at, relatedTarget: n }); }
+      if (n) { both(n, 'over', { ...up, relatedTarget: old }); for (const o of around(n, old).reverse()) both(o, 'enter', { ...at, relatedTarget: old }); }
+    }
+    if (n?.isConnected) both(n, 'move', up);
+  },
+  DRAG(what, key, x, y) {
+    const n = find(key);
+    if (!n?.isConnected) return;
+    const at = { ...mouseAt(n, x, y), bubbles: true, cancelable: true, buttons: what === 'up' ? 0 : 1 };
+    send(n, 'pointer' + what, at, PointerEvent); send(n, 'mouse' + what, at, MouseEvent);
+    if (what === 'down') { held = n; focusOn(n.closest('[tabindex]'), false); }
+    if (what === 'up' && held === n) send(n, 'click', at, PointerEvent);
+  },
+  SEEN() { },
+  POSTED(kind, from, origin, data) {
+    const n = /^\d+$/.test(from) ? find(from) : null;
+    if (kind === 'load') { if (n) send(n, 'load'); return; }
+    const source = n ? n.contentWindow : from === 'parent' ? g.parent : null;
+    let type = 'message', value = null;
+    try { value = unpack(data); } catch { type = 'messageerror'; }
+    send(g, type, { data: value, origin, source }, MessageEvent);
+  },
+  MEDIA(key, what, a, b, c) {
+    const n = heard.get(+key) ?? find(key);
+    if (!n || !(n instanceof Media)) return;
+    const m = mediaOf(n);
+    // The user may have pressed its controls before a script did anything.
+    if (!m.url) { m.url = mediaUrl(n); heard.set(n._$k, n); }
+    if (what === 'ready') {
+      m.length = a === '' ? Infinity : +a / 1000; m.ready = 4; m.size = [+b || 0, +c || 0];
+      for (const e of [...(m.size[0] ? ['resize'] : []), 'durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough']) send(n, e);
+    } else if (what === 'time') {
+      const on = b === '1', was = m.on;
+      if (Math.abs(+a / 1000 - m.at) > 0.001 || on || !m.paused) { m.at = +a / 1000; m.since = now(); }
+      m.on = on;
+      if (on && m.paused) { m.paused = false; m.ended = false; send(n, 'play'); }
+      if (on && !was) { send(n, 'playing'); for (const [yes] of m.done.splice(0)) yes(); }
+      if (!on && was && !m.paused) { m.paused = true; send(n, 'pause'); }
+      if (on) send(n, 'timeupdate');
+    } else if (what === 'ended') {
+      m.on = false; m.at = m.length || m.at;
+      send(n, 'timeupdate');
+      if (n.loop) { m.at = 0; ask(ASK.MEDIA, join(key, 'play')); return; }
+      m.ended = true; m.paused = true;
+      send(n, 'pause'); send(n, 'ended');
+    } else if (what === 'failed') {
+      m.error = new MediaError(4, a); m.paused = true; m.ready = 0;
+      silence(n, m, problem('NotSupportedError', a));
+      send(n, 'error');
+    } else if (what === 'refused') {
+      m.paused = true;
+      silence(n, m, problem('NotAllowedError', 'The user has not done anything on this page yet'));
+      send(n, 'pause');
+    } else if (what === 'gone') m.gone = true;
   },
   INPUT(key, text) {
     const n = find(key);
@@ -2068,10 +2701,25 @@ const tell = {
     if (n?._$tag === 'option') { n.selected = true; const s = n.closest('select'); send(s, 'input', { bubbles: true }); send(s, 'change', { bubbles: true }); }
     else if (n?._$tag === 'details') { n.toggleAttribute('open', on === '1'); send(n, 'toggle'); }
   },
-  ANSWER([id, status, type, url, ...text]) {
+  ANSWER(id, status, type, url, form, data) {
     const done = asked.get(+id);
     asked.delete(+id);
-    done?.(status === '' ? null : { status: +status, type, url, text: text.join('\0') });
+    done?.(status === '' ? null : { status: +status, type, url, data: form === 'b' ? bytes(0, data) : data });
+  },
+  SOCKET(id, what, data) {
+    const s = sockets.get(+id);
+    if (!s) return;
+    if (what === 'open') { if (s.readyState === 0) { s.readyState = 1; s.protocol = data; send(s, 'open'); } }
+    else if (what === 'close') {
+      const [code, clean, reason] = split(data, 3);
+      sockets.delete(+id);
+      s.readyState = 3;
+      if (clean !== '1') send(s, 'error');
+      send(s, 'close', { code: +code, reason, wasClean: clean === '1' }, events.CloseEvent);
+    } else {
+      if (what === 'data') { data = bytes(0, data); data = s.binaryType === 'arraybuffer' ? data.buffer : new Blob([data]); }
+      send(s, 'message', { data, origin: new URL(s.url).origin }, MessageEvent);
+    }
   },
   BOXES(x, y, w, h, all, list) {
     const old = scroll;
@@ -2091,7 +2739,9 @@ const tell = {
   NEXT: untilNext,
   FLUSH: flush,
 };
-const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN'];
-// Pages and answers can have more parts than a function may get.
-return (what, text) => { const name = names[what]; if (name === 'START') return tell.START(text); const all = text.split('\0'); return name === 'ANSWER' ? tell.ANSWER(all) : tell[name]?.(...all.slice(0, 100)); };
+const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET', 'DRAG', 'SEEN', 'MEDIA', 'POSTED'];
+/** The last part has all that is left, zero characters too. */
+const split = (text, count) => { const out = []; let at = 0; for (let i; out.length < count - 1 && (i = text.indexOf('\0', at)) >= 0; at = i + 1) out.push(text.slice(at, i)); out.push(text.slice(at)); return out; };
+const counts = { ANSWER: 6, SOCKET: 3, POSTED: 4 };
+return (what, text) => { const name = names[what]; return name === 'START' ? tell.START(text) : tell[name]?.(...split(text, counts[name] ?? 100)); };
 })

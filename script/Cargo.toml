@@ -9,7 +9,10 @@ vayra_web = { path = "../web" }
 
 # Other systems have a C library.
 [target.'cfg(any(target_os = "none", target_env = "musl"))'.dependencies]
-libm = "0.2"
+vayra_clib = { path = "../clib" }
+
+[dev-dependencies]
+vayra_picture = { path = "../picture" }
 
 [build-dependencies]
 cc = "1"

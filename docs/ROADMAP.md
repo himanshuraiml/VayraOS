@@ -159,7 +159,7 @@ only passes unit tests does not count.
 - [x] "Continue" opens the page on the other device at the same place
 - [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
 - [x] Sound: a driver for the sound card, a server that mixes what programs play (`soundd`), volume in
-      Settings and with the volume keys, the app Music and the command `play` for MP3, FLAC and WAV files, with
+      Settings and with the volume keys, the app Music and the command `play` for MP3, AAC, FLAC, OGG, Opus and WAV files, with
       title, artist and picture
 - [x] Logging in to websites: cookies and forms that send data. You stay logged in after a restart if the
       site wants that; the start page lists the sites and logs out of all of them
@@ -182,7 +182,8 @@ only passes unit tests does not count.
 - [x] Programs give memory back before they end, and can have several threads
 - [x] Shell with pipes, redirection, patterns, history, completion, variables, aliases and scripts
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
-- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, tar, tar.gz), opened from Files
+- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, rar, tar, tar.gz), opened from Files
+- [x] Videos: films in AV1, VP8 and VP9 with subtitles, also on the whole screen
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -208,7 +209,8 @@ only passes unit tests does not count.
   deletes at once. The trash is never emptied by itself, so it takes space until then.
 - F3 shows two folders, Ctrl+F searches, Ctrl+D pins a folder, Ctrl+T opens a tab, F2 renames, and a
   letter goes to the next name that begins with it.
-- Pictures open in Pictures, zip and tar files in Archive, which unpacks into a new folder next to them.
+- Pictures open in Pictures, zip, 7z, rar and tar files in Archive, which unpacks into a new folder next to them
+  and asks for a password if it needs one.
   "Zip" packs what is selected.
 - Files cannot be dragged with the mouse yet, and pictures have no preview.
 
@@ -220,7 +222,7 @@ only passes unit tests does not count.
 - `a &` runs `a` in the background, without input. `jobs` lists what runs there, `wait` waits for it, `fg`
   brings it back to the front and `kill 1` ends job 1 with all that it has started. Jobs go on when the
   shell ends; Activity shows them. There are no functions and no `( )` or `{ }`, and Ctrl+Z does nothing.
-- `zip`, `unzip` and `tar` pack and unpack. Nothing is replaced unless asked, except by `tar`, as ever.
+- `zip`, `unzip` and `tar` pack and unpack; `unzip` also opens 7z, and asks for passwords. Nothing is replaced unless asked, except by `tar`, as ever.
 - `notify TEXT` shows a notification, for example at the end of a long script.
 - In Terminal, Ctrl+C copies if something is selected, and otherwise stops the program. Ctrl+Shift+T opens a tab.
 
@@ -296,6 +298,15 @@ only passes unit tests does not count.
 - The list of endings under which anyone can have a site (`hal/src/suffixes.txt`, from publicsuffix.org,
   Mozilla Public License 2.0) stops a site from setting cookies for others. `scripts/public_suffixes.py`
   renews it.
+- A connection that stays open (`websock`) and each sound (`websound`) have a program of their own, too, without
+  files or windows. The Browser decides which address they may have. Pictures that scripts draw are drawn in
+  `webscript`; one that holds something of another site cannot be read, unless that site allows it.
+- `Content-Security-Policy` is checked in the Browser, not only in the program of the page. Before a script asks
+  another site for something unusual, the Browser asks that site whether it may (CORS preflight), every time.
+- A page within another has its own programs. If it is of another site than one around it, it gets no
+  cookies and nothing that was kept, and may set none. `X-Frame-Options` and `frame-ancestors` count. It can lead
+  the whole tab elsewhere, or open one, only after a click in it.
+- Nothing is heard before the user has clicked or typed in the page.
 - What is typed into a form on a secure page is never sent to an address that is not secure.
 - The scripts of a page run in a program of their own (`webscript`) without files, windows or network.
   It can only ask the Browser, which checks everything it says like something from a stranger, and
@@ -305,10 +316,37 @@ only passes unit tests does not count.
   alone, in the private folder of the Browser; "Log out everywhere" deletes it.
 - If there is too little memory, the page is shown as it came, without its scripts.
 
+### Programs in C
+
+- `clib/` is a very small C library for free C code: memory, text and mathematics, and no way to files, windows
+  or the network. The script engine, the readers for `rar` and the decoders for films and Opus use it.
+- `rar/` holds the two readers for `rar` of libarchive 3.8.12 (`libarchive/`, unchanged, BSD licence). `c/bridge.c`
+  stands in for the rest of it, and `c/rar4.c` and `c/rar5.c` compare a checksum that they forget.
+- The reader runs in a program of its own (`unrar`) that can only ask for the bytes of the archive. What it
+  answers is checked by the program that asked: names, sizes and order.
+- `video/` holds the decoders for films, unchanged and without what makes films: dav1d 1.6.0 for AV1 (`dav1d/`) and
+  libvpx 1.17.0 for VP8 and VP9 (`libvpx/`), both BSD licence. Their fast code for ARM is used; on PCs it is
+  only C. `scripts/vpx_headers.py` copies libvpx and writes the headers that its own build would make.
+- Our own code finds the packets in WebM and MP4 files (`media/src/webm.rs`, `mp4.rs`). `websound`, started by
+  the Browser, loads the file and plays the sound; `decoder`, started by `websound` or Videos, gets packets and gives
+  pictures, and can do nothing else. The sound is the clock, and pictures that come too late are left out
+  (`user/src/movie.rs`). Without sound, as on PCs, a film has its own clock.
+- `opus/` holds the decoder of libopus 1.6.1 (`libopus/`, unchanged, BSD licence, without what makes such sound),
+  in plain C. It runs in `decoder` as well, also for Music and `play`; our own code takes the packets out of OGG
+  and WebM files (`media/src/opus.rs`).
+
+### Videos
+
+- Shows films from Documents and those opened in Files, also on the whole screen (F, or a double click). Space
+  pauses, left and right go 10 seconds (with Shift 60), up and down change the volume, M turns the sound off, N
+  and P go to the next and previous film, S hides the subtitles, Esc goes back.
+- Subtitles come from a file next to the film with the same name (`.srt` or `.vtt`).
+- An app asks the window server for the whole screen (`request::FULL`). The user always gets out: the Super key,
+  Alt+Tab and every new window end it.
+
 ### Scripts
 
-- `script/` holds the engine QuickJS-ng 0.19.0 (`quickjs/`, unchanged, MIT licence), a small C library
-  for it, and `src/dom.js`: the objects of a page (elements, events, timers, `fetch`, `Intl`...).
+- `script/` holds the engine QuickJS-ng 0.19.0 (`quickjs/`, unchanged, MIT licence), and `src/dom.js`: the objects of a page (elements, events, timers, `fetch`, `Intl`...).
 - `webscript` gets a copy of the page and sends it back when scripts have changed it; the Browser draws
   it. What a page writes to its console is shown on the serial port as `[page] ...`.
 
@@ -372,13 +410,24 @@ only passes unit tests does not count.
 - Summer time is not added by itself, and the clock of the computer is taken as world time (UTC). Windows
   keeps local time there, so the clock may be wrong by the time zone.
 
-- Browser: no video and no AVIF pictures. Of colours that flow into each other, only the first is shown behind
+- Films: AV1, VP8 and VP9 in WebM or MP4. Of H.264 and H.265, which most MP4 files have, only the sound is
+  played: they are covered by patents. Films in pages cannot fill the screen.
+- Videos: subtitles that are inside of a film are not shown, and there is no choice between several sounds, no
+  other speed and no list of films to play one after the other. There is one window.
+- Browser: no AVIF pictures. Of colours that flow into each other, only the first is shown behind
   elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
   hand that are fully outside. Pictures that are part of the address (`data:`) are not shown.
-- Scripts: no canvas, WebSocket, workers, frames, and no events when the mouse only moves over
-  something. Questions of a page (`confirm`) are answered with no. `Content-Security-Policy` is not
-  read, and requests to other sites that would need to ask first (CORS preflight) are refused. Dates and
-  numbers are written in English. Checks against robots (Cloudflare, for example) do not let us in.
+- Scripts: no workers, `EventSource`, WebGL or Web Audio. Questions of a page (`confirm`) are answered
+  with no. Dates and numbers are written in English. `:focus` and `:active` never apply, and on pages that take
+  long to arrange `:hover` does not either. Of the headers of an answer, scripts see only the kind of its content.
+- Canvas: no filters or `letterSpacing`, about 30 pictures a second, and no touch events or held keys.
+- Sound and films in pages: MP3, AAC, FLAC, OGG Vorbis, Opus and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
+  and no other speed. At most 6 for each page.
+- Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
+  other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep
+  (`localStorage`) is lost with them. With `sandbox`, scripts run only if it says both `allow-scripts` and
+  `allow-same-origin`, and new tabs are opened only with `allow-popups-to-escape-sandbox`. Text in them is not found with Ctrl+F, and passwords in them are not offered.
+- `Content-Security-Policy`: `style` attributes and `<style>` are not checked, `sandbox` in it and reports are ignored. Checks against robots (Cloudflare, for example) do not let us in.
 - Large sites need more memory with scripts: with 128 MB some are shown without them. `scripts/run.sh`
   gives the machine 4 GB. They are slow in QEMU.
 - What a page keeps only in its memory, such as a game, is lost when it sleeps. Only the tabs
@@ -387,12 +436,14 @@ only passes unit tests does not count.
   and scripts cannot look into a chosen file, so sites that send files with scripts do not work yet.
 - Chinese, Arabic and emoji are missing everywhere.
 
-- Music plays no AAC or OGG files. There is no recording, and no sound in the
-  Browser. Lengths of some MP3 files are estimates.
+- Music plays no ALAC files, and "high efficiency" AAC files without their highest tones. There is no
+  recording. Lengths of some MP3 and AAC files are estimates. The codes of AAC
+  (`media/src/aac_codes.rs`) come from Symphonia, Mozilla Public License 2.0.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
   saved as a new one there. Contents above 1 MiB cannot go on, and are not shared by the clipboard.
-- Only single files can be sent, not folders. A transfer that was cut off starts from the beginning.
+- One file or folder is sent at a time. A transfer that was cut off goes on where it was within ten minutes, but
+  starts from the beginning if the receiving device was restarted.
 - IPv6 needs a router that lets computers make their own addresses; there is no DHCPv6. Packets that are too
   large for a part of the way are not made smaller, and nobody checks whether an address is taken (they are
   random, 62 bits long). The link between two devices uses IPv4.
@@ -404,7 +455,9 @@ only passes unit tests does not count.
 - The keyboard on the screen takes one finger at a time and suggests no words. In QEMU the mouse is the finger.
 - Keyboards: English, Hindi, German, French and Spanish. Other languages can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
-- Archives with a password, 7z and rar cannot be opened.
+- Archives in 7z or rar or with a password can be opened, but not made. Of rar, those with a password cannot be
+  opened, nor old ones (before version 5) that are packed as one ("solid"). Links in them are left out, and very
+  old names keep only their plain English letters.
 - One user. There are no separate accounts.
 - One lock guards the lists of the kernel (programs, messages, capabilities). What takes long is done without it:
   emptying memory, loading and clearing away programs, printing, random numbers; asking for the time needs

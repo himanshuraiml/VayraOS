@@ -1,7 +1,7 @@
 //! Style sheets: which rules there are, and to which elements they apply.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::OnceCell;
@@ -30,8 +30,10 @@ struct Simple {
     last: bool,
     counts: Vec<Count>,
     root: bool,
-    /// Something that is never so here, such as being under the mouse.
+    /// Something that is never so here, such as having been visited.
     never: bool,
+    /// The mouse is over it.
+    hover: bool,
     not: Vec<Simple>,
     /// One of each of these.
     any: Vec<Vec<Simple>>,
@@ -154,6 +156,8 @@ pub struct Sheet {
     text_index: [BTreeMap<String, Vec<u32>>; 3],
     /// `--name: value`, as far as they are for the whole page.
     pub variables: BTreeMap<String, String>,
+    /// Tag, id and one class of what may look different under the mouse.
+    hovers: BTreeSet<(String, String, String)>,
 }
 
 fn without_comments(text: &str) -> String {
@@ -317,6 +321,9 @@ impl Sheet {
             while !heads.is_empty() {
                 let end = find_outside(heads, b",").unwrap_or(heads.len());
                 if let Some(s) = selector(&heads[..end]).filter(|s| !s.parts.iter().any(|p| p.1.never)) {
+                    for (_, p) in s.parts.iter().filter(|p| p.1.has_hover()) {
+                        self.hovers.insert((p.tag.clone(), p.id.clone(), p.classes.first().cloned().unwrap_or_default()));
+                    }
                     let first = &s.parts[0].1;
                     let index = if first.text.is_some() { &mut self.text_index } else { &mut self.index };
                     let (which, name) = key(first);
@@ -329,6 +336,21 @@ impl Sheet {
                 heads = heads.get(end + 1..).unwrap_or("");
             }
         }
+    }
+
+    /// Whether any rule asks for the mouse.
+    pub fn has_hover(&self) -> bool {
+        !self.hovers.is_empty()
+    }
+
+    /// Whether something may look different because the mouse came to one of these or left it.
+    pub fn hover_matters(&self, doc: &Document, nodes: &[usize]) -> bool {
+        self.hovers.iter().any(|(tag, id, class)| {
+            nodes.iter().any(|n| {
+                let has = |name: &str, want: &str| doc.attr(*n, name).is_some_and(|v| v.split_ascii_whitespace().any(|w| w == want));
+                (tag.is_empty() || doc.tag(*n) == tag) && (id.is_empty() || doc.attr(*n, "id") == Some(id)) && (class.is_empty() || has("class", class))
+            })
+        })
     }
 
     /// All declarations for an element, the strongest last. Important ones follow the rest.
@@ -456,9 +478,16 @@ fn matches(parts: &[(Link, Simple)], doc: &Document, n: usize, steps: &mut u32) 
 }
 
 impl Simple {
+    fn has_hover(&self) -> bool {
+        self.hover || self.not.iter().chain(self.any.iter().flatten()).any(Simple::has_hover)
+    }
+
     fn matches(&self, doc: &Document, n: usize) -> bool {
         let tag = doc.tag(n);
         if !self.tag.is_empty() && self.tag != tag || self.root && tag != "html" {
+            return false;
+        }
+        if self.hover && !doc.over.contains(&n) {
             return false;
         }
         if self.never || self.not.iter().any(|s| s.matches(doc, n)) {
@@ -671,7 +700,8 @@ fn simple(text: &str, depth: usize) -> Option<(Simple, u32)> {
                         }
                         if name == "not" { s.not.append(&mut list) } else { s.any.push(list) }
                     }
-                    "hover" | "focus" | "active" | "focus-visible" | "focus-within" | "target" | "visited" => s.never = true,
+                    "hover" => s.hover = true,
+                    "focus" | "active" | "focus-visible" | "focus-within" | "target" | "visited" => s.never = true,
                     _ => return None,
                 }
             }

@@ -10,6 +10,7 @@ fn symbol(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Dir => "files",
         FileKind::Audio => "music",
+        FileKind::Film => "pictures",
         FileKind::Image => "pictures",
         FileKind::Archive => "archive",
         FileKind::Code => "terminal",
@@ -31,6 +32,9 @@ pub fn draw_entry_icon(c: &mut Canvas, r: Rect, kind: FileKind, size: i32, t: &T
     }
     // Lighter colors would hardly be seen on white.
     let accent = if t.is_light() { mix(0, color, 60) } else { color };
+    if kind == FileKind::Film {
+        return c.film(r, t.muted, accent);
+    }
     c.symbol(r, symbol(kind), t.muted, accent);
 }
 

@@ -112,7 +112,8 @@ pub struct Input<R> {
     escape: u8,
     /// Lines typed ahead of the program that will read them.
     typed: VecDeque<Vec<u8>>,
-    readers: VecDeque<(R, Reading)>,
+    /// Each with what the user is to see once it is its turn.
+    readers: VecDeque<(R, Reading, Vec<u8>)>,
     /// The shell is to complete a name: keys wait until it goes on reading.
     completing: bool,
     held: Vec<u8>,
@@ -165,11 +166,24 @@ impl<R> Input<R> {
     }
 
     pub fn read(&mut self, reader: R, what: Reading, backend: &mut impl Backend<Reader = R>) {
+        self.read_after(reader, what, b"", backend);
+    }
+
+    /// `prompt` is shown when what is typed next is for this reader: not while another one
+    /// still waits, or a secret would be given to that and shown.
+    pub fn read_after(&mut self, reader: R, what: Reading, prompt: &[u8], backend: &mut impl Backend<Reader = R>) {
         if self.readers.len() == MAX_READERS {
             return backend.dismiss(reader);
         }
-        self.readers.push_back((reader, what));
+        self.readers.push_back((reader, what, prompt.to_vec()));
+        self.prompt(backend);
         self.go_on(backend);
+    }
+
+    fn prompt(&mut self, backend: &mut impl Backend<Reader = R>) {
+        if let Some((.., prompt)) = self.readers.front_mut().filter(|r| !r.2.is_empty()) {
+            backend.echo(&core::mem::take(prompt));
+        }
     }
 
     /// The shell has completed a name with `insert` and reads on. `redraw`: something was
@@ -328,12 +342,13 @@ impl<R> Input<R> {
         if self.readers.front().is_none_or(|r| r.1 != Reading::Edit) {
             return;
         }
-        let Some((reader, _)) = self.readers.pop_front() else { return };
+        let Some((reader, ..)) = self.readers.pop_front() else { return };
         let (before, after) = self.edit.split_at(self.cursor);
         let mut text: String = before.iter().collect();
         text.push(TAB as char);
         text.extend(after);
         self.completing = backend.answer(reader, text.as_bytes());
+        self.prompt(backend);
     }
 
     fn insert(&mut self, text: &str, backend: &mut impl Backend<Reader = R>) {
@@ -405,7 +420,7 @@ impl<R> Input<R> {
 
     fn deliver(&mut self, backend: &mut impl Backend<Reader = R>) {
         while !self.typed.is_empty() && !self.readers.is_empty() {
-            let (reader, what) = self.readers.pop_front().expect("checked");
+            let (reader, what, _) = self.readers.pop_front().expect("checked");
             let line = match &self.typed[0][..] {
                 CANCEL if what != Reading::Edit => b"\n",
                 line => line,
@@ -414,6 +429,7 @@ impl<R> Input<R> {
             if backend.answer(reader, line) {
                 self.typed.pop_front();
             }
+            self.prompt(backend);
         }
     }
 }
@@ -709,6 +725,18 @@ mod tests {
         input.read(2, Reading::Line, &mut fake);
         typed(&mut input, &mut fake, &[PREVIOUS_LINE, b'\n']);
         assert_eq!(fake.answers[1], (2, b"\n".to_vec()));
+    }
+
+    #[test]
+    fn a_secret_is_asked_for_when_it_is_its_turn() {
+        let (mut input, mut fake) = (Input::new(), Fake::default());
+        input.read(2, Reading::Line, &mut fake);
+        input.read_after(3, Reading::Secret, b"Password: ", &mut fake);
+        typed(&mut input, &mut fake, b"ab");
+        assert_eq!(fake.shown, b"ab");
+        typed(&mut input, &mut fake, b"\npass\n");
+        assert_eq!(fake.shown, b"ab\nPassword: \n");
+        assert_eq!(fake.answers, [(2, b"ab\n".to_vec()), (3, b"pass\n".to_vec())]);
     }
 
     #[test]

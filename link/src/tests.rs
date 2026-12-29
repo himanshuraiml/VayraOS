@@ -154,6 +154,7 @@ fn messages_keep_their_meaning_and_nonsense_is_refused() {
         Message::Result(Kind::File, 1 << 30, Some("disk is full".into())),
         Message::Cancel(Kind::Clipboard),
         Message::Forget,
+        Message::Have { kind: Kind::Folder, number: 3, got: 1 << 33, sum: [9; 32] },
     ];
     for m in all {
         assert_eq!(Message::decode(&m.encode()), Some(m));
@@ -167,6 +168,51 @@ fn messages_keep_their_meaning_and_nonsense_is_refused() {
         assert_eq!(safe_name(bad), None);
     }
     assert_eq!(safe_name("My file.txt"), Some("My file.txt"));
+}
+
+#[test]
+fn folders_come_out_as_they_were_and_stay_where_they_belong() {
+    let files = [("a", None), ("a/empty", Some(vec![])), ("a/\u{928}", Some(vec![5; 3000])), ("z", Some(vec![1]))];
+    let mut stream = Vec::new();
+    for (path, data) in &files {
+        stream.extend(folder::head(path, data.as_ref().map(|d| d.len() as u64)).unwrap());
+        stream.extend(data.iter().flatten());
+    }
+    let unpack = |stream: &[u8], step: usize| -> Result<_, String> {
+        let (mut u, mut got) = (folder::Unpacker::default(), Vec::<(String, Option<Vec<u8>>)>::new());
+        for part in stream.chunks(step) {
+            u.push(part, |p| {
+                match p {
+                    folder::Part::Folder(name) => got.push((name.into(), None)),
+                    folder::Part::File(name) => got.push((name.into(), Some(Vec::new()))),
+                    folder::Part::Data(d) => got.last_mut().unwrap().1.as_mut().unwrap().extend_from_slice(d),
+                }
+                Ok(())
+            })?;
+        }
+        if u.is_complete() { Ok(got) } else { Err("not complete".into()) }
+    };
+    for step in [1, 7, 11, 4096] {
+        let got = unpack(&stream, step).unwrap();
+        assert!(got.iter().map(|g| (&*g.0, g.1.clone())).eq(files.iter().cloned()));
+    }
+    assert!(unpack(&stream[..stream.len() - 1], 100).is_err());
+    assert!(unpack(&[&stream[..], &[0]].concat(), 100).is_err());
+    for bad in ["", "..", "a/../../b", "/etc", "a//b", "a/", "a\nb", &"x/".repeat(40), &"x".repeat(1001)] {
+        assert_eq!(folder::head(bad, None), None);
+        let mut head = vec![0, bad.len() as u8, (bad.len() >> 8) as u8];
+        head.extend([0; 8]);
+        head.extend(bad.bytes());
+        assert!(unpack(&head, 5).is_err(), "{bad}");
+    }
+    // Nonsense ends as well.
+    for i in 0..stream.len().min(40) {
+        for bit in 0..8 {
+            let mut bad = stream.clone();
+            bad[i] ^= 1 << bit;
+            let _ = unpack(&bad, 9);
+        }
+    }
 }
 
 #[test]

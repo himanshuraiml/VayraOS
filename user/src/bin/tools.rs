@@ -108,16 +108,16 @@ fn main(_: u64) -> u32 {
 }
 
 const ZIP: &str = "usage: zip ARCHIVE FILE...";
-const UNZIP: &str = "usage: unzip [-l] [-o] ARCHIVE [FOLDER]   (-l lists, -o replaces files)";
+const UNZIP: &str = "usage: unzip [-l] [-o] [-P PASSWORD] ARCHIVE [FOLDER]   (-l lists, -o replaces files; also for 7z, rar and tar)";
 const TAR: &str = "usage: tar -c|-x|-t [-z] -f ARCHIVE [-C FOLDER] [FILE...]";
 
 fn archive_tool(name: &str, args: &[String]) -> Outcome {
     let mut args = args.iter().map(String::as_str);
     let (mut flags, mut names) = (String::new(), Vec::new());
-    let (mut archive, mut folder) = (None, None);
+    let (mut archive, mut folder, mut password) = (None, None, None);
     let (usage, allowed) = match name {
         "zip" => (ZIP, "r"),
-        "unzip" => (UNZIP, "lod"),
+        "unzip" => (UNZIP, "lodP"),
         _ => (TAR, "cxtzvfC"),
     };
     let mut is_first = true;
@@ -135,6 +135,7 @@ fn archive_tool(name: &str, args: &[String]) -> Outcome {
         for flag in own.chars() {
             match flag {
                 'f' => archive = Some(args.next().ok_or(usage)?),
+                'P' => password = Some(String::from(args.next().ok_or(usage)?)),
                 'C' | 'd' => folder = Some(args.next().ok_or(usage)?),
                 _ => flags.push(flag),
             }
@@ -169,7 +170,8 @@ fn archive_tool(name: &str, args: &[String]) -> Outcome {
     }
     let wanted: Vec<String> = names.iter().map(|n| n.trim_end_matches('/').into()).collect();
     if has('l') || has('t') {
-        for e in archives::list(&archive, &progress)?.iter().filter(|e| archives::is_wanted(&e.name, &wanted)) {
+        let all = with_password(password, |p| archives::list(&archive, p, &progress))?;
+        for e in all.iter().filter(|e| archives::is_wanted(&e.name, &wanted)) {
             let slash = if e.is_folder { "/" } else { "" };
             println!("{:>10}  {}{slash}", e.size, e.name);
         }
@@ -177,9 +179,20 @@ fn archive_tool(name: &str, args: &[String]) -> Outcome {
     }
     let to = full_path(folder.unwrap_or("."));
     // `tar` has always replaced files.
-    let count = archives::extract(&archive, &to, &wanted, has('o') || has('x'), &progress)?;
+    let replace = has('o') || has('x');
+    let count = with_password(password, |p| archives::extract(&archive, p, &to, &wanted, replace, &progress))?;
     println!("Extracted {count} file{} to {to}", if count == 1 { "" } else { "s" });
     Ok(())
+}
+
+/// Asks for a password if there is none and it is needed.
+fn with_password<T>(known: Option<String>, work: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
+    match work(known.as_deref().unwrap_or("")) {
+        Err(e) if known.is_none() && e.ends_with(archives::NEEDS_PASSWORD) => {
+            work(env::read_secret("Password: ").ok_or(e)?.trim_end_matches('\n'))
+        }
+        result => result,
+    }
 }
 
 /// Tools for text, which read files or what another program writes. Returns the status.

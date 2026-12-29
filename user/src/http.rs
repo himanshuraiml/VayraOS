@@ -5,11 +5,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub use new_os_hal::http::Url;
-pub use new_os_hal::http::{is_token, may_add, Extras, Form, Save};
+pub use new_os_hal::http::{is_token, may_add, Extras, Form, Save, Says};
 use new_os_hal::http::{parse_head, Head, HttpError};
 
 use crate::net::Stream;
 use crate::tls::{self, Secure};
+use crate::{Cap, Received, SysError, Wait, MAX_MESSAGE};
 
 const TIMEOUT_MS: u64 = 30_000;
 pub const MAX_REDIRECTS: usize = 8;
@@ -34,6 +35,59 @@ impl Connection {
             Self::Secure(s) => s.receive(out),
         }
     }
+}
+
+/// A connection that stays open after the first answer, in both directions.
+pub struct Open {
+    connection: Connection,
+    /// Received after the head of the answer.
+    rest: Vec<u8>,
+}
+
+impl Open {
+    /// Sends `request` and returns the head of the answer too.
+    pub fn new(url: &Url, request: &str) -> Result<(Self, String), String> {
+        let mut connection = connect(url, None)?;
+        connection.send(request.as_bytes())?;
+        let mut data = Vec::new();
+        loop {
+            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let rest = data.split_off(end + 4);
+                return Ok((Self { connection, rest }, String::from_utf8(data).map_err(|_| "the answer makes no sense")?));
+            }
+            if data.len() > 64 * 1024 || !connection.receive(&mut data)? {
+                return Err("the answer makes no sense".into());
+            }
+        }
+    }
+
+    pub fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        self.connection.send(data)
+    }
+
+    /// See [`Stream::receive_or`]; `true` with it if the connection has ended.
+    pub fn receive_or(&mut self, out: &mut Vec<u8>, other: Cap, buf: &mut [u8; MAX_MESSAGE], wait: Wait) -> Result<(Option<Received>, bool), String> {
+        if !self.rest.is_empty() {
+            out.append(&mut self.rest);
+            return Ok((None, false));
+        }
+        match &mut self.connection {
+            Connection::Secure(s) => s.receive_or(out, other, buf, wait),
+            Connection::Plain(s) => match s.receive_or(out, other, buf, wait) {
+                Err(SysError::TimedOut) => Ok((None, false)),
+                r => Ok((r.map_err(|e| format!("{e:?}"))?, s.has_ended())),
+            },
+        }
+    }
+}
+
+fn connect(url: &Url, authority: Option<&[u8]>) -> Result<Connection, String> {
+    let stream = Stream::connect(url.place(), url.port, TIMEOUT_MS).map_err(|e| e.to_string())?;
+    Ok(if url.secure {
+        Connection::Secure(Secure::connect(stream, url.place(), tls::config(authority)?)?)
+    } else {
+        Connection::Plain(stream)
+    })
 }
 
 pub struct Download {
@@ -91,12 +145,7 @@ pub fn ask(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extra
 /// Like [`ask`]. `part` gives the next part of a file of the form: its number, and from where on.
 pub fn ask_with(url: &Url, authority: Option<&[u8]>, compressed: bool, extras: &Extras, part: Part) -> Result<Download, String> {
     let at = |e: String| format!("{}: {e}", url.host);
-    let stream = Stream::connect(url.place(), url.port, TIMEOUT_MS).map_err(|e| at(e.to_string()))?;
-    let mut connection = if url.secure {
-        Connection::Secure(Secure::connect(stream, url.place(), tls::config(authority)?).map_err(at)?)
-    } else {
-        Connection::Plain(stream)
-    };
+    let mut connection = connect(url, authority).map_err(at)?;
     connection.send(url.request(compressed, extras).as_bytes()).map_err(at)?;
     if let Some(form) = &extras.form {
         send_form(form, &mut connection, part).map_err(at)?;

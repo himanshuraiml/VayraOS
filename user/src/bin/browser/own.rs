@@ -151,7 +151,7 @@ impl Browser {
     /// Whether the page that is shown was made by the Browser itself.
     pub fn is_own(&self) -> bool {
         let address = &self.tab.history[self.tab.at].address;
-        self.tab.view.url.is_none() && (address.is_empty() || address.starts_with(OWN))
+        self.around.is_empty() && self.tab.view.url.is_none() && (address.is_empty() || address.starts_with(OWN))
     }
 
     /// Follows a link that only works on pages of the Browser. `false` if it is another one.
@@ -279,7 +279,7 @@ impl Browser {
 
     /// Remembers what is in the form of a field or button, to ask whether to save it.
     pub fn note_password(&mut self, node: usize) {
-        let Some(url) = &self.tab.view.url else { return };
+        let Some(url) = self.tab.view.url.as_ref().filter(|_| self.around.is_empty()) else { return };
         let view = &self.tab.view;
         let doc = &view.doc;
         let kind = doc.field_kind(node).to_ascii_lowercase();
@@ -479,10 +479,14 @@ impl Browser {
 
     /// What is to be marked in the text of the page: for each item the parts and their color.
     pub fn marks(&mut self, view: Rect) -> BTreeMap<usize, Vec<(Range<usize>, u32)>> {
-        self.update_find();
+        // Only the outermost page is searched.
+        let finds = self.around.is_empty();
+        if finds {
+            self.update_find();
+        }
         self.check_selection();
         let mut marks: BTreeMap<usize, Vec<(Range<usize>, u32)>> = BTreeMap::new();
-        if self.find.is_none() && self.tab.selected.is_none() {
+        if !(finds && self.find.is_some()) && self.tab.selected.is_none() {
             return marks;
         }
         let (words, page) = self.tab.view.words();
@@ -494,7 +498,7 @@ impl Browser {
         if let Some(s) = &self.tab.selected {
             add(&s.range, SELECTED);
         }
-        if let Some(find) = &self.find {
+        if let Some(find) = self.find.as_ref().filter(|_| finds) {
             for (i, range) in find.found.iter().enumerate() {
                 add(range, if i == find.now { FOUND_NOW } else { FOUND });
             }
@@ -543,6 +547,13 @@ impl Browser {
 
     /// Lets the user choose a file for a field of the page.
     pub fn choose_file(&mut self, node: usize) {
+        // One that is busy may ask long after the click, when the user is about to choose a
+        // file for another page.
+        if !self.has_focus() {
+            return;
+        }
+        // Only one can be meant: a page that asked before must not get this file.
+        self.tabs.iter_mut().chain(self.around.iter_mut().map(|a| &mut a.0)).chain([&mut self.tab]).for_each(crate::Tab::forget_choosing);
         self.tab.choosing = Some(self.tab.view.keys[node]);
         // Else the page could go to sleep meanwhile.
         self.tab.unique = true;

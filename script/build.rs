@@ -1,9 +1,10 @@
-//! Compiles the engine. On VayraOS there is no C library: `c/libc` has the little it needs.
+//! Compiles the engine. On VayraOS there is no C library: `clib` has the little it needs.
 
 use std::env;
 
 fn main() {
     println!("cargo:rerun-if-changed=c");
+    println!("cargo:rerun-if-changed=../clib/c");
     println!("cargo:rerun-if-changed=quickjs");
     println!("cargo:rustc-check-cfg=cfg(vayra)");
     // Programs for a PC are built with the tools for Linux (see `kernel/build.rs`).
@@ -26,11 +27,12 @@ fn main() {
         build
             .flag("-U__linux__")
             .flag("-U__gnu_linux__")
-            .file("c/libc/libc.c")
-            .include("c/libc")
+            .include("../clib/c")
+            .include("c/freertos")
             .flag("-include")
-            .flag("c/libc/vayra.h")
+            .flag("../clib/c/vayra.h")
             .flag("-ffreestanding")
+            .define("VS_NO_MALLOC", None)
             // No threads and no shared memory between scripts.
             .define("QJS_FREERTOS", None);
     }

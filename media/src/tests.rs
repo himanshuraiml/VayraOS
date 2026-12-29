@@ -277,3 +277,318 @@ fn damaged_flac_files_and_tags() {
         }
     }
 }
+
+const TONE: &[u8] = include_bytes!("samples/tone.ogg");
+const CLICKS: &[u8] = include_bytes!("samples/clicks.ogg");
+const SIX: &[u8] = include_bytes!("samples/six.ogg");
+
+/// Without changing the rate.
+fn raw(data: &[u8]) -> Vec<Pair> {
+    let mut s = open(data).unwrap();
+    let Decoder::Vorbis(d) = &mut s.decoder else { panic!("not Vorbis") };
+    let mut out = Vec::new();
+    while d.read(&mut s.source, &mut out).unwrap() {}
+    out
+}
+
+#[test]
+fn ogg_files_sound_as_with_other_programs() {
+    // Made with ffmpeg. Short and long blocks follow each other in it.
+    let other = include_bytes!("samples/clicks.pcm").chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]));
+    let own = raw(CLICKS);
+    assert_eq!(own.len(), other.len());
+    let most = own.iter().zip(other).map(|(a, b)| (a[0] as i32 - b as i32).abs()).max().unwrap();
+    assert!(most <= 2, "{most}");
+    assert!(own.iter().any(|p| p[0].abs() > 3000));
+
+    let mut s = open(TONE).unwrap();
+    let all = rest(&mut s);
+    assert!(all.len().abs_diff(3 * RATE as usize) <= 20, "{}", all.len());
+    assert!(s.length().unwrap().abs_diff(all.len() as u64) <= 20);
+    let part = &all[RATE as usize / 2..RATE as usize * 5 / 2];
+    assert!(close(tone(part, 0, 440.0), 0.5) && close(tone(part, 1, 660.0), 0.5));
+    assert!(tone(part, 0, 660.0) < 0.01 && tone(part, 1, 440.0) < 0.01);
+
+    // Left, middle, right, and three that are not used.
+    let six = rest(&mut open(SIX).unwrap());
+    let level = |c, f| tone(&six, c, f);
+    assert!(level(0, 300.0) > 0.05 && level(0, 500.0) < 0.005 && level(1, 500.0) > 0.05 && level(1, 300.0) < 0.005);
+    assert!(close(level(0, 400.0), level(0, 300.0) * 0.7) && level(0, 700.0) < 0.005);
+}
+
+const M4A: &[u8] = include_bytes!("samples/tone.m4a");
+const RICH: &[u8] = include_bytes!("samples/rich.m4a");
+const ADTS: &[u8] = include_bytes!("samples/tone.aac");
+const SIX_M4A: &[u8] = include_bytes!("samples/six.m4a");
+
+#[test]
+fn aac_files_sound_as_with_other_programs() {
+    // The first channel, made with ffmpeg. Sudden sounds, noise and tones are in it.
+    let other: Vec<i16> = include_bytes!("samples/rich.pcm").chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let own = rest(&mut open(RICH).unwrap());
+    assert!(own.len() >= 24_000 && own.len() <= other.len(), "{} {}", own.len(), other.len());
+    let most = own.iter().zip(&other).map(|(a, b)| (a[0] as i32 - *b as i32).abs()).max().unwrap();
+    assert!(most <= 2, "{most}");
+    assert!(own.iter().any(|p| p[0].abs() > 3000));
+
+    for (data, exact) in [(M4A, true), (ADTS, false)] {
+        let mut s = open(data).unwrap();
+        let all = rest(&mut s);
+        assert!(all.len().abs_diff(3 * RATE as usize) <= if exact { 20 } else { 3000 }, "{}", all.len());
+        assert!(s.length().unwrap().abs_diff(all.len() as u64) <= if exact { 20 } else { 3000 });
+        let part = &all[RATE as usize / 2..RATE as usize * 5 / 2];
+        assert!(close(tone(part, 0, 440.0), 0.5) && close(tone(part, 1, 660.0), 0.5));
+        assert!(tone(part, 0, 660.0) < 0.01 && tone(part, 1, 440.0) < 0.01);
+    }
+    let six = rest(&mut open(SIX_M4A).unwrap());
+    let level = |c, f| tone(&six, c, f);
+    assert!(level(0, 300.0) > 0.05 && level(0, 500.0) < 0.005 && level(1, 500.0) > 0.05 && level(1, 300.0) < 0.005);
+    assert!(close(level(0, 400.0), level(0, 300.0) * 0.7) && level(0, 700.0) < 0.005);
+
+    let tags = tags(&mut File(M4A.to_vec()));
+    assert_eq!((&*tags.title, &*tags.artist, &*tags.album), ("Ein St\u{FC}ck", "Somebody", "हिन्दी"));
+    assert!(tags.picture.starts_with(b"\x89PNG"));
+    let alac = open(include_bytes!("samples/alac.m4a")).err().unwrap();
+    assert!(alac.contains("alac, only AAC"), "{alac}");
+}
+
+#[test]
+fn aac_files_go_on_anywhere() {
+    let whole = rest(&mut open(M4A).unwrap());
+    for to in [0, 20_000, 70_000, 143_000, 10_000_000] {
+        let mut s = open(M4A).unwrap();
+        s.seek(to);
+        let at = s.position() as usize;
+        let part = rest(&mut s);
+        assert!(at.abs_diff((to as usize).min(whole.len())) <= 2, "{to}: {at}");
+        assert!(part.len().abs_diff(whole.len() - at) <= 2, "{to}: {}", part.len());
+    }
+    // Without a table, the place is only about right.
+    let mut s = open(ADTS).unwrap();
+    s.seek(96_000);
+    assert!(rest(&mut s).len().abs_diff(51_000) < 6000);
+}
+
+/// Damage at any place: reading ends, and never needs a lot of memory.
+#[test]
+fn places_behind_the_end_of_a_file() {
+    let mut bad = M4A.to_vec();
+    let find = |data: &[u8], name: &[u8]| data.windows(4).rposition(|w| w == name).unwrap();
+    // Each of these gets four bytes longer.
+    for name in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stco"] {
+        let at = find(&bad, name);
+        let size = u32::from_be_bytes(bad[at - 4..at].try_into().unwrap()) + 4;
+        bad[at - 4..at].copy_from_slice(&size.to_be_bytes());
+    }
+    let at = find(&bad, b"stco");
+    bad[at..at + 4].copy_from_slice(b"co64");
+    bad.splice(at + 12..at + 16, [0xFF; 8]);
+    for last in [0xF0, 0xFF] {
+        bad[at + 19] = last;
+        let mut s = open(&bad).unwrap();
+        assert!(!matches!(s.read(&mut Vec::new()), Ok(true)));
+    }
+}
+
+#[test]
+fn damaged_aac_files() {
+    let mut n = 7u64;
+    let mut random = |most: usize| {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 33) as usize % most
+    };
+    for data in [M4A, RICH, ADTS, SIX_M4A] {
+        // The tables of an M4A file are at its end.
+        let tables = data.windows(4).rposition(|w| w == b"moov").unwrap_or(0);
+        for round in 0..200 {
+            let mut bad = data.to_vec();
+            for _ in 0..1 + round % 20 {
+                let at = if round % 2 == 0 { tables + random(data.len() - tables) } else { random(data.len()) };
+                bad[at] = random(256) as u8;
+            }
+            if round % 10 == 0 {
+                bad.truncate(random(data.len()));
+            }
+            tags(&mut File(bad.clone()));
+            if let Ok(mut s) = open(&bad) {
+                s.seek(s.length().unwrap_or(0) / 2);
+                let mut out = Vec::new();
+                for _ in 0..400 {
+                    out.clear();
+                    if !s.read(&mut out).unwrap_or(false) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ogg_files_go_on_anywhere() {
+    let whole = rest(&mut open(TONE).unwrap());
+    for to in [0, 20_000, 70_000, 143_000, 10_000_000] {
+        let mut s = open(TONE).unwrap();
+        s.seek(to);
+        let at = s.position();
+        assert!(at <= to && to.min(144_000) - at < 48_000 * 2, "{to}: {at}");
+        let left = rest(&mut s).len() as u64;
+        assert!(left.abs_diff(whole.len() as u64 - at) < 5000, "{to}: {at} {left}");
+    }
+}
+
+#[test]
+fn what_ogg_files_say_and_others_in_them() {
+    let of = |data: &[u8]| tags(&mut File(data.to_vec()));
+    let t = of(TONE);
+    assert_eq!((&*t.title, &*t.artist, &*t.album), ("Ein Stück", "Somebody", "हिन्दी"));
+    let opus = include_bytes!("samples/opus.ogg");
+    assert!(open(opus).err().unwrap().contains("Opus"));
+}
+
+#[test]
+fn damaged_ogg_files() {
+    let mut seed = 9u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for round in 0..600 {
+        let mut data = [TONE, CLICKS, SIX][round % 3].to_vec();
+        for _ in 0..1 + random() % 5 {
+            let at = random() % if round % 2 == 0 { 4500 } else { data.len() };
+            data[at] = random() as u8;
+        }
+        if round % 5 == 0 {
+            data.truncate(random() % data.len());
+        }
+        if round % 4 != 0 {
+            crate::ogg::repair(&mut data); // Or pages with changes would be left out.
+        }
+        tags(&mut File(data.clone()));
+        if let Ok(mut s) = open(&data) {
+            rest(&mut s);
+            s.seek(random() as u64 % 200_000);
+            rest(&mut s);
+        }
+    }
+}
+
+const FILM_WEBM: &[u8] = include_bytes!("samples/film.webm");
+const FILM_MP4: &[u8] = include_bytes!("samples/film.mp4");
+/// Does not say how long it or its parts are, as if it was still being recorded.
+const LIVE: &[u8] = include_bytes!("samples/live.webm");
+
+fn packets(movie: &mut Movie, file: &mut File) -> Vec<Packet> {
+    core::iter::from_fn(|| movie.next(file).unwrap()).take(1000).collect()
+}
+
+#[test]
+fn films_give_their_pictures() {
+    // Time, size and place of some as ffprobe says them; those in `LIVE` have other places there.
+    let films = [
+        (FILM_WEBM, Codec::Vp9, Some(3003), [(3, 895, true), (503, 119, false), (1003, 909, true), (2503, 154, false)]),
+        (FILM_MP4, Codec::Av1, Some(3000), [(0, 319, true), (500, 36, false), (1000, 321, true), (2500, 36, false)]),
+        (LIVE, Codec::Vp8, None, [(0, 914, true), (500, 160, false), (1000, 914, true), (2500, 182, false)]),
+    ];
+    for (data, codec, length, some) in films {
+        let mut file = File(data.to_vec());
+        let mut movie = Movie::open(&mut file).unwrap().unwrap();
+        assert_eq!((movie.codec, movie.size, movie.length), (codec, (64, 36), length));
+        let all = packets(&mut movie, &mut file);
+        assert_eq!(all.len(), 30);
+        for (i, (time, len, is_key)) in [0, 5, 10, 25].into_iter().zip(some) {
+            assert_eq!((all[i].time, all[i].len, all[i].is_key), (time, len, is_key));
+        }
+        for (to, first) in [(0, 0), (2, 0), (999, 0), (1003, 10), (1700, 10), (2100, 20), (9000, 20), (1200, 10)] {
+            movie.seek(&mut file, to).unwrap();
+            assert_eq!(packets(&mut movie, &mut file), all[first..], "{codec:?} from {to}");
+        }
+    }
+    let place = |data: &[u8], i: usize| {
+        let mut file = File(data.to_vec());
+        packets(&mut Movie::open(&mut file).unwrap().unwrap(), &mut file)[i].at
+    };
+    assert_eq!([place(FILM_MP4, 0), place(FILM_MP4, 25)], [162, 11908]);
+}
+
+#[test]
+fn the_first_pictures_come_with_what_describes_them() {
+    let mut file = File(FILM_MP4.to_vec());
+    let mut movie = Movie::open(&mut file).unwrap().unwrap();
+    let all = packets(&mut movie, &mut file);
+    let [first, second] = [0, 1].map(|i| movie.load(&mut file, &all[i]).unwrap());
+    // A "sequence header", and then the packet itself.
+    assert!(first[0] == 0x0A && first.len() > 319 && first.ends_with(&FILM_MP4[162..162 + 319]));
+    assert_eq!(second.len(), all[1].len);
+}
+
+#[test]
+fn other_films_are_refused_and_music_has_no_pictures() {
+    let open = |data: &[u8]| Movie::open(&mut File(data.to_vec())).map(|m| m.is_some());
+    assert!(open(include_bytes!("samples/h264.mp4")).unwrap_err().contains("H.264"));
+    for data in [M4A, TONE, FLAC[0].1, SAMPLES[0].1] {
+        assert_eq!(open(data), Ok(false));
+    }
+    assert!(super::tests::open(LIVE).err().unwrap().contains("Opus"));
+}
+
+#[test]
+fn the_sound_of_films_is_that_of_the_file_it_came_from() {
+    let whole = rest(&mut open(FILM_WEBM).unwrap());
+    let own = rest(&mut open(TONE).unwrap());
+    let same = whole.iter().zip(&own).filter(|(a, b)| a == b).count();
+    assert!(same + 1000 > own.len(), "{same} of {}", own.len());
+    assert!((0.4..0.6).contains(&tone(&rest(&mut open(FILM_MP4).unwrap()), 0, 440.0)));
+    for to in [0, 30_000, 100_000] {
+        let mut s = open(FILM_WEBM).unwrap();
+        s.seek(to);
+        assert!(s.position().abs_diff(to) < 3000, "{to}: {}", s.position());
+        let from = s.position() as usize;
+        let after = rest(&mut s);
+        // The times are only as exact as a millisecond.
+        let fits = (0..200).any(|shift| (0..3000).all(|i| after[2000 + i][0].abs_diff(own[(from + 1900 + shift + i).min(own.len() - 1)][0]) < 700));
+        assert!(fits, "{to}");
+    }
+}
+
+#[test]
+fn damaged_films() {
+    let mut n = 11u64;
+    let mut random = |most: usize| {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 33) as usize % most
+    };
+    for data in [FILM_WEBM, FILM_MP4, LIVE] {
+        // What describes them is at one end.
+        for round in 0..1000 {
+            let mut bad = data.to_vec();
+            for _ in 0..1 + round % 20 {
+                let at = match round % 3 {
+                    0 => random(700),
+                    1 => data.len() - 1 - random(2500),
+                    _ => random(data.len()),
+                };
+                bad[at] = random(256) as u8;
+            }
+            if round % 10 == 0 {
+                bad.truncate(random(data.len()));
+            }
+            let mut file = File(bad);
+            let Ok(Some(mut movie)) = Movie::open(&mut file) else { continue };
+            for to in [0, 1500, u64::MAX] {
+                let _ = movie.seek(&mut file, to);
+                for _ in 0..40 {
+                    let Ok(Some(packet)) = movie.next(&mut file) else { break };
+                    assert!(movie.load(&mut file, &packet).unwrap().len() <= data.len() + 100);
+                }
+            }
+            if let Ok(mut s) = open(&file.0) {
+                s.seek(s.length().unwrap_or(0) / 2);
+                let _ = (0..200).take_while(|_| s.read(&mut Vec::new()).unwrap_or(false)).count();
+            }
+        }
+    }
+}

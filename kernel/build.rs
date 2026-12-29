@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 28] = [
+const APPS: [&str; 33] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
-    "linkd", "link", "browser", "webload", "webscript", "soundd", "play", "music", "view",
-    "archive", "setup",
+    "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "decoder", "soundd", "play", "music", "video", "view",
+    "archive", "unrar", "setup",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 26] = [
@@ -74,6 +74,11 @@ fn main() {
     println!("cargo:rerun-if-changed=../user");
     println!("cargo:rerun-if-changed=../abi/src");
     println!("cargo:rerun-if-changed=../hal/src");
+    println!("cargo:rerun-if-changed=../archive/src");
+    println!("cargo:rerun-if-changed=../clib");
+    println!("cargo:rerun-if-changed=../rar");
+    println!("cargo:rerun-if-changed=../video");
+    println!("cargo:rerun-if-changed=../opus");
     println!("cargo:rerun-if-changed=../vault/src");
     println!("cargo:rerun-if-changed=../link/src");
     println!("cargo:rerun-if-changed=../web/src");

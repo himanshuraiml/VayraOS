@@ -75,6 +75,15 @@ fn bad_scripts() {
     assert_eq!(e.tell(0, "still there").as_deref(), Some("1:still therenull"));
 }
 
+/// They have no form, but a width.
+struct Letters;
+
+impl vayra_picture::canvas::Letters for Letters {
+    fn text(&mut self, text: &str, _: &vayra_picture::canvas::Font, _: &mut dyn FnMut(vayra_picture::canvas::Piece)) -> f32 {
+        text.chars().count() as f32 / 2.0
+    }
+}
+
 /// What a Browser would do, as far as it is needed here.
 #[derive(Default)]
 struct World {
@@ -85,6 +94,9 @@ struct World {
     names: Names,
     part: String,
     files: Vec<(&'static str, &'static str)>,
+    boards: vayra_picture::canvas::Boards,
+    /// Beginnings of what the policy refuses.
+    refused: Vec<&'static str>,
 }
 
 struct Tab(Rc<RefCell<World>>, Instant);
@@ -103,7 +115,24 @@ impl Host for Tab {
             ask::NAMES => w.names = Names::new(text),
             ask::RESOLVE => return text.split_once('\0').and_then(|(_, name)| w.names.find(name)).or_else(|| text.split_once('\0').map(|(_, name)| format!("https://a.com/{}", name.trim_start_matches("./")))),
             ask::LOG => w.log.push(text.into()),
+            ask::ALLOWED => {
+                let refused = w.refused.iter().any(|r| text.replace('\0', "|").starts_with(r));
+                return Some(String::from(if refused || text == "any" && !w.refused.is_empty() { "0" } else { "1" }));
+            }
             ask::RANDOM => return Some("5a".repeat(text.parse().unwrap())),
+            ask::DRAW => w.boards.draw(text, &mut Letters, &mut || false),
+            ask::BOARD => return match text.split('\0').collect::<Vec<_>>()[..] {
+                ["show", ..] => {
+                    w.asked.push((what, text.replace('\0', "|")));
+                    None
+                }
+                ["png", _] => Some("\u{89}PNG".into()),
+                ["decode", id, _] => {
+                    let fits = w.boards.set(id.parse().unwrap(), vayra_picture::Picture { pixels: alloc::vec![0xFF01_0203; 6], w: 3, h: 2 });
+                    fits.then(|| "3 2".into())
+                }
+                _ => w.boards.answer(text, &mut Letters),
+            },
             _ => w.asked.push((what, text.replace('\0', "|"))),
         }
         None
@@ -132,11 +161,15 @@ struct Page {
 
 impl Page {
     fn with(html: &str, files: &[(&'static str, &'static str)]) -> Self {
-        let world = Rc::new(RefCell::new(World { files: files.to_vec(), ..World::default() }));
+        Self::in_world(html, World { files: files.to_vec(), ..World::default() })
+    }
+
+    fn in_world(html: &str, world: World) -> Self {
+        let world = Rc::new(RefCell::new(world));
         let engine = Engine::new(Box::new(Tab(world.clone(), Instant::now())), 32 << 20, 256 << 10, DOM);
         let mut page = Self { engine: engine.unwrap_or_else(|| panic!("{:?}", world.borrow().log)), world };
         let doc = vayra_web::Document::parse_with_comments(html).to_records();
-        page.tell(tell::START, &format!("https://a.com/dir/page?q=1\01000\0600\01\0old\0kept\0{doc}"));
+        page.tell(tell::START, &format!("https://a.com/dir/page?q=1\01000\0600\00\01\0old\0kept\0{doc}"));
         page.tell(tell::RUN, "");
         page
     }
@@ -295,9 +328,9 @@ fn loading() {
         s = document.createElement('script'); s.src = '/one.js'; s.onload = () => console.log('loaded'); document.head.appendChild(s)</script>",
         &[("https://a.com/one.js", "console.log('one', document.currentScript?.src)"), ("https://a.com/two.js", "export const two = 2"), ("https://a.com/dir/three.js", "console.log('three')")],
     );
-    assert_eq!(p.asked(ask::FETCH), ["1|POST|https://a.com/api|same-origin|2|x-a|b|content-type|text/plain;charset=UTF-8|{\"a\":1}", "2|GET|https://a.com/dir/data|same-origin|0|"]);
-    p.tell(tell::ANSWER, "1\0200\0application/json\0https://a.com/api\0{\"ok\": true}");
-    p.tell(tell::ANSWER, "2\0404\0text/plain\0https://a.com/dir/data\0no");
+    assert_eq!(p.asked(ask::FETCH), ["1|POST|https://a.com/api|same-origin|2|x-a|b|content-type|text/plain;charset=UTF-8|t|{\"a\":1}", "2|GET|https://a.com/dir/data|same-origin|0|t|"]);
+    p.tell(tell::ANSWER, "1\0200\0application/json\0https://a.com/api\0t\0{\"ok\": true}");
+    p.tell(tell::ANSWER, "2\0404\0text/plain\0https://a.com/dir/data\0t\0no");
     p.wait();
     let log = p.log();
     for line in ["one https://a.com/one.js", "2 https://a.com/dir/page?q=1", "three", "gone", "true json", "404 no", "loaded"] {
@@ -348,7 +381,7 @@ fn what_large_libraries_use() {
         const s = new CSSStyleSheet(); s.replaceSync(':host { color: red } :host(.big) b { color: blue }');
         const x = document.getElementById('x').attachShadow({ mode: 'open' }); x.innerHTML = '<b>in</b>'; x.adoptedStyleSheets = [s];
         const d = new CSSStyleSheet(); document.adoptedStyleSheets = [d]; d.insertRule('p { color: green }');
-        new WebSocket('wss://a.com/').onclose = (e) => console.log('closed', e.code);
+        new EventSource('/events').onclose = (e) => console.log('closed', e.code);
         </script>", &[("https://a.com/l.js", "export const a = 1"), ("https://a.com/p/b.js", "export default 2")]);
     p.wait();
     assert_eq!(p.log(), "5 a<!--x-->b<!---->c\n3 8\n3\nclosed 1006");
@@ -368,4 +401,199 @@ fn hostile_pages() {
     let mut p = Page::new("<script>for (;;) document.body.append(document.createElement('p'))</script>ok");
     assert!(!p.log().is_empty());
     p.tell(tell::TIMERS, "");
+}
+
+#[test]
+fn the_mouse_moves() {
+    let mut p = Page::new("<div id=a><p id=b>1<p id=c>2</div><div id=d>3</div><script>
+        for (const t of ['mouseover', 'mouseout', 'mousemove']) document.addEventListener(t, (e) => console.log(t.slice(5), e.target.id, e.relatedTarget?.id));
+        for (const id of ['a', 'b']) for (const t of ['mouseenter', 'mouseleave']) document.getElementById(id).addEventListener(t, (e) => console.log(t.slice(5), e.target.id, e.clientX));
+        document.getElementById('d').onpointerenter = () => console.log('pointer', document.querySelectorAll(':hover').length);</script>");
+    let mut go = |id: &str| {
+        let key = p.key(id);
+        p.tell(tell::MOVE, &format!("{key}\05\06"));
+        core::mem::take(&mut p.world.borrow_mut().log).join(", ")
+    };
+    assert_eq!(go("b"), "over b undefined, enter a 5, enter b 5, move b undefined");
+    assert_eq!(go("b"), "move b undefined");
+    assert_eq!(go("c"), "out b c, leave b 5, over c b, move c undefined");
+    assert_eq!(go("d"), "out c d, leave a 5, over d c, pointer 3, move d undefined");
+    p.tell(tell::MOVE, "");
+    assert_eq!(p.log(), "out d undefined");
+}
+
+#[test]
+fn what_the_page_forbids() {
+    let html = "<script>console.log('inline')</script><script nonce=n>console.log('nonce');
+        for (const f of [() => eval('1'), () => new Function('1'), () => (async () => {}).constructor('1'), () => (() => {}).constructor('1')]) try { console.log(f()) } catch (e) { console.log(e.name) }
+        setTimeout('console.log(\"text\")', 0); const s = document.createElement('script'); s.src = '/one.js'; s.onerror = () => console.log('error'); document.head.append(s); console.log(document.links[1].href);</script>
+        <script src=/one.js></script><base href=https://evil.com/><button id=b onclick='console.log(1)'>x</button><a id=l href='javascript:console.log(2)'>y</a><a id=x href=/x>z</a>";
+    let refused = Vec::from(["text|console.log('inline')", "eval", "handler", "script|https://a.com/one.js", "base"]);
+    let mut p = Page::in_world(html, World { files: Vec::from([("https://a.com/one.js", "console.log('one')")]), refused, ..World::default() });
+    p.wait();
+    p.click("b");
+    p.click("l");
+    let log: Vec<String> = p.world.borrow().log.iter().filter(|l| !l.starts_with("refused")).cloned().collect();
+    assert_eq!(log, ["nonce", "EvalError", "EvalError", "EvalError", "EvalError", "https://a.com/x", "error"]);
+    assert!(p.asked(ask::WANT).is_empty());
+    // What the page writes is part of the page, not something that a trusted script added.
+    let refused = Vec::from(["script|https://a.com/one.js||0"]);
+    let html = "<script>document.write('<script src=/one.js></' + 'script>'); const s = document.createElement('script'); s.src = '/one.js?2'; document.head.append(s)</script>";
+    assert_eq!(Page::in_world(html, World { refused, ..World::default() }).asked(ask::WANT), ["https://a.com/one.js?2"]);
+}
+
+#[test]
+fn bytes_of_any_kind() {
+    let mut p = Page::new("<script>const hex = (b) => [...new Uint8Array(b)].map((b) => b.toString(16).padStart(2, 0)).join('');
+        const d = new Uint8Array([0, 128, 255, 65]);
+        fetch('/b', { method: 'POST', body: d }).then(async (r) => { const c = r.clone(); console.log(hex(await r.arrayBuffer()), (await c.blob()).size) });
+        const f = new FormData(); f.append('a', 'x'); f.append('b', new File([d, 'é'], 'n.bin')); fetch('/f', { method: 'POST', body: f });
+        const x = new XMLHttpRequest(); x.open('GET', '/x'); x.responseType = 'arraybuffer'; x.onload = () => console.log('xhr', hex(x.response)); x.send();
+        const t = new TextDecoder(); console.log(t.decode(new Uint8Array([0xE2, 0x82]), { stream: true }) + t.decode(new Uint8Array([0xAC])), new TextDecoder('latin1').decode(d.subarray(1, 3)), hex(new TextEncoder().encode('é\\0')));
+        fetch(URL.createObjectURL(new Blob([d]))).then((r) => r.arrayBuffer()).then((b) => console.log('blob', hex(b))); new Blob(['aé', d]).slice(1, 4).arrayBuffer().then((b) => console.log('part', hex(b)));</script>");
+    let asked = p.asked(ask::FETCH);
+    assert_eq!(asked[0], "1|POST|https://a.com/b|same-origin|0|b||\u{80}\u{ff}A");
+    assert!(asked[1].contains("|b|----") && asked[1].contains("filename=\"n.bin\"") && asked[1].contains("|\u{80}\u{ff}A\u{c3}\u{a9}\r\n"), "{asked:?}");
+    p.tell(tell::ANSWER, "1\0200\0x/y\0https://a.com/b\0b\0\0\u{ff}\0\0");
+    p.tell(tell::ANSWER, "3\0200\0x/y\0https://a.com/x\0b\0\u{80}\0");
+    p.wait();
+    assert_eq!(p.log(), "€ \u{80}\u{ff} c3a900\npart c3a900\nblob 0080ff41\n00ff0000 4\nxhr 8000");
+}
+
+#[test]
+fn connections_that_stay_open() {
+    let mut p = Page::new("<script>const s = new WebSocket('/live?x', ['a', 'b']); s.binaryType = 'arraybuffer'; try { s.send('') } catch (e) { console.log(e.name) }
+        s.onopen = () => { console.log('open', s.protocol, s.readyState); s.send('hé\\0'); s.send(new Uint8Array([0, 200])) };
+        s.onmessage = (e) => console.log(typeof e.data === 'string' ? e.data.length : [...new Uint8Array(e.data)], e.origin);
+        s.onerror = () => console.log('error'); s.onclose = (e) => console.log('close', e.code, e.reason, e.wasClean, s.readyState);
+        for (const bad of ['ftp://a', '/x#y', 'http://']) try { new WebSocket(bad) } catch (e) { console.log(bad, e.name) }
+        const t = new WebSocket('ws://b.com/'); t.close(3001, 'done'); try { t.close(1) } catch (e) { console.log(e.name) } t.onclose = (e) => console.log('t', e.code);</script>");
+    p.tell(tell::SOCKET, "1\0open\0b");
+    p.tell(tell::SOCKET, "1\0text\0a\0b");
+    p.tell(tell::SOCKET, "1\0data\0\0\u{ff}");
+    p.tell(tell::SOCKET, "1\0close\04000\01\0bye");
+    p.tell(tell::SOCKET, "2\0close\01006\00\0");
+    p.tell(tell::SOCKET, "1\0text\0late");
+    assert_eq!(p.asked(ask::SOCKET), ["1|open|wss://a.com/live?x|a, b", "2|open|ws://b.com/|", "2|close|3001|done", "1|text|hé|", "1|data||\u{c8}"]);
+    assert_eq!(p.log(), "InvalidStateError\nftp://a SyntaxError\n/x#y SyntaxError\nhttp:// SyntaxError\nInvalidAccessError\nopen b 1\n3 wss://a.com\n[0,255] wss://a.com\nclose 4000 bye true 3\nt 1006");
+}
+
+#[test]
+fn canvas() {
+    let html = "<canvas id=c width=20 height=10></canvas>";
+    let with = |s: &str| says(html, &format!("const c = document.querySelector('canvas'), x = c.getContext('2d'); const at = (a, b) => [...x.getImageData(a, b, 1, 1).data].join(); {s}"));
+    assert_eq!(with("x.fillStyle = 'red'; x.fillRect(1, 1, 2, 2); console.log(at(1, 1), at(0, 0), x.fillStyle, x.canvas === c, c.getContext('2d') === x, c.getContext('webgl'))"), "255,0,0,255 0,0,0,0 #ff0000 true true null");
+    assert_eq!(with("x.fillStyle = 'nonsense'; x.lineWidth = -1; x.font = 'x'; x.globalAlpha = 2; console.log(x.fillStyle, x.lineWidth, x.font, x.globalAlpha)"), "#000000 1 10px sans-serif 1");
+    assert_eq!(with("x.translate(5, 5); x.save(); x.scale(2, 2); x.fillRect(0, 0, 1, 1); x.restore(); x.fillRect(4, 0, 1, 1); console.log(at(6, 6), at(7, 7), at(9, 5), at(10, 5), x.getTransform().e)"), "0,0,0,255 0,0,0,0 0,0,0,255 0,0,0,0 5");
+    assert_eq!(with("const p = new Path2D(); p.roundRect(0, 0, 10, 10, 5); x.fill(p); console.log(at(0, 0), at(5, 5), at(8, 5), x.isPointInPath(p, 5, 5), x.isPointInPath(p, 0.2, 0.2), x.isPointInPath(5, 5))"), "0,0,0,0 0,0,0,255 0,0,0,255 true false false");
+    assert_eq!(with("const p = new Path2D('M0 0h4v4z'), q = new Path2D(); q.addPath(p, new DOMMatrix().translate(10, 0)); x.fill(q); x.fillRect(0, 9, 1, 1); console.log(at(13, 1), at(3, 1), at(0, 9))"), "0,0,0,255 0,0,0,0 0,0,0,255");
+    assert_eq!(with("const d = x.createImageData(2, 1); d.data.set([1, 2, 3, 255, 4, 5, 6, 128]); x.putImageData(d, 3, 4); console.log(at(3, 4), at(4, 4), at(5, 4), d.data.length)"), "1,2,3,255 4,5,6,128 0,0,0,0 8");
+    assert_eq!(with("const o = new OffscreenCanvas(4, 4), y = o.getContext('2d'); y.fillStyle = '#00f'; y.fillRect(0, 0, 4, 4); x.drawImage(o, 2, 2); o.width = 4; console.log(at(2, 2), at(6, 2), y.getImageData(0, 0, 1, 1).data[3])"), "0,0,255,255 0,0,0,0 0");
+    assert_eq!(with("const g = x.createLinearGradient(0, 0, 20, 0); g.addColorStop(0, 'red'); g.addColorStop(1, 'red'); x.fillStyle = g; x.fillRect(0, 0, 20, 10); console.log(at(9, 9), x.fillStyle === g); try { g.addColorStop(2, 'red') } catch (e) { console.log(e.name) }"), "255,0,0,255 true\nIndexSizeError");
+    assert_eq!(with("x.font = 'bold 20px Arial'; const m = x.measureText('abcd'); console.log(m.width, x.font); c.width = 30; console.log(x.font, at(0, 0), c.width)"), "40 bold 20px Arial\n10px sans-serif 0,0,0,0 30");
+    assert_eq!(with("console.log(c.toDataURL()); c.toBlob((b) => console.log(b.size, b.type)); c.width = 0; console.log(c.toDataURL())"), "data:image/png;base64,iVBORw==\ndata:,\n4 image/png");
+    assert_eq!(with("const i = new Image(); i.onload = () => { x.drawImage(i, 0, 0); console.log(i.naturalWidth, i.height, at(2, 1), at(3, 1)) }; i.src = 'data:image/png;base64,abcd'; console.log(i.complete)"), "false\n3 2 1,2,3,255 0,0,0,0");
+    assert_eq!(with("createImageBitmap(new Blob(['x'])).then((b) => { x.drawImage(b, 1, 1); console.log(b.width, at(1, 1)); x.fillStyle = x.createPattern(b, 'repeat'); x.fillRect(0, 0, 20, 10); console.log(at(19, 9)) })"), "3 1,2,3,255\n1,2,3,255");
+}
+
+#[test]
+fn what_is_drawn_is_shown() {
+    let mut p = Page::new("<div id=d><canvas id=c></canvas></div><script>x = c1.getContext('2d')</script><script>x = document.getElementById('c').getContext('2d'); x.fillRect(0, 0, 5, 5);
+        n = 0; document.getElementById('c').onpointermove = (e) => { n++; x.fillRect(e.offsetX, 0, 1, 1); console.log(e.type, e.offsetX, e.buttons) };
+        document.getElementById('c').onclick = () => { const c = document.getElementById('c'); c.remove(); setTimeout(() => document.getElementById('d').append(c), 0) }</script>");
+    let key = p.key("c");
+    let shown = |p: &Page| p.asked(ask::BOARD);
+    assert_eq!(shown(&p), [format!("show|1|{key}|1")]);
+    p.tell(tell::TIMERS, "");
+    assert_eq!(shown(&p).len(), 1);
+    p.tell(tell::BOXES, &format!("0\00\01000\0600\0600\0{key} 10 20 300 150"));
+    p.tell(tell::DRAG, &format!("down\0{key}\011\025"));
+    p.tell(tell::DRAG, &format!("move\0{key}\017\025"));
+    assert_eq!(p.log().lines().last(), Some("pointermove 7 1"));
+    assert_eq!(shown(&p)[1..], [format!("show|1|{key}|0")]);
+    // Taken away and put back, all of it is needed again.
+    p.tell(tell::DRAG, &format!("up\0{key}\017\025"));
+    p.wait();
+    assert_eq!(shown(&p)[2..], [format!("show|1|{key}|1")]);
+}
+
+#[test]
+fn pictures_to_draw() {
+    let mut p = Page::new("<canvas id=c></canvas><script>x = document.querySelector('canvas').getContext('2d'); for (const a of ['/a.png', 'https://b.com/b.png', '/no.png']) { const i = new Image();
+        i.onload = () => { x.drawImage(i, 0, 0); console.log('load', a, i.naturalWidth) }; i.onerror = () => console.log('error', a); i.src = a }</script>");
+    let asked = p.asked(ask::FETCH);
+    assert_eq!(asked, ["1|GET|https://a.com/a.png|picture|0|t|", "2|GET|https://b.com/b.png|picture|0|t|", "3|GET|https://a.com/no.png|picture|0|t|"]);
+    p.tell(tell::ANSWER, "1\0200\0image/png\0https://a.com/a.png\0b\0xyz");
+    p.tell(tell::ANSWER, "2\0\0\0\0t\0");
+    p.tell(tell::ANSWER, "3\0404\0text/html\0https://a.com/no.png\0t\0no");
+    p.wait();
+    assert_eq!(p.log(), "load /a.png 3\nThis picture is from another site that does not allow to draw it: https://b.com/b.png\nload https://b.com/b.png 1\nerror /no.png");
+}
+
+#[test]
+fn sound() {
+    let mut p = Page::new("<audio id=a loop><source src=x.webm type='audio/webm; codecs=ec-3'><source src=x.mp3 type='audio/mpeg'></audio><script>a = document.getElementById('a'); for (const t of ['playing', 'timeupdate', 'pause', 'ended', 'error', 'canplaythrough']) a.addEventListener(t, () => console.log(t, a.currentTime.toFixed(0), a.paused));
+        console.log(a.paused, a.duration, a.canPlayType('audio/mpeg'), a.canPlayType('audio/ogg; codecs=ec-3') === ''); a.volume = 0.5; const say = (w) => (e) => console.log(w, e?.name); a.play().then(say('plays'), say('refused'));
+        document.onclick = () => a.play().then(say('plays'), say('refused'));</script>");
+    let key = p.key("a");
+    let asked = |p: &Page| p.asked(ask::MEDIA);
+    assert_eq!(asked(&p), [format!("{key}|volume|50"), format!("{key}|load|https://a.com/dir/x.mp3"), format!("{key}|volume|50"), format!("{key}|play")]);
+    p.tell(tell::MEDIA, &format!("{key}\0refused"));
+    assert_eq!(p.log(), "true NaN probably true\npause 0 true\nrefused NotAllowedError");
+    p.click("a");
+    assert_eq!(asked(&p)[4..], [format!("{key}|play")]);
+    p.world.borrow_mut().log.clear();
+    p.tell(tell::MEDIA, &format!("{key}\0ready\061500"));
+    p.tell(tell::MEDIA, &format!("{key}\0time\00\01"));
+    p.tell(tell::MEDIA, &format!("{key}\0time\03000\01"));
+    assert_eq!(p.log(), "canplaythrough 0 false\nplaying 0 false\ntimeupdate 0 false\nplays undefined\ntimeupdate 3 false");
+    // It begins again.
+    p.tell(tell::MEDIA, &format!("{key}\0ended"));
+    assert_eq!(asked(&p).last(), Some(&format!("{key}|play")));
+    // The user presses its controls.
+    p.world.borrow_mut().log.clear();
+    p.tell(tell::MEDIA, &format!("{key}\0time\01000\01"));
+    p.tell(tell::MEDIA, &format!("{key}\0time\02000\00"));
+    assert_eq!(p.log(), "playing 1 false\ntimeupdate 1 false\npause 2 true");
+    let mut p = Page::new("<script>s = new Audio('data:audio/wav;base64,abcd'); s.onerror = () => console.log('error', s.error.message, s.error.code); s.onloadedmetadata = () => console.log(s.duration, s.seekable.end(0))</script>");
+    p.wait();
+    let key = asked(&p)[0].split('|').next().unwrap().to_string();
+    assert_eq!(asked(&p), [format!("{key}|load|data:audio/wav;base64,abcd|i\u{b7}\u{1d}")]);
+    p.tell(tell::MEDIA, &format!("{key}\0ready\0500"));
+    p.tell(tell::MEDIA, &format!("{key}\0failed\0no sound"));
+    assert_eq!(p.log(), "0.5 0.5\nerror no sound 4");
+}
+
+#[test]
+fn films() {
+    let mut p = Page::new("<video id=v><source src=x.mp4 type='video/mp4'><source src=y.webm type='video/webm; codecs=&quot;vp9, vorbis&quot;'></video><video id=w><source src=h.webm type='video/webm; codecs=ec-3'><source src=h.mp4 type='video/mp4; codecs=avc1.42E01E'></video><script>
+        [v, w] = document.querySelectorAll('video'); v.addEventListener('resize', () => console.log(v.videoWidth, v.videoHeight, v.duration)); v.muted = true;
+        console.log(v.videoWidth, ...['video/webm', 'video/webm; codecs=\"vp8, vorbis\"', 'video/mp4; codecs=\"av01.0.05M.08, mp4a.40.2\"', 'video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"', 'video/x-matroska'].map((t) => v.canPlayType(t) || 'no')); v.play(); w.play()</script>");
+    let [v, w] = ["v", "w"].map(|id| p.key(id));
+    let asked = p.asked(ask::MEDIA);
+    assert!(asked.contains(&format!("{v}|load|https://a.com/dir/y.webm")) && asked.contains(&format!("{w}|load|https://a.com/dir/h.mp4")), "{asked:?}");
+    p.tell(tell::MEDIA, &format!("{v}\0ready\01500\0320\0180"));
+    assert_eq!(p.log(), "0 maybe probably probably no no\n320 180 1.5");
+}
+
+#[test]
+fn pages_within_pages() {
+    let mut p = Page::new("<iframe id=f src=/in></iframe><script>f = document.getElementById('f'); f.onload = () => console.log('there');
+        console.log(window.top === window, f.contentDocument, f.contentWindow === f.contentWindow, f.contentWindow.parent === window);
+        try { f.contentWindow.document } catch (e) { console.log(e.name) }
+        const o = { a: [1, undefined, NaN, null, 5n], m: new Map([['k', new Set([1])]]), b: new Uint16Array([1, 700]), d: new Date(5) }; o.self = o; f.contentWindow.postMessage(o, '*'); f.contentWindow.postMessage('x\\0y', 'https://b.com/z');
+        try { f.contentWindow.postMessage(() => 1, '*') } catch (e) { console.log(e.name) }
+        onmessage = (e) => { const d = e.data; console.log(e.origin, e.source === f.contentWindow, typeof d === 'object' ? [d.self === d, d.a.length, d.a[1], d.a[2], d.a[4], d.m.get('k').has(1), d.b[1], +d.d].join() : d) }; addEventListener('messageerror', () => console.log('broken'));</script>");
+    let key = p.key("f");
+    assert_eq!(p.log(), "true null true true\nSecurityError\nDataCloneError");
+    let posted = p.asked(ask::POST);
+    assert!(posted.len() == 2 && posted[0].starts_with(&format!("{key}|*|[")) && posted[1].starts_with(&format!("{key}|https://b.com|[")), "{posted:?}");
+    p.world.borrow_mut().log.clear();
+    p.tell(tell::POSTED, &format!("load\0{key}"));
+    p.tell(tell::POSTED, &format!("message\0{key}\0https://b.com\0{}", posted[0].splitn(3, '|').nth(2).unwrap()));
+    for strange in ["", "[]", "[[\"list\",7]]", "{", "[[\"view\",99,0]]", "[[\"object\",\"__proto__\",1],[\"is\",{}]]"] {
+        p.tell(tell::POSTED, &format!("message\0\0https://b.com\0{strange}"));
+    }
+    let log = p.log();
+    assert!(log.starts_with("there\nhttps://b.com true true,5,,NaN,5,true,700,5\nbroken\nbroken\nbroken\nbroken\nbroken\n"), "{log}");
 }

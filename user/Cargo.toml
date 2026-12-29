@@ -12,6 +12,10 @@ test = false
 [dependencies]
 new_os_abi = { path = "../abi" }
 new_os_hal = { path = "../hal" }
+vayra_archive = { path = "../archive" }
+vayra_rar = { path = "../rar" }
+vayra_video = { path = "../video" }
+vayra_opus = { path = "../opus" }
 vayra_vault = { path = "../vault" }
 vayra_link = { path = "../link" }
 vayra_web = { path = "../web" }

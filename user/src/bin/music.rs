@@ -1,4 +1,4 @@
-//! Music: plays the MP3, FLAC and WAV files in the documents.
+//! Music: plays the MP3, AAC, FLAC, OGG, Opus and WAV files in the documents.
 #![no_std]
 #![no_main]
 
@@ -317,7 +317,7 @@ impl App for Music {
             ui.canvas.label(Rect::new(line.x + 14, line.y, line.w - 28, 30), &self.message, Font::Ui, t.amber);
         }
         if self.songs.is_empty() {
-            for text in ["No music here yet.", "Put MP3, FLAC or WAV files into Documents."] {
+            for text in ["No music here yet.", "Put MP3, AAC, FLAC, OGG, Opus or WAV files into Documents."] {
                 let line = area.cut_top(28);
                 ui.canvas.centered(line, text, Font::Ui, t.muted);
             }

@@ -10,8 +10,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use vayra_user::files::Chosen;
 use vayra_user::http::Url;
+use vayra_user::{free_memory, time_ms};
 use vayra_user::ui::Field;
 use vayra_web::css::{address_ends, Sheet};
+use vayra_web::policy::{Kind, Policy};
 use vayra_web::select::PageText;
 use vayra_web::style::{Display, Fit, Ground, Styles};
 use vayra_web::{decode, encode_address, layout_with, style_sheets, Document, Entered, Item, Page};
@@ -22,8 +24,13 @@ const MAX_PICTURES: usize = 100;
 const MAX_SHEETS: usize = 20;
 /// Of all pictures of a page together.
 const MAX_PIXELS: usize = 32_000_000;
+/// Nothing changes under the mouse on pages that take longer to arrange.
+const SLOW_MS: u64 = 200;
 /// Of all drawings in the page itself.
 const MAX_DRAWN: usize = 6_000_000;
+/// Of all that scripts draw on, and how many they are.
+const MAX_CANVAS: usize = 24_000_000;
+const MAX_CANVASES: usize = 200;
 
 pub struct Picture {
     pub pixels: Vec<u32>,
@@ -68,6 +75,13 @@ pub struct View {
     pub keys: Vec<u32>,
     /// Whether it is to be known where each element is.
     pub live: bool,
+    /// What the page may load.
+    pub policy: Policy,
+    /// The same as it was said.
+    pub said: String,
+    /// The number of the element under the mouse, and how long it took to arrange the page.
+    over: Option<u32>,
+    took: u64,
     /// Those that have arrived: numbers of the elements, their addresses and texts.
     sheets: Vec<(u32, String, Option<String>)>,
     /// All of them, with a number that says of which texts.
@@ -79,6 +93,10 @@ pub struct View {
     natural: Vec<(i32, i32)>,
     /// Drawings in the page, for the elements with these numbers.
     drawn: BTreeMap<u32, Drawn>,
+    /// What scripts have drawn, for the elements with these numbers.
+    canvases: BTreeMap<u32, Picture>,
+    /// How large films are, as their files say it.
+    films: BTreeMap<u32, (i32, i32)>,
     /// Addresses of pictures that were asked for.
     asked: BTreeSet<String>,
     /// What the user entered.
@@ -87,6 +105,8 @@ pub struct View {
     pub files: BTreeMap<u32, Rc<Chosen>>,
     /// Another number each time that everything gets its place.
     pub version: u64,
+    /// Why a sound cannot be played, for the elements with these numbers.
+    pub failed: BTreeMap<u32, String>,
     /// The text of the page, once it was needed.
     words: Option<PageText>,
     /// The size for which everything has its place.
@@ -133,6 +153,10 @@ impl View {
             doc,
             html,
             live: false,
+            policy: Policy::default(),
+            said: String::new(),
+            over: None,
+            took: 0,
             asked: BTreeSet::new(),
             page: Page::default(),
             sheets: Vec::new(),
@@ -142,9 +166,12 @@ impl View {
             pictures: Vec::new(),
             natural: Vec::new(),
             drawn: BTreeMap::new(),
+            canvases: BTreeMap::new(),
+            films: BTreeMap::new(),
             fields: BTreeMap::new(),
             files: BTreeMap::new(),
             version: 0,
+            failed: BTreeMap::new(),
             words: None,
             size: (0, 0),
             moved: false,
@@ -168,6 +195,8 @@ impl View {
         self.doc.with_scripts(false);
         self.keys = (0..self.doc.nodes.len() as u32).collect();
         self.fields.clear();
+        self.over = None;
+        self.canvases.clear();
         self.live = false;
         self.changed();
     }
@@ -179,7 +208,7 @@ impl View {
         let own = self.url.as_ref();
         let base = || {
             let base = self.doc.attr(self.doc.find("base")?, "href")?;
-            own?.join(&encode_address(base))
+            own?.join(&encode_address(base)).filter(|b| self.policy.allows(Kind::Base, &alloc::format!("{b}"), "", false))
         };
         let scheme = address.split_once(':').map(|(s, _)| s).filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)));
         if scheme.is_some_and(|s| !s.is_empty()) {
@@ -210,7 +239,8 @@ impl View {
             if self.sheets.iter().any(|s| (s.0, &s.1) == (key, &w.address)) || self.sheets.len() >= MAX_SHEETS {
                 continue;
             }
-            if let Some(url) = self.resolve_part(&w.address) {
+            let nonce = self.doc.attr(w.node, "nonce").unwrap_or("");
+            if let Some(url) = self.resolve_part(&w.address).filter(|u| self.policy.allows(Kind::Style, &alloc::format!("{u}"), nonce, false)) {
                 out.push((url, Need::Sheet(self.sheets.len())));
                 self.sheets.push((key, w.address, None));
             }
@@ -234,6 +264,9 @@ impl View {
     fn picture_address(&self, n: usize) -> Option<String> {
         let attr = |name| self.doc.attr(n, name).map(str::trim).filter(|a| !a.is_empty() && !a.starts_with("data:"));
         let first = |set: &str| set.split_ascii_whitespace().next().map(String::from);
+        if self.doc.tag(n) == "video" {
+            return attr("poster").map(String::from);
+        }
         // Many pages load pictures with scripts and keep the address elsewhere.
         let address = ["data-src", "src", "data-original"].into_iter().find_map(attr).map(String::from);
         address.or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first))
@@ -251,18 +284,22 @@ impl View {
 
     /// Of an image, or of the picture behind an element.
     fn address_of(&self, n: usize) -> Option<String> {
-        if self.doc.tag(n) == "img" { self.picture_address(n) } else { self.ground(n).map(|g| g.address.clone()) }
+        if matches!(self.doc.tag(n), "img" | "video") { self.picture_address(n) } else { self.ground(n).map(|g| g.address.clone()) }
     }
 
     /// The pictures that have a place on the page and were not asked for yet; the first
     /// ones first.
     pub fn wanted_pictures(&mut self) -> Vec<(Url, Need)> {
         let mut out: Vec<(Url, Need)> = Vec::new();
-        let shown = |n: &usize| self.doc.tag(*n) == "img" && self.styles.as_ref().is_none_or(|s| s.of(&self.doc, *n).display != Display::None);
+        let shown = |n: &usize| matches!(self.doc.tag(*n), "img" | "video") && self.styles.as_ref().is_none_or(|s| s.of(&self.doc, *n).display != Display::None);
         let behind = self.page.items.iter().filter_map(|i| if let Item::Ground { node, .. } = i { Some(*node) } else { None });
-        for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| self.doc.tag(*n) != "img")).collect::<Vec<_>>() {
+        for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| !matches!(self.doc.tag(*n), "img" | "video"))).collect::<Vec<_>>() {
             let Some(address) = self.address_of(n).filter(|a| !self.asked.contains(a)) else { continue };
             let Some(url) = self.resolve_part(&address) else { continue };
+            if !self.policy.allows(Kind::Picture, &alloc::format!("{url}"), "", false) {
+                self.asked.insert(address);
+                continue;
+            }
             let name = url.path.split('?').next().unwrap_or("").to_ascii_lowercase();
             if [".avif", ".ico"].iter().any(|end| name.ends_with(end)) {
                 continue; // These cannot be shown.
@@ -305,8 +342,42 @@ impl View {
         self.size.1 = 0;
     }
 
+    /// The size of a film is known now.
+    pub fn add_film(&mut self, key: u32, size: (i32, i32)) {
+        if self.films.insert(key, size) != Some(size) {
+            self.size.1 = 0;
+        }
+    }
+
     pub fn picture(&self, node: usize) -> Option<&Picture> {
+        if self.doc.tag(node) == "canvas" {
+            return self.canvases.get(self.keys.get(node)?);
+        }
         self.pictures.get(*self.shown.get(&self.address_of(node)?)?)
+    }
+
+    /// Takes over what a script has drawn (see `scripts::DRAWN`). Nothing in it is trusted.
+    pub fn draw_on(&mut self, content: &[u8]) -> Option<()> {
+        let (head, pixels) = content.split_first_chunk::<16>()?;
+        let [key, w, h, from] = [0, 4, 8, 12].map(|i| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize);
+        let size = w.checked_mul(h).filter(|s| *s <= MAX_CANVAS)?;
+        let end = from.checked_mul(w)?.checked_add(pixels.len() / 4).filter(|e| *e <= size)?;
+        let key = key as u32;
+        self.node(key).filter(|n| self.doc.tag(*n) == "canvas")?;
+        if self.canvases.get(&key).is_none_or(|p| (p.w as usize, p.h as usize) != (w, h)) {
+            self.canvases.remove(&key);
+            // A new one comes as a whole.
+            if (from, end) != (0, size) || free_memory() < size as u64 * 4 + crate::LEAST_FREE {
+                return None;
+            }
+            if self.canvases.len() >= MAX_CANVASES || self.canvases.values().map(|p| p.pixels.len()).sum::<usize>() + size > MAX_CANVAS {
+                return None;
+            }
+            self.canvases.insert(key, Picture { pixels: alloc::vec![0; size], w: w as i32, h: h as i32 });
+        }
+        let to = &mut self.canvases.get_mut(&key)?.pixels[from * w..end];
+        to.iter_mut().zip(pixels.chunks_exact(4)).for_each(|(to, p)| *to = u32::from_le_bytes(p.try_into().unwrap()));
+        Some(())
     }
 
     /// The size that this picture has by itself.
@@ -341,6 +412,31 @@ impl View {
         self.drawn.get(&key).map(|d| &d.picture)
     }
 
+    pub fn wants_mouse(&self) -> bool {
+        self.live || self.sheet.as_ref().is_some_and(|s| s.1.has_hover())
+    }
+
+    /// The mouse is over this element. Returns whether something looks different then.
+    pub fn set_over(&mut self, n: Option<usize>) -> bool {
+        let key = n.map(|n| self.keys[n]);
+        if key == self.over {
+            return false;
+        }
+        self.over = key;
+        let new = n.map_or(Vec::new(), |n| self.doc.chain(n));
+        let old = core::mem::take(&mut self.doc.over);
+        let changed: Vec<usize> = new.iter().filter(|n| !old.contains(n)).chain(old.iter().filter(|n| !new.contains(n))).copied().collect();
+        // On pages for which that takes long, the mouse would feel stuck.
+        if self.took > SLOW_MS || !self.sheet.as_ref().is_some_and(|s| s.1.hover_matters(&self.doc, &changed)) {
+            // As it looks now, also if it is arranged for another reason.
+            self.doc.over = if self.took > SLOW_MS { old } else { new };
+            return false;
+        }
+        self.doc.over = new;
+        self.styles = None;
+        true
+    }
+
     /// The element with this number.
     pub fn node(&self, key: u32) -> Option<usize> {
         if self.keys.get(key as usize) == Some(&key) {
@@ -354,6 +450,13 @@ impl View {
     pub fn replace(&mut self, doc: Document, keys: Vec<u32>, values: bool, active: Option<u32>) {
         let mut old: BTreeMap<u32, Field> = core::mem::take(&mut self.fields).into_iter().filter_map(|(n, f)| Some((*self.keys.get(n)?, f))).collect();
         (self.doc, self.keys) = (doc, keys);
+        let left: BTreeSet<u32> = (0..self.keys.len()).filter(|n| self.doc.tag(*n) == "canvas").map(|n| self.keys[n]).collect();
+        self.canvases.retain(|k, _| left.contains(k));
+        let keys: BTreeSet<u32> = self.keys.iter().copied().collect();
+        self.films.retain(|k, _| keys.contains(k));
+        if let Some(n) = self.over.and_then(|k| self.node(k)) {
+            self.doc.over = self.doc.chain(n);
+        }
         for n in 0..self.keys.len() {
             let key = self.keys[n];
             let field = old.remove(&key);
@@ -388,6 +491,7 @@ impl View {
 
     /// Gives everything its place, if something changed since the last time.
     pub fn arrange(&mut self, letters: &Letters, size: (i32, i32)) {
+        let start = time_ms();
         if self.styles.is_none() || self.size.0 != size.0 {
             // In the order of the page: what comes later counts more.
             let mut texts: Vec<Cow<str>> = Vec::new();
@@ -417,14 +521,17 @@ impl View {
         self.words = None;
         static VERSIONS: AtomicU64 = AtomicU64::new(1);
         self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
+        let boxes = self.live || self.sheet.as_ref().is_some_and(|s| s.1.has_hover());
         if let Some(styles) = &self.styles {
             let size_of = |n: usize| match self.doc.tag(n) {
                 "img" => self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied(),
+                "video" => self.films.get(self.keys.get(n)?).copied().or_else(|| self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied()),
                 "svg" => Some(vayra_picture::svg::size(&self.doc, n)).map(|(w, h)| (w as i32, h as i32)),
                 _ => None,
             };
             let sizes = (0..self.doc.nodes.len()).filter_map(|n| Some((n, size_of(n)?))).collect();
-            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size, self.live));
+            self.page = *Box::new(layout_with(&self.doc, styles, &sizes, letters, size, boxes));
+            self.took = time_ms() - start;
         }
     }
 }

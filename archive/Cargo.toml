@@ -1,0 +1,18 @@
+[package]
+name = "vayra_archive"
+version = "0.1.0"
+edition = "2021"
+description = "Archives of VayraOS: zip, 7z and tar, also with passwords."
+
+[dependencies]
+new_os_hal = { path = "../hal" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+lzma-rust2 = { version = "0.27", default-features = false }
+aes = { version = "0.8", default-features = false }
+hmac = { version = "0.12", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+lzma-rust2 = { version = "0.27", default-features = false, features = ["encoder"] }

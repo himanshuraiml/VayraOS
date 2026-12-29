@@ -3,14 +3,15 @@
 #![no_std]
 
 extern crate alloc;
+// Only the C code calls it.
+#[cfg(vayra)]
+extern crate vayra_clib;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod codes;
 mod engine;
-#[cfg(vayra)]
-mod libc;
 #[cfg(test)]
 mod tests;
 

@@ -264,6 +264,7 @@ pub mod console {
     /// message for end of input (Ctrl-D).
     pub const READ: u8 = 2;
     /// Like `READ`, but what is typed is not shown or remembered.
+    /// A text that follows is shown once nothing typed is shown any more.
     pub const READ_SECRET: u8 = 4;
     /// Followed by pids (`u32`, little endian): started by the sender, to end on Ctrl-C.
     /// Those that others have named before are ended if none of these runs any more.

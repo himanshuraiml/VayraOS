@@ -451,6 +451,7 @@ impl Files {
             let folder = parent(&path);
             let (app, args) = match () {
                 _ if sound::is_sound(&path) => ("music", &[&*path][..]),
+                _ if movie::is_film(&path) => ("video", &[&*path][..]),
                 _ if is_picture(&path) => ("view", &[&*path][..]),
                 _ if Format::of(&path).is_some() => ("archive", &[&*path, &*folder][..]),
                 _ => ("edit", &[&*path][..]),
@@ -1031,7 +1032,6 @@ impl Files {
         let tab = self.tab();
         let some = !tab.selected.is_empty();
         let one = tab.selected.len() == 1;
-        let is_file = one && tab.current().is_some_and(|v| v.entry.stat.kind == Kind::File);
         let mut items = Vec::new();
         if tab.is_trash() {
             items.push((Act::Restore, "Restore", some));
@@ -1051,7 +1051,7 @@ impl Files {
                 items.push((Act::MoveAcross, "Move across", some));
             }
             if env::link().is_some() {
-                items.push((Act::Send, "Send", is_file && self.helper.is_none()));
+                items.push((Act::Send, "Send", one && self.helper.is_none()));
             }
         }
         const H: i32 = 27;

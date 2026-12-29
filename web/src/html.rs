@@ -63,6 +63,8 @@ const HTML: usize = 1;
 #[derive(Debug, Default)]
 pub struct Document {
     pub nodes: Vec<Node>,
+    /// The element under the mouse and those around it.
+    pub over: Vec<usize>,
 }
 
 pub const WINDOWS: [char; 32] = [
@@ -202,7 +204,7 @@ impl Document {
 
     fn read(text: &str, comments: bool) -> Self {
         let html = Node { tag: "html".into(), ..Node::default() };
-        let mut doc = Self { nodes: Vec::from([Node { children: Vec::from([HTML]), ..Node::default() }, html]) };
+        let mut doc = Self { nodes: Vec::from([Node { children: Vec::from([HTML]), ..Node::default() }, html]), over: Vec::new() };
         let mut open = Vec::from([0, HTML]);
         let mut rest = text;
         while !rest.is_empty() && doc.nodes.len() < MAX_NODES {
@@ -392,6 +394,11 @@ impl Document {
     pub fn title(&self) -> String {
         let title = self.find("title").map_or(String::new(), |n| self.text(n));
         title.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// An element and all around it, the innermost first.
+    pub fn chain(&self, n: usize) -> Vec<usize> {
+        core::iter::successors(Some(n), |n| Some(self.nodes[*n].parent)).take_while(|n| *n != 0).collect()
     }
 
     pub fn is_inside(&self, mut n: usize, tag: &str) -> Option<usize> {

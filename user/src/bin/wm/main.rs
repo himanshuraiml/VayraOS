@@ -95,10 +95,15 @@ pub struct Window {
     cursors: Vec<(Rect, Cursor)>,
     /// Since when nobody can see it, or when it was last asked to sleep.
     hidden_at: Option<u64>,
-    /// It covers the whole screen, with nothing in front of it: Setup.
+    /// It covers the whole screen, and where it was before.
     full: bool,
+    before: Rect,
+    /// It is always in front of everything else.
+    is_setup: bool,
     /// Whether what is typed goes into a text.
     typing: bool,
+    /// It wants to know where the mouse is.
+    follows: bool,
 }
 
 /// A window that nobody sees needs no program: it ends, and is started again when needed.
@@ -149,8 +154,8 @@ impl Window {
             return;
         }
         // Only the newest position matters to an app that is behind.
-        let is_drag = |m: &[u8]| m[0] == event::MOUSE && m[1] as i32 == event::MOUSE_DRAG;
-        if is_drag(&message) && self.backlog.back().is_some_and(|last| is_drag(last)) {
+        let is_move = |m: &[u8]| m[0] == event::MOUSE && [event::MOUSE_DRAG, event::MOUSE_MOVE].contains(&(m[1] as i32));
+        if is_move(&message) && self.backlog.back().is_some_and(|last| last[..2] == message[..2]) {
             self.backlog.pop_back();
         }
         if self.backlog.len() < MAX_BACKLOG {
@@ -215,6 +220,8 @@ pub struct Desktop {
     mouse: (i32, i32),
     cursor: Cursor,
     grab: Option<Grab>,
+    /// The program that was last told where the mouse is.
+    under_mouse: Option<u64>,
     last_click: (u64, i32, i32, i32),
     keyboard: Keyboard,
     /// The one on the screen.
@@ -377,6 +384,7 @@ fn run() -> Result<u32, String> {
         notice: None,
         panel: Panel::default(),
         grab: None,
+        under_mouse: None,
         last_click: (0, 0, 0, 0),
         keyboard: Keyboard::default(),
         keys: ScreenKeyboard::new(),
@@ -772,8 +780,30 @@ impl Desktop {
         if !w.resizing && w.asked != (area.w, area.h) {
             w.asked = (area.w, area.h);
             w.resizing = true;
-            w.send(encode(event::RESIZE, &[area.w, area.h, theme], &[]));
+            w.send(encode(event::RESIZE, &[area.w, area.h, theme, w.full as i32], &[]));
         }
+    }
+
+    /// Makes it cover the whole screen, or be a window again.
+    fn set_full(&mut self, i: usize, on: bool) {
+        let (full, work, phone) = (self.full_area(), self.work_area(), self.phone);
+        let w = &mut self.windows[i];
+        if w.full == on || w.is_setup {
+            return;
+        }
+        w.full = on;
+        let frame = if on {
+            w.before = w.frame;
+            full
+        } else if phone || w.maximized {
+            work
+        } else {
+            w.before
+        };
+        w.frame = frame;
+        self.ask_size(i);
+        self.screen.add_damage(self.screen.area);
+        self.grab = None;
     }
 
     fn toggle_maximized(&mut self, i: usize) {
@@ -883,14 +913,14 @@ impl Desktop {
         let info = app(name)?;
         let mut single = self.phone && args.is_empty()
             || matches!(info.name, "settings" | "calc" | "activity")
-            || args.is_empty() && info.name == "music";
+            || args.is_empty() && matches!(info.name, "music" | "video");
         single &= state.is_none();
         if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
             self.raise(i);
             return None;
         }
         // Nobody wants to hear two songs at once.
-        if let Some(i) = self.windows.iter().position(|w| info.name == "music" && w.app == name) {
+        if let Some(i) = self.windows.iter().position(|w| matches!(info.name, "music" | "video") && w.app == name) {
             self.close(i);
         }
         self.start(info, args, opened, state)
@@ -1091,6 +1121,10 @@ impl Desktop {
     /// Something else may have opened a window.
     fn keep_full_in_front(&mut self) {
         let last = self.windows.len().saturating_sub(1);
+        // Others give way.
+        while let Some(i) = self.windows.iter().position(|w| w.full && !w.is_setup).filter(|i| *i != last || self.launcher.is_some() || self.panel.open.is_some()) {
+            self.set_full(i, false);
+        }
         if let Some(i) = self.windows.iter().position(|w| w.full).filter(|i| *i != last) {
             let w = self.windows.remove(i);
             self.windows.push(w);
@@ -1194,6 +1228,9 @@ impl Desktop {
                 });
                 self.windows[i].cursors = parts.collect();
             }
+            (request::FOLLOW, Some(i), _) => self.windows[i].follows = a != 0,
+            // Only what the user is looking at may cover the rest.
+            (request::FULL, Some(i), _) if a == 0 || self.focused == Some(sender) => self.set_full(i, a != 0),
             (request::WALLPAPER, ..) if self.is_app(sender, "Settings") => self.set_wallpaper(),
             (request::THEME, ..) => self.set_theme(a.max(0) as usize),
             (request::ZONE, ..) if time::ZONES.contains(&a) => {
@@ -1332,7 +1369,10 @@ impl Desktop {
             cursors: Vec::new(),
             hidden_at: None,
             typing: false,
+            follows: false,
             full,
+            before: frame,
+            is_setup: full,
         });
         if full {
             self.screen.add_damage(self.screen.area);
@@ -1441,7 +1481,7 @@ impl Desktop {
         let (x, y) = to;
         let work = self.work_area();
         match self.grab {
-            None => {}
+            None => self.tell_motion(),
             Some(Grab::Content(pid)) => self.send_mouse(pid, event::MOUSE_DRAG, 0),
             Some(Grab::Move(pid, dx, dy)) => {
                 let Some(i) = self.find(pid) else { return };
@@ -1470,6 +1510,27 @@ impl Desktop {
                 }
                 self.set_frame(i, f);
             }
+        }
+    }
+
+    /// The window whose content is under the mouse.
+    fn content_here(&self) -> Option<usize> {
+        let (x, y) = self.mouse;
+        if self.lock.is_some() || self.launcher.is_some() || self.panel_covers(x, y) || !self.is_full() && !self.work_area().contains(x, y) {
+            return None;
+        }
+        self.window_at(x, y, 0).filter(|i| self.windows[*i].content_area(self.phone).contains(x, y))
+    }
+
+    /// Tells the app under the mouse where it is, and the one that it left.
+    fn tell_motion(&mut self) {
+        let now = self.content_here().filter(|i| self.windows[*i].follows).map(|i| self.windows[i].pid);
+        if let Some(i) = self.under_mouse.filter(|old| now != Some(*old)).and_then(|old| self.find(old)) {
+            self.windows[i].send(encode(event::MOUSE, &[event::MOUSE_MOVE, -1, -1, 0, 0], &[]));
+        }
+        self.under_mouse = now;
+        if let Some(pid) = now {
+            self.send_mouse(pid, event::MOUSE_MOVE, 0);
         }
     }
 
@@ -1706,6 +1767,10 @@ impl Desktop {
             return self.lock_key(code);
         }
         let modifiers = self.keyboard.modifiers();
+        let is_setup = self.windows.last().is_some_and(|w| w.is_setup);
+        if !is_setup && self.is_full() && (code == keys::SUPER || code == keys::TAB && modifiers & ALT != 0) {
+            self.set_full(self.windows.len() - 1, false);
+        }
         match code {
             keys::SPACE if self.super_held => {
                 self.set_launcher(None);
@@ -1717,7 +1782,7 @@ impl Desktop {
                 self.keys.hidden = self.keys.shown;
                 return;
             }
-            _ if self.is_full() => {}
+            _ if is_setup => {}
             keys::SUPER => return self.toggle_launcher(),
             keys::L if self.super_held => {
                 self.set_launcher(None);

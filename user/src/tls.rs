@@ -13,6 +13,7 @@ use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedS
 use rustls::{ClientConfig, RootCertStore};
 
 use crate::net::Stream;
+use crate::{Cap, Received, SysError, Wait, MAX_MESSAGE};
 
 const TIMEOUT_MS: u64 = 30_000;
 
@@ -54,6 +55,8 @@ pub struct Secure {
     stream: Stream,
     /// Received, not yet decrypted.
     incoming: Vec<u8>,
+    /// Content that arrived while something was sent.
+    early: Vec<u8>,
     /// The other side said that nothing more will come.
     ended: bool,
 }
@@ -74,6 +77,7 @@ impl Secure {
             tls,
             stream,
             incoming: Vec::new(),
+            early: Vec::new(),
             ended: false,
         };
         let mut early = Vec::new();
@@ -175,14 +179,33 @@ impl Secure {
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<(), String> {
-        // Content that arrives meanwhile would be lost, but none is expected yet.
-        self.advance(data, &mut Vec::new()).map(drop)
+        let mut early = core::mem::take(&mut self.early);
+        let result = self.advance(data, &mut early).map(drop);
+        self.early = early;
+        result
+    }
+
+    /// Like [`Stream::receive_or`]. `true` with it if the connection has ended.
+    pub fn receive_or(&mut self, out: &mut Vec<u8>, other: Cap, buf: &mut [u8; MAX_MESSAGE], wait: Wait) -> Result<(Option<Received>, bool), String> {
+        if !self.early.is_empty() {
+            out.append(&mut self.early);
+            return Ok((None, false));
+        }
+        let r = match self.stream.receive_or(&mut self.incoming, other, buf, wait) {
+            Err(SysError::TimedOut) => return Ok((None, false)),
+            r => r.map_err(|e| alloc::format!("{e:?}"))?,
+        };
+        if r.is_none() {
+            self.advance(&[], out)?;
+        }
+        Ok((r, self.ended || self.stream.has_ended()))
     }
 
     /// Adds received content to `out`. `false` once the other side has properly ended the
     /// connection; if it was cut off, that is an error.
     pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
         let before = out.len();
+        out.append(&mut self.early);
         loop {
             self.advance(&[], out)?;
             if out.len() > before {

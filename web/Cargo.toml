@@ -5,3 +5,5 @@ edition = "2021"
 description = "Turns web pages into things to draw: HTML, a part of CSS, and layout. No scripts."
 
 [dependencies]
+sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }

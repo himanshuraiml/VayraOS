@@ -1,17 +1,17 @@
-//! Archives (`zip`, `tar`, `tar.gz`) on the disk: looking into them, unpacking and making
-//! them. The formats themselves are in `new_os_hal::archive`.
+//! Archives (`zip`, `7z`, `rar`, `tar`, `tar.gz`) on the disk: looking into them, unpacking and
+//! making them. The formats themselves are in `vayra_archive`, and `rar` in a program of its own.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub use new_os_hal::archive::{stem, Entry, Format};
-use new_os_hal::archive::{self, Output, Sink, Source, Writer};
+use vayra_archive::{self as archive, Output, Sink, Source, Writer};
+pub use vayra_archive::{is_about_password, stem, Entry, Format, NEEDS_PASSWORD};
 
 use crate::files::{self, file_name, join, FileError, FsError, Kind};
 use crate::trees::{self, say, Outcome};
-use crate::unix_time;
+use crate::{unix_time, unrar};
 
 /// How far something is that runs in another thread.
 #[derive(Default)]
@@ -38,37 +38,74 @@ impl Progress {
 }
 
 struct Disk<'a> {
-    path: &'a str,
-    size: u64,
+    /// The files that it is in, one after the other, with their sizes.
+    parts: Vec<(String, u64)>,
     progress: &'a Progress,
+}
+
+impl Disk<'_> {
+    fn add(&mut self, path: String) -> Outcome {
+        let stat = say(&path, files::stat(&path))?;
+        if stat.kind == Kind::Dir {
+            return Err(format!("{path}: is a folder"));
+        }
+        self.parts.push((path, stat.size));
+        Ok(())
+    }
+
+    /// Adds the other files of a `rar` archive.
+    fn add_parts(&mut self) -> Outcome {
+        let first = self.parts[0].0.clone();
+        while let Some(next) = archive::next_part(&first, self.parts.len()).filter(|n| files::stat(n).is_ok()) {
+            self.add(next)?;
+        }
+        Ok(())
+    }
 }
 
 impl Source for Disk<'_> {
     fn size(&self) -> u64 {
-        self.size
+        self.parts.iter().fold(0, |sum, p| sum.saturating_add(p.1))
     }
 
     fn read(&mut self, at: u64) -> Result<Vec<u8>, String> {
         self.progress.check()?;
-        let part = say(self.path, files::read(self.path, at))?;
-        self.progress.done.fetch_max(at.saturating_add(part.len() as u64), Ordering::Relaxed);
-        Ok(part)
+        let mut within = at;
+        for (path, size) in &self.parts {
+            if within >= *size {
+                within -= size;
+                continue;
+            }
+            let mut part = say(path, files::read(path, within))?;
+            // It may have grown meanwhile.
+            part.truncate((size - within).min(part.len() as u64) as usize);
+            self.progress.done.fetch_max(at.saturating_add(part.len() as u64), Ordering::Relaxed);
+            return Ok(part);
+        }
+        Ok(Vec::new())
     }
 }
 
-fn read(path: &str, sink: &mut dyn Sink, progress: &Progress) -> Outcome {
-    let format = Format::of(path).ok_or_else(|| format!("{path}: only zip, tar and tar.gz are supported"))?;
-    let stat = say(path, files::stat(path))?;
-    if stat.kind == Kind::Dir {
-        return Err(format!("{path}: is a folder"));
+fn read(path: &str, password: &str, sink: &mut dyn Sink, progress: &Progress) -> Outcome {
+    let format = Format::of(path).ok_or_else(|| format!("{path}: only zip, 7z, rar, tar and tar.gz are supported"))?;
+    let mut disk = Disk { parts: Vec::new(), progress };
+    if format == Format::Rar {
+        // Any of the parts can be opened.
+        disk.add(archive::first_part(path))?;
+        disk.add_parts()?;
+    } else {
+        disk.add(path.into())?;
     }
-    progress.total.store(stat.size, Ordering::Relaxed);
-    let result = archive::read(format, &mut Disk { path, size: stat.size, progress }, sink);
+    progress.total.store(disk.size(), Ordering::Relaxed);
+    let result = match format {
+        Format::Rar => unrar::read(&mut disk, sink, &|| progress.check()),
+        _ => archive::read(format, &mut disk, password, sink),
+    };
     result.map_err(|e| if e.starts_with('/') || e == "Cancelled" { e } else { format!("{path}: {e}") })
 }
 
-/// Names of what is inside.
-pub fn list(path: &str, progress: &Progress) -> Result<Vec<Entry>, String> {
+/// Names of what is inside. `password`: empty if none is known.
+pub fn list(path: &str, password: &str, progress: &Progress) -> Result<Vec<Entry>, String> {
     struct Names(Vec<Entry>);
     impl Sink for Names {
         fn begin(&mut self, entry: &Entry) -> Result<bool, String> {
@@ -87,7 +124,7 @@ pub fn list(path: &str, progress: &Progress) -> Result<Vec<Entry>, String> {
         }
     }
     let mut names = Names(Vec::new());
-    read(path, &mut names, progress)?;
+    read(path, password, &mut names, progress)?;
     Ok(names.0)
 }
 
@@ -125,20 +162,26 @@ impl Sink for Unpack<'_> {
             Ok(_) => return Err(format!("{path}: already exists")),
             Err(e) => return Err(format!("{path}: {e}")),
         }
-        say(&path, files::create(&path))?;
+        // What is there stays until the new one is complete.
+        let new = trees::saving_name(&path);
+        say(&path, files::create(&new))?;
         self.open = Some((path, 0));
         Ok(true)
     }
 
     fn data(&mut self, part: &[u8]) -> Outcome {
         let Some((path, at)) = &mut self.open else { return Ok(()) };
-        say(path, files::write(path, *at, part))?;
+        say(path, files::write(&trees::saving_name(path), *at, part))?;
         *at += part.len() as u64;
         Ok(())
     }
 
     fn end(&mut self) -> Outcome {
-        self.count += self.open.take().is_some() as usize;
+        if let Some((path, _)) = &self.open {
+            say(path, files::rename(&trees::saving_name(path), path))?;
+            self.count += 1;
+        }
+        self.open = None;
         Ok(())
     }
 }
@@ -147,17 +190,23 @@ impl Sink for Unpack<'_> {
 /// everything. Returns the number of files.
 pub fn extract(
     path: &str,
+    password: &str,
     folder: &str,
     wanted: &[String],
     replace: bool,
     progress: &Progress,
 ) -> Result<usize, String> {
+    let is_new = files::stat(folder).is_err();
     trees::make_folders(folder)?;
     let mut to = Unpack { folder, wanted, replace, open: None, count: 0 };
-    let result = read(path, &mut to, progress);
+    let result = read(path, password, &mut to, progress);
     // Half a file looks like a whole one.
     if let Some((unfinished, _)) = &to.open {
-        let _ = files::remove(unfinished);
+        let _ = files::remove(&trees::saving_name(unfinished));
+    }
+    // With only empty folders in it, it is of no use: the next try makes it again.
+    if is_new && to.count == 0 && result.is_err() {
+        let _ = trees::remove(folder);
     }
     result.and_then(|_| say(folder, files::sync()))?;
     Ok(to.count)
