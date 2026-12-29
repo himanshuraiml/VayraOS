@@ -597,3 +597,184 @@ fn pages_within_pages() {
     let log = p.log();
     assert!(log.starts_with("there\nhttps://b.com true true,5,,NaN,5,true,700,5\nbroken\nbroken\nbroken\nbroken\nbroken\n"), "{log}");
 }
+
+#[test]
+fn films_in_pieces() {
+    let mut p = Page::new("<video id=v></video><script>v = document.getElementById('v'); for (const t of ['loadedmetadata', 'loadeddata', 'canplay', 'waiting', 'playing', 'seeking', 'seeked', 'ended', 'error']) v.addEventListener(t, () => console.log(t, v.readyState));
+        const kinds = ['video/webm; codecs=\"vp9\"', 'video/webm; codecs=\"vp09.00.51.08.01.01.01.01.00\"', 'video/mp4; codecs=\"av01.0.08M.08\"', 'audio/mp4; codecs=\"mp4a.40.2\"', 'audio/webm; codecs=\"opus\"; channels=2', 'video/mp4; codecs=\"avc1.4D401E\"', 'video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"', 'video/mp4', 'video/mp2t'];
+        console.log(kinds.map((t) => +MediaSource.isTypeSupported(t)).join(''));
+        m = new MediaSource(); for (const t of ['sourceopen', 'sourceended', 'sourceclose']) m.addEventListener(t, () => console.log(t, m.readyState));
+        m.addEventListener('sourceopen', () => { if (window.b) return; m.duration = 9; b = m.addSourceBuffer(kinds[0]); a = m.addSourceBuffer(kinds[4]); for (const t of ['updatestart', 'update', 'updateend', 'error', 'abort']) b.addEventListener(t, () => console.log('b', t, b.updating));
+          b.appendBuffer(new Uint8Array([0, 200, 7])); try { b.appendBuffer(new Uint8Array(1)); } catch (e) { console.log(e.name); } console.log(m.sourceBuffers.length, m.sourceBuffers[1] === a, b.buffered.length, m.activeSourceBuffers.length); });
+        v.src = URL.createObjectURL(m); document.onclick = () => v.play().then(() => console.log('plays'));</script>");
+    p.wait();
+    let key = p.key("v");
+    let tell = |p: &mut Page, text: &str| {
+        p.tell(tell::MEDIA, &format!("{key}\0{}", text.replace('|', "\0")));
+        p.wait();
+    };
+    let new = |p: &mut Page| core::mem::take(&mut p.world.borrow_mut().asked).into_iter().filter(|a| a.0 == ask::MEDIA).map(|a| a.1[format!("{key}|").len()..].to_string()).collect::<Vec<_>>();
+    let log = |p: &mut Page| core::mem::take(&mut p.world.borrow_mut().log).join("\n");
+    let asked = new(&mut p);
+    assert!(asked[0].starts_with("pieces|blob:"));
+    assert_eq!(asked[1..], ["feed|length|0|0|9000", "feed|add|1|0|1", "feed|add|2|0|1", "feed|append|1|1|0|0||0|1|\u{c8}\u{7}"]);
+    assert_eq!(log(&mut p), "111110000\nsourceopen open\nInvalidStateError\n2 true 0 2\nb updatestart true");
+    tell(&mut p, "fed|1|1|1000|0-2000000,3000000-4500000|");
+    tell(&mut p, "fed|2|0|1000|500000-3500000|");
+    assert_eq!(log(&mut p), "b update false\nb updateend false");
+    tell(&mut p, "ready|9000|320|180");
+    tell(&mut p, "state|4|0");
+    assert_eq!(log(&mut p), "loadedmetadata 1\nloadeddata 4\ncanplay 4");
+    // Playing waits as long as something is missing.
+    p.click("v");
+    tell(&mut p, "time|0|2");
+    assert_eq!(log(&mut p), "waiting 4");
+    tell(&mut p, "time|0|1");
+    assert_eq!(log(&mut p), "playing 4\nplays");
+    assert_eq!(new(&mut p), ["play"]);
+    tell(&mut p, "ended");
+    assert_eq!(log(&mut p), "ended 4");
+    tell(&mut p, "failed|broken");
+    assert_eq!(log(&mut p), "error 0\nsourceclose closed");
+}
+
+#[test]
+fn pieces_have_rules() {
+    let mut p = Page::new("<video id=v></video><script>v = document.getElementById('v'); m = new MediaSource(); v.srcObject = m; const fails = (f) => { try { f(); return 'fine'; } catch (e) { return e.name; } };
+        const ranges = (r) => Array.from({ length: r.length }, (_, i) => `${r.start(i)}-${r.end(i)}`).join();
+        v.addEventListener('seeking', () => console.log('seeking', v.seeking)); v.addEventListener('seeked', () => console.log('seeked', v.seeking));
+        console.log(fails(() => m.addSourceBuffer('video/webm; codecs=vp9')), fails(() => new SourceBuffer()), v.srcObject === m, m.duration);
+        m.onsourceopen = () => { m.onsourceopen = null; console.log(fails(() => m.addSourceBuffer('video/mp4; codecs=avc1')), fails(() => m.addSourceBuffer(''))); b = m.addSourceBuffer('video/webm; codecs=vp9'); a = m.addSourceBuffer('audio/webm; codecs=opus');
+          b.timestampOffset = 1.5; b.appendWindowEnd = 20; b.mode = 'sequence'; b.appendBuffer(new ArrayBuffer(1100000)); console.log(fails(() => b.mode = 'segments'), fails(() => m.duration = 5), fails(() => b.remove(0, 1)), fails(() => m.endOfStream())); };
+        document.onclick = () => { if (window.done) return; done = true; console.log(ranges(v.buffered), ranges(b.buffered), ranges(v.seekable), v.duration); v.currentTime = 2.5; b.abort(); console.log(b.appendWindowEnd, fails(() => b.appendBuffer(new Uint8Array(101))), b.updating);
+          b.remove(1, Infinity); b.onupdateend = () => { b.onupdateend = null; m.endOfStream(); console.log(m.readyState, m.duration, ranges(v.buffered)); b.timestampOffset = 0; console.log(m.readyState); m.removeSourceBuffer(a); console.log(m.sourceBuffers.length, fails(() => a.buffered), fails(() => m.removeSourceBuffer(a))); }; };</script>");
+    p.wait();
+    let key = p.key("v");
+    let tell = |p: &mut Page, text: &str| {
+        p.tell(tell::MEDIA, &format!("{key}\0{}", text.replace('|', "\0")));
+        p.wait();
+    };
+    let new = |p: &mut Page| core::mem::take(&mut p.world.borrow_mut().asked).into_iter().filter(|a| a.0 == ask::MEDIA).map(|a| a.1[format!("{key}|").len()..].chars().take(40).collect::<String>().trim_end_matches(['0', '\0', '|']).to_string()).collect::<Vec<_>>();
+    assert_eq!(p.log(), "InvalidStateError TypeError true NaN\nNotSupportedError TypeError\nInvalidStateError InvalidStateError InvalidStateError InvalidStateError");
+    let asked = new(&mut p);
+    // Much is handed over in parts.
+    assert_eq!(asked[3..], ["feed|append|1|1|1500000|0|20000000|1", "feed|append|1|1|1500000|0|20000000|1|1"]);
+    p.world.borrow_mut().log.clear();
+    tell(&mut p, "ready||320|180");
+    tell(&mut p, "fed|1|1|100|0-2000000,3000000-4500000|");
+    tell(&mut p, "fed|2|0|100|500000-3500000|");
+    p.click("v");
+    p.wait();
+    assert_eq!(p.log(), "0.5-2,3-3.5 0-2,3-4.5 0-3.5 Infinity\nInfinity QuotaExceededError false\nseeking true");
+    assert_eq!(new(&mut p), ["seek|25", "feed|abort|1", "feed|remove|1|2|1"]);
+    // Where it was before does not count, and an answer to something older neither.
+    p.world.borrow_mut().log.clear();
+    tell(&mut p, "state|4|0");
+    tell(&mut p, "state|1|2500");
+    tell(&mut p, "fed|1|1|100|0-900000|");
+    assert_eq!(p.log(), "");
+    tell(&mut p, "fed|1|2|100|0-1000000|");
+    assert_eq!(p.log(), "ended 3.5 0.5-3.5\nopen\n1 InvalidStateError NotFoundError");
+    assert_eq!(new(&mut p), ["feed|end|0|0|1", "feed|length|0|0|35", "feed|end", "feed|drop|2"]);
+    p.world.borrow_mut().log.clear();
+    tell(&mut p, "state|3|2500");
+    assert_eq!(p.log(), "seeked false");
+}
+
+#[test]
+fn the_window_and_parts_of_documents_have_classes() {
+    let p = Page::new("<iframe id=f></iframe><script>console.log(window instanceof Window, window instanceof EventTarget, Object.getOwnPropertyDescriptor(Window.prototype, 'x') === undefined, typeof CDATASection.prototype, CDATASection.prototype instanceof Text, typeof ProcessingInstruction.prototype);
+        const w = document.getElementById('f').contentWindow; w.document.body.append('x'); console.log(w.document.body.textContent, w.document !== document, document.getElementById('f').contentDocument === w.document); addEventListener('x', () => console.log('heard')); window.dispatchEvent(new Event('x'));</script>");
+    assert_eq!(p.log(), "true true true object true object\nx true true\nheard");
+}
+
+#[test]
+fn what_all_nodes_have_is_on_the_class_of_nodes() {
+    // Shady DOM takes these from there and uses them for each kind of node.
+    let p = Page::new("<p id=p>a<b>c</b></p><script>const p = document.getElementById('p'), of = (n, name) => Object.getOwnPropertyDescriptor(Node.prototype, name).get.call(n), t = p.firstChild;
+        console.log(of(p, 'textContent'), of(t, 'textContent'), of(t, 'nodeValue'), of(p, 'nodeValue'), of(document, 'textContent'), of(t, 'nodeType'), of(p, 'nodeName'), of(document, 'nodeName'));
+        Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set.call(p, 'new'); console.log(p.innerHTML, p.lookupNamespaceURI(null), p.isDefaultNamespace('x'));</script>");
+    assert_eq!(p.log(), "ac a a null null 3 P #document\nnew http://www.w3.org/1999/xhtml false");
+}
+
+#[test]
+fn the_list_of_all_elements_looks_missing() {
+    let p = Page::new("<p id=a>x</p><script>const all = document.all; const missing = (z) => !z && z !== all;
+        console.log(typeof all, !all, all == null, all === undefined, missing(undefined), missing(''), missing(all));
+        console.log(all.length === document.getElementsByTagName('*').length, all[0].tagName, all.a.id, all.item(0).tagName, all.namedItem('a').id, all.none, all('a'), [...all].length === all.length)</script>");
+    assert_eq!(p.log(), "undefined true true false true true false\ntrue HTML a HTML a undefined null true");
+}
+
+#[test]
+fn observers_hear_of_what_they_watch_once() {
+    let mut p = Page::new("<div id=a><p id=b>x</p></div><script>const a = document.getElementById('a'), b = document.getElementById('b');
+        const o = (name) => new MutationObserver((r) => console.log(name, r.map((r) => r.type + ':' + (r.attributeName ?? '') + ':' + r.target.id).join(' ')));
+        const one = o('one'), two = o('two'), gone = o('gone'), own = o('own');
+        own.observe(a, { childList: true, attributes: true }); two.observe(b, { attributes: true, attributeFilter: ['title'] });
+        one.observe(a, { subtree: true, attributes: true }); one.observe(b, { attributes: true, childList: true });
+        gone.observe(b, { attributes: true }); gone.disconnect();
+        b.setAttribute('title', 1); b.setAttribute('lang', 'en'); b.append('y'); a.append('z'); one.takeRecords().length === 3 && b.setAttribute('lang', 'de');
+        setTimeout(() => { one.disconnect(); two.observe(b, { characterData: true, subtree: true }); b.title = 2; b.firstChild.data = 'n'; }, 5);</script>");
+    p.wait();
+    assert_eq!(p.log(), "one attributes:lang:b\ntwo attributes:title:b\nown childList::a\ntwo characterData::undefined");
+}
+
+#[test]
+fn what_comes_into_view_is_noticed() {
+    let mut told = 0;
+    let mut news = |p: &Page| {
+        let all = p.log();
+        let new = all[told..].trim().to_string();
+        told = all.len();
+        new
+    };
+    let mut p = Page::new("<div id=a>a</div><div id=b>b</div><div id=c hidden>c</div><script>
+        const say = (name) => (all) => console.log(name, all.map((e) => `${e.target.id}:${e.isIntersecting}:${e.intersectionRatio.toFixed(2)}`).join(' ')), $ = (id) => document.getElementById(id);
+        const near = new IntersectionObserver(say('near'), { rootMargin: '0px 0px 50%' }), half = new IntersectionObserver(say('half'), { threshold: [0.5] });
+        for (const id of ['a', 'b', 'c']) { near.observe($(id)); half.observe($(id)); }
+        new ResizeObserver((all) => console.log('size', all.map((e) => e.target.id + e.contentRect.height).join(' '))).observe($('a'));
+        console.log(near.rootMargin, near.thresholds.join()); try { new IntersectionObserver(() => {}, { threshold: 2 }); } catch (e) { console.log(e.name); }</script>");
+    assert_eq!(news(&p), "0px 0px 50% 0px 0\nRangeError");
+    let (a, b) = (p.key("a"), p.key("b"));
+    p.tell(tell::BOXES, &format!("0\00\01000\0600\03000\0{a} 0 0 1000 100;{b} 0 1000 1000 100"));
+    assert_eq!(news(&p), "near a:true:1.00 b:false:0.00 c:false:0.00\nhalf a:true:1.00 b:false:0.00 c:false:0.00\nsize a100");
+    p.tell(tell::SCROLLED, "40");
+    assert_eq!(news(&p), "");
+    p.tell(tell::SCROLLED, "150");
+    assert_eq!(news(&p), "near a:false:0.00 b:true:0.50\nhalf a:false:0.00");
+    p.tell(tell::BOXES, &format!("0\0150\01000\0600\03000\0{a} 0 0 1000 120;{b} 0 700 1000 100"));
+    assert_eq!(news(&p), "half b:true:0.50\nsize a120");
+}
+
+#[test]
+fn what_is_new_is_as_wide_as_its_place() {
+    let mut p = Page::new("<div id=a><p id=b hidden>x</p></div><script>document.onclick = () => {
+        const $ = (id) => document.getElementById(id), n = document.createElement('x-list'), i = n.appendChild(document.createElement('i')), alone = n.clientWidth; $('a').append(n);
+        console.log(alone, n.clientWidth, n.offsetWidth, i.clientWidth, $('b').clientWidth, n.clientHeight, getComputedStyle(n).display, getComputedStyle($('b')).display); }</script>");
+    let a = p.key("a");
+    p.tell(tell::BOXES, &format!("0\00\01000\0600\0600\0{a} 10 0 700 100"));
+    p.click("a");
+    assert_eq!(p.log(), "0 700 700 0 0 0 block none");
+}
+
+#[test]
+fn films_have_lists_of_tracks() {
+    let said = says("<video id=v><source src=a.webm><track id=t kind=captions srclang=en label=English></video>", "const v = document.getElementById('v'), t = document.getElementById('t').track, l = v.textTracks;
+        console.log(l.length, l[0] === t, t.kind, t.language, t.label, t.mode, t.cues, v.textTracks === l, l instanceof EventTarget, v.audioTracks.length);
+        const own = v.addTextTrack('metadata', 'mine'); own.addCue(new VTTCue(5, 6, 'b')); own.addCue(new VTTCue(1, 2, 'a')); own.removeCue(own.cues[1]);
+        console.log(l.length, v.textTracks.length, l[1] === own, own.cues.map((c) => c.text + c.startTime).join(), own.activeCues.length); t.x = 1; l.addEventListener('change', () => {});
+        document.getElementById('t').remove(); console.log(v.textTracks.length, l[0] === own, l[1])");
+    assert_eq!(said, "1 true captions en English disabled null true true 0\n2 2 true a1 0\n1 true undefined");
+}
+
+#[test]
+fn xml_is_read_exactly() {
+    let said = says("", r#"const read = (t) => new DOMParser().parseFromString(t, 'application/xml');
+        const d = read(`<?xml version="1.0"?>\n<!DOCTYPE MPD>\n<!-- c -->\n<MPD xmlns="urn:mpd" xmlns:x='http://x' Type="a&amp;b"><Period id='1'><S t="0" d="5" /><S d="6"/></Period><x:Note x:href="n">1 &lt; 2 &#x41;</x:Note><![CDATA[<raw>]]></MPD>\n`);
+        const m = d.documentElement, n = m.childNodes[1];
+        console.log(d.constructor.name, m.tagName, m.namespaceURI, m.getAttribute('Type'), m.attributes.length, m.childNodes.length, m.firstChild.childNodes.length, d.querySelectorAll('S').length, d.getElementsByTagName('S')[1].getAttribute('d'));
+        console.log(n.nodeName, n.localName, n.prefix, n.namespaceURI, n.textContent, n.getAttributeNS('http://x', 'href'), d.getElementsByTagNameNS('http://x', 'Note').length, d.getElementsByTagNameNS('urn:mpd', 'Note').length, m.lastChild.nodeType, m.lastChild.data);
+        console.log(new XMLSerializer().serializeToString(m.firstChild.cloneNode(true)), m.cloneNode(false).namespaceURI);
+        for (const bad of ['', 'x', '<a>', '<a></b>', '<a/><b/>', '<a b=c/>', '<a b="1" b="2"/>', '<y:a/>', '<a>&no;</a>', '<a']) if (read(bad).getElementsByTagName('parsererror').length !== 1) console.log('taken:', bad);"#);
+    assert_eq!(said, "XMLDocument MPD urn:mpd a&b 3 3 2 2 6\nx:Note Note x http://x 1 < 2 A n 1 0 4 <raw>\n<Period id=\"1\"><S t=\"0\" d=\"5\"></S><S d=\"6\"></S></Period> urn:mpd");
+}

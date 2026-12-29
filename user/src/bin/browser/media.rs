@@ -18,6 +18,9 @@ pub const MAX_MEDIA: usize = 6;
 const MAX_MOVED: usize = 10;
 /// Pixels of a picture of a film.
 const MAX_PIXELS: usize = 4096 * 2304;
+/// Pieces of a film that wait until its program takes them, in bytes and in number.
+const MAX_FED: usize = 64 << 20;
+const MAX_FEEDS: usize = 1000;
 
 pub struct Media {
     pub pid: u64,
@@ -27,6 +30,8 @@ pub struct Media {
     pub moved: usize,
     to: Option<Cap>,
     waiting: VecDeque<Vec<u8>>,
+    /// Orders about pieces, all of which matter.
+    pieces: VecDeque<Vec<u8>>,
     /// In milliseconds.
     pub length: Option<u64>,
     /// Where it was, and when.
@@ -55,6 +60,7 @@ impl Media {
             moved: 0,
             to: None,
             waiting: VecDeque::new(),
+            pieces: VecDeque::new(),
             length: None,
             at: (0, 0),
             playing: false,
@@ -105,7 +111,25 @@ impl Media {
             }
             self.waiting.pop_front();
         }
+        while let Some(piece) = self.pieces.front() {
+            match scripts::send_bytes(to, order::FEED, piece, false) {
+                Err(SysError::WouldBlock | SysError::NoMemory) => return true,
+                _ => drop(self.pieces.pop_front()),
+            }
+        }
         false
+    }
+
+    /// `false`: more than there is room for.
+    pub fn feed(&mut self, order: Vec<u8>) -> bool {
+        self.used = time_ms();
+        let held: usize = self.pieces.iter().map(Vec::len).sum();
+        if self.pieces.len() >= MAX_FEEDS || held + order.len() > MAX_FED {
+            return false;
+        }
+        self.pieces.push_back(order);
+        self.pump();
+        true
     }
 
     pub fn play(&mut self, on: bool) {
@@ -191,11 +215,13 @@ impl Media {
                 self.lacks = Some(why);
                 None
             }
-            Report::Time(ms, playing) => {
+            Report::Time(ms, playing, waits) => {
                 (self.at, self.playing) = ((*ms, time_ms()), *playing);
                 self.ended &= !playing;
-                Some(format!("time\0{ms}\0{}", *playing as u8))
+                Some(format!("time\0{ms}\0{}", if *waits { 2 } else { *playing as u8 }))
             }
+            Report::Fed(text) => Some(format!("fed\0{text}")),
+            Report::State(how, place) => Some(format!("state\0{how}\0{place}")),
             Report::Ended => {
                 (self.playing, self.wants, self.ended) = (false, false, true);
                 self.at.0 = self.length.unwrap_or(self.at.0);

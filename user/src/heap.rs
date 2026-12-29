@@ -12,6 +12,8 @@ use crate::{syscall, SysError, MAX_MAP};
 
 pub const PAGE: usize = 4096;
 const MIN_GROWTH: usize = 64 * 1024;
+/// A large heap grows by a part of its size, so that it does not have to do it all the time.
+const MAX_GROWTH: usize = 2 * 1024 * 1024;
 /// Small blocks are cut from chunks up to this large.
 const MIN_CHUNKS: usize = 16 * 1024;
 /// Free memory goes back to the system in pieces of at least this size...
@@ -144,7 +146,10 @@ unsafe impl GlobalAlloc for UserHeap {
             let Some(wanted) = layout.size().max(MIN_CHUNKS).checked_add(layout.align()) else {
                 return null_mut();
             };
-            let Ok(region) = map_mem(wanted.max(MIN_GROWTH).next_multiple_of(PAGE)) else {
+            let growth = (heap.size() / 32).clamp(MIN_GROWTH, MAX_GROWTH);
+            // Near the end of the memory there may still be room for only what is needed.
+            let mut regions = [growth, MIN_GROWTH, 0].into_iter().map(|least| map_mem(wanted.max(least).next_multiple_of(PAGE)));
+            let Some(region) = regions.find_map(Result::ok) else {
                 return null_mut();
             };
             heap.add_region(region.as_mut_ptr(), region.len());
@@ -154,7 +159,8 @@ unsafe impl GlobalAlloc for UserHeap {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.with(|heap| {
-            if let Some((start, len)) = heap.dealloc(ptr, layout, PAGE, GIVE_BACK, KEEP) {
+            let keep = KEEP.max(heap.size() / 16);
+            if let Some((start, len)) = heap.dealloc(ptr, layout, PAGE, GIVE_BACK, keep) {
                 if !unmap_mem(start, len) {
                     heap.add_region(start, len);
                 }

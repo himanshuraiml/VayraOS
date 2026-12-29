@@ -506,7 +506,7 @@ struct Tail {
     shape: usize,
 }
 
-struct Decoder {
+pub struct Decoder {
     /// Index in [`RATES`].
     rate: usize,
     books: Books,
@@ -537,6 +537,27 @@ fn steep(size: usize, alpha: f64) -> Vec<f32> {
 }
 
 impl Decoder {
+    /// For what an M4A file says about its sound, and pairs of samples per second.
+    pub fn of(config: &[u8]) -> Result<(Self, u32), String> {
+        let rate = setup(config).ok_or(DAMAGED)??;
+        Ok((Self::new(rate), RATES[rate]))
+    }
+
+    /// The next packet does not follow on the last one.
+    pub fn restart(&mut self) {
+        self.tails.clear();
+    }
+
+    /// Like [`Self::packet`], but what is damaged is silent.
+    pub fn read(&mut self, data: &[u8], out: &mut Vec<Pair>) {
+        let before = out.len();
+        if self.packet(data, out).is_none() {
+            out.truncate(before);
+            out.resize(before + FRAME, [0; 2]);
+            self.tails.clear();
+        }
+    }
+
     fn new(rate: usize) -> Self {
         let sine = |size: usize| -> Vec<f32> {
             let step = core::f64::consts::FRAC_PI_2 / size as f64;
@@ -869,11 +890,7 @@ impl Aac {
         let Some((at, size)) = self.next(source)? else { return Ok(false) };
         let data = self.bytes(source, at, size.min(MAX_PACKET))?.to_vec();
         let before = out.len();
-        if self.decoder.packet(&data, out).is_none() {
-            out.truncate(before);
-            out.resize(before + FRAME, [0; 2]);
-            self.decoder.tails.clear();
-        }
+        self.decoder.read(&data, out);
         let skip = self.skip.min(FRAME as u64);
         self.skip -= skip;
         out.drain(before..before + skip as usize);

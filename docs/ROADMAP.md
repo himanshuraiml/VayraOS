@@ -426,8 +426,12 @@ only passes unit tests does not count.
   with no. Dates and numbers are written in English. `:focus` and `:active` never apply, and on pages that take
   long to arrange `:hover` does not either. Of the headers of an answer, scripts see only the kind of its content.
 - Canvas: no filters or `letterSpacing`, about 30 pictures a second, and no touch events or held keys.
-- Sound and films in pages: MP3, AAC, FLAC, OGG Vorbis, Opus and WAV; no streams that are cut in pieces (HLS, `MediaSource`),
-  and no other speed. At most 6 for each page.
+- Sound and films in pages: MP3, AAC, FLAC, OGG Vorbis, Opus and WAV; also films that
+  a page puts together from pieces (`MediaSource`, as YouTube and DASH players do). No HLS, no protected films (DRM),
+  no other speed, and texts of subtitles are not shown. At most 6 for each page. A film starts only after a click.
+- YouTube: search, pages and films work, but its server stops sending a film after about 45 seconds, because it wants a
+  proof that the browser is one it knows. We do not imitate one. Sites that only have H.264 (Vimeo, Dailymotion,
+  PeerTube, the Internet Archive and most others) show their pages, but no pictures of the films.
 - Pages within pages (`<iframe>`): at most 8 in a page and 16 in all tabs, three deep. Pages can only write to each
   other (`postMessage`), also if they are of the same site; no `MessagePort` can be sent. What they keep
   (`localStorage`) is lost with them. With `sandbox`, scripts run only if it says both `allow-scripts` and

@@ -1,10 +1,13 @@
 //! Finds the pictures in the files of films: AV1, VP8 and VP9 in WebM and MP4. They are only
 //! taken out here; decoding them is done elsewhere.
 
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::mp4::{is_mp4, Pictures};
+use crate::pieces::{About, Kind};
+use crate::stream::{Place, Shared, Step};
 use crate::webm::{self, Block, Webm};
 use crate::{read_exactly, Source};
 
@@ -21,6 +24,8 @@ pub enum Codec {
 enum Inner {
     Webm(Webm),
     Mp4(Pictures),
+    /// `true`: what comes next is not there yet.
+    Stream(Shared, Place, bool),
 }
 
 pub struct Movie {
@@ -75,6 +80,33 @@ impl Movie {
         Ok(Some(Self::new(codec, what.size, pictures.length, what.config, Inner::Mp4(pictures))))
     }
 
+    /// What is put in there while it plays. `about`: as it is at the start.
+    pub fn of_stream(about: &Rc<About>, frames: Shared) -> Option<Self> {
+        let Kind::Pictures(codec) = about.kind else { return None };
+        Some(Self { codec, size: about.size, length: None, config: Vec::new(), inner: Inner::Stream(frames, Place::default(), false) })
+    }
+
+    /// What comes next has not arrived yet.
+    pub fn waits(&self) -> bool {
+        match &self.inner {
+            Inner::Stream(frames, _, waits) => *waits || !frames.borrow().ended,
+            _ => false,
+        }
+    }
+
+    /// Which decoder a packet needs, and how large its pictures are. In a stream, that can
+    /// change.
+    pub fn kind_of(&self, packet: &Packet) -> (Codec, (u32, u32)) {
+        if let Inner::Stream(frames, ..) = &self.inner {
+            if let Some(about) = frames.borrow().get(packet.at).map(|f| f.about.clone()) {
+                if let Kind::Pictures(codec) = about.kind {
+                    return (codec, about.size);
+                }
+            }
+        }
+        (self.codec, self.size)
+    }
+
     fn new(codec: Codec, size: (u32, u32), length: Option<u64>, config: Vec<u8>, inner: Inner) -> Self {
         // Four bytes describe it, then comes what the decoder reads.
         Self { codec, size, length, config: config.get(4..).unwrap_or(&[]).to_vec(), inner }
@@ -84,11 +116,26 @@ impl Movie {
         match &mut self.inner {
             Inner::Webm(w) => w.next(source),
             Inner::Mp4(m) => Ok(m.next()),
+            Inner::Stream(frames, place, waits) => {
+                let frames = frames.borrow();
+                let step = frames.next(place);
+                *waits = step == Step::Wait;
+                let Step::Take(time) = step else { return Ok(None) };
+                Ok(frames.get(time).map(|f| Block { time: time / 1000, is_key: f.is_key, at: time, len: f.data.len() }))
+            }
         }
     }
 
     /// What the decoder gets. Empty if it is too large or not all there.
     pub fn load(&self, source: &mut impl Source, packet: &Packet) -> Result<Vec<u8>, String> {
+        if let Inner::Stream(frames, ..) = &self.inner {
+            // It can have been taken away meanwhile.
+            return Ok(match frames.borrow().get(packet.at) {
+                Some(f) if f.is_key => [&f.about.config[..], &f.data].concat(),
+                Some(f) => f.data.clone(),
+                None => Vec::new(),
+            });
+        }
         if packet.len > MAX_PACKET || packet.at.saturating_add(packet.len as u64) > source.size() {
             return Ok(Vec::new());
         }
@@ -102,6 +149,10 @@ impl Movie {
             Inner::Webm(w) => w.seek(source, ms),
             Inner::Mp4(m) => {
                 m.seek(ms);
+                Ok(())
+            }
+            Inner::Stream(_, place, waits) => {
+                (*place, *waits) = (Place::new(ms.saturating_mul(1000)), false);
                 Ok(())
             }
         }

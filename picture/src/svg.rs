@@ -171,7 +171,7 @@ impl<'a> Drawing<'a> {
         let own = doc.attr(n, "style").map(declarations).unwrap_or_default();
         for important in [false, true] {
             for (name, value, _) in rules.iter().copied().chain(&own).filter(|d| d.2 == important) {
-                out.extend(with_variables(value, self.sheet).map(|v| (name.clone(), v.trim().to_string())));
+                out.extend(with_variables(value, |name| self.sheet.variables.get(name).map(String::as_str)).map(|v| (name.clone(), v.trim().to_string())));
             }
         }
         out

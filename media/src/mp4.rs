@@ -200,7 +200,8 @@ impl Mp4 {
         Ok(())
     }
 
-    fn config(source: &mut impl Source, tables: (u64, u64)) -> Result<Vec<u8>> {
+    /// What the decoder of AAC has to know.
+    pub fn config(source: &mut impl Source, tables: (u64, u64)) -> Result<Vec<u8>> {
         let (from, to) = find(source, tables, &[b"stsd"])?.ok_or(DAMAGED)?;
         let kinds = parts(source, from + 8, to)?;
         let (name, from, to) = *kinds.first().ok_or(DAMAGED)?;

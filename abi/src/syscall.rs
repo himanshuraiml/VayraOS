@@ -376,12 +376,12 @@ pub mod layout {
     pub const HEAP_BASE: u64 = USER_BASE + 0x1000_0000;
     pub const HEAP_END: u64 = USER_BASE + 0x3_8000_0000;
     /// Shared memory is mapped in `[HEAP_END, SHARED_END)`.
-    pub const SHARED_END: u64 = USER_BASE + 0x3_F7F0_0000;
+    pub const SHARED_END: u64 = USER_BASE + 0x3_F700_0000;
     /// Grows down; the page below it is never mapped.
     pub const STACK_TOP: u64 = USER_BASE + 0x3_F800_0000;
     /// Unless the program file asks for more, up to the most.
     pub const STACK_SIZE: u64 = 64 * 1024;
-    pub const MAX_STACK_SIZE: u64 = 512 * 1024;
+    pub const MAX_STACK_SIZE: u64 = 2 * 1024 * 1024;
 }
 
 #[cfg(test)]

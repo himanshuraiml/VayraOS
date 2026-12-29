@@ -278,6 +278,9 @@ impl<S: Source> Player<S> {
                 break;
             }
             self.ended = !self.sound.read(&mut self.ready)?;
+            if self.ready.is_empty() && self.sound.waits() {
+                break;
+            }
         }
         Ok(!self.ended || !self.ready.is_empty() || self.output.waiting() > 0)
     }

@@ -3091,6 +3091,89 @@ def web_films(tmp, start):
             yield "leaving the page ends them all", "websound" not in out and "decoder" not in out
 
 
+def web_pieces(tmp, start):
+    """A film that a script hands over in pieces, as large video sites do: two seconds each of
+    red, green and blue, and a tone. The page starts at (0, 114)."""
+    sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
+    heard = f"{tmp}/heard.wav"
+    with Site(tmp) as site:
+        for name, kind in [("pictures.webm", "video/webm"), ("pictures.mp4", "video/mp4"), ("sound.webm", "audio/webm")]:
+            site.pages[f"/{name}"] = kind, sample(f"pieces-{name}")
+        site.pages["/film"] = "text/html", b"""<body style="margin:0;background:#fff"><div style="display:flex"><div id=go style="width:200px;height:100px;background:#888"></div><div id=to style="width:200px;height:100px;background:#444"></div></div>
+            <video id=v style="display:block;width:160px;height:90px"></video><script>
+            const v = document.getElementById('v'), m = new MediaSource(), ranges = (r) => Array.from({ length: r.length }, (_, i) => `${r.start(i).toFixed(1)}-${r.end(i).toFixed(1)}`).join() || 'nothing';
+            const get = async (name) => new Uint8Array(await (await fetch(name)).arrayBuffer()), put = (b, data) => new Promise((f) => { b.addEventListener('updateend', f, { once: true }); b.appendBuffer(data); });
+            for (const t of ['loadedmetadata', 'loadeddata', 'playing', 'waiting', 'seeked', 'ended', 'error']) v.addEventListener(t, () => console.log('film', t, v.videoWidth, v.currentTime.toFixed(1), ranges(v.buffered)));
+            v.src = URL.createObjectURL(m); let pictures, sound;
+            m.addEventListener('sourceopen', async () => {
+              URL.revokeObjectURL(v.src);
+              pictures = m.addSourceBuffer('video/webm; codecs="vp9"'); sound = m.addSourceBuffer('audio/webm; codecs="opus"');
+              // Cut in the middle of something, and only half of the film.
+              const film = await get('/pictures.webm');
+              await put(sound, await get('/sound.webm')); await put(pictures, film.slice(0, 700)); await put(pictures, film.slice(700, 1242));
+              console.log('half is there', ranges(pictures.buffered), ranges(sound.buffered), m.duration.toFixed(1));
+            }, { once: true });
+            v.addEventListener('waiting', () => setTimeout(async () => {
+              // The rest is of another kind.
+              pictures.changeType('video/mp4; codecs="av01.0.00M.08"');
+              await put(pictures, await get('/pictures.mp4')); m.endOfStream(); console.log('all is there', ranges(pictures.buffered), m.readyState);
+            }, 1500), { once: true });
+            document.getElementById('go').onclick = () => v.play();
+            document.getElementById('to').onclick = () => { v.currentTime = 2.5; };</script>"""
+        with start(new_disk(tmp, 16), tmp, network=NETWORK + sound_card(heard, "hda-micro"), kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def says(what, timeout=60 if PC else 20):
+                s.until(f"[page] {what}", timeout)
+                return s.until("\n", 5).strip()
+
+            def color():
+                p = pixel(s.screenshot(), 80, 114 + 100 + 45)
+                return next((name for i, name in enumerate(["red", "green", "blue"]) if p[i] > 200 and sum(p) - p[i] < 60), p)
+
+            def has_color(name, timeout):
+                until = time.time() + timeout
+                while time.time() < until:
+                    if color() == name:
+                        return True
+                return False
+
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/film\n")
+            out = says("half is there")
+            yield f"a script hands over a part: {out}", re.fullmatch(r"0\.0-3\.\d 0\.0-6\.0 6\.0", out)
+            yield "its first picture is there before it plays", has_color("red", 10)
+            s.click(100, 164)
+            out = says("film playing")
+            yield f"a click plays it: {out}", out.startswith("160 0.")
+            yield "the second color", has_color("green", 30 if PC else 5)
+            out = says("film waiting")
+            yield f"it waits where something is missing: {out}", 2.5 < float(out.split()[1]) < 3.3
+            level = os.path.getsize(heard)
+            out = says("all is there")
+            yield f"the rest is of another kind: {out}", out == "0.0-6.0 ended"
+            says("film playing")
+            yield "it goes on by itself", has_color("blue", 30 if PC else 6)
+            out = says("film ended")
+            yield f"up to its end: {out}", out.startswith("160 6.0")
+            with open(heard, "rb") as f:
+                f.seek(44)
+                data = f.read()
+            loudest = max(abs(v) for v in struct.unpack(f"<{len(data) // 4 * 2}h", data[:len(data) // 4 * 4])) if level > 44 else 0
+            yield f"it was heard: {loudest}", loudest > 1000
+            s.click(300, 164)
+            out = says("film seeked")
+            yield f"a script goes to a place in it: {out}", out.startswith("160 2.5") and has_color("green", 20 if PC else 5)
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/\n")
+            time.sleep(4 if PC else 2)
+            out = s.run("ps")
+            yield "leaving the page ends it", "websound" not in out and "decoder" not in out
+
+
 def videos(tmp, start):
     """The same film in Videos, with subtitles and with Opus sound: two seconds each of red, green and blue."""
     sample = lambda name: open(f"media/src/samples/{name}", "rb").read()
@@ -5161,6 +5244,7 @@ if __name__ == "__main__":
         "web-sound": (storage, "sound in web pages", web_sound),
         "videos": (storage, "the app for films", videos),
         "web-films": (storage, "films in web pages", web_films),
+        "web-pieces": (storage, "films that scripts hand over in pieces", web_pieces),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),

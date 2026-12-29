@@ -154,7 +154,7 @@ pub struct Sheet {
     index: [BTreeMap<String, Vec<u32>>; 3],
     /// The same for those that add text.
     text_index: [BTreeMap<String, Vec<u32>>; 3],
-    /// `--name: value`, as far as they are for the whole page.
+    /// `--name: value`, as far as they are for the whole page. Elements may have others.
     pub variables: BTreeMap<String, String>,
     /// Tag, id and one class of what may look different under the mouse.
     hovers: BTreeSet<(String, String, String)>,
@@ -257,7 +257,7 @@ fn pixels(v: &str) -> Option<i32> {
 pub fn declarations(text: &str) -> Vec<Declaration> {
     let mut out = Vec::new();
     let mut rest = text;
-    while !rest.trim().is_empty() && out.len() < 1000 {
+    while !rest.trim().is_empty() && out.len() < 5000 {
         let (one, after) = match find_outside(rest, b";") {
             Some(i) => (&rest[..i], &rest[i + 1..]),
             None => (rest, ""),
@@ -311,9 +311,6 @@ impl Sheet {
                 if head.split(',').any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host")) {
                     self.variables.insert(d.0.clone(), d.1.clone());
                 }
-            }
-            if declared.iter().all(|d| d.0.starts_with("--")) {
-                continue;
             }
             drop(declared);
             self.blocks.push(Lazy::new(&mut self.all, content));

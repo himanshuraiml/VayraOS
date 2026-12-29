@@ -9,9 +9,10 @@ use crate::env::Command;
 use crate::http::{Extras, Says};
 use crate::{read_shared, share, Cap, Rights, SysError};
 
-/// Pixels in a picture, and bytes of a page: what fits into shared memory.
+/// Pixels in a picture, and bytes of a page or script. Large sites have scripts of 10 MB. With
+/// what the server says about it, it must fit into shared memory.
 pub const MAX_PIXELS: usize = new_os_abi::syscall::MAX_MAP as usize / 4;
-pub const MAX_BYTES: usize = new_os_abi::syscall::MAX_MAP as usize;
+pub const MAX_BYTES: usize = new_os_abi::syscall::MAX_SHARED as usize - (1 << 20);
 
 const FAILED: u8 = 200;
 const CONTENT: u8 = 201;

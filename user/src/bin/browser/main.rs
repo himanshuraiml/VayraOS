@@ -57,8 +57,10 @@ const MAX_CLOSED: usize = 10;
 /// Pages can make addresses long.
 const MAX_STATE: usize = 1 << 20;
 /// Programs that load at the same time, for one tab and for all.
-const MAX_LOADING: usize = 4;
-const MAX_LOADING_ALL: usize = 8;
+const MAX_LOADING: usize = 6;
+const MAX_LOADING_ALL: usize = 10;
+/// So many pictures of a page.
+const MAX_PICTURES: usize = 4;
 const MAX_HISTORY: usize = 100;
 /// A page is shown without style sheets that take longer.
 const SHEETS_MS: u64 = 5000;
@@ -90,6 +92,8 @@ const STORE_MS: u64 = 3000;
 const LEAST_FREE: u64 = 14 << 20;
 /// Of so many sites.
 const MAX_STORES: usize = 300;
+/// Bytes of a script or of an answer to one; YouTube has a script of 10 million.
+const MAX_SCRIPT: usize = 15 << 20;
 /// Bytes of a sound that a script hands over; as text it is up to twice as long.
 const MAX_SOUND: usize = 96 << 20;
 /// Downloads that may wait.
@@ -804,7 +808,14 @@ impl Browser {
         let around = self.around.iter().map(|a| &a.0);
         let others: usize = self.tabs.iter().chain(around).map(Tab::loads).sum::<usize>() + self.tab.loads() - self.tab.loading.len();
         while self.tab.loading.is_empty() || self.tab.loading.len() < MAX_LOADING && self.tab.loading.len() + others < MAX_LOADING_ALL {
-            let Some(fetch) = self.tab.waiting.pop_front() else { break };
+            // Pictures come last, and never all at once: pages work without them.
+            let is_picture = |f: &Fetch| matches!(f.job, Job::Part(Need::Picture(..)));
+            let at = match self.tab.waiting.iter().position(|f| !is_picture(f)) {
+                Some(at) => at,
+                None if self.tab.loading.iter().filter(|l| is_picture(&l.1)).count() >= MAX_PICTURES => break,
+                None => 0,
+            };
+            let Some(fetch) = self.tab.waiting.remove(at) else { break };
             let size = match &fetch.job {
                 Job::Part(Need::Picture(_, size)) => *size,
                 _ => (0, 0),
@@ -999,6 +1010,12 @@ impl Browser {
             (Job::Part(Need::Picture(nodes, _)), Some(Loaded::Picture(pixels, (w, h), natural))) => {
                 self.tab.view.add_picture(&nodes, Picture { pixels, w, h }, natural);
             }
+            (Job::Script, Some(Loaded::Content(data, ..))) if data.len() >= MAX_SCRIPT => {
+                println!("[page] this script is too large: {address}");
+                if let Some(live) = &mut self.tab.live {
+                    live.send(scripts::SCRIPT, format!("{}\00\0", extras.origin));
+                }
+            }
             (Job::Script, what) => {
                 // Else a page could look at something that is no script.
                 let is_script = |kind: &str| !crossed || kind.is_empty() || ["javascript", "ecmascript"].iter().any(|k| kind.to_ascii_lowercase().contains(k));
@@ -1024,6 +1041,8 @@ impl Browser {
                     }
                     _ => format!("{id}\0\0\0\0t\0"),
                 };
+                // As text, bytes can need twice the room.
+                let answer = if answer.len() < new_os_abi::syscall::MAX_SHARED as usize { answer } else { format!("{id}\0\0\0\0t\0") };
                 if let Some(live) = &mut self.tab.live {
                     live.tell(tell::ANSWER, answer);
                 }
@@ -1318,14 +1337,14 @@ impl Browser {
     }
 
     /// Starts the program for a sound of the page. `data`: the sound itself if it is not on
-    /// the web.
-    fn load_media(&mut self, key: u32, address: &str, data: &[u8]) -> Result<(), String> {
+    /// the web. `in_pieces`: scripts will hand it over.
+    fn load_media(&mut self, key: u32, address: &str, data: &[u8], in_pieces: bool) -> Result<(), String> {
         const REFUSED: &str = "the page may not play this";
         if let Some(i) = self.tab.media.iter().position(|m| m.key == key) {
             self.tab.media.remove(i).end();
         }
         let allows = |address: &str| self.tab.view.policy.allows(Kind::Media, address, "", false);
-        let url = if data.is_empty() {
+        let url = if data.is_empty() && !in_pieces {
             let url = self.tab.view.resolve_part(address).ok_or("this is not a valid address")?;
             Some(url).filter(|u| allows(&u.to_string())).ok_or(REFUSED)?.into()
         } else {
@@ -1339,7 +1358,11 @@ impl Browser {
             self.tell_media(old.key, "gone");
             old.end();
         }
-        let pid = self.start_media(url.as_ref(), data)?;
+        let pid = if in_pieces {
+            vayra_user::media::start(vayra_user::media::PIECES, &Extras::default(), &[], self.reports).map_err(|_| "there is not enough memory")?
+        } else {
+            self.start_media(url.as_ref(), data)?
+        };
         self.tab.media.push(Media::new(pid, key, url));
         Ok(())
     }
@@ -1360,7 +1383,13 @@ impl Browser {
                 return self.tell_media(key, "failed\0it is too large");
             }
             let data: Vec<u8> = data.chars().map(|c| c as u8).collect();
-            if let Err(why) = self.load_media(key, address, &data) {
+            if let Err(why) = self.load_media(key, address, &data, false) {
+                self.tell_media(key, &format!("failed\0{why}"));
+            }
+            return;
+        }
+        if what == "pieces" {
+            if let Err(why) = self.load_media(key, value, &[], true) {
                 self.tell_media(key, &format!("failed\0{why}"));
             }
             return;
@@ -1368,6 +1397,17 @@ impl Browser {
         // Nothing is heard before the user has done something on the page.
         let touched = self.tab.live.as_ref().is_some_and(|l| l.touched);
         let Some(m) = self.tab.media.iter_mut().find(|m| m.key == key) else { return };
+        if what == "feed" {
+            let fits = free_memory() >= value.len() as u64 * 2 + LEAST_FREE;
+            if !fits || !m.feed(value.chars().map(|c| c as u8).collect()) {
+                // Pieces cannot be left out.
+                if let Some(i) = self.tab.media.iter().position(|m| m.key == key) {
+                    self.tab.media.remove(i).end();
+                }
+                self.tell_media(key, "failed\0there is not enough memory");
+            }
+            return;
+        }
         if what == "play" && !touched && !m.is_silent() {
             return self.tell_media(key, "refused");
         }
@@ -1453,7 +1493,7 @@ impl Browser {
             Some(i) => i,
             None => {
                 self.tab.view.failed.remove(&key);
-                let loaded = media::address(&self.tab.view.doc, n).ok_or("there is nothing to play".to_string()).and_then(|a| self.load_media(key, &a, &[]));
+                let loaded = media::address(&self.tab.view.doc, n).ok_or("there is nothing to play".to_string()).and_then(|a| self.load_media(key, &a, &[], false));
                 if let Err(why) = loaded {
                     self.tab.view.failed.insert(key, why);
                     return true;
