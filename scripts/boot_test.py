@@ -1127,6 +1127,11 @@ class Site:
                     time.sleep(6)
                 if self.path in site.pages:
                     kind, body = site.pages[self.path]
+                    part = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+                    if part and self.path.startswith("/parts/"):
+                        first, last = int(part[1]), min(int(part[2] or len(body)), len(body) - 1)
+                        site.asked.append(f"{first}-{last}")
+                        return self.answer(206, body[first:last + 1], **{"Content-Type": kind, "Content-Range": f"bytes {first}-{last}/{len(body)}"})
                     self.answer(200, body, **{"Content-Type": kind.split()[0]},
                                 **({"Content-Encoding": "gzip"} if "gzip" in kind else {}),
                                 **site.headers.get(self.path, {}))
@@ -2898,6 +2903,102 @@ def web_canvas(tmp, start):
             s.screenshot("canvas")
 
 
+def web_sound(tmp, start):
+    """What a page lets one hear; QEMU writes it to a file. The page starts at (0, 114)."""
+    heard = f"{tmp}/heard.wav"
+    card = ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16",
+            "-device", "virtio-sound-device,audiodev=s"]
+
+    def tone(seconds, level):
+        data = struct.pack("<2h", level, level) * 24 + struct.pack("<2h", -level, -level) * 24
+        data *= 1000 * seconds
+        return b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16) + b"data" + struct.pack("<I", len(data)) + data
+
+    def loud(for_seconds=1.5):
+        """The loudest that is heard from now on; None if the device is off."""
+        size = max(os.path.getsize(heard), 44)  # It begins with what kind of file it is.
+        time.sleep(for_seconds)
+        with open(heard, "rb") as f:
+            f.seek(size)
+            new = f.read()
+        new = new[:len(new) // 4 * 4]
+        return max(abs(v) for v in struct.unpack(f"<{len(new) // 2}h", new)) if new else None
+
+    with Site(tmp) as site:
+        site.pages["/parts/long.wav"] = "audio/wav", tone(60, 8000)
+        site.pages["/song.mp3"] = "audio/mpeg", open("media/src/samples/cbr.mp3", "rb").read()
+        site.pages["/sound"] = "text/html", b"""<body style="margin:0;background:#fff"><div id=go style="width:200px;height:100px;background:#0000ff"></div>
+            <audio id=own controls src=/parts/long.wav style="display:block;margin:0"></audio><script>
+            const say = (w) => (e) => console.log(w, e?.name ?? 'ok'), a = new Audio('/parts/long.wav'); let step = 0;
+            a.play().then(say('at once'), say('at once'));
+            for (const t of ['playing', 'pause', 'ended', 'loadedmetadata']) a.addEventListener(t, () => console.log('event', t, a.duration, Math.round(a.currentTime)));
+            const missing = new Audio('/none.mp3'); missing.onerror = () => console.log('missing', missing.error.code);
+            const steps = [() => a.play().then(say('pressed'), say('pressed')), () => { a.volume = 0.5; console.log('softer') }, () => a.pause(), () => { a.currentTime = 58.5; a.play() },
+                async () => { const blob = await (await fetch('/song.mp3')).blob(), b = new Audio(URL.createObjectURL(blob)); b.onended = () => console.log('blob ended', b.duration > 0.1); b.play() }];
+            document.getElementById('go').onclick = () => steps[step++]?.();</script>"""
+        site.pages["/silent"] = site.pages["/sound"]
+        site.headers["/silent"] = {"Content-Security-Policy": "media-src 'none'"}
+        with start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+
+            def go(to):
+                s.press("ctrl", "l")
+                s.keyboard(f"{to}\n")
+
+            def says(what, timeout=20):
+                """What comes after `what` in its line."""
+                s.until(f"[page] {what}", timeout)
+                return s.until("\n", 5).strip()
+
+            go(f"{site.plain}/sound")
+            yield "nothing is heard before one does something", says("at once", 30) == "NotAllowedError" and loud(1) in (None, 0)
+            s.click(100, 164)
+            yield "a click plays it", says("event playing") == "60 0" and says("pressed") == "ok"
+            level = loud()
+            yield f"it is heard: {level}", level and level > 1000
+            s.click(100, 164)
+            s.until("[page] softer", 10)
+            time.sleep(0.7)
+            soft = loud()
+            yield f"a script makes it softer: {soft}", soft and level * 0.35 < soft < level * 0.65
+            s.press("ctrl", "t")
+            time.sleep(0.5)
+            yield "it goes on behind another tab", loud(1)
+            s.press("ctrl", "w")
+            s.settle()
+            s.click(100, 164)
+            s.until("[page] event pause", 10)
+            time.sleep(1)
+            yield "it pauses", loud(1) is None
+            s.click(100, 164)
+            yield "it goes to its end", says("event ended") == "60 60"
+            parts = [tuple(map(int, a.split("-"))) for a in site.asked if re.fullmatch(r"\d+-\d+", a)]
+            yield f"for that it asks for the end only: {parts}", any(a > 10_000_000 for a, _ in parts) and len(parts) < 5
+            s.click(100, 164)
+            yield "a sound that a script has loaded", says("blob ended") == "true"
+            time.sleep(1)
+            s.screenshot("web-sound-controls")
+            s.click(20, 234)
+            time.sleep(1.5)
+            level = loud(1)
+            s.screenshot("web-sound-plays")
+            yield f"its controls play it: {level}", level and level > 1000
+            s.click(20, 234)
+            time.sleep(1)
+            yield "and pause it", loud(1) is None
+            s.click(20, 234)
+            time.sleep(1)
+            go(f"{site.plain}/silent")
+            s.until("[page] missing 4", 30)
+            time.sleep(1)
+            yield "leaving the page ends it", loud(1) is None and "websound" not in s.run("ps")
+            s.click(100, 164)
+            yield "a page may forbid sound", says("pressed") == "NotSupportedError"
+
+
 def free_kib(s):
     return int(re.search(r"(\d+) KiB free", s.run("free"))[1])
 
@@ -4664,6 +4765,7 @@ if __name__ == "__main__":
         "web-rules": (storage, "the mouse on pages, and what sites allow", web_rules),
         "web-live": (storage, "connections of pages that stay open", web_live),
         "web-canvas": (storage, "pictures that scripts draw", web_canvas),
+        "web-sound": (storage, "sound in web pages", web_sound),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),

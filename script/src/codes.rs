@@ -49,6 +49,9 @@ pub mod ask {
     pub const BOARD: i32 = 22;
     /// Waits for the answer to a `FETCH` with this number.
     pub const WAIT: i32 = 23;
+    /// Sound: element, then `load`, an address and perhaps the bytes themselves (a character
+    /// for each), `play`, `pause`, `seek` and milliseconds, or `volume` and percent.
+    pub const MEDIA: i32 = 24;
     /// From the engine: the address of a module, and its text.
     pub const RESOLVE: i32 = 100;
     pub const MODULE: i32 = 101;
@@ -88,4 +91,8 @@ pub mod tell {
     pub const DRAG: i32 = 19;
     /// The Browser has what was drawn.
     pub const SEEN: i32 = 20;
+    /// About sound: element, then `ready` and its length if that is known, `time`, where it is
+    /// and `1` if it goes on, `ended`, `failed` and why, or `refused`: the user did nothing yet.
+    /// Times are in milliseconds.
+    pub const MEDIA: i32 = 21;
 }

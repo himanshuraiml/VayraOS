@@ -189,6 +189,15 @@ impl Path {
         }
     }
 
+    /// With another one, if there is room for it.
+    pub fn append(&mut self, other: Self) {
+        let added: usize = other.parts.iter().map(|p| p.0.len()).sum();
+        if self.count + added <= MAX_POINTS {
+            self.count += added;
+            self.parts.extend(other.parts);
+        }
+    }
+
     pub fn last(&self) -> Point {
         self.parts.last().map_or((0.0, 0.0), |p| if p.1 { p.0[0] } else { p.0[p.0.len() - 1] })
     }

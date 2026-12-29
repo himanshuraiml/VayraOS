@@ -353,7 +353,7 @@ pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i3
 
 fn is_replaced(doc: &Document, n: usize) -> bool {
     match doc.tag(n) {
-        "img" | "svg" | "canvas" | "textarea" | "select" | "meter" | "progress" => true,
+        "img" | "svg" | "canvas" | "audio" | "video" | "textarea" | "select" | "meter" | "progress" => true,
         "input" => is_field(doc, n),
         _ => false,
     }
@@ -1474,7 +1474,8 @@ impl<'a> Layout<'a> {
                 Some((of("width")?, of("height")?))
             }),
             "svg" => Some(self.images.get(&n).copied().unwrap_or((24, 24))),
-            "canvas" => {
+            "audio" => Some((300, 40)),
+            "canvas" | "video" => {
                 let side = |name, usual| doc.attr(n, name).and_then(|v| v.trim().parse::<i32>().ok()).filter(|v| (0..=16_000).contains(v)).unwrap_or(usual);
                 Some((side("width", 300), side("height", 150)))
             }
@@ -1487,7 +1488,7 @@ impl<'a> Layout<'a> {
             "input" => Some((count("size", 20) * 8 + 16, line)),
             _ => Some((120, 14)),
         };
-        let field = !matches!(doc.tag(n), "img" | "svg" | "canvas");
+        let field = !matches!(doc.tag(n), "img" | "svg" | "canvas" | "video");
         let (nw, nh) = natural.unwrap_or((0, 0));
         let width = s.width.of(whole);
         let height = match self.tall {
@@ -1521,7 +1522,7 @@ impl<'a> Layout<'a> {
         let edges = self.edges(s, self.flow.width);
         let whole = self.flow.width + if s.border_box { edges[1] + edges[3] } else { 0 };
         let (mut w, h) = self.replaced_size(n, whole);
-        if !matches!(self.doc.tag(n), "img" | "svg" | "canvas") && !(w == 16 && h == 16) {
+        if !matches!(self.doc.tag(n), "img" | "svg" | "canvas" | "audio" | "video") && !(w == 16 && h == 16) {
             w = self.flow.width;
         }
         let tag = self.doc.tag(n);

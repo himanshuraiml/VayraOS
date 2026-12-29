@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::env::Command;
-use crate::{read_shared, share, Cap, Rights, SysError};
+use crate::{free_memory, read_shared, share, Cap, Rights, SysError};
 
 /// How the program ends if a page needs too much memory.
 pub const NO_MEMORY: u32 = 3;
@@ -76,7 +76,11 @@ pub fn read_bytes(message: &[u8], cap: Option<Cap>) -> Option<(u8, Vec<u8>)> {
     let (what, rest) = (*message.first()?, message.get(2..)?);
     let content = match message[1] {
         0 => rest.to_vec(),
-        _ => read_shared(cap?, u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize)?,
+        _ => {
+            let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+            // It is copied, so there must be room for more than that.
+            read_shared(cap.filter(|_| len as u64 <= free_memory() / 2)?, len as usize)?
+        }
     };
     Some((what, content))
 }

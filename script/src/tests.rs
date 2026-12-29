@@ -529,3 +529,37 @@ fn pictures_to_draw() {
     p.wait();
     assert_eq!(p.log(), "load /a.png 3\nThis picture is from another site that does not allow to draw it: https://b.com/b.png\nload https://b.com/b.png 1\nerror /no.png");
 }
+
+#[test]
+fn sound() {
+    let mut p = Page::new("<audio id=a loop><source src=x.webm type='audio/webm'><source src=x.mp3 type='audio/mpeg'></audio><script>a = document.getElementById('a'); for (const t of ['playing', 'timeupdate', 'pause', 'ended', 'error', 'canplaythrough']) a.addEventListener(t, () => console.log(t, a.currentTime.toFixed(0), a.paused));
+        console.log(a.paused, a.duration, a.canPlayType('audio/mpeg'), a.canPlayType('audio/ogg; codecs=opus') === ''); a.volume = 0.5; const say = (w) => (e) => console.log(w, e?.name); a.play().then(say('plays'), say('refused'));
+        document.onclick = () => a.play().then(say('plays'), say('refused'));</script>");
+    let key = p.key("a");
+    let asked = |p: &Page| p.asked(ask::MEDIA);
+    assert_eq!(asked(&p), [format!("{key}|volume|50"), format!("{key}|load|https://a.com/dir/x.mp3"), format!("{key}|volume|50"), format!("{key}|play")]);
+    p.tell(tell::MEDIA, &format!("{key}\0refused"));
+    assert_eq!(p.log(), "true NaN probably true\npause 0 true\nrefused NotAllowedError");
+    p.click("a");
+    assert_eq!(asked(&p)[4..], [format!("{key}|play")]);
+    p.world.borrow_mut().log.clear();
+    p.tell(tell::MEDIA, &format!("{key}\0ready\061500"));
+    p.tell(tell::MEDIA, &format!("{key}\0time\00\01"));
+    p.tell(tell::MEDIA, &format!("{key}\0time\03000\01"));
+    assert_eq!(p.log(), "canplaythrough 0 false\nplaying 0 false\ntimeupdate 0 false\nplays undefined\ntimeupdate 3 false");
+    // It begins again.
+    p.tell(tell::MEDIA, &format!("{key}\0ended"));
+    assert_eq!(asked(&p).last(), Some(&format!("{key}|play")));
+    // The user presses its controls.
+    p.world.borrow_mut().log.clear();
+    p.tell(tell::MEDIA, &format!("{key}\0time\01000\01"));
+    p.tell(tell::MEDIA, &format!("{key}\0time\02000\00"));
+    assert_eq!(p.log(), "playing 1 false\ntimeupdate 1 false\npause 2 true");
+    let mut p = Page::new("<script>s = new Audio('data:audio/wav;base64,abcd'); s.onerror = () => console.log('error', s.error.message, s.error.code); s.onloadedmetadata = () => console.log(s.duration, s.seekable.end(0))</script>");
+    p.wait();
+    let key = asked(&p)[0].split('|').next().unwrap().to_string();
+    assert_eq!(asked(&p), [format!("{key}|load|data:audio/wav;base64,abcd|i\u{b7}\u{1d}")]);
+    p.tell(tell::MEDIA, &format!("{key}\0ready\0500"));
+    p.tell(tell::MEDIA, &format!("{key}\0failed\0no sound"));
+    assert_eq!(p.log(), "0.5 0.5\nerror no sound 4");
+}

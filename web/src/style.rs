@@ -395,7 +395,7 @@ impl Style {
 const OWN: &str = "
 address,article,aside,blockquote,body,center,dd,details,dialog,dir,div,dl,dt,fieldset,figcaption,figure,footer,form,
 frameset,h1,h2,h3,h4,h5,h6,header,hgroup,hr,html,legend,main,menu,nav,ol,optgroup,p,pre,search,section,summary,ul,xmp{display:block}
-head,script,style,title,meta,link,template,datalist,area,base,param,source,track,iframe,object,embed,video,audio,
+head,script,style,title,meta,link,template,datalist,area,base,param,source,track,iframe,object,embed,audio,
 noframes,noembed,option,dialog,rp,map area{display:none}
 body{margin:8px}
 p,dl,menu,ol,ul{margin:1em 0} li ul,li ol,dl dl{margin:0}
@@ -413,7 +413,7 @@ hr{border-top:1px solid #b8b8c0;margin:.5em 0}
 fieldset{border:1px solid #c0c0c8;padding:8px 12px;margin:0 2px} abbr{text-decoration:none}
 table{display:table;font-size:1em;color:inherit} caption{display:block;text-align:center} tr{display:table-row}
 thead,tbody,tfoot{display:table-row-group} td,th{display:table-cell;padding:1px;vertical-align:middle} th{text-align:center}
-img,svg,canvas,select,input,textarea,button,meter,progress{display:inline-block} textarea{margin:0}
+audio[controls],video,img,svg,canvas,select,input,textarea,button,meter,progress{display:inline-block} textarea{margin:0}
 button,input[type=submit],input[type=button],input[type=reset]{background:#ececf0;border:1px solid #b4b4be;border-radius:5px;padding:3px 12px;text-align:center;color:#1a1a1a;font-size:14px;line-height:normal;box-sizing:border-box}
 input[type=hidden]{display:none}
 ";
@@ -1020,7 +1020,7 @@ impl Style {
             None => number(v.trim_end_matches("px")).map(|n| Length::px(round(n))),
         };
         let table = matches!(tag, "table" | "td" | "th" | "tr" | "tbody" | "thead" | "body");
-        if table || matches!(tag, "img" | "svg" | "hr" | "col") {
+        if table || matches!(tag, "img" | "svg" | "video" | "hr" | "col") {
             self.width = attr("width").and_then(size).unwrap_or(self.width);
             self.height = attr("height").and_then(size).unwrap_or(self.height);
         }

@@ -4,7 +4,7 @@
 (function (ask, run, bytes) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
-  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20, DRAW: 21, BOARD: 22, WAIT: 23 };
+  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20, DRAW: 21, BOARD: 22, WAIT: 23, MEDIA: 24 };
 // What the page says about itself (`Content-Security-Policy`); `policed` if it does.
 let policed = false;
 const allowed = (what, of = '', nonce = '', added = false) => !policed || ask(ASK.ALLOWED, join(what, of, nonce, added ? 1 : 0)) === '1' || (log('refused by the policy of the page:', what, of.slice(0, 200)), false);
@@ -725,6 +725,7 @@ class Element extends Node {
     if (this._$custom) this._$told(k, oldValue, v);
     if (k === 'src' && this._$tag === 'script' && !booting && this.isConnected) startScript(this);
     if (k === 'src' && this._$tag === 'img' && !booting && oldValue !== v) loadPicture(this);
+    if (k === 'src' && !booting && (this._$tag === 'audio' || this._$tag === 'video') && this.preload !== 'none') setTimeout(() => loadMedia(this, false), 0);
     if ((k === 'width' || k === 'height') && this._$tag === 'canvas') surfaces.get(this)?.reset(this.width, this.height);
   }
   _$told(k, a, b) { if (this.constructor.observedAttributes?.includes(k)) attempt(() => this.attributeChangedCallback?.(k, a, b, null)); }
@@ -851,7 +852,8 @@ class HTMLElement extends Element {
 }
 reflect(HTMLElement, 'title lang dir accessKey role ariaLabel=aria-label ariaExpanded=aria-expanded ariaHidden=aria-hidden nonce', 'hidden inert autofocus');
 for (const type of ('click dblclick mousedown mouseup mousemove mouseover mouseout mouseenter mouseleave keydown keyup keypress input change submit reset focus blur load error scroll wheel ' +
-  'touchstart touchend touchmove touchcancel pointerdown pointerup pointermove pointerover pointerout pointerenter pointerleave contextmenu select toggle paste copy cut drag dragstart dragend dragover drop transitionend animationend abort').split(' ')) {
+  'touchstart touchend touchmove touchcancel pointerdown pointerup pointermove pointerover pointerout pointerenter pointerleave contextmenu select toggle paste copy cut drag dragstart dragend dragover drop transitionend animationend abort ' +
+  'play playing pause ended timeupdate loadstart loadedmetadata loadeddata canplay canplaythrough durationchange volumechange ratechange seeking seeked waiting stalled suspend progress emptied').split(' ')) {
   const value = { get() { return handlerOf(this, type) ?? null; }, set(f) { (this._$on ??= new Map()).set(type, typeof f === 'function' ? f : null); }, configurable: true, enumerable: true };
   Object.defineProperty(Element.prototype, 'on' + type, value);
 }
@@ -931,9 +933,84 @@ Object.defineProperty(Frame.prototype, 'contentDocument', { get() { return null;
 const Canvas = kind('HTMLCanvasElement', 'canvas');
 for (const [side, usual] of [['width', 300], ['height', 150]]) Object.defineProperty(Canvas.prototype, side, { get() { const n = parseInt(this._$a.get(side)); return n >= 0 ? n : usual; }, set(v) { this.setAttribute(side, Math.max(0, v | 0)); }, configurable: true, enumerable: true });
 const Media = kind('HTMLMediaElement', '');
-reflect(Media, 'preload crossOrigin', 'autoplay loop controls muted playsInline', '', 'src');
-Object.assign(Media.prototype, { play() { return Promise.reject(problem('NotSupportedError', 'The Browser plays no media yet')); }, pause() { }, load() { }, canPlayType() { return ''; }, paused: true, ended: false, currentTime: 0, duration: NaN, volume: 1, readyState: 0, buffered: { length: 0 } });
-kind('HTMLVideoElement', 'video', Media); kind('HTMLAudioElement', 'audio', Media);
+reflect(Media, 'preload crossOrigin', 'autoplay loop controls defaultMuted=muted playsInline', '', 'src');
+class TimeRanges { constructor(end) { hide(this, { _$e: end }); this.length = end > 0 ? 1 : 0; } start(i) { if (i || !this.length) throw problem('IndexSizeError', 'There is no such part'); return 0; } end(i) { this.start(i); return this._$e; } }
+class MediaError { constructor(code, message) { this.code = code; this.message = message; } }
+Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
+/** By element; the Browser loads and plays the sound and says how it goes on. */
+const heard = new Map();
+/** `at` is in seconds, at the time `since`; `url` what is loaded; `on` whether it is heard now. */
+const mediaOf = (n) => { let m = n._$m; if (!m) hide(n, { _$m: m = { url: '', gone: false, at: 0, since: 0, on: false, paused: true, ended: false, length: NaN, volume: 1, muted: n._$a.has('muted'), rate: 1, ready: 0, error: null, done: [] } }); return m; };
+const playable = (type) => {
+  type = String(type).toLowerCase();
+  if (/^audio\/(mpeg|mp3|wav|wave|x-wav|flac|x-flac|aac|aacp|x-m4a)\b/.test(type)) return 'probably';
+  if (/^audio\/(mp4|ogg)\b|^application\/ogg/.test(type)) { const codec = /codecs\s*=\s*"?([^"]*)/.exec(type)?.[1]; return codec === undefined ? 'maybe' : /^(mp4a\.40\.(2|5|29)|mp4a\.67|mp3|vorbis|flac)$/.test(codec.trim()) ? 'probably' : ''; }
+  return '';
+};
+const mediaUrl = (n) => {
+  if (n._$a.get('src')) return n.src;
+  const source = n._$c.find((c) => c._$tag === 'source' && c._$a.get('src') && (!c._$a.get('type') || playable(c._$a.get('type')) || n._$tag === 'video' && /^video\/mp4/.test(c._$a.get('type'))));
+  return source ? absolute(source._$a.get('src')) : '';
+};
+const loudness = (n, m) => ask(ASK.MEDIA, join(n._$k, 'volume', m.muted ? 0 : Math.round(m.volume * 100)));
+const silence = (n, m, why) => { m.on = false; for (const [, no] of m.done.splice(0)) no(why); };
+/** `again`: also if it is loaded already. */
+const loadMedia = (n, again) => {
+  const m = mediaOf(n), url = mediaUrl(n);
+  if (!url || !again && m.url === url && !m.gone) return m;
+  silence(n, m, problem('AbortError', 'Something else is loaded'));
+  if (!m.gone) Object.assign(m, { at: 0, ended: false, paused: true });
+  Object.assign(m, { url, gone: false, length: NaN, ready: 0, error: null });
+  heard.set(n._$k, n);
+  let data = '';
+  if (/^(data|blob):/i.test(url)) {
+    const own = /^data:/i.test(url) ? fromDataUrl(url) : blobs.get(url)?._$d;
+    data = own?.length ? '\0' + bytes(1, asBytes(own)) : null;
+  }
+  send(n, 'loadstart');
+  if (data === null) { setTimeout(() => tell.MEDIA(n._$k, 'failed', 'there is nothing in it'), 0); return m; }
+  ask(ASK.MEDIA, join(n._$k, 'load', url) + data);
+  if (m.volume !== 1 || m.muted) loudness(n, m);
+  if (m.at) ask(ASK.MEDIA, join(n._$k, 'seek', Math.round(m.at * 1000)));
+  return m;
+};
+const mediaNow = (m) => { const at = m.at + (m.on ? Math.min(1, (now() - m.since) / 1000) : 0); return m.length ? Math.min(at, m.length) : at; };
+hide(Media.prototype, {
+  play() {
+    const m = loadMedia(this, !!mediaOf(this).error);
+    if (!m.url) return Promise.reject(problem('NotSupportedError', 'There is nothing to play'));
+    if (m.ended) { m.at = 0; m.ended = false; }
+    if (m.paused) { m.paused = false; setTimeout(() => { if (!m.paused) send(this, 'play'); }, 0); }
+    ask(ASK.MEDIA, join(this._$k, 'play'));
+    return m.on ? Promise.resolve() : new Promise((yes, no) => m.done.push([yes, no]));
+  },
+  pause() {
+    const m = mediaOf(this);
+    if (m.paused) return;
+    m.at = mediaNow(m); m.paused = true;
+    silence(this, m, problem('AbortError', 'It was paused'));
+    ask(ASK.MEDIA, join(this._$k, 'pause'));
+    setTimeout(() => { send(this, 'timeupdate'); send(this, 'pause'); }, 0);
+  },
+  load() { loadMedia(this, true); }, fastSeek(t) { this.currentTime = t; }, canPlayType: playable, addTextTrack() { return { cues: [], addCue() { }, mode: 'disabled' }; }, captureStream() { throw problem('NotSupportedError', 'This Browser records nothing'); }, setSinkId() { return Promise.resolve(); },
+  HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4, NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+});
+for (const [name, get, set] of [
+  ['currentTime', (m) => mediaNow(m), (m, v, n) => {
+    if (!Number.isFinite(v = +v)) throw new TypeError('The time must be a number');
+    m.at = Math.max(0, m.length ? Math.min(v, m.length) : v); m.since = now(); m.ended = false;
+    if (m.url && !m.gone) ask(ASK.MEDIA, join(n._$k, 'seek', Math.round(m.at * 1000)));
+    setTimeout(() => { send(n, 'seeking'); send(n, 'timeupdate'); send(n, 'seeked'); }, 0);
+  }],
+  ['volume', (m) => m.volume, (m, v, n) => { v = +v; if (!(v >= 0 && v <= 1)) throw problem('IndexSizeError', 'It must be between 0 and 1'); if (v === m.volume) return; m.volume = v; loudness(n, m); setTimeout(() => send(n, 'volumechange'), 0); }],
+  ['muted', (m) => m.muted, (m, v, n) => { if (!!v === m.muted) return; m.muted = !!v; loudness(n, m); setTimeout(() => send(n, 'volumechange'), 0); }],
+  ['playbackRate', (m) => m.rate, (m, v, n) => { m.rate = +v; setTimeout(() => send(n, 'ratechange'), 0); }], ['defaultPlaybackRate', () => 1, () => { }], ['preservesPitch', () => true, () => { }],
+  ['duration', (m) => m.length], ['paused', (m) => m.paused], ['ended', (m) => m.ended], ['readyState', (m) => m.ready], ['error', (m) => m.error], ['seeking', () => false], ['currentSrc', (m) => m.url], ['networkState', (m) => m.error ? 3 : m.url ? 1 : 0],
+  ['buffered', (m) => new TimeRanges(m.ready ? m.length : 0)], ['seekable', (m) => new TimeRanges(m.ready ? m.length : 0)], ['played', (m) => new TimeRanges(m.at)], ['textTracks', () => []], ['audioTracks', () => []], ['videoTracks', () => []],
+]) Object.defineProperty(Media.prototype, name, { get() { return get(mediaOf(this)); }, set(v) { set?.(mediaOf(this), v, this); }, configurable: true, enumerable: true });
+const Video = kind('HTMLVideoElement', 'video', Media); kind('HTMLAudioElement', 'audio', Media);
+reflect(Video, '', 'disablePictureInPicture', 'width height', 'poster');
+hide(Video.prototype, { videoWidth: 0, videoHeight: 0, requestPictureInPicture() { return Promise.reject(problem('NotSupportedError', 'This Browser shows no films')); } });
 const Details = kind('HTMLDetailsElement', 'details');
 reflect(Details, 'name', 'open');
 const Dialog = kind('HTMLDialogElement', 'dialog');
@@ -1272,6 +1349,7 @@ class Document extends Node {
   hasStorageAccess() { return Promise.resolve(false); }
   _$copy() { return new Document(); }
 }
+for (const [name, p] of Object.entries(Object.getOwnPropertyDescriptors(Element.prototype))) if (/^on[a-z]+$/.test(name)) Object.defineProperty(Document.prototype, name, p);
 asParent(Document);
 Object.assign(Document.prototype, { compatMode: 'CSS1Compat', characterSet: 'UTF-8', charset: 'UTF-8', contentType: 'text/html', visibilityState: 'visible', hidden: false, referrer: '', designMode: 'off', fullscreenElement: null, readyState: 'loading', lastModified: '' });
 class HTMLDocument extends Document { }
@@ -1472,7 +1550,8 @@ class Request {
     this.url = from ? from.url : absolute(input);
     this.method = String(o?.method ?? from?.method ?? 'GET').toUpperCase();
     this.headers = new Headers(o?.headers ?? from?.headers);
-    this.credentials = o?.credentials ?? from?.credentials ?? 'same-origin';
+    this.credentials = String(o?.credentials ?? from?.credentials ?? 'same-origin');
+    if (!/^(omit|same-origin|include)$/.test(this.credentials)) throw new TypeError(`'${this.credentials}' is not a way to send cookies`);
     this.mode = o?.mode ?? from?.mode ?? 'cors';
     this.signal = o?.signal ?? from?.signal ?? new AbortController().signal;
     this.cache = 'default'; this.redirect = o?.redirect ?? 'follow'; this.referrer = '';
@@ -2270,7 +2349,7 @@ hide(g, {
   history: new History(), Intl, CSS: { supports: () => false, escape: (t) => String(t).replace(/[^-\w\u0080-\uFFFF]/g, '\\$&').replace(/^\d/, (d) => `\\3${d} `) },
   Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent, ErrorEvent, MessageEvent, PopStateEvent, HashChangeEvent, ProgressEvent, StorageEvent, TransitionEvent, AnimationEvent, EventTarget,
   Node, NodeList, HTMLCollection, CharacterData, Text, Comment, Attr, Element, HTMLElement, SVGElement, Document, HTMLDocument, DocumentType, DocumentFragment, ShadowRoot, DOMTokenList, CSSStyleDeclaration, DOMRect, DOMRectReadOnly: DOMRect,
-  CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D: class OffscreenCanvasRenderingContext2D { }, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, ImageData, ImageBitmap, TextMetrics, createImageBitmap, DOMMatrix, DOMMatrixReadOnly: DOMMatrix, DOMPoint, DOMPointReadOnly: DOMPoint,
+  TimeRanges, MediaError, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D: class OffscreenCanvasRenderingContext2D { }, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, ImageData, ImageBitmap, TextMetrics, createImageBitmap, DOMMatrix, DOMMatrixReadOnly: DOMMatrix, DOMPoint, DOMPointReadOnly: DOMPoint,
   MutationObserver, IntersectionObserver, ResizeObserver, DOMParser, XMLSerializer, TreeWalker, NodeFilter, Range, URL, URLSearchParams, Location, History, Headers, Request, Response, Blob, File, FormData, ReadableStream, AbortController, AbortSignal,
   XMLHttpRequest, fetch, TextEncoder, TextDecoder, btoa, atob, MessageChannel, MessagePort, BroadcastChannel, structuredClone: (v) => copy(v), matchMedia, getComputedStyle, getSelection: () => selection,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame: frame, cancelAnimationFrame: clearTimeout, requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 20 }), 50, [], false), cancelIdleCallback: clearTimeout,
@@ -2439,7 +2518,9 @@ const tell = {
     send(document, 'DOMContentLoaded', { bubbles: true });
   },
   // When the pictures and styles would be there.
-  LOADED() { document.readyState = 'complete'; send(document, 'readystatechange'); send(g, 'load'); send(g, 'pageshow'); },
+  LOADED() {
+    for (const n of elementsBelow(document, (n) => n instanceof Media)) if (n.preload !== 'none' && (n.preload || n.autoplay)) { loadMedia(n, false); if (n.autoplay) n.play().catch(() => { }); }
+    document.readyState = 'complete'; send(document, 'readystatechange'); send(g, 'load'); send(g, 'pageshow'); },
   CLICK(key, x, y) {
     const n = find(key);
     if (!n?.isConnected) return '0';
@@ -2472,6 +2553,39 @@ const tell = {
     if (what === 'up' && held === n) send(n, 'click', at, PointerEvent);
   },
   SEEN() { },
+  MEDIA(key, what, a, b) {
+    const n = heard.get(+key) ?? find(key);
+    if (!n || !(n instanceof Media)) return;
+    const m = mediaOf(n);
+    // The user may have pressed its controls before a script did anything.
+    if (!m.url) { m.url = mediaUrl(n); heard.set(n._$k, n); }
+    if (what === 'ready') {
+      m.length = a === '' ? Infinity : +a / 1000; m.ready = 4;
+      for (const e of ['durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough']) send(n, e);
+    } else if (what === 'time') {
+      const on = b === '1', was = m.on;
+      if (Math.abs(+a / 1000 - m.at) > 0.001 || on || !m.paused) { m.at = +a / 1000; m.since = now(); }
+      m.on = on;
+      if (on && m.paused) { m.paused = false; m.ended = false; send(n, 'play'); }
+      if (on && !was) { send(n, 'playing'); for (const [yes] of m.done.splice(0)) yes(); }
+      if (!on && was && !m.paused) { m.paused = true; send(n, 'pause'); }
+      if (on) send(n, 'timeupdate');
+    } else if (what === 'ended') {
+      m.on = false; m.at = m.length || m.at;
+      send(n, 'timeupdate');
+      if (n.loop) { m.at = 0; ask(ASK.MEDIA, join(key, 'play')); return; }
+      m.ended = true; m.paused = true;
+      send(n, 'pause'); send(n, 'ended');
+    } else if (what === 'failed') {
+      m.error = new MediaError(4, a); m.paused = true; m.ready = 0;
+      silence(n, m, problem('NotSupportedError', a));
+      send(n, 'error');
+    } else if (what === 'refused') {
+      m.paused = true;
+      silence(n, m, problem('NotAllowedError', 'The user has not done anything on this page yet'));
+      send(n, 'pause');
+    } else if (what === 'gone') m.gone = true;
+  },
   INPUT(key, text) {
     const n = find(key);
     if (!n) return;
@@ -2547,7 +2661,7 @@ const tell = {
   NEXT: untilNext,
   FLUSH: flush,
 };
-const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET', 'DRAG', 'SEEN'];
+const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET', 'DRAG', 'SEEN', 'MEDIA'];
 /** The last part has all that is left, zero characters too. */
 const split = (text, count) => { const out = []; let at = 0; for (let i; out.length < count - 1 && (i = text.indexOf('\0', at)) >= 0; at = i + 1) out.push(text.slice(at, i)); out.push(text.slice(at)); return out; };
 const counts = { ANSWER: 6, SOCKET: 3 };

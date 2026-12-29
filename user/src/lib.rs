@@ -15,6 +15,7 @@ mod builtins;
 pub mod http;
 pub mod link;
 pub mod load;
+pub mod media;
 pub mod scripts;
 pub mod sockets;
 pub mod net;

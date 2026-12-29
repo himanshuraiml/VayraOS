@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use vayra_user::files::Chosen;
 use vayra_user::http::Url;
-use vayra_user::time_ms;
+use vayra_user::{free_memory, time_ms};
 use vayra_user::ui::Field;
 use vayra_web::css::{address_ends, Sheet};
 use vayra_web::policy::{Kind, Policy};
@@ -101,6 +101,8 @@ pub struct View {
     pub files: BTreeMap<u32, Rc<Chosen>>,
     /// Another number each time that everything gets its place.
     pub version: u64,
+    /// Why a sound cannot be played, for the elements with these numbers.
+    pub failed: BTreeMap<u32, String>,
     /// The text of the page, once it was needed.
     words: Option<PageText>,
     /// The size for which everything has its place.
@@ -163,6 +165,7 @@ impl View {
             fields: BTreeMap::new(),
             files: BTreeMap::new(),
             version: 0,
+            failed: BTreeMap::new(),
             words: None,
             size: (0, 0),
             moved: false,
@@ -255,6 +258,9 @@ impl View {
     fn picture_address(&self, n: usize) -> Option<String> {
         let attr = |name| self.doc.attr(n, name).map(str::trim).filter(|a| !a.is_empty() && !a.starts_with("data:"));
         let first = |set: &str| set.split_ascii_whitespace().next().map(String::from);
+        if self.doc.tag(n) == "video" {
+            return attr("poster").map(String::from);
+        }
         // Many pages load pictures with scripts and keep the address elsewhere.
         let address = ["data-src", "src", "data-original"].into_iter().find_map(attr).map(String::from);
         address.or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first))
@@ -272,16 +278,16 @@ impl View {
 
     /// Of an image, or of the picture behind an element.
     fn address_of(&self, n: usize) -> Option<String> {
-        if self.doc.tag(n) == "img" { self.picture_address(n) } else { self.ground(n).map(|g| g.address.clone()) }
+        if matches!(self.doc.tag(n), "img" | "video") { self.picture_address(n) } else { self.ground(n).map(|g| g.address.clone()) }
     }
 
     /// The pictures that have a place on the page and were not asked for yet; the first
     /// ones first.
     pub fn wanted_pictures(&mut self) -> Vec<(Url, Need)> {
         let mut out: Vec<(Url, Need)> = Vec::new();
-        let shown = |n: &usize| self.doc.tag(*n) == "img" && self.styles.as_ref().is_none_or(|s| s.of(&self.doc, *n).display != Display::None);
+        let shown = |n: &usize| matches!(self.doc.tag(*n), "img" | "video") && self.styles.as_ref().is_none_or(|s| s.of(&self.doc, *n).display != Display::None);
         let behind = self.page.items.iter().filter_map(|i| if let Item::Ground { node, .. } = i { Some(*node) } else { None });
-        for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| self.doc.tag(*n) != "img")).collect::<Vec<_>>() {
+        for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| !matches!(self.doc.tag(*n), "img" | "video"))).collect::<Vec<_>>() {
             let Some(address) = self.address_of(n).filter(|a| !self.asked.contains(a)) else { continue };
             let Some(url) = self.resolve_part(&address) else { continue };
             if !self.policy.allows(Kind::Picture, &alloc::format!("{url}"), "", false) {
@@ -347,6 +353,10 @@ impl View {
         self.node(key).filter(|n| self.doc.tag(*n) == "canvas")?;
         if self.canvases.get(&key).is_none_or(|p| (p.w as usize, p.h as usize) != (w, h)) {
             self.canvases.remove(&key);
+            // A new one comes as a whole.
+            if (from, end) != (0, size) || free_memory() < size as u64 * 4 + crate::LEAST_FREE {
+                return None;
+            }
             if self.canvases.len() >= MAX_CANVASES || self.canvases.values().map(|p| p.pixels.len()).sum::<usize>() + size > MAX_CANVAS {
                 return None;
             }

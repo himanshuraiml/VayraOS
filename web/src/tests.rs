@@ -330,6 +330,10 @@ fn images() {
     assert_eq!(image("<canvas>not shown</canvas>", &[]), Some((300, 150)));
     assert_eq!(image("<canvas width=600 height=30 style='width:200px'>", &[]), Some((200, 10)));
     assert_eq!(plain(&page("a<canvas>b</canvas>c")), "ac");
+    let field = |html: &str| page(html).items.iter().find_map(|i| if let Item::Field { rect, .. } = i { Some((rect.w, rect.h)) } else { None });
+    assert_eq!(field("<audio controls src=a>old</audio>"), Some((300, 40)));
+    assert_eq!(field("<audio src=a>old</audio>"), None);
+    assert_eq!(field("<video width=200 height=100><source src=a>old</video>"), Some((200, 100)));
 }
 
 fn nothing(_: usize) -> Option<String> {

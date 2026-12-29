@@ -22,6 +22,9 @@ const MAX_PIXELS: usize = 16_000_000;
 const MAX_ALL: usize = 48_000_000;
 const MAX_BOARDS: usize = 2000;
 const MAX_SAVED: usize = 1000;
+const MAX_ASIDE: usize = 10;
+/// Gradients and patterns; after that the oldest ones are forgotten.
+const MAX_SOURCES: usize = 10_000;
 const MAX_STOPS: usize = 100;
 /// Lines in each row of pixels that are looked at, for letters.
 const FINE_TEXT: usize = 12;
@@ -580,13 +583,32 @@ impl Boards {
     /// Makes a picture, or a new one with this number. `false` if there is no room.
     pub fn add(&mut self, id: u32, w: usize, h: usize) -> bool {
         self.all.remove(&id);
-        let used: usize = self.all.values().map(|b| b.out.pixels.len()).sum();
+        let used = self.used();
         let size = w.checked_mul(h).unwrap_or(usize::MAX);
         let fits = size <= MAX_PIXELS && used + size <= MAX_ALL && self.all.len() < MAX_BOARDS;
         if fits {
             self.all.insert(id, Board::new(w, h));
         }
         fits
+    }
+
+    /// Pixels of all that is kept: pictures, patterns, and what may be painted (four of its
+    /// bytes are as much as a pixel).
+    fn used(&self) -> usize {
+        let clips = |b: &Board| {
+            let mut last = core::ptr::null();
+            let all = b.saved.iter().chain([&b.now]).filter_map(|s| s.clip.as_ref());
+            all.filter(|c| core::mem::replace(&mut last, Rc::as_ptr(c)) != Rc::as_ptr(c)).map(|c| c.len() / 4).sum::<usize>()
+        };
+        let patterns = self.sources.values().map(|s| if let Source::Pattern(p, ..) = s { p.pixels.len() } else { 0 });
+        self.all.values().map(|b| b.out.pixels.len() + clips(b)).sum::<usize>() + patterns.sum::<usize>()
+    }
+
+    fn add_source(&mut self, id: u32, source: Source) {
+        self.sources.insert(id, source);
+        if self.sources.len() > MAX_SOURCES {
+            self.sources.pop_first();
+        }
     }
 
     pub fn remove(&mut self, id: u32) {
@@ -690,9 +712,12 @@ impl Boards {
                 "pattern" => {
                     let (to, from, how) = (parts.id(), parts.id(), parts.text());
                     let place = parts.numbers::<6>().unwrap_or(Matrix::SAME.0);
-                    if let Some(b) = self.all.get(&from) {
+                    self.sources.remove(&to);
+                    let room = MAX_ALL.saturating_sub(self.used());
+                    if let Some(b) = self.all.get(&from).filter(|b| b.out.pixels.len() <= room) {
                         let again = (matches!(how, "" | "repeat" | "repeat-x"), matches!(how, "" | "repeat" | "repeat-y"));
-                        self.sources.insert(to, Source::Pattern(b.out.clone(), again, Matrix(place)));
+                        let source = Source::Pattern(b.out.clone(), again, Matrix(place));
+                        self.add_source(to, source);
                     }
                 }
                 "image" => {
@@ -709,6 +734,7 @@ impl Boards {
                         *(if what == "fill-with" { &mut b.now.fill } else { &mut b.now.stroke }) = source;
                     }
                 }
+                "clip" if self.all.get(&id).is_some_and(|b| self.used() + b.out.pixels.len() / 4 > MAX_ALL) => drop(parts.text()),
                 _ => match self.all.get_mut(&id) {
                     Some(board) => board.one(what, &mut parts, letters),
                     // Its values would be taken for the next names.
@@ -732,12 +758,12 @@ impl Boards {
         stops.sort_by(|a, b| a.0.total_cmp(&b.0));
         let Some([a, b, c, d, e, f]) = values else { return };
         let shape = match kind {
-            "line" if (a, b) == (c, d) => return drop(self.sources.insert(id, Source::Color(0))),
+            "line" if (a, b) == (c, d) => return self.add_source(id, Source::Color(0)),
             "line" => Shape::Line((a, b), (c, d)),
             "circles" => Shape::Circles((a, b), c, (d, e), f),
             _ => Shape::Turn((b, c), a),
         };
-        self.sources.insert(id, Source::Gradient(Rc::new((shape, table(&stops)))));
+        self.add_source(id, Source::Gradient(Rc::new((shape, table(&stops)))));
     }
 }
 
@@ -791,18 +817,16 @@ impl Board {
             }
             "rect" => {
                 let path = self.rect(numbers!());
-                self.path.count += 5;
-                self.path.parts.extend(path.parts);
+                self.path.append(path);
                 self.path.start(self.path.last());
             }
             "close" => self.path.close(),
             "svg" => {
                 let path = Path::parse(parts.text(), place.scale()).moved(&place);
-                self.path.count += path.count;
-                self.path.parts.extend(path.parts);
+                self.path.append(path);
             }
             // A path of its own, and then the one from before again.
-            "(" => self.aside.push(take(&mut self.path)),
+            "(" if self.aside.len() < MAX_ASIDE => self.aside.push(take(&mut self.path)),
             ")" => self.path = self.aside.pop().unwrap_or_default(),
             "fill" => {
                 let (even, path) = (parts.text() == "evenodd", take(&mut self.path));
@@ -1136,6 +1160,21 @@ mod tests {
         run(&mut boards, "@ 1 begin rect 0 0 2 2");
         assert!(boards.is_inside(1, (1.0, 1.0), false, false) && !boards.is_inside(1, (2.5, 1.0), false, false));
         assert!(boards.is_inside(1, (2.3, 1.0), false, true) && !boards.is_inside(1, (1.0, 1.0), false, true));
+    }
+
+    #[test]
+    fn memory_has_an_end() {
+        let mut boards = Boards::default();
+        assert!(boards.add(1, 4000, 4000) && boards.add(2, 4000, 3000));
+        // Each would keep another copy.
+        let many: String = (10..20).map(|i| format!("pattern {i} 1 repeat 1 0 0 1 0 0 @ 1 fill-rect 0 0 1 1 ")).collect();
+        run(&mut boards, &many);
+        assert!(boards.used() <= MAX_ALL && boards.sources.len() == 1);
+        run(&mut boards, &format!("@ 2 begin rect 0 0 9 9 {}", "save clip x ".repeat(30)));
+        assert!(boards.used() <= MAX_ALL && !boards.add(3, 4000, 4000));
+        run(&mut boards, &format!("@ 1 begin {}{}", "rect 0 0 9 9 ".repeat(100_000), "( ".repeat(1000)));
+        let board = &boards.all[&1];
+        assert!(board.aside.len() <= MAX_ASIDE && board.aside.iter().chain([&board.path]).all(|p| p.count <= crate::draw::MAX_POINTS));
     }
 
     #[test]

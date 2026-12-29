@@ -305,6 +305,9 @@ pub struct Head {
     pub status: u16,
     pub location: Option<String>,
     pub length: Option<u64>,
+    /// If it is only a part: its first byte, and the size of the whole if that is known.
+    pub first: Option<u64>,
+    pub whole: Option<u64>,
     /// As the server wrote it; empty if it did not say.
     pub content_type: String,
     /// The body is compressed.
@@ -377,6 +380,7 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
     let status = first.next().filter(|s| s.len() == 3).and_then(|s| s.parse().ok());
     let status = status.filter(|_| version.starts_with("HTTP/1.")).ok_or(HttpError::Invalid)?;
     let (mut location, mut length, mut chunked) = (None, None, false);
+    let (mut begins, mut whole) = (None, None);
     let (mut content_type, mut gzip) = (String::new(), false);
     let (mut cookies, mut says, mut disposition) = (Vec::new(), Says::default(), String::new());
     let more = |list: &mut String| if !list.is_empty() { list.push_str(", ") };
@@ -415,6 +419,11 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
             }
         } else if name.eq_ignore_ascii_case("content-disposition") {
             disposition = value.to_string();
+        } else if name.eq_ignore_ascii_case("content-range") {
+            // `bytes 0-99/1234`
+            let part = value.strip_prefix("bytes ").and_then(|v| v.split_once('/'));
+            begins = part.and_then(|(p, _)| p.split_once('-')?.0.trim().parse().ok());
+            whole = part.and_then(|(_, all)| all.trim().parse().ok());
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = value.to_string();
         } else if name.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case("identity") {
@@ -434,6 +443,8 @@ pub fn parse_head(data: &[u8]) -> Result<Option<(Head, usize)>, HttpError> {
         status,
         location,
         length: length.filter(|_| !chunked),
+        first: begins,
+        whole,
         content_type,
         gzip,
         cookies,
@@ -561,6 +572,10 @@ mod tests {
         assert!(!url.request(false, &bad).contains("Evil"));
         let (head, _) = parse_head(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2\r\n\r\n").unwrap().unwrap();
         assert_eq!(head.cookies, ["a=1; Path=/", "b=2"]);
+        for (range, first, whole) in [("bytes 5-9/20", Some(5), Some(20)), ("bytes 5-9/*", Some(5), None), ("bytes */20", None, Some(20)), ("5", None, None)] {
+            let (head, _) = parse_head(format!("HTTP/1.1 206 x\r\nContent-Range: {range}\r\n\r\n").as_bytes()).unwrap().unwrap();
+            assert_eq!((head.first, head.whole), (first, whole), "{range}");
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Playing sound. The server (`soundd`) mixes what all programs play. A program shares one
 //! second of memory with it, puts sound in there, and the server takes it out in time.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -186,11 +187,15 @@ pub fn tags(path: &str) -> Tags {
 }
 
 /// Plays a file. [`Self::fill`] must be called several times a second.
-pub struct Player {
+pub struct Player<S = File> {
     output: Output,
-    sound: vayra_media::Sound<File>,
+    sound: vayra_media::Sound<S>,
     /// Read, but there was no room for it.
     ready: Vec<Pair>,
+    /// What the server got last, as it was before it was made quieter.
+    sent: VecDeque<Pair>,
+    /// Of 256.
+    volume: i32,
     ended: bool,
     playing: bool,
 }
@@ -206,13 +211,30 @@ impl Player {
         }
         let file = File { path: path.into(), size: stat.size };
         let sound = vayra_media::Sound::open(file).map_err(|e| alloc::format!("{path}: {e}"))?;
-        Ok(Self {
-            output: Output::open()?,
-            sound,
-            ready: Vec::new(),
-            ended: false,
-            playing: false,
-        })
+        Self::of(sound)
+    }
+}
+
+impl<S: Source> Player<S> {
+    pub fn of(sound: vayra_media::Sound<S>) -> Result<Self, String> {
+        Ok(Self { output: Output::open()?, sound, ready: Vec::new(), sent: VecDeque::new(), volume: 256, ended: false, playing: false })
+    }
+
+    /// 0 to 100.
+    pub fn set_volume(&mut self, percent: u8) -> Result<(), String> {
+        let volume = percent.min(100) as i32 * 256 / 100;
+        if volume == self.volume {
+            return Ok(());
+        }
+        self.volume = volume;
+        // What is not heard yet is given to the server again.
+        let waiting = self.output.waiting().min(self.sent.len());
+        self.output.clear();
+        let mut again: Vec<Pair> = self.sent.drain(self.sent.len() - waiting..).collect();
+        again.append(&mut self.ready);
+        self.ready = again;
+        self.sent.clear();
+        self.fill().map(drop)
     }
 
     pub fn playing(&self) -> bool {
@@ -235,7 +257,16 @@ impl Player {
         while time_ms() < until {
             let count = self.output.room().saturating_sub(1).min(self.ready.len());
             if count > 0 {
-                self.output.write(&self.ready[..count]);
+                let volume = self.volume;
+                if volume == 256 {
+                    self.output.write(&self.ready[..count]);
+                } else {
+                    let quiet: Vec<Pair> = self.ready[..count].iter().map(|p| p.map(|s| (s as i32 * volume / 256) as i16)).collect();
+                    self.output.write(&quiet);
+                }
+                self.sent.extend(&self.ready[..count]);
+                let old = self.sent.len().saturating_sub(memory::LEN * 2);
+                self.sent.drain(..old);
                 self.ready.drain(..count);
             }
             if !self.ready.is_empty() || self.ended {
@@ -248,24 +279,37 @@ impl Player {
 
     /// What is heard now, in seconds.
     pub fn position(&self) -> u64 {
+        self.position_ms() / 1000
+    }
+
+    pub fn position_ms(&self) -> u64 {
         let ahead = self.ready.len() + self.output.waiting();
-        self.sound.position().saturating_sub(ahead as u64) / RATE as u64
+        self.sound.position().saturating_sub(ahead as u64) * 1000 / RATE as u64
     }
 
     pub fn length(&self) -> Option<u64> {
-        self.sound.length().map(|l| l / RATE as u64)
+        self.length_ms().map(|l| l / 1000)
+    }
+
+    pub fn length_ms(&self) -> Option<u64> {
+        self.sound.length().map(|l| l.saturating_mul(1000) / RATE as u64)
     }
 
     pub fn seek(&mut self, seconds: u64) -> Result<(), String> {
+        self.seek_ms(seconds.saturating_mul(1000))
+    }
+
+    pub fn seek_ms(&mut self, ms: u64) -> Result<(), String> {
         self.output.clear();
         self.ready.clear();
+        self.sent.clear();
         self.ended = false;
-        self.sound.seek(seconds * RATE as u64);
+        self.sound.seek(ms.saturating_mul(RATE as u64) / 1000);
         self.fill().map(drop)
     }
 }
 
-impl Drop for Player {
+impl<S> Drop for Player<S> {
     fn drop(&mut self) {
         self.output.play(false);
         self.output.close();

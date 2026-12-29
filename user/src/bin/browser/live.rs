@@ -308,8 +308,8 @@ pub fn read_request(text: &str, page: &Url) -> Option<Result<Request, u32>> {
     }
     let (is_text, data) = rest.split_once('\0').map(|(how, data)| (how != "b", data))?;
     let data = if is_text { data.as_bytes().to_vec() } else { data.chars().map(|c| c as u8).collect() };
-    // What is loaded to be drawn is a picture for the policy; the page gets it only like all else.
-    let kind_of = if credentials == "picture" && method == "GET" { Kind::Picture } else { Kind::Connect };
+    // What is loaded to be drawn is a picture for the policy. Nothing else is handed over then.
+    let kind_of = if credentials == "picture" && method == "GET" && headers.is_empty() { Kind::Picture } else { Kind::Connect };
     let has_data = method != "GET" && (!data.is_empty() || method != "DELETE");
     let form = has_data.then(|| Form::new(if kind.is_empty() { "text/plain" } else { &kind }, data));
     let extras = Extras { origin: page.origin(), form, method, headers, raw: true, ..Extras::default() };

@@ -9,6 +9,7 @@ mod downloads;
 mod keep;
 mod letters;
 mod live;
+mod media;
 mod own;
 mod page;
 
@@ -22,6 +23,7 @@ use downloads::Download;
 use keep::Doing;
 use letters::Letters;
 use live::{After, Live};
+use media::Media;
 use own::{Find, Offered, Selection, NARROW, OWN};
 use page::{escape, Entries, Need, Picture, View};
 use vayra_user::gfx::theme::THEMES;
@@ -258,6 +260,8 @@ struct Tab {
     /// The element on which the user draws: with the button down, its scripts get each move.
     draws: Option<u32>,
     drew: (i32, i32),
+    /// What is or was heard of the page.
+    media: Vec<Media>,
     /// Moving the mouse selects text; else it moves the page.
     selects: bool,
     selected: Option<Selection>,
@@ -306,6 +310,7 @@ impl Tab {
             held: None,
             draws: None,
             drew: (0, 0),
+            media: Vec::new(),
             selects: false,
             selected: None,
             reveal: false,
@@ -334,7 +339,7 @@ impl Tab {
 
     /// Whether nothing is lost if the page is loaded again later.
     fn can_sleep(&self) -> bool {
-        self.asleep || !self.unique && !self.is_busy() && self.address.text == self.history[self.at].address
+        self.asleep || !self.unique && !self.media.iter().any(|m| m.wants || m.playing) && !self.is_busy() && self.address.text == self.history[self.at].address
     }
 
     /// Its title and what [`Self::read`] needs: the place in the history, then for each page
@@ -971,10 +976,10 @@ impl Browser {
                     live.send(scripts::SCRIPT, format!("{address}\0{}\0{}", text.is_some() as u8, text.unwrap_or_default()));
                 }
             }
-            (Job::Answer(id, ..), what) => {
+            (Job::Answer(id, _, asked), what) => {
                 let page = from.map_or(String::new(), |f| f.origin());
                 let answer = match what {
-                    Some(Loaded::Content(data, kind, status, says)) if !crossed || says.may_read(&page) => {
+                    Some(Loaded::Content(data, kind, status, says)) if (!crossed || says.may_read(&page)) && (asked != Kind::Picture || pictures::is_known(&data)) => {
                         // Bytes that are no text arrive as they are, a character for each.
                         let low = kind.to_ascii_lowercase();
                         let is_text = low.contains("charset=") || low.starts_with("text/") || core::str::from_utf8(&data).is_ok();
@@ -1167,6 +1172,9 @@ impl Browser {
                     (self.tab.held, self.tab.draws) = (None, Some(self.tab.view.keys[n]));
                     return self.tell_drag("down", place);
                 }
+                if self.press_media(place) {
+                    return;
+                }
                 let selected = self.begin_selection(place, clicks, ui.modifiers & SHIFT != 0);
                 // With a finger one moves the page, except after choosing a word.
                 self.tab.selects = selected || view.w >= NARROW;
@@ -1221,6 +1229,207 @@ impl Browser {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn tell_media(&mut self, key: u32, text: &str) {
+        if let Some(live) = &mut self.tab.live {
+            live.tell(tell::MEDIA, format!("{key}\0{text}"));
+        }
+    }
+
+    /// Starts the program for a sound of the page. `data`: the sound itself if it is not on
+    /// the web.
+    fn load_media(&mut self, key: u32, address: &str, data: &[u8]) -> Result<(), String> {
+        const REFUSED: &str = "the page may not play this";
+        if let Some(i) = self.tab.media.iter().position(|m| m.key == key) {
+            self.tab.media.remove(i).end();
+        }
+        let allows = |address: &str| self.tab.view.policy.allows(Kind::Media, address, "", false);
+        let url = if data.is_empty() {
+            let url = self.tab.view.resolve_part(address).ok_or("this is not a valid address")?;
+            Some(url).filter(|u| allows(&u.to_string())).ok_or(REFUSED)?.into()
+        } else {
+            // `blob:` or `data:`
+            Some(()).filter(|_| allows(address)).ok_or(REFUSED)?;
+            None
+        };
+        if self.tab.media.len() >= media::MAX_MEDIA {
+            let i = media::spare(&self.tab.media).ok_or("too much is played at the same time")?;
+            let old = self.tab.media.remove(i);
+            self.tell_media(old.key, "gone");
+            old.end();
+        }
+        let pid = self.start_media(url.as_ref(), data)?;
+        self.tab.media.push(Media::new(pid, key, url));
+        Ok(())
+    }
+
+    fn start_media(&self, url: Option<&Url>, data: &[u8]) -> Result<u64, String> {
+        let is_same = |url: &&Url| self.tab.view.url.as_ref().is_some_and(|p| cookies::site(&p.host) == cookies::site(&url.host));
+        let cookies = url.filter(is_same).map_or(String::new(), |u| self.jar.header(u, From::Same, unix_time()));
+        let address = url.map_or(String::new(), |u| u.to_string());
+        vayra_user::media::start(&address, &Extras { cookies, ..Extras::default() }, data, self.reports).map_err(|_| "there is not enough memory".into())
+    }
+
+    /// What a script wants with a sound.
+    fn media_wants(&mut self, key: u32, what: &str, value: &str) {
+        if what == "load" {
+            let (address, data) = value.split_once('\0').unwrap_or((value, ""));
+            let data: Vec<u8> = data.chars().map(|c| c as u8).collect();
+            if let Err(why) = self.load_media(key, address, &data) {
+                self.tell_media(key, &format!("failed\0{why}"));
+            }
+            return;
+        }
+        // Nothing is heard before the user has done something on the page.
+        if what == "play" && !self.tab.live.as_ref().is_some_and(|l| l.touched) {
+            return self.tell_media(key, "refused");
+        }
+        let Some(m) = self.tab.media.iter_mut().find(|m| m.key == key) else { return };
+        match (what, value.parse::<u64>()) {
+            ("play", _) => m.play(true),
+            ("pause", _) => m.play(false),
+            ("seek", Ok(ms)) => m.seek(ms),
+            ("volume", Ok(percent)) => m.set_volume(percent.min(100) as u8),
+            _ => {}
+        }
+    }
+
+    /// The program of a sound says something, or has ended. Returns whether `cap` is kept.
+    fn media_says(&mut self, i: usize, what: Option<vayra_user::media::Report>, ended: bool, cap: Option<Cap>) -> bool {
+        use vayra_user::media::Report;
+        let key = self.tab.media[i].key;
+        let fail = |b: &mut Self, why: &str| {
+            b.tab.media.remove(i).end();
+            b.tab.view.failed.insert(key, why.into());
+            b.tell_media(key, &format!("failed\0{why}"));
+        };
+        match what {
+            Some(Report::Moved(to)) => {
+                let m = &self.tab.media[i];
+                let next = m.url.as_ref().and_then(|u| http::follow(u, &to).ok().filter(|_| !self.leaves_policy(Some(Kind::Media), u, &to)));
+                let started = next.and_then(|url| Some((self.start_media(Some(&url), &[]).ok()?, url)));
+                match started {
+                    Some((pid, url)) if self.tab.media[i].move_to(pid, url.clone()) => {}
+                    _ => fail(self, "its address leads nowhere"),
+                }
+            }
+            Some(Report::Failed(why)) => fail(self, &why),
+            Some(what) => {
+                let m = &mut self.tab.media[i];
+                let news = m.says(&what, cap);
+                if let Some(news) = news {
+                    self.tell_media(key, &news);
+                }
+                return what == Report::Hello;
+            }
+            None if ended => fail(self, "the player has stopped"),
+            None => {}
+        }
+        false
+    }
+
+    /// The user presses something that belongs to a sound with controls.
+    fn press_media(&mut self, (x, y): (i32, i32)) -> bool {
+        let Some(n) = self.tab.view.page.node_at(x, y).filter(|n| matches!(self.tab.view.doc.tag(*n), "audio" | "video") && self.tab.view.doc.attr(*n, "controls").is_some()) else { return false };
+        let rect = self.tab.view.page.items.iter().find_map(|i| match i {
+            Item::Field { node, rect, .. } if *node == n => Some(Rect::new(rect.x, rect.y, rect.w, rect.h)),
+            _ => None,
+        });
+        let (Some(rect), key) = (rect, self.tab.view.keys[n]) else { return false };
+        let [play, track, mute] = media_places(rect);
+        if let Some(live) = &mut self.tab.live {
+            live.touched = true;
+        }
+        let known = self.tab.media.iter().position(|m| m.key == key);
+        let on_bar = y >= track.y;
+        if mute.contains(x, y) || on_bar && track.contains(x, y) {
+            let Some(i) = known else { return true };
+            let m = &mut self.tab.media[i];
+            if mute.contains(x, y) {
+                m.mute(!m.muted);
+            } else if let Some(length) = m.length {
+                m.seek(length * (x - track.x).max(0) as u64 / track.w.max(1) as u64);
+            }
+            return true;
+        }
+        if on_bar && !play.contains(x, y) {
+            return true;
+        }
+        let i = match known {
+            Some(i) => i,
+            None => {
+                self.tab.view.failed.remove(&key);
+                let loaded = media::address(&self.tab.view.doc, n).ok_or("there is nothing to play".to_string()).and_then(|a| self.load_media(key, &a, &[]));
+                if let Err(why) = loaded {
+                    self.tab.view.failed.insert(key, why);
+                    return true;
+                }
+                self.tab.media.len() - 1
+            }
+        };
+        let m = &mut self.tab.media[i];
+        m.play(!m.wants);
+        true
+    }
+
+    /// A sound with its controls, or a film, of which only the sound can be played.
+    fn draw_media(&mut self, ui: &mut Ui, node: usize, r: Rect) {
+        let view = &self.tab.view;
+        let Some(key) = view.keys.get(node).copied() else { return };
+        let is_film = view.doc.tag(node) == "video";
+        if is_film {
+            ui.canvas.fill(r, 0x10_1216);
+            if let Some(p) = view.picture(node) {
+                let (w, h) = fitted(Fit::Contain, (p.w, p.h), (r.w, r.h), (r.w, r.h));
+                ui.canvas.picture(Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), &p.pixels, p.w, p.h);
+            } else if r.h > 80 {
+                ui.canvas.centered(Rect::new(r.x, r.y, r.w, r.h - 40), "This Browser plays only the sound of films", Font::Ui, 0xB0_B6BE);
+            }
+        }
+        if view.doc.attr(node, "controls").is_none() {
+            return;
+        }
+        let [play, track, mute] = media_places(r);
+        let bar = Rect::new(r.x, play.y - 6, r.w, 40);
+        ui.canvas.round(bar, if is_film { 0 } else { 8 }, 0xEC_EEF2);
+        let m = self.tab.media.iter().find(|m| m.key == key);
+        let dark = 0x1A_1A1A;
+        if m.is_some_and(|m| m.wants) {
+            ui.canvas.fill(Rect::new(play.x + 8, play.y + 7, 4, 14), dark);
+            ui.canvas.fill(Rect::new(play.x + 16, play.y + 7, 4, 14), dark);
+        } else {
+            for i in 0..14 {
+                ui.canvas.fill(Rect::new(play.x + 9, play.y + 7 + i, 1 + i.min(13 - i) * 2, 1), dark);
+            }
+        }
+        let text = match (m, view.failed.get(&key)) {
+            (None, Some(why)) => return ui.canvas.label(Rect::new(play.right() + 6, bar.y, r.right() - play.right() - 12, bar.h), why, Font::Ui, 0xB0_2020),
+            (Some(m), _) if !m.ready && m.wants => "...".into(),
+            (Some(m), _) => format!("{} / {}", media::clock(m.position()), m.length.map_or("-".into(), media::clock)),
+            (None, None) => "0:00".into(),
+        };
+        ui.canvas.label(Rect::new(play.right() + 6, bar.y, track.x - play.right() - 8, bar.h), &text, Font::Ui, dark);
+        if track.w > 10 {
+            let line = Rect::new(track.x, track.y + track.h / 2 - 2, track.w, 4);
+            ui.canvas.round(line, 2, 0xB8_BEC8);
+            if let Some((at, all)) = m.and_then(|m| Some((m.position(), m.length.filter(|l| *l > 0)?))) {
+                let w = (track.w as u64 * at.min(all) / all) as i32;
+                ui.canvas.round(Rect::new(line.x, line.y, w.max(4), 4), 2, THEMES[1].accent);
+                ui.canvas.circle(line.x + w, line.y + 2, 6, THEMES[1].accent);
+            }
+        }
+        // A loudspeaker, with a line through it if it is off.
+        let (x, y) = (mute.x + 6, mute.y + 14);
+        ui.canvas.fill(Rect::new(x, y - 3, 4, 7), dark);
+        for i in 0..6 {
+            ui.canvas.fill(Rect::new(x + 4 + i, y - 3 - i, 1, 7 + 2 * i), dark);
+        }
+        if m.is_some_and(|m| m.muted) {
+            (0..16).for_each(|i| ui.canvas.fill(Rect::new(x - 1 + i, y - 8 + i, 2, 2), 0xD0_2020));
+        } else {
+            ui.canvas.fill(Rect::new(x + 13, y - 4, 2, 9), dark);
         }
     }
 
@@ -1494,6 +1703,9 @@ impl Browser {
         if r.intersect(seen).is_empty() && !active {
             return;
         }
+        if matches!(self.tab.view.doc.tag(node), "audio" | "video") {
+            return self.draw_media(ui, node, r);
+        }
         // Fields look the same on every page: light, as most pages are.
         let theme = core::mem::replace(&mut ui.theme, &THEMES[1]);
         self.draw_light_field(ui, node, r, active, done);
@@ -1612,6 +1824,13 @@ fn fitted(fit: Fit, own: (i32, i32), place: (i32, i32), usual: (i32, i32)) -> (i
     (size.0.clamp(1, 50_000) as i32, size.1.clamp(1, 50_000) as i32)
 }
 
+/// In the controls of a sound: where one presses to play, to go somewhere, and to be quiet.
+fn media_places(r: Rect) -> [Rect; 3] {
+    let y = r.bottom() - 34;
+    let from = r.x + 40 + Font::Ui.width("00:00 / 00:00") + 12;
+    [Rect::new(r.x + 6, y, 28, 28), Rect::new(from, y, (r.right() - 42 - from).max(0), 28), Rect::new(r.right() - 34, y, 28, 28)]
+}
+
 fn draw_ground(canvas: &mut Canvas, r: Rect, p: &Picture, own: (i32, i32), g: &Ground) {
     let (w, h) = fitted(g.fit, own, (r.w, r.h), own);
     let clip = canvas.clip();
@@ -1697,6 +1916,7 @@ impl Browser {
     }
 
     fn end_scripts(&mut self) {
+        self.tab.media.drain(..).for_each(Media::end);
         if let Some(live) = self.tab.live.take() {
             save_store(&live);
             live.end();
@@ -1705,6 +1925,9 @@ impl Browser {
 
     /// Messages that wait, answers that do not come, and what is to be saved.
     fn look_after_scripts(&mut self, ui: &mut Ui) {
+        if self.tab.media.iter_mut().fold(false, |left, m| m.pump() | left) {
+            ui.wake_in(50);
+        }
         let Some(live) = &mut self.tab.live else { return };
         if live.pump() {
             ui.wake_in(20);
@@ -1880,6 +2103,12 @@ impl Browser {
                     sockets::start(&url.to_string(), &extras, reports).ok()
                 });
             }
+            ask::MEDIA => {
+                if let Ok(key) = first.parse() {
+                    let (what, value) = rest.split_once('\0').unwrap_or((rest, ""));
+                    self.media_wants(key, what, value);
+                }
+            }
             ask::WANT => {
                 let wish = self.tab.view.resolve_part(text).filter(|_| self.tab.waiting.len() < MAX_WISHES);
                 let Some(url) = wish else {
@@ -2013,6 +2242,13 @@ impl Browser {
             }
             return self.look_after_scripts(ui);
         }
+        if let Some(i) = self.tab.media.iter().position(|m| m.pid == ended.unwrap_or(sender)) {
+            let kept = self.media_says(i, if ended.is_some() { None } else { vayra_user::media::read(data) }, ended.is_some(), cap);
+            if let Some(cap) = cap.filter(|_| !kept) {
+                let _ = cap.close();
+            }
+            return self.look_after_scripts(ui);
+        }
         // Others, such as those that were stopped, do not count any more.
         let from = self.tab.loading.iter().position(|l| l.0 == ended.unwrap_or(sender));
         if let Some(i) = from {
@@ -2074,7 +2310,7 @@ impl App for Browser {
             }
             return;
         }
-        let is_for = |t: &Tab| t.live.as_ref().is_some_and(|l| l.pid == from || l.has_socket(from)) || t.loading.iter().any(|l| l.0 == from);
+        let is_for = |t: &Tab| t.live.as_ref().is_some_and(|l| l.pid == from || l.has_socket(from)) || t.media.iter().any(|m| m.pid == from) || t.loading.iter().any(|l| l.0 == from);
         let here = self.now;
         let to = if is_for(&self.tab) { here } else { self.tabs.iter().position(is_for).unwrap_or(here) };
         self.turn_to(to);
