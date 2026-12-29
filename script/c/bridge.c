@@ -115,6 +115,43 @@ static JSValue ask(JSContext *c, JSValueConst this, int argc, JSValueConst *argv
     return value;
 }
 
+/* Bytes for scripts, which get a copy each time. 0: from a text with a character up to 255 for
+   each, 1: to such a text, 2: from a text as UTF-8, 3: to a text from UTF-8. */
+static JSValue bytes(JSContext *c, JSValueConst this, int argc, JSValueConst *argv) {
+    int32_t how;
+    size_t len, n = 0;
+    if (argc < 2 || JS_ToInt32(c, &how, argv[0])) return JS_EXCEPTION;
+    JSValue value = JS_EXCEPTION;
+    if (how == 0 || how == 2) {
+        const char *text = JS_ToCStringLen(c, &len, argv[1]);
+        if (!text) return JS_EXCEPTION;
+        uint8_t *to = how == 0 ? js_malloc(c, len + 1) : NULL;
+        for (size_t i = 0; to && i < len; i++) {
+            uint8_t b = text[i];
+            to[n++] = b >= 0xC0 && i + 1 < len ? (b & 3) << 6 | (text[++i] & 0x3F) : b;
+        }
+        if (how == 2) value = JS_NewUint8ArrayCopy(c, (const uint8_t *)text, len);
+        else if (to) value = JS_NewUint8ArrayCopy(c, to, n);
+        js_free(c, to);
+        JS_FreeCString(c, text);
+        return value;
+    }
+    const uint8_t *from = JS_GetUint8Array(c, &len, argv[1]);
+    if (!from) return JS_EXCEPTION;
+    if (how == 3) return JS_NewStringLen(c, (const char *)from, len);
+    char *to = len < SIZE_MAX / 2 ? js_malloc(c, 2 * len + 1) : NULL;
+    if (!to) return JS_EXCEPTION;
+    for (size_t i = 0; i < len; i++) {
+        if (from[i] >= 0x80) {
+            to[n++] = 0xC0 | from[i] >> 6;
+            to[n++] = 0x80 | (from[i] & 0x3F);
+        } else to[n++] = from[i];
+    }
+    value = JS_NewStringLen(c, to, n);
+    js_free(c, to);
+    return value;
+}
+
 /* A module that is ready to run. */
 static JSValue compile_module(JSContext *c, const char *text, size_t len, const char *name) {
     JSValue f = JS_Eval(c, text, len, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
@@ -203,7 +240,7 @@ void vs_end(Engine *e) {
     vs_dealloc(e, sizeof *e);
 }
 
-/* `dom` is a function of `(ask, run)`; what it returns gets the events. Null: no memory. */
+/* `dom` is a function of `(ask, run, bytes)`; what it returns gets the events. Null: no memory. */
 Engine *vs_start(void *host, size_t memory_limit, size_t stack, const char *dom, size_t dom_len) {
     Engine *e = vs_alloc(sizeof *e);
     if (!e) return NULL;
@@ -230,10 +267,9 @@ Engine *vs_start(void *host, size_t memory_limit, size_t stack, const char *dom,
     JS_SetContextOpaque(c, e);
     JSValue f = JS_Eval(c, dom, dom_len, "dom.js", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(f)) {
-        JSValue args[] = {JS_NewCFunction(c, ask, "ask", 2), JS_NewCFunction(c, run, "run", 3)};
-        e->handler = JS_Call(c, f, JS_UNDEFINED, 2, (JSValueConst *)args);
-        JS_FreeValue(c, args[0]);
-        JS_FreeValue(c, args[1]);
+        JSValue args[] = {JS_NewCFunction(c, ask, "ask", 2), JS_NewCFunction(c, run, "run", 3), JS_NewCFunction(c, bytes, "bytes", 2)};
+        e->handler = JS_Call(c, f, JS_UNDEFINED, 3, (JSValueConst *)args);
+        for (int i = 0; i < 3; i++) JS_FreeValue(c, args[i]);
         JS_FreeValue(c, f);
     }
     if (!JS_IsFunction(c, e->handler)) {

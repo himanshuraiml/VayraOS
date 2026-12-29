@@ -115,6 +115,8 @@ struct Fetch {
     crossed: bool,
     /// First the other site is asked whether a script may ask like that.
     asks: bool,
+    /// It is from a form.
+    submits: bool,
     /// The files of the form, and the name for a file that is to be saved.
     files: Vec<Rc<Chosen>>,
     name: String,
@@ -124,7 +126,7 @@ impl Fetch {
     fn new(url: Url, job: Job, from: Option<Url>) -> Self {
         let save = if matches!(job, Job::Page(_)) { Save::Perhaps } else { Save::Never };
         let extras = Extras { save, ..Extras::default() };
-        let mut fetch = Self { url, job, moved: 0, form: None, from, extras, crossed: false, asks: false, files: Vec::new(), name: String::new() };
+        let mut fetch = Self { url, job, moved: 0, form: None, from, extras, crossed: false, asks: false, submits: false, files: Vec::new(), name: String::new() };
         fetch.crossed = fetch.is_from_other_origin();
         fetch
     }
@@ -153,7 +155,7 @@ impl Fetch {
     /// What it is for the policy of its page.
     fn kind(&self) -> Option<Kind> {
         match self.job {
-            Job::Page(_) => None,
+            Job::Page(_) => self.submits.then_some(Kind::Form),
             Job::Part(Need::Sheet(_)) => Some(Kind::Style),
             Job::Part(Need::Picture(..)) => Some(Kind::Picture),
             Job::Script => Some(Kind::Script),
@@ -713,11 +715,12 @@ impl Browser {
 
     /// Opens an address, perhaps for a page. The old page stays until the new one is there.
     fn open_for(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How) {
-        self.open_with(from, address, form, how, Vec::new());
+        self.open_with(from, address, form, how, None);
     }
 
-    /// `files`: those of the form.
-    fn open_with(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How, files: Vec<Rc<Chosen>>) {
+    /// `files`: those of the form, if it is one.
+    fn open_with(&mut self, from: Option<Url>, address: &str, form: Option<Form>, how: How, files: Option<Vec<Rc<Chosen>>>) {
+        let (submits, files) = (files.is_some(), files.unwrap_or_default());
         self.stop();
         self.tab.how = how;
         self.tab.from = from.clone();
@@ -739,7 +742,7 @@ impl Browser {
         };
         self.tab.status = format!("Loading {} ...", url.host);
         load_cookies(&mut self.jar);
-        self.tab.waiting.push_back(Fetch { form, files, ..Fetch::new(url, Job::Page(part.into()), from) });
+        self.tab.waiting.push_back(Fetch { form, files, submits, ..Fetch::new(url, Job::Page(part.into()), from) });
         self.load_more();
     }
 
@@ -853,12 +856,12 @@ impl Browser {
                 return self.tab.waiting.push_front(Fetch { asks: false, ..fetch });
             }
             if let (Job::Answer(id, _), Some(live)) = (&fetch.job, &mut self.tab.live) {
-                live.tell(tell::ANSWER, format!("{id}\0\0\0\0"));
+                live.tell(tell::ANSWER, format!("{id}\0\0\0\0t\0"));
             }
             return;
         }
         let kind = fetch.kind();
-        let Fetch { url, job, moved, form, from, mut extras, mut crossed, files, mut name, .. } = fetch;
+        let Fetch { url, job, moved, form, from, mut extras, mut crossed, submits, files, mut name, .. } = fetch;
         let what = match what {
             Some(Loaded::Moved(to, _)) if self.leaves_policy(kind, &url, &to) => Some(Loaded::Failed("the policy of the page does not allow it".into())),
             Some(Loaded::Moved(to, again)) => {
@@ -878,7 +881,7 @@ impl Browser {
                         if !again && extras.method != "GET" {
                             extras.method.clear();
                         }
-                        let mut next = Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, asks: false, files, name };
+                        let mut next = Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, asks: false, submits, files, name };
                         next.asks = next.needs_permission().is_some();
                         return self.tab.waiting.push_front(next);
                     }
@@ -965,9 +968,13 @@ impl Browser {
                 let page = from.map_or(String::new(), |f| f.origin());
                 let answer = match what {
                     Some(Loaded::Content(data, kind, status, says)) if !crossed || says.may_read(&page) => {
-                        format!("{id}\0{status}\0{kind}\0{address}\0{}", vayra_web::decode(&data, &kind))
+                        // Bytes that are no text arrive as they are, a character for each.
+                        let low = kind.to_ascii_lowercase();
+                        let is_text = low.contains("charset=") || low.starts_with("text/") || core::str::from_utf8(&data).is_ok();
+                        let data = if is_text { vayra_web::decode(&data, &kind) } else { data.iter().map(|b| *b as char).collect() };
+                        format!("{id}\0{status}\0{}\0{address}\0{}\0{data}", kind.replace('\0', ""), if is_text { 't' } else { 'b' })
                     }
-                    _ => format!("{id}\0\0\0\0"),
+                    _ => format!("{id}\0\0\0\0t\0"),
                 };
                 if let Some(live) = &mut self.tab.live {
                     live.tell(tell::ANSWER, answer);
@@ -1109,7 +1116,7 @@ impl Browser {
                     files = chosen;
                     Form { files: places, ..Form::new(&p.kind, p.data.into_bytes()) }
                 });
-                self.open_with(self.tab.view.url.clone(), &url.to_string(), form, How::New, files);
+                self.open_with(self.tab.view.url.clone(), &url.to_string(), form, How::New, Some(files));
             }
             Ok((None, _)) => self.tab.status = "This form leads nowhere".into(),
             Err(why) => self.tab.status = format!("Not sent: {why}"),
@@ -1819,7 +1826,7 @@ impl Browser {
             ask::FETCH => match live::read_request(text, &live.url) {
                 Some(Ok(r)) if !self.tab.view.policy.allows(Kind::Connect, &r.url.to_string(), "", false) => {
                     println!("[page] refused by the policy of the page: {}", r.url);
-                    live.tell(tell::ANSWER, format!("{}\0\0\0\0", r.id));
+                    live.tell(tell::ANSWER, format!("{}\0\0\0\0t\0", r.id));
                 }
                 Some(Ok(mut r)) if self.tab.waiting.len() < MAX_WISHES => {
                     let fetch = Fetch::new(r.url, Job::Answer(r.id, r.no_cookies), Some(live.url.clone()));
@@ -1829,9 +1836,24 @@ impl Browser {
                     self.tab.waiting.push_back(fetch);
                     self.load_more();
                 }
-                Some(Ok(live::Request { id, .. }) | Err(id)) => live.tell(tell::ANSWER, format!("{id}\0\0\0\0")),
+                Some(Ok(live::Request { id, .. }) | Err(id)) => live.tell(tell::ANSWER, format!("{id}\0\0\0\0t\0")),
                 None => {}
             },
+            ask::SOCKET => {
+                let (page, policy, jar, reports) = (live.url.clone(), &self.tab.view.policy, &self.jar, self.reports);
+                live.socket_wants(text, |address, protocols| {
+                    // As pages, only the scheme is called differently.
+                    let url = Url::parse(&format!("http{}", address.strip_prefix("ws")?))?;
+                    if page.secure && !url.secure || !policy.allows(Kind::Connect, address, "", false) {
+                        println!("[page] refused: {address}");
+                        return None;
+                    }
+                    let is_same = cookies::site(&page.host) == cookies::site(&url.host);
+                    let cookies = if is_same { jar.header(&url, From::Same, unix_time()) } else { String::new() };
+                    let extras = Extras { cookies, origin: page.origin(), method: protocols.into(), ..Extras::default() };
+                    sockets::start(&url.to_string(), &extras, reports).ok()
+                });
+            }
             ask::WANT => {
                 let wish = self.tab.view.resolve_part(text).filter(|_| self.tab.waiting.len() < MAX_WISHES);
                 let Some(url) = wish else {
@@ -1949,6 +1971,13 @@ impl Browser {
             }
             return;
         }
+        if let Some(live) = self.tab.live.as_mut().filter(|l| l.has_socket(ended.unwrap_or(sender))) {
+            let kept = live.socket_says(ended.unwrap_or(sender), ended.is_none().then_some(data), cap);
+            if let Some(cap) = cap.filter(|_| !kept) {
+                let _ = cap.close();
+            }
+            return self.look_after_scripts(ui);
+        }
         // Others, such as those that were stopped, do not count any more.
         let from = self.tab.loading.iter().position(|l| l.0 == ended.unwrap_or(sender));
         if let Some(i) = from {
@@ -2010,7 +2039,7 @@ impl App for Browser {
             }
             return;
         }
-        let is_for = |t: &Tab| t.live.as_ref().is_some_and(|l| l.pid == from) || t.loading.iter().any(|l| l.0 == from);
+        let is_for = |t: &Tab| t.live.as_ref().is_some_and(|l| l.pid == from || l.has_socket(from)) || t.loading.iter().any(|l| l.0 == from);
         let here = self.now;
         let to = if is_for(&self.tab) { here } else { self.tabs.iter().position(is_for).unwrap_or(here) };
         self.turn_to(to);

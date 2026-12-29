@@ -1,10 +1,10 @@
-// The page as scripts see it: a function of `ask` and `run` from `c/bridge.c`. Gives back the
+// The page as scripts see it: a function of `ask`, `run` and `bytes` from `c/bridge.c`. Gives back the
 // function that gets the events. Nothing here is a protection: the Browser checks what comes
 // out of this program. Texts with several parts have a zero character between them.
-(function (ask, run) {
+(function (ask, run, bytes) {
 'use strict';
 const ASK = { PARSE: 1, SHOW: 2, OPEN: 3, COOKIES: 4, SET_COOKIE: 5, FETCH: 6, SCRIPT: 7, WANT: 8, SUBMIT: 9, STEP: 10,
-  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19 };
+  GO: 11, SCROLL: 12, LOG: 13, SAY: 14, RANDOM: 15, STORE: 16, NAMES: 17, PART: 18, ALLOWED: 19, SOCKET: 20 };
 // What the page says about itself (`Content-Security-Policy`); `policed` if it does.
 let policed = false;
 const allowed = (what, of = '', nonce = '', added = false) => !policed || ask(ASK.ALLOWED, join(what, of, nonce, added ? 1 : 0)) === '1' || (log('refused by the policy of the page:', what, of.slice(0, 200)), false);
@@ -1114,7 +1114,7 @@ class URL {
   toJSON() { return this.href; }
   static canParse(a, b) { try { new URL(a, b); return true; } catch { return false; } }
   static parse(a, b) { try { return new URL(a, b); } catch { return null; } }
-  static createObjectURL() { return 'blob:null'; }
+  static createObjectURL(b) { const url = `blob:${here.origin}/${g.crypto.randomUUID()}`; blobs.set(url, b); return url; }
   static revokeObjectURL() { }
 }
 const tidy = (path) => {
@@ -1257,7 +1257,7 @@ class Document extends Node {
   write(...t) { this._$write(t.join('')); } writeln(...t) { this._$write(t.join('') + '\n'); }
   _$write(html) {
     const nodes = read(html), place = current && current.isConnected ? current : null;
-    for (const n of nodes) for (const s of [n, ...below(n)]) if (s._$tag === 'script') s._$started = false;
+    for (const n of nodes) for (const s of [n, ...below(n)]) if (s._$tag === 'script') { s._$started = false; s._$own = true; }
     if (place) place.after(...nodes); else this.body?.append(...nodes);
   }
   open() { return this; } close() { }
@@ -1403,13 +1403,29 @@ class Headers {
   entries() { return this._$m.entries(); } keys() { return this._$m.keys(); } values() { return this._$m.values(); } [Symbol.iterator]() { return this._$m.entries(); }
   getSetCookie() { return []; }
 }
+/** Data is kept as a text or as bytes. */
+const viewOf = (b) => b instanceof Uint8Array ? b : b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+const isBinary = (b) => b instanceof ArrayBuffer || ArrayBuffer.isView(b);
+const asBytes = (d) => typeof d === 'string' ? bytes(2, d.toWellFormed()) : d;
+const asText = (d) => typeof d === 'string' ? d : bytes(3, d).replace(/^\uFEFF/, '');
+/** Of several parts: texts, bytes and blobs. */
+const gather = (parts) => {
+  parts = parts.map((p) => p instanceof Blob ? p._$d : isBinary(p) ? viewOf(p) : String(p));
+  if (parts.every((p) => typeof p === 'string')) return parts.join('');
+  parts = parts.map(asBytes);
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+};
 class Blob {
-  constructor(parts = [], o = {}) { hide(this, { _$t: parts.map((p) => p instanceof Blob ? p._$t : typeof p === 'string' ? p : bytesText(p)).join('') }); this.type = o?.type ?? ''; }
-  get size() { return new TextEncoder().encode(this._$t).length; }
-  text() { return Promise.resolve(this._$t); } arrayBuffer() { return Promise.resolve(new TextEncoder().encode(this._$t).buffer); } slice(a, b, type) { return new Blob([this._$t.slice(a, b)], { type }); }
+  constructor(parts = [], o = {}) { hide(this, { _$d: gather([...parts]) }); this.type = String(o?.type ?? '').toLowerCase(); }
+  get size() { return asBytes(this._$d).length; }
+  text() { return Promise.resolve(asText(this._$d)); } arrayBuffer() { return Promise.resolve(asBytes(this._$d).slice().buffer); } bytes() { return Promise.resolve(asBytes(this._$d).slice()); }
+  slice(a, b, type) { return new Blob([asBytes(this._$d).slice(a, b)], { type }); } stream() { return streamOf(this._$d); }
 }
-class File extends Blob { constructor(p, name, o) { super(p, o); this.name = name; this.lastModified = 0; } }
-const bytesText = (b) => b instanceof ArrayBuffer || ArrayBuffer.isView(b) ? new TextDecoder().decode(b) : String(b);
+class File extends Blob { constructor(p, name, o) { super(p, o); this.name = String(name); this.lastModified = o?.lastModified ?? Date.now(); } }
+const blobs = new Map();
 class FormData {
   constructor(form, by) {
     hide(this, { _$l: [] });
@@ -1420,7 +1436,12 @@ class FormData {
     }
   }
 }
-for (const k of ['append', 'delete', 'get', 'getAll', 'has', 'set', 'forEach', 'entries', 'keys', 'values', '_$done']) hide(FormData.prototype, { [k]: URLSearchParams.prototype[k] });
+const entry = (k, v, name) => [String(k), v instanceof Blob ? v instanceof File && name === undefined ? v : new File([v], name ?? 'blob', { type: v.type }) : String(v)];
+hide(FormData.prototype, {
+  append(k, v, name) { this._$l.push(entry(k, v, name)); },
+  set(k, v, name) { const i = this._$l.findIndex((p) => p[0] === String(k)); if (i < 0) return this.append(k, v, name); this._$l[i] = entry(k, v, name); this._$l = this._$l.filter((p, j) => j <= i || p[0] !== String(k)); },
+});
+for (const k of ['delete', 'get', 'getAll', 'has', 'forEach', 'entries', 'keys', 'values', '_$done']) hide(FormData.prototype, { [k]: URLSearchParams.prototype[k] });
 FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
 /** What is sent, and its kind. */
 const bodyOf = (b) => {
@@ -1428,17 +1449,18 @@ const bodyOf = (b) => {
   if (b instanceof URLSearchParams) return [b.toString(), 'application/x-www-form-urlencoded;charset=UTF-8'];
   if (b instanceof FormData) {
     const line = '----vayra' + g.crypto.randomUUID().replaceAll('-', ''), q = (t) => t.replace(/\r?\n/g, '%0D%0A').replaceAll('"', '%22');
-    return [b._$l.map(([k, v]) => `--${line}\r\nContent-Disposition: form-data; name="${q(k)}"\r\n\r\n${v}\r\n`).join('') + `--${line}--\r\n`, `multipart/form-data; boundary=${line}`];
+    const part = ([k, v]) => v instanceof Blob ? [`--${line}\r\nContent-Disposition: form-data; name="${q(k)}"; filename="${q(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}\r\n\r\n`, v, '\r\n'] : [`--${line}\r\nContent-Disposition: form-data; name="${q(k)}"\r\n\r\n${v}\r\n`];
+    return [gather([...b._$l.flatMap(part), `--${line}--\r\n`]), `multipart/form-data; boundary=${line}`];
   }
-  if (b instanceof Blob) return [b._$t, b.type];
-  if (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) return [bytesText(b), ''];
+  if (b instanceof Blob) return [b._$d, b.type];
+  if (isBinary(b)) return [viewOf(b).slice(), ''];
   return [String(b), 'text/plain;charset=UTF-8'];
 };
 /** `done(null)`: nothing came, or it is not for this page. */
 const load = (method, url, headers, body, credentials, done) => {
   const id = nextAsk++;
   asked.set(id, done);
-  ask(ASK.FETCH, join(id, method, url, credentials, headers.length, ...headers.flat()) + '\0' + body);
+  ask(ASK.FETCH, join(id, method, url, credentials, headers.length, ...headers.flat()) + (typeof body === 'string' ? '\0t\0' + body : '\0b\0' + bytes(1, body)));
   return () => asked.delete(id);
 };
 class Request {
@@ -1456,20 +1478,22 @@ class Request {
   clone() { return new Request(this); }
 }
 const bodyMethods = {
-  text() { this.bodyUsed = true; return Promise.resolve(this._$text); },
-  json() { this.bodyUsed = true; return new Promise((f) => f(JSON.parse(this._$text))); },
-  arrayBuffer() { this.bodyUsed = true; return Promise.resolve(new TextEncoder().encode(this._$text).buffer); },
-  blob() { return Promise.resolve(new Blob([this._$text], { type: this.headers.get('content-type') ?? '' })); },
-  formData() { return Promise.resolve(new URLSearchParams(this._$text)); },
+  text() { this.bodyUsed = true; return Promise.resolve(asText(this._$data)); },
+  json() { this.bodyUsed = true; return new Promise((f) => f(JSON.parse(asText(this._$data)))); },
+  arrayBuffer() { this.bodyUsed = true; return Promise.resolve(asBytes(this._$data).slice().buffer); },
+  bytes() { this.bodyUsed = true; return Promise.resolve(asBytes(this._$data).slice()); },
+  blob() { this.bodyUsed = true; return Promise.resolve(new Blob([this._$data], { type: this.headers.get('content-type') ?? '' })); },
+  formData() { this.bodyUsed = true; return Promise.resolve(new URLSearchParams(asText(this._$data))); },
 };
+const streamOf = (data) => new ReadableStream({ start(c) { c.enqueue(asBytes(data).slice()); c.close(); } });
 class Response {
   constructor(body, o = {}) {
     this.status = o?.status ?? 200; this.ok = this.status >= 200 && this.status < 300; this.statusText = o?.statusText ?? '';
     this.headers = new Headers(o?.headers); this.url = o?.url ?? ''; this.redirected = false; this.type = 'basic'; this.bodyUsed = false;
-    hide(this, { _$text: bodyOf(body)[0] });
+    hide(this, { _$data: bodyOf(body)[0] });
   }
-  get body() { const text = this._$text; return new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(text)); c.close(); } }); }
-  clone() { return new Response(this._$text, this); }
+  get body() { return streamOf(this._$data); }
+  clone() { return new Response(this._$data, this); }
   static json(v, o) { return new Response(JSON.stringify(v), { ...o, headers: { 'content-type': 'application/json' } }); }
   static error() { return new Response('', { status: 0 }); }
 }
@@ -1485,9 +1509,10 @@ const fetch = (input, options) => new Promise((resolve, reject) => {
   if (type && !r.headers.has('content-type')) r.headers.set('content-type', type);
   if (r.signal.aborted) return reject(r.signal.reason);
   if (/^data:/i.test(r.url) && !allowed('connect', r.url.slice(0, 100))) return reject(new TypeError('Failed to fetch'));
-  if (/^data:/i.test(r.url)) { const [, head, data] = /^data:([^,]*),(.*)$/s.exec(r.url) ?? [, '', '']; return resolve(new Response(/;base64$/.test(head) ? atob(data) : decodeURIComponent(data), { headers: { 'content-type': head.replace(/;base64$/, '') } })); }
+  if (/^blob:/i.test(r.url)) { const b = blobs.get(r.url); return b ? resolve(new Response(b, { headers: { 'content-type': b.type } })) : reject(new TypeError('Failed to fetch')); }
+  if (/^data:/i.test(r.url)) { const [, head, data] = /^data:([^,]*),(.*)$/s.exec(r.url) ?? [, '', '']; return resolve(new Response(/;base64$/.test(head) ? bytes(0, atob(data)) : decodeURIComponent(data), { headers: { 'content-type': head.replace(/;base64$/, '') } })); }
   const stop = load(r.method, r.url, [...r.headers], body, r.credentials, (a) => a
-    ? resolve(Object.assign(new Response(a.text, { status: a.status, headers: a.type ? { 'content-type': a.type } : {} }), { url: a.url, redirected: a.url !== r.url }))
+    ? resolve(Object.assign(new Response(a.data, { status: a.status, headers: a.type ? { 'content-type': a.type } : {} }), { url: a.url, redirected: a.url !== r.url }))
     : reject(new TypeError('Failed to fetch')));
   r.signal.addEventListener('abort', () => { stop(); reject(r.signal.reason); });
 });
@@ -1503,23 +1528,33 @@ class AbortController {
   abort(reason) { const s = this.signal; if (s.aborted) return; s.aborted = true; s.reason = reason ?? problem('AbortError', 'The operation was aborted'); fire(s, new Event('abort')); }
 }
 class XMLHttpRequest extends EventTarget {
-  readyState = 0; status = 0; statusText = ''; responseText = ''; responseType = ''; responseURL = ''; timeout = 0; withCredentials = false; upload = new EventTarget();
-  open(method, url, wait = true) { hide(this, { _$m: String(method).toUpperCase(), _$u: absolute(url), _$h: new Headers(), _$wait: wait }); this._$state(1); }
+  readyState = 0; status = 0; statusText = ''; responseType = ''; responseURL = ''; timeout = 0; withCredentials = false; upload = new EventTarget();
+  open(method, url, wait = true) { hide(this, { _$m: String(method).toUpperCase(), _$u: absolute(url), _$h: new Headers(), _$wait: wait, _$data: '', _$text: null, _$buffer: null }); this._$state(1); }
   setRequestHeader(k, v) { this._$h.append(k, v); }
   overrideMimeType() { }
   getResponseHeader(k) { return this._$r?.get(k) ?? null; }
   getAllResponseHeaders() { return [...(this._$r ?? [])].map(([k, v]) => `${k}: ${v}\r\n`).join(''); }
-  get response() { if (this.responseType === 'json') try { return JSON.parse(this.responseText); } catch { return null; } if (this.responseType === 'document') return parsed(this.responseText); if (this.responseType === 'arraybuffer') return new TextEncoder().encode(this.responseText).buffer; if (this.responseType === 'blob') return new Blob([this.responseText]); return this.responseText; }
+  get responseText() { return this._$text ??= asText(this._$data ?? ''); }
+  get response() {
+    if (this.readyState !== 4 && !/^(|text)$/.test(this.responseType)) return null;
+    switch (this.responseType) {
+      case 'json': try { return JSON.parse(this.responseText); } catch { return null; }
+      case 'document': return parsed(this.responseText);
+      case 'arraybuffer': return this._$buffer ??= asBytes(this._$data ?? '').slice().buffer;
+      case 'blob': return new Blob([this._$data ?? ''], { type: this.getResponseHeader('content-type') ?? '' });
+      default: return this.responseText;
+    }
+  }
   get responseXML() { return null; }
   _$state(n) { this.readyState = n; this._$say('readystatechange'); }
-  _$say(type) { const e = new ProgressEvent(type, { loaded: this.responseText.length }); fire(this, e); }
+  _$say(type) { const e = new ProgressEvent(type, { loaded: this._$data?.length ?? 0 }); fire(this, e); }
   send(body) {
     const [text, type] = bodyOf(body);
     if (type && !this._$h.has('content-type')) this._$h.set('content-type', type);
     if (!this._$wait) log('a request that holds up the page is not supported:', this._$u);
     this._$say('loadstart');
     hide(this, { _$stop: load(this._$m, this._$u, [...this._$h], text, this.withCredentials ? 'include' : 'same-origin', (a) => {
-      if (a) { this.status = a.status; this.responseText = a.text; this.responseURL = a.url; hide(this, { _$r: new Headers(a.type ? { 'content-type': a.type } : {}) }); this._$state(2); this._$state(3); }
+      if (a) { this.status = a.status; this.responseURL = a.url; hide(this, { _$data: a.data, _$r: new Headers(a.type ? { 'content-type': a.type } : {}) }); this._$state(2); this._$state(3); }
       this._$state(4); this._$say(a ? 'load' : 'error'); this._$say('loadend');
     }) });
   }
@@ -1531,26 +1566,22 @@ for (const [i, k] of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']
 
 class TextEncoder {
   get encoding() { return 'utf-8'; }
-  encode(t = '') {
-    const s = unescape(encodeURIComponent(String(t).toWellFormed())), out = new Uint8Array(s.length);
-    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
-    return out;
-  }
+  encode(t = '') { return asBytes(String(t)); }
   encodeInto(t, to) { const b = this.encode(t).subarray(0, to.length); to.set(b); return { read: t.length, written: b.length }; }
 }
 class TextDecoder {
-  constructor(name = 'utf-8') { this.encoding = String(name).toLowerCase(); }
-  decode(b) {
-    if (!b) return '';
-    const a = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    let out = '';
-    for (let i = 0; i < a.length;) {
-      const c = a[i++], n = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : -1;
-      let p = n === 0 ? c : n < 0 ? 0xFFFD : c & (0x3F >> n);
-      for (let j = 0; j < n; j++) { if ((a[i] & 0xC0) !== 0x80) { p = 0xFFFD; break; } p = p << 6 | a[i++] & 0x3F; }
-      out += String.fromCodePoint(p > 0x10FFFF ? 0xFFFD : p);
-    }
-    return out.replace(/^\uFEFF/, '');
+  constructor(name = 'utf-8', o = {}) { this.encoding = String(name).toLowerCase(); this.fatal = !!o.fatal; this.ignoreBOM = !!o.ignoreBOM; hide(this, { _$rest: null }); }
+  decode(b, o = {}) {
+    if (!b && !this._$rest) return '';
+    let a = b ? viewOf(b) : new Uint8Array();
+    if (/^(iso-8859|windows-125|latin|ascii)/.test(this.encoding)) return bytes(1, a);
+    if (this._$rest) a = asBytes(gather([this._$rest, a]));
+    hide(this, { _$rest: null });
+    // A character may be spread over two parts.
+    if (o.stream) for (let i = 1; i < 4 && i <= a.length; i++) if (a[a.length - i] >= 0xC0) { if (i < (a[a.length - i] >= 0xF0 ? 4 : a[a.length - i] >= 0xE0 ? 3 : 2)) { hide(this, { _$rest: a.slice(-i) }); a = a.subarray(0, -i); } break; }
+    const text = bytes(3, a);
+    if (this.fatal && text.includes('\uFFFD')) throw new TypeError('This is not valid text');
+    return this.ignoreBOM ? text : text.replace(/^\uFEFF/, '');
   }
 }
 const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -1867,7 +1898,37 @@ const events = { ...Object.fromEntries(['Wheel', 'Drag'].map((k) => [`${k}Event`
   CompositionEvent: eventClass('CompositionEvent', UIEvent, { data: '' }) };
 class PerformanceObserver { observe() { } disconnect() { } takeRecords() { return []; } static supportedEntryTypes = []; }
 class IntersectionObserverEntry { get intersectionRatio() { return 1; } get isIntersecting() { return true; } }
-/** A connection that stays open: there are none yet, so it ends at once. */
+/** A connection that stays open, in both directions. */
+const sockets = new Map();
+class WebSocket extends EventTarget {
+  constructor(url, protocols = []) {
+    super();
+    let to;
+    try { to = new URL(url, baseUrl()).href.replace(/^http/, 'ws'); } catch { to = ''; }
+    protocols = (Array.isArray(protocols) ? protocols : [protocols]).map(String);
+    if (!/^wss?:[^#]*$/.test(to) || new Set(protocols).size < protocols.length || protocols.some((p) => !/^[!#$%&'*+.^_`|~\w-]+$/.test(p))) throw problem('SyntaxError', `'${url}' cannot be opened`);
+    Object.assign(this, { url: to, readyState: 0, bufferedAmount: 0, protocol: '', extensions: '', binaryType: 'blob', onopen: null, onmessage: null, onerror: null, onclose: null });
+    hide(this, { _$id: nextAsk++ });
+    sockets.set(this._$id, this);
+    ask(ASK.SOCKET, join(this._$id, 'open', to, protocols.join(', ')));
+  }
+  send(data) {
+    if (this.readyState === 0) throw problem('InvalidStateError', 'The connection is not open yet');
+    if (this.readyState !== 1) return;
+    data = gather([data]);
+    ask(ASK.SOCKET, this._$id + (typeof data === 'string' ? '\0text\0' + data.toWellFormed() : '\0data\0' + bytes(1, data)));
+  }
+  close(code, reason = '') {
+    if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) throw problem('InvalidAccessError', 'This code cannot be used');
+    if (asBytes(String(reason)).length > 123) throw problem('SyntaxError', 'The reason is too long');
+    if (this.readyState > 1) return;
+    this.readyState = 2;
+    ask(ASK.SOCKET, join(this._$id, 'close', code ?? '', reason));
+  }
+  static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+}
+Object.assign(WebSocket.prototype, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+/** Something else that stays open: there is none yet, so it ends at once. */
 class Closed extends EventTarget {
   constructor(url) { super(); this.url = String(url); this.readyState = 0; this.bufferedAmount = 0; setTimeout(() => { this.readyState = this instanceof Closed && 3; send(this, 'error'); send(this, 'close', { code: 1006, reason: '', wasClean: false }, events.CloseEvent); }, 50); }
   send() { } postMessage() { } terminate() { } close() { this.readyState = 3; }
@@ -1876,14 +1937,14 @@ class Closed extends EventTarget {
 class FileReader extends EventTarget {
   result = null; readyState = 0; error = null;
   _$read(b, how) { this.readyState = 1; setTimeout(() => { this.result = how(b); this.readyState = 2; send(this, 'load', {}, ProgressEvent); send(this, 'loadend', {}, ProgressEvent); }, 0); }
-  readAsText(b) { this._$read(b, (b) => b._$t); } readAsArrayBuffer(b) { this._$read(b, (b) => new TextEncoder().encode(b._$t).buffer); } abort() { }
-  readAsDataURL(b) { this._$read(b, (b) => `data:${b.type || 'application/octet-stream'};base64,${btoa(String.fromCharCode(...new TextEncoder().encode(b._$t)))}`); }
+  readAsText(b) { this._$read(b, (b) => asText(b._$d)); } readAsArrayBuffer(b) { this._$read(b, (b) => asBytes(b._$d).slice().buffer); } abort() { }
+  readAsDataURL(b) { this._$read(b, (b) => `data:${b.type || 'application/octet-stream'};base64,${btoa(bytes(1, asBytes(b._$d)))}`); }
 }
 
 const scrollWindow = (x, y) => { if (typeof x === 'object' && x) y = x.top; if (y !== undefined) ask(ASK.SCROLL, join('', Math.max(0, Math.round(+y || 0)))); };
 hide(g, {
   window: g, self: g, top: g, parent: g, frames: g, opener: null, frameElement: null, length: 0, name: '', closed: false, isSecureContext: true, origin: '', document, navigator, customElements, localStorage, sessionStorage, console, crypto,
-  ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, FileReader, WebSocket: Closed, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
+  ...events, Storage: class Storage { }, MediaQueryList, PerformanceObserver, PerformanceEntry: class PerformanceEntry { }, CSSStyleSheet, StyleSheet: CSSStyleSheet, FileReader, WebSocket, EventSource: Closed, Worker: Closed, SVGAElement: class SVGAElement extends SVGElement { }, SVGAnimatedString: class SVGAnimatedString { },
   Window: class Window { }, Navigator: class Navigator { }, Selection: class Selection { }, MutationRecord: class MutationRecord { }, DOMStringMap: class DOMStringMap { }, DataTransfer: class DataTransfer { }, FileList: class FileList { }, CustomElementRegistry: class CustomElementRegistry { },
   IntersectionObserverEntry, ResizeObserverEntry: class ResizeObserverEntry { }, SVGSVGElement: SVGElement, SVGGraphicsElement: SVGElement, MathMLElement: class MathMLElement extends Element { }, XMLDocument: Document, NodeIterator: TreeWalker,
   history: new History(), Intl, CSS: { supports: () => false, escape: (t) => String(t).replace(/[^-\w\u0080-\uFFFF]/g, '\\$&').replace(/^\d/, (d) => `\\3${d} `) },
@@ -2105,10 +2166,25 @@ const tell = {
     if (n?._$tag === 'option') { n.selected = true; const s = n.closest('select'); send(s, 'input', { bubbles: true }); send(s, 'change', { bubbles: true }); }
     else if (n?._$tag === 'details') { n.toggleAttribute('open', on === '1'); send(n, 'toggle'); }
   },
-  ANSWER([id, status, type, url, ...text]) {
+  ANSWER(id, status, type, url, form, data) {
     const done = asked.get(+id);
     asked.delete(+id);
-    done?.(status === '' ? null : { status: +status, type, url, text: text.join('\0') });
+    done?.(status === '' ? null : { status: +status, type, url, data: form === 'b' ? bytes(0, data) : data });
+  },
+  SOCKET(id, what, data) {
+    const s = sockets.get(+id);
+    if (!s) return;
+    if (what === 'open') { if (s.readyState === 0) { s.readyState = 1; s.protocol = data; send(s, 'open'); } }
+    else if (what === 'close') {
+      const [code, clean, reason] = split(data, 3);
+      sockets.delete(+id);
+      s.readyState = 3;
+      if (clean !== '1') send(s, 'error');
+      send(s, 'close', { code: +code, reason, wasClean: clean === '1' }, events.CloseEvent);
+    } else {
+      if (what === 'data') { data = bytes(0, data); data = s.binaryType === 'arraybuffer' ? data.buffer : new Blob([data]); }
+      send(s, 'message', { data, origin: new URL(s.url).origin }, MessageEvent);
+    }
   },
   BOXES(x, y, w, h, all, list) {
     const old = scroll;
@@ -2128,7 +2204,9 @@ const tell = {
   NEXT: untilNext,
   FLUSH: flush,
 };
-const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE'];
-// Pages and answers can have more parts than a function may get.
-return (what, text) => { const name = names[what]; if (name === 'START') return tell.START(text); const all = text.split('\0'); return name === 'ANSWER' ? tell.ANSWER(all) : tell[name]?.(...all.slice(0, 100)); };
+const names = ['', 'START', 'LOADED', 'CLICK', 'INPUT', 'ENTER', 'KEY', 'FOCUS', 'CHOICE', 'ANSWER', 'BOXES', 'SCROLLED', 'STEP', 'TIMERS', 'NEXT', 'FLUSH', 'RUN', 'MOVE', 'SOCKET'];
+/** The last part has all that is left, zero characters too. */
+const split = (text, count) => { const out = []; let at = 0; for (let i; out.length < count - 1 && (i = text.indexOf('\0', at)) >= 0; at = i + 1) out.push(text.slice(at, i)); out.push(text.slice(at)); return out; };
+const counts = { ANSWER: 6, SOCKET: 3 };
+return (what, text) => { const name = names[what]; return name === 'START' ? tell.START(text) : tell[name]?.(...split(text, counts[name] ?? 100)); };
 })

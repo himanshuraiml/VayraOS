@@ -100,7 +100,7 @@ impl Policy {
 
     /// With what the page itself says in its head.
     pub fn with_page(mut self, doc: &Document) -> Self {
-        for n in (0..doc.nodes.len()).filter(|n| doc.tag(*n) == "meta" && doc.is_inside(*n, "head").is_some()) {
+        for n in (0..doc.nodes.len()).filter(|n| doc.tag(*n) == "meta" && doc.is_inside(*n, "body").is_none()) {
             if doc.attr(n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("content-security-policy")) {
                 // There it can say nothing about pages around it.
                 self.add(doc.attr(n, "content").unwrap_or(""), &["frame-ancestors"]);
@@ -151,10 +151,11 @@ impl Policy {
         self.rules(Kind::Script.names()).all(|s| is_strict(s))
     }
 
-    /// Whether a module may load another one. Only one that was allowed itself can ask.
-    pub fn allows_import(&self, address: &str) -> bool {
+    /// Whether a script may load a module. `trusted`: that script was allowed for its nonce,
+    /// which then also counts for what it loads.
+    pub fn allows_import(&self, address: &str, trusted: bool) -> bool {
         self.rules(Kind::Script.names()).all(|s| {
-            is_strict(s) || s.iter().any(|s| quoted(s, "nonce-").is_some() || hash(s).is_some() || self.fits(s, address, false))
+            is_strict(s) || s.iter().any(|s| trusted && quoted(s, "nonce-").is_some() || self.fits(s, address, false))
         })
     }
 
@@ -243,19 +244,11 @@ fn hash(source: &str) -> Option<(u32, String)> {
 
 /// The sum of a text, written as in policies.
 fn sum(kind: u32, text: &str) -> String {
-    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = match kind {
+    crate::base64(&match kind {
         256 => sha2::Sha256::digest(text).to_vec(),
         384 => sha2::Sha384::digest(text).to_vec(),
         _ => sha2::Sha512::digest(text).to_vec(),
-    };
-    let mut out = String::new();
-    for three in bytes.chunks(3) {
-        let n = three.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - three.len()));
-        let letter = |i: usize| if i <= three.len() { LETTERS[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' };
-        out.extend((0..4).map(letter));
-    }
-    out
+    })
 }
 
 #[cfg(test)]
@@ -320,6 +313,10 @@ mod tests {
         let policy = Policy::new("", PAGE).with_page(&page);
         assert!(!policy.allows(Kind::Picture, "https://b.com/", "", false) && policy.allows(Kind::Script, "https://b.com/", "", false));
         assert!(policy.allows(Kind::Around, "https://b.com/", "", false));
+        for page in ["", "<title>x</title>", "<!doctype html><html>", "<link rel=x>"] {
+            let page = Document::parse(&alloc::format!("{page}<meta http-equiv=content-security-policy content=\"img-src 'self'\"><p>x"));
+            assert!(!Policy::new("", PAGE).with_page(&page).allows(Kind::Picture, "https://b.com/", "", false));
+        }
     }
 
     #[test]
@@ -341,8 +338,10 @@ mod tests {
         assert!(strict.trusts_added() && !strict.allows(Kind::Script, "https://a.com/x.js", "", false));
         assert!(strict.allows(Kind::Script, "https://b.com/x.js", "n", false));
         let own = Policy::new("script-src 'self'", PAGE);
-        assert!(!own.trusts_added() && own.allows_import("https://a.com/m.js") && !own.allows_import("https://b.com/m.js"));
-        assert!(strict.allows_import("https://b.com/m.js"));
+        assert!(!own.trusts_added() && own.allows_import("https://a.com/m.js", false) && !own.allows_import("https://b.com/m.js", true));
+        assert!(strict.allows_import("https://b.com/m.js", false));
+        let nonce = Policy::new("script-src 'nonce-n' 'sha256-x'", PAGE);
+        assert!(nonce.allows_import("https://b.com/m.js", true) && !nonce.allows_import("https://b.com/m.js", false));
     }
 
     #[test]

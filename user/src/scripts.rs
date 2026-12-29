@@ -47,13 +47,17 @@ pub fn start(begin: &str, zone: i32, reports: Cap) -> Result<u64, SysError> {
 
 /// `wait`: until there is room in the queue.
 pub fn send(to: Cap, what: u8, text: &str, wait: bool) -> Result<(), SysError> {
-    if text.len() <= SHORT {
-        let data = [&[what, 0], text.as_bytes()].concat();
+    send_bytes(to, what, text.as_bytes(), wait)
+}
+
+pub fn send_bytes(to: Cap, what: u8, content: &[u8], wait: bool) -> Result<(), SysError> {
+    if content.len() <= SHORT {
+        let data = [&[what, 0], content].concat();
         return if wait { to.send(&data) } else { to.try_send(&data) };
     }
-    let memory = share(text.as_bytes())?;
+    let memory = share(content)?;
     let mut data = Vec::from([what, 1]);
-    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    data.extend_from_slice(&(content.len() as u32).to_le_bytes());
     let sent = if wait { to.send_with(&data, memory) } else { to.try_send_with(&data, memory) };
     memory.close()?;
     sent
@@ -61,10 +65,15 @@ pub fn send(to: Cap, what: u8, text: &str, wait: bool) -> Result<(), SysError> {
 
 /// Nothing in it is trusted.
 pub fn read(message: &[u8], cap: Option<Cap>) -> Option<(u8, String)> {
+    let (what, content) = read_bytes(message, cap)?;
+    Some((what, String::from_utf8(content).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
+}
+
+pub fn read_bytes(message: &[u8], cap: Option<Cap>) -> Option<(u8, Vec<u8>)> {
     let (what, rest) = (*message.first()?, message.get(2..)?);
-    let text = match message[1] {
+    let content = match message[1] {
         0 => rest.to_vec(),
         _ => read_shared(cap?, u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize)?,
     };
-    Some((what, String::from_utf8(text).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
+    Some((what, content))
 }

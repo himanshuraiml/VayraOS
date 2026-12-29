@@ -54,7 +54,13 @@ struct World {
     busy: bool,
     /// Minutes to add to get UTC.
     zone: i32,
+    /// Its address.
+    page: String,
     policy: Policy,
+    /// Addresses of scripts that were allowed for their nonce, and which script asked for
+    /// which module.
+    trusted: BTreeSet<String>,
+    asked_by: BTreeMap<String, String>,
 }
 
 struct Page(Rc<RefCell<World>>);
@@ -129,6 +135,26 @@ impl World {
         self.scripts.remove(address)?
     }
 
+    /// Notes a script that has the nonce of the page.
+    fn trust(&mut self, text: &str, fine: bool) {
+        let mut parts = text.split('\0');
+        let mut next = || parts.next().unwrap_or("");
+        let (what, of, nonce) = (next(), next(), next());
+        if fine && !nonce.is_empty() {
+            let address = if what == "text" { self.page.clone() } else { of.into() };
+            self.trusted.insert(address);
+        }
+    }
+
+    fn may_import(&mut self, address: &str) -> bool {
+        let trusted = self.asked_by.contains_key(address);
+        let fine = self.policy.allows_import(address, trusted);
+        if fine && trusted {
+            self.trusted.insert(address.into());
+        }
+        fine
+    }
+
     /// What the page sees until the Browser says what it made of it.
     fn set_cookie(&mut self, line: &str) {
         let mut parts = line.split(';').map(str::trim);
@@ -165,8 +191,12 @@ impl Host for Page {
                 w.send(what as u8, text);
             }
             ask::WANT => w.want(text),
-            ask::ALLOWED => return Some(String::from(if is_allowed(&w.policy, text) { "1" } else { "0" })),
-            ask::MODULE if !w.policy.allows_import(text) => {
+            ask::ALLOWED => {
+                let fine = is_allowed(&w.policy, text);
+                w.trust(text, fine);
+                return Some(String::from(if fine { "1" } else { "0" }));
+            }
+            ask::MODULE if !w.may_import(text) => {
                 w.send(ask::LOG as u8, &format!("refused by the policy of the page: {text}"));
                 return None;
             }
@@ -174,12 +204,14 @@ impl Host for Page {
             ask::NAMES => w.names = Names::new(text),
             ask::RESOLVE => {
                 let (base, name) = text.split_once('\0')?;
-                if let Some(address) = w.names.find(name) {
-                    return Some(address);
-                }
                 let is_address = name.starts_with(['/', '.']) || name.contains("://");
-                let url = Url::parse(base)?.join(name).filter(|_| is_address)?;
-                return Some(format!("{url}"));
+                let find = || Url::parse(base)?.join(name).filter(|_| is_address).map(|u| format!("{u}"));
+                let address = w.names.find(name).or_else(find)?;
+                let base = String::from(base.split('#').next().unwrap_or(""));
+                if !w.policy.is_empty() && w.trusted.contains(&base) {
+                    w.asked_by.insert(address.clone(), base);
+                }
+                return Some(address);
             }
             ask::RANDOM => {
                 let mut bytes = [0; MAX_RANDOM];
@@ -266,6 +298,9 @@ fn run(browser: Cap, begin: &str) -> Option<u32> {
         events: 0,
         busy: false,
         policy,
+        trusted: BTreeSet::new(),
+        asked_by: BTreeMap::new(),
+        page: url.split('#').next().unwrap_or("").into(),
         zone: -env::args().get(1).and_then(|z| z.parse().ok()).unwrap_or(0),
     }));
     // The Browser needs some of what is left, too.

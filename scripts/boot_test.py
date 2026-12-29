@@ -1074,9 +1074,40 @@ class Site:
                 site.asked.append(f"DELETE {self.path} {self.headers.get('X-Key')}")
                 self.answer(200, b"deleted", **{"Access-Control-Allow-Origin": "*"})
 
+            def stay_open(self):
+                """A WebSocket: says who asks, then everything backwards; `end` ends it."""
+                proof = hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                self.wfile.write(b"HTTP/1.1 101 Go on\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                                 + base64.b64encode(proof) + b"\r\nSec-WebSocket-Protocol: two\r\n\r\n")
+
+                def say(kind, data):
+                    size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data)) if len(data) < 65536 else b"\x7f" + struct.pack(">Q", len(data))
+                    self.wfile.write(bytes([0x80 | kind]) + size + data)
+
+                say(1, f"{self.headers['Origin']} {self.headers.get('Cookie')}".encode())
+                say(9, b"are you there")
+                while True:
+                    kind, size = self.rfile.read(2)
+                    size &= 127
+                    size = struct.unpack(">H", self.rfile.read(2))[0] if size == 126 else struct.unpack(">Q", self.rfile.read(8))[0] if size == 127 else size
+                    mask = self.rfile.read(4)
+                    data = self.rfile.read(size)
+                    data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+                    site.asked.append(f"live {kind & 15} {data[:20]}")
+                    if kind & 15 == 8:
+                        return say(8, data[:2])
+                    if data == b"end":
+                        return say(8, struct.pack(">H", 4001) + b"over")
+                    if data == b"break":
+                        return
+                    if kind & 15 < 8:
+                        say(kind & 15, data[::-1])
+
             def do_GET(self):
                 self.close_connection = True
                 site.asked.append(self.path)
+                if self.headers.get("Upgrade") == "websocket":
+                    return self.stay_open()
                 if self.path in site.moved:
                     return self.answer(302, Location=site.moved[self.path])
                 if self.path == "/login":
@@ -2750,6 +2781,65 @@ def web_rules(tmp, start):
             s.click(100, 430)
             s.settle("web-policy")
             yield "nor send anything elsewhere", shows(s, GREEN) and "/spy-away" in site.asked and not any(p in a for a in site.asked for p in ("evil", "spy.png", "spied", "steal"))
+
+
+def web_live(tmp, start):
+    """Connections that stay open (WebSocket), and data that is no text."""
+    with Site(tmp) as site:
+        other = f"http://10.0.2.2:{site.serve()}"
+        script = """<body bgcolor=#ff0000><script>
+            const open = (n, address, how) => new Promise((done) => { const s = new WebSocket(address, how); s.binaryType = 'arraybuffer'; const got = [];
+                s.onmessage = (e) => { got.push(typeof e.data === 'string' ? e.data : [...new Uint8Array(e.data)].join('-')); if (s.next) s.next() };
+                s.onopen = () => done(s); s.got = got; s.onclose = (e) => { console.log(n, 'closed', e.code, e.reason, e.wasClean); s.gone?.(); done(null) } });
+            const more = (s) => new Promise((f) => { s.next = f });
+            const answer = async (s, what) => { s.send(what); await more(s); return s.got.at(-1) };
+            onload = async () => {
+                document.cookie = 'mine=1';
+                const own = await open('own', '/live', ['one', 'two']);
+                while (!own.got.length) await more(own);
+                console.log('first', own.protocol, own.got[0]);
+                console.log('text', await answer(own, 'hi there'), 'data', await answer(own, new Uint8Array([0, 200, 255])));
+                const long = 'ab'.repeat(100000);
+                console.log('long', await answer(own, long) === 'ba'.repeat(100000));
+                await new Promise((f) => { own.gone = f; own.send('end') });
+                const far = await open('far', OTHER.replace('http', 'ws') + '/live', 'two');
+                while (!far.got.length) await more(far);
+                console.log('far', far.got[0]);
+                await new Promise((f) => { far.gone = f; far.close(3000, 'enough') });
+                const cut = await open('cut', '/live', 'two');
+                await new Promise((f) => { cut.gone = f; cut.send('break') });
+                await open('none', '/missing');
+                await open('chosen', '/live', 'three');
+                const bytes = new Uint8Array(await (await fetch('/bytes')).arrayBuffer());
+                console.log('bytes', bytes.length, bytes.every((b, i) => b === i % 256));
+                await fetch('/upload', { method: 'POST', body: bytes });
+                window.last = await open('last', '/live', 'two');
+                document.body.bgColor = '#008000'; console.log('end');
+            };</script>"""
+        site.pages["/live-page"] = "text/html", script.replace("OTHER", f"'{other}'").encode()
+        site.pages["/bytes"] = "application/octet-stream", bytes(range(256)) * 200
+        go = lambda s, address: (s.press("ctrl", "l"), s.keyboard(address + "\n"))
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.open("browser")
+            s.click(640, 60, times=2)
+            s.settle()
+            go(s, f"{site.plain}/live-page")
+            said = s.until("[page] end", 45)
+            yield "a connection that stays open", f"[page] first two {site.plain} mine=1\n" in said
+            yield "in both directions", "[page] text ereht ih data 255-200-0\n" in said
+            yield "long messages", "[page] long true" in said
+            yield "the server ends it", "[page] own closed 4001 over true" in said
+            yield "another server learns which page asks", f"[page] far {site.plain} " in said
+            yield "the page ends it", "[page] far closed 3000" in said and any("live 8" in a and "enough" in a for a in site.asked)
+            yield "one that breaks", "[page] cut closed 1006  false" in said
+            yield "none where nobody answers, or in another language", "[page] none closed 1006  false" in said and "[page] chosen closed 1006  false" in said
+            yield "a ping is answered", any(a.startswith("live 10") for a in site.asked)
+            yield "bytes come and go as they are", "[page] bytes 51200 true" in said and site.uploads[-1][1] == bytes(range(256)) * 200
+            s.running("websock", 1)
+            go(s, f"{site.plain}/text")
+            s.running("websock", 0)
+            yield "nothing stays behind", True
 
 
 def free_kib(s):
@@ -4516,6 +4606,7 @@ if __name__ == "__main__":
         "web-sleep": (storage, "pages that nobody sees", web_sleep),
         "web-tabs": (storage, "several pages in one window", web_tabs),
         "web-rules": (storage, "the mouse on pages, and what sites allow", web_rules),
+        "web-live": (storage, "connections of pages that stay open", web_live),
         "web-scripts": (storage, "pages with scripts", web_scripts),
         "link-desktops": (storage, "laptop and phone together", link_desktops, 4),
         "link-locked": (storage, "the link and a locked disk", link_locked, 3),

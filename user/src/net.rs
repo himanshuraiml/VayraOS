@@ -163,6 +163,24 @@ impl Stream {
         }
         Ok(!self.ended)
     }
+
+    /// Waits for received data or a message on `other`, which is returned with its content in
+    /// `buf`. `None`: something was received; see [`Self::has_ended`].
+    pub fn receive_or(&mut self, out: &mut Vec<u8>, other: Cap, buf: &mut [u8; crate::MAX_MESSAGE], wait: crate::Wait) -> Result<Option<crate::Received>, SysError> {
+        let (r, is_other) = crate::receive_any(self.events, other, buf, wait)?;
+        if is_other {
+            return Ok(Some(r));
+        }
+        self.ended |= buf[0] != event::DATA || r.len == 0;
+        if !self.ended {
+            out.extend_from_slice(&buf[1..r.len]);
+        }
+        Ok(None)
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.ended
+    }
 }
 
 impl Drop for Stream {

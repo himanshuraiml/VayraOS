@@ -9,7 +9,8 @@ pub mod ask {
     pub const OPEN: i32 = 3;
     pub const COOKIES: i32 = 4;
     pub const SET_COOKIE: i32 = 5;
-    /// Number, method, address, credentials, count of headers, headers, data.
+    /// Number, method, address, credentials, count of headers, headers, `t` for text or `b`
+    /// for bytes (a character for each), data.
     pub const FETCH: i32 = 6;
     /// The text of a script; waits for it.
     pub const SCRIPT: i32 = 7;
@@ -38,6 +39,9 @@ pub mod ask {
     /// Whether the policy of the page allows something: what, then an address or a text, a
     /// nonce, and `1` if a script added it. `1` if so.
     pub const ALLOWED: i32 = 19;
+    /// Connections that stay open: number, then `open`, address and protocols, `text` and
+    /// a text, `data` and bytes (a character for each), or `close`, code and reason.
+    pub const SOCKET: i32 = 20;
     /// From the engine: the address of a module, and its text.
     pub const RESOLVE: i32 = 100;
     pub const MODULE: i32 = 101;
@@ -54,7 +58,7 @@ pub mod tell {
     pub const KEY: i32 = 6;
     pub const FOCUS: i32 = 7;
     pub const CHOICE: i32 = 8;
-    /// To [`super::ask::FETCH`]: number, status, content type, address, text.
+    /// To [`super::ask::FETCH`]: number, status, content type, address, `t` or `b`, data.
     pub const ANSWER: i32 = 9;
     /// Where everything is: scroll position, size of the window, height, elements.
     pub const BOXES: i32 = 10;
@@ -69,4 +73,7 @@ pub mod tell {
     pub const RUN: i32 = 16;
     /// The mouse is over this element, at this place; without them, over none.
     pub const MOVE: i32 = 17;
+    /// About a connection: number, then `open` and protocol, `text` or `data` and what came,
+    /// or `close`, code, `1` if it ended properly, and reason.
+    pub const SOCKET: i32 = 18;
 }

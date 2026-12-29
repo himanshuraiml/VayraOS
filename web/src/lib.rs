@@ -12,6 +12,7 @@ mod order;
 mod records;
 pub mod policy;
 pub mod select;
+pub mod socket;
 pub mod style;
 
 use alloc::string::String;
@@ -134,6 +135,17 @@ fn encode_part(text: &str, out: &mut String) {
             b => out.push_str(&percent(b)),
         }
     }
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for three in bytes.chunks(3) {
+        let n = three.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - three.len()));
+        let letter = |i: usize| if i <= three.len() { LETTERS[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' };
+        out.extend((0..4).map(letter));
+    }
+    out
 }
 
 fn percent(b: u8) -> String {

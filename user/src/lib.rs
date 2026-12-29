@@ -16,6 +16,7 @@ pub mod http;
 pub mod link;
 pub mod load;
 pub mod scripts;
+pub mod sockets;
 pub mod net;
 pub mod sound;
 pub mod splash;

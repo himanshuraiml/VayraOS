@@ -305,9 +305,9 @@ fn loading() {
         s = document.createElement('script'); s.src = '/one.js'; s.onload = () => console.log('loaded'); document.head.appendChild(s)</script>",
         &[("https://a.com/one.js", "console.log('one', document.currentScript?.src)"), ("https://a.com/two.js", "export const two = 2"), ("https://a.com/dir/three.js", "console.log('three')")],
     );
-    assert_eq!(p.asked(ask::FETCH), ["1|POST|https://a.com/api|same-origin|2|x-a|b|content-type|text/plain;charset=UTF-8|{\"a\":1}", "2|GET|https://a.com/dir/data|same-origin|0|"]);
-    p.tell(tell::ANSWER, "1\0200\0application/json\0https://a.com/api\0{\"ok\": true}");
-    p.tell(tell::ANSWER, "2\0404\0text/plain\0https://a.com/dir/data\0no");
+    assert_eq!(p.asked(ask::FETCH), ["1|POST|https://a.com/api|same-origin|2|x-a|b|content-type|text/plain;charset=UTF-8|t|{\"a\":1}", "2|GET|https://a.com/dir/data|same-origin|0|t|"]);
+    p.tell(tell::ANSWER, "1\0200\0application/json\0https://a.com/api\0t\0{\"ok\": true}");
+    p.tell(tell::ANSWER, "2\0404\0text/plain\0https://a.com/dir/data\0t\0no");
     p.wait();
     let log = p.log();
     for line in ["one https://a.com/one.js", "2 https://a.com/dir/page?q=1", "three", "gone", "true json", "404 no", "loaded"] {
@@ -358,7 +358,7 @@ fn what_large_libraries_use() {
         const s = new CSSStyleSheet(); s.replaceSync(':host { color: red } :host(.big) b { color: blue }');
         const x = document.getElementById('x').attachShadow({ mode: 'open' }); x.innerHTML = '<b>in</b>'; x.adoptedStyleSheets = [s];
         const d = new CSSStyleSheet(); document.adoptedStyleSheets = [d]; d.insertRule('p { color: green }');
-        new WebSocket('wss://a.com/').onclose = (e) => console.log('closed', e.code);
+        new EventSource('/events').onclose = (e) => console.log('closed', e.code);
         </script>", &[("https://a.com/l.js", "export const a = 1"), ("https://a.com/p/b.js", "export default 2")]);
     p.wait();
     assert_eq!(p.log(), "5 a<!--x-->b<!---->c\n3 8\n3\nclosed 1006");
@@ -413,4 +413,44 @@ fn what_the_page_forbids() {
     let log: Vec<String> = p.world.borrow().log.iter().filter(|l| !l.starts_with("refused")).cloned().collect();
     assert_eq!(log, ["nonce", "EvalError", "EvalError", "EvalError", "EvalError", "https://a.com/x", "error"]);
     assert!(p.asked(ask::WANT).is_empty());
+    // What the page writes is part of the page, not something that a trusted script added.
+    let refused = Vec::from(["script|https://a.com/one.js||0"]);
+    let html = "<script>document.write('<script src=/one.js></' + 'script>'); const s = document.createElement('script'); s.src = '/one.js?2'; document.head.append(s)</script>";
+    assert_eq!(Page::in_world(html, World { refused, ..World::default() }).asked(ask::WANT), ["https://a.com/one.js?2"]);
+}
+
+#[test]
+fn bytes_of_any_kind() {
+    let mut p = Page::new("<script>const hex = (b) => [...new Uint8Array(b)].map((b) => b.toString(16).padStart(2, 0)).join('');
+        const d = new Uint8Array([0, 128, 255, 65]);
+        fetch('/b', { method: 'POST', body: d }).then(async (r) => { const c = r.clone(); console.log(hex(await r.arrayBuffer()), (await c.blob()).size) });
+        const f = new FormData(); f.append('a', 'x'); f.append('b', new File([d, 'é'], 'n.bin')); fetch('/f', { method: 'POST', body: f });
+        const x = new XMLHttpRequest(); x.open('GET', '/x'); x.responseType = 'arraybuffer'; x.onload = () => console.log('xhr', hex(x.response)); x.send();
+        const t = new TextDecoder(); console.log(t.decode(new Uint8Array([0xE2, 0x82]), { stream: true }) + t.decode(new Uint8Array([0xAC])), new TextDecoder('latin1').decode(d.subarray(1, 3)), hex(new TextEncoder().encode('é\\0')));
+        fetch(URL.createObjectURL(new Blob([d]))).then((r) => r.arrayBuffer()).then((b) => console.log('blob', hex(b))); new Blob(['aé', d]).slice(1, 4).arrayBuffer().then((b) => console.log('part', hex(b)));</script>");
+    let asked = p.asked(ask::FETCH);
+    assert_eq!(asked[0], "1|POST|https://a.com/b|same-origin|0|b||\u{80}\u{ff}A");
+    assert!(asked[1].contains("|b|----") && asked[1].contains("filename=\"n.bin\"") && asked[1].contains("|\u{80}\u{ff}A\u{c3}\u{a9}\r\n"), "{asked:?}");
+    p.tell(tell::ANSWER, "1\0200\0x/y\0https://a.com/b\0b\0\0\u{ff}\0\0");
+    p.tell(tell::ANSWER, "3\0200\0x/y\0https://a.com/x\0b\0\u{80}\0");
+    p.wait();
+    assert_eq!(p.log(), "€ \u{80}\u{ff} c3a900\npart c3a900\nblob 0080ff41\n00ff0000 4\nxhr 8000");
+}
+
+#[test]
+fn connections_that_stay_open() {
+    let mut p = Page::new("<script>const s = new WebSocket('/live?x', ['a', 'b']); s.binaryType = 'arraybuffer'; try { s.send('') } catch (e) { console.log(e.name) }
+        s.onopen = () => { console.log('open', s.protocol, s.readyState); s.send('hé\\0'); s.send(new Uint8Array([0, 200])) };
+        s.onmessage = (e) => console.log(typeof e.data === 'string' ? e.data.length : [...new Uint8Array(e.data)], e.origin);
+        s.onerror = () => console.log('error'); s.onclose = (e) => console.log('close', e.code, e.reason, e.wasClean, s.readyState);
+        for (const bad of ['ftp://a', '/x#y', 'http://']) try { new WebSocket(bad) } catch (e) { console.log(bad, e.name) }
+        const t = new WebSocket('ws://b.com/'); t.close(3001, 'done'); try { t.close(1) } catch (e) { console.log(e.name) } t.onclose = (e) => console.log('t', e.code);</script>");
+    p.tell(tell::SOCKET, "1\0open\0b");
+    p.tell(tell::SOCKET, "1\0text\0a\0b");
+    p.tell(tell::SOCKET, "1\0data\0\0\u{ff}");
+    p.tell(tell::SOCKET, "1\0close\04000\01\0bye");
+    p.tell(tell::SOCKET, "2\0close\01006\00\0");
+    p.tell(tell::SOCKET, "1\0text\0late");
+    assert_eq!(p.asked(ask::SOCKET), ["1|open|wss://a.com/live?x|a, b", "2|open|ws://b.com/|", "2|close|3001|done", "1|text|hé|", "1|data||\u{c8}"]);
+    assert_eq!(p.log(), "InvalidStateError\nftp://a SyntaxError\n/x#y SyntaxError\nhttp:// SyntaxError\nInvalidAccessError\nopen b 1\n3 wss://a.com\n[0,255] wss://a.com\nclose 4000 bye true 3\nt 1006");
 }
