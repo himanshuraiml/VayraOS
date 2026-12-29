@@ -159,7 +159,7 @@ only passes unit tests does not count.
 - [x] "Continue" opens the page on the other device at the same place
 - [x] Tests with a local site, a server that nobody vouches for, and hostile pages and pictures
 - [x] Sound: a driver for the sound card, a server that mixes what programs play (`soundd`), volume in
-      Settings and with the volume keys, the app Music and the command `play` for MP3, FLAC and WAV files, with
+      Settings and with the volume keys, the app Music and the command `play` for MP3, FLAC, OGG and WAV files, with
       title, artist and picture
 - [x] Logging in to websites: cookies and forms that send data. You stay logged in after a restart if the
       site wants that; the start page lists the sites and logs out of all of them
@@ -182,7 +182,7 @@ only passes unit tests does not count.
 - [x] Programs give memory back before they end, and can have several threads
 - [x] Shell with pipes, redirection, patterns, history, completion, variables, aliases and scripts
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
-- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, tar, tar.gz), opened from Files
+- [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, tar, tar.gz), opened from Files
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -208,7 +208,8 @@ only passes unit tests does not count.
   deletes at once. The trash is never emptied by itself, so it takes space until then.
 - F3 shows two folders, Ctrl+F searches, Ctrl+D pins a folder, Ctrl+T opens a tab, F2 renames, and a
   letter goes to the next name that begins with it.
-- Pictures open in Pictures, zip and tar files in Archive, which unpacks into a new folder next to them.
+- Pictures open in Pictures, zip, 7z and tar files in Archive, which unpacks into a new folder next to them
+  and asks for a password if it needs one.
   "Zip" packs what is selected.
 - Files cannot be dragged with the mouse yet, and pictures have no preview.
 
@@ -220,7 +221,7 @@ only passes unit tests does not count.
 - `a &` runs `a` in the background, without input. `jobs` lists what runs there, `wait` waits for it, `fg`
   brings it back to the front and `kill 1` ends job 1 with all that it has started. Jobs go on when the
   shell ends; Activity shows them. There are no functions and no `( )` or `{ }`, and Ctrl+Z does nothing.
-- `zip`, `unzip` and `tar` pack and unpack. Nothing is replaced unless asked, except by `tar`, as ever.
+- `zip`, `unzip` and `tar` pack and unpack; `unzip` also opens 7z, and asks for passwords. Nothing is replaced unless asked, except by `tar`, as ever.
 - `notify TEXT` shows a notification, for example at the end of a long script.
 - In Terminal, Ctrl+C copies if something is selected, and otherwise stops the program. Ctrl+Shift+T opens a tab.
 
@@ -387,7 +388,7 @@ only passes unit tests does not count.
   and scripts cannot look into a chosen file, so sites that send files with scripts do not work yet.
 - Chinese, Arabic and emoji are missing everywhere.
 
-- Music plays no AAC or OGG files. There is no recording, and no sound in the
+- Music plays no AAC or Opus files. There is no recording, and no sound in the
   Browser. Lengths of some MP3 files are estimates.
 - A device has one partner. Both must be in the same local network; there is no Bluetooth.
 - "Continue" copies the work: later changes are not kept the same on both devices. An open file is
@@ -404,7 +405,8 @@ only passes unit tests does not count.
 - The keyboard on the screen takes one finger at a time and suggests no words. In QEMU the mouse is the finger.
 - Keyboards: English, Hindi, German, French and Spanish. Other languages can be pasted but not typed.
 - Without a Mac with an Apple processor, QEMU emulates every instruction, which is slow.
-- Archives with a password, 7z and rar cannot be opened.
+- Archives in 7z or with a password can be opened, but not made. rar cannot be opened: there is no free
+  description of it.
 - One user. There are no separate accounts.
 - One lock guards the lists of the kernel (programs, messages, capabilities). What takes long is done without it:
   emptying memory, loading and clearing away programs, printing, random numbers; asking for the time needs

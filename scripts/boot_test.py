@@ -2019,7 +2019,8 @@ def permissions(tmp, start):
         yield "but not read the key of this device", (
             "identity" in s.run("ls /System/private") and "stolen" not in s.run("ls /"))
         yield "or use the link", "Not paired\n" == s.run("link")
-        yield "or change the settings", "evil" not in s.run("ls /System")
+        yield "or change the settings", "evil" not in s.run("ls /System") and "x/" not in s.run("ls /Documents")
+        s.run("mkdir /Documents/x")
 
         s.open("edit")
         s.keyboard("text")
@@ -2403,6 +2404,7 @@ def sound(tmp, start):
     wav = lambda data: (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16)
                         + b"data" + struct.pack("<I", len(data)) + data)
     song = open("media/src/samples/cbr.mp3", "rb").read()
+    ogg = open("media/src/samples/tone.ogg", "rb").read()
 
     def growing(for_seconds=0.7):
         size = os.path.getsize(heard)
@@ -2411,6 +2413,7 @@ def sound(tmp, start):
 
     with Site(tmp) as site, start(new_disk(tmp, 16), tmp, network=NETWORK + card, kind=Desktop) as s:
         site.pages = {"/noise.wav": ("audio/wav", wav(quiet)), "/song.mp3": ("audio/mpeg", song),
+                      "/tone.ogg": ("audio/ogg", ogg),
                       "/long.wav": ("audio/wav", wav(bytes(48000 * 4 * 9)))}
         s.until("Desktop ready.")
         s.run("mkdir /Documents/Album")
@@ -2422,7 +2425,9 @@ def sound(tmp, start):
         began = time.time()
         yield "play", s.run("play /Documents/a.wav") == ""
         yield "it takes as long as the sound", 0.8 < time.time() - began < 6
-        yield "what cannot be played", "not an MP3, FLAC or WAV file" in s.run("play /System/settings")
+        s.run(f"get {site.plain}/tone.ogg /tone.ogg")
+        yield "play an OGG file", s.run("play /tone.ogg") == ""
+        yield "what cannot be played", "not an MP3, FLAC, OGG or WAV file" in s.run("play /System/settings")
         lies = s.run("badapp noise")
         yield f"a program gets only so much: {lies!r}", lies == "4 opened\n"
         yield "the server survives lies", "soundd" in s.run("ps")
@@ -2469,7 +2474,8 @@ def sound(tmp, start):
         yield "the sound is not changed or interrupted", part in all_heard
         after = all_heard[all_heard.find(part) + len(part) + 9600:]
         pairs = [p for p in struct.iter_unpack("<hh", after) if any(p)]
-        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 2.8 < len(pairs) / 48000 < 3.2
+        # Together with the OGG file, which is as long.
+        yield f"the song was heard: {len(pairs) / 48000:.2f} s", 5.8 < len(pairs) / 48000 < 6.2
         middle = pairs[48000:96000]
         tone = lambda channel, f: abs(sum(p[channel] * cmath.exp(2j * cmath.pi * f * i / 48000)
                                           for i, p in enumerate(middle))) * 2 / max(1, len(middle)) / 32768
@@ -3387,6 +3393,8 @@ def archives(tmp, start):
     with Site(tmp) as site, start(new_disk(tmp, 32), tmp, kind=Desktop) as s:
         site.pages = {"/ours.zip": ("application/zip", ours.getvalue()), "/evil.zip": ("application/zip", evil.getvalue()),
                       "/ours.tar.gz": ("application/x-tar", tgz.getvalue()),
+                      **{f"/{name}": ("application/zip", open(f"archive/src/samples/{name}", "rb").read())
+                         for name in ["old.zip", "secret-names.7z", "aes256.zip", "lzma2-x86.7z"]},
                       "/bad.zip": ("application/zip", ours.getvalue().replace(noise[1000:1010], b"0123456789"))}
         s.until("Desktop ready.")
         s.run("mkdir /new")
@@ -3404,7 +3412,8 @@ def archives(tmp, start):
         out = s.run("unzip bad.zip bad")
         yield f"damage is noticed: {out!r}", "damaged" in out and "noise" not in s.run("ls bad/in")
         out = s.run("unzip evil.zip /Documents/x")
-        yield f"nothing gets out of the folder: {out!r}", "evil" not in s.run("ls /System")
+        yield f"nothing gets out of the folder: {out!r}", "evil" not in s.run("ls /System") and "x/" not in s.run("ls /Documents")
+        s.run("mkdir /Documents/x")
         out = [s.run("tar xzf ours.tar.gz"), s.run("sum t/" + "long" * 25)]
         yield f"tar.gz: {out!r}", "2 files" in out[0] and crc(text) in out[1]
 
@@ -3416,6 +3425,22 @@ def archives(tmp, start):
             s.run(f"cp {name} /Documents/{name}")
         yield "one file of many", "1 file " in s.run("tar -xf n.tar -C single z/top.txt") and s.run("ls single/z") == "top.txt\n"
         yield "mistakes", all("tar: usage" in s.run(c) for c in ["tar", "tar -q", "tar -cx -f a.tar", "tar -xf"])
+
+        code = b"".join(b"\xe8" + struct.pack("<i", (0x4000 - i * 8) % (1 << 20)) + b"\x90\x8b" for i in range(600))
+        out = s.run("unzip lzma2-x86.7z seven")
+        yield f"7z: {out!r}", "3 files" in out and crc(code) in s.run("sum seven/in/code")
+        s.type("unzip aes256.zip aes\n")
+        s.until("Password: ")
+        s.type("nonsense\n")
+        out = s.prompt()
+        yield f"a wrong password: {out!r}", "the password is wrong" in out and "aes" not in s.run("ls").replace("aes256", "")
+        for name, folder in ("aes256.zip", "aes"), ("secret-names.7z", "names"):
+            s.type(f"unzip {name} {folder}\n")
+            s.until("Password: ", 60)
+            s.type("Schl\u00fcssel\n")
+            out = s.prompt(90)
+            yield f"{name}: {out!r}", "3 files" in out and "ssel" not in out and crc(code) in s.run(f"sum {folder}/in/code")
+        yield "or as an option", "in/code" in s.run("unzip -l -P Schl\u00fcssel secret-names.7z", 90)
 
         s.run("cp /new/ours.zip /Documents/a.zip")
         s.open("files")
@@ -3439,6 +3464,25 @@ def archives(tmp, start):
         yield "Files compresses", eventually(lambda: "a copy.zip\n" in s.run("ls /Documents"))
         s.settle("files-compressed")
         yield "with all that is inside", "a/in/noise" in s.run("unzip -l '/Documents/a copy.zip'")
+        s.press("alt", "f4")
+        s.running("files", 0)
+
+        s.run("cp /new/old.zip /Documents/a.zip")
+        s.run("rm -r /Documents/a '/Documents/a 2' '/Documents/a copy.zip'")
+        s.open("files")
+        s.click(500, 253, times=2)
+        s.running("archive")
+        s.settle()
+        s.press("ret")
+        s.settle("archive-password")
+        for c in "wrong\n":
+            s.keyboard(c)
+        s.settle("archive-password-wrong")
+        yield "no folder is left without the password", "a/" not in s.run("ls /Documents").split()
+        for c in "open sesame\n":
+            s.keyboard(c)
+        yield "Archive takes a password", eventually(lambda: crc(code) in s.run("sum /Documents/a/in/code"))
+        s.settle("archive-password-done")
 
 
 def notifications(tmp, start):

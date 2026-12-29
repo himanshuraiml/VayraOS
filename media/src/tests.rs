@@ -277,3 +277,93 @@ fn damaged_flac_files_and_tags() {
         }
     }
 }
+
+const TONE: &[u8] = include_bytes!("samples/tone.ogg");
+const CLICKS: &[u8] = include_bytes!("samples/clicks.ogg");
+const SIX: &[u8] = include_bytes!("samples/six.ogg");
+
+/// Without changing the rate.
+fn raw(data: &[u8]) -> Vec<Pair> {
+    let mut s = open(data).unwrap();
+    let Decoder::Vorbis(d) = &mut s.decoder else { panic!("not Vorbis") };
+    let mut out = Vec::new();
+    while d.read(&mut s.source, &mut out).unwrap() {}
+    out
+}
+
+#[test]
+fn ogg_files_sound_as_with_other_programs() {
+    // Made with ffmpeg. Short and long blocks follow each other in it.
+    let other = include_bytes!("samples/clicks.pcm").chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]));
+    let own = raw(CLICKS);
+    assert_eq!(own.len(), other.len());
+    let most = own.iter().zip(other).map(|(a, b)| (a[0] as i32 - b as i32).abs()).max().unwrap();
+    assert!(most <= 2, "{most}");
+    assert!(own.iter().any(|p| p[0].abs() > 3000));
+
+    let mut s = open(TONE).unwrap();
+    let all = rest(&mut s);
+    assert!(all.len().abs_diff(3 * RATE as usize) <= 20, "{}", all.len());
+    assert!(s.length().unwrap().abs_diff(all.len() as u64) <= 20);
+    let part = &all[RATE as usize / 2..RATE as usize * 5 / 2];
+    assert!(close(tone(part, 0, 440.0), 0.5) && close(tone(part, 1, 660.0), 0.5));
+    assert!(tone(part, 0, 660.0) < 0.01 && tone(part, 1, 440.0) < 0.01);
+
+    // Left, middle, right, and three that are not used.
+    let six = rest(&mut open(SIX).unwrap());
+    let level = |c, f| tone(&six, c, f);
+    assert!(level(0, 300.0) > 0.05 && level(0, 500.0) < 0.005 && level(1, 500.0) > 0.05 && level(1, 300.0) < 0.005);
+    assert!(close(level(0, 400.0), level(0, 300.0) * 0.7) && level(0, 700.0) < 0.005);
+}
+
+#[test]
+fn ogg_files_go_on_anywhere() {
+    let whole = rest(&mut open(TONE).unwrap());
+    for to in [0, 20_000, 70_000, 143_000, 10_000_000] {
+        let mut s = open(TONE).unwrap();
+        s.seek(to);
+        let at = s.position();
+        assert!(at <= to && to.min(144_000) - at < 48_000 * 2, "{to}: {at}");
+        let left = rest(&mut s).len() as u64;
+        assert!(left.abs_diff(whole.len() as u64 - at) < 5000, "{to}: {at} {left}");
+    }
+}
+
+#[test]
+fn what_ogg_files_say_and_others_in_them() {
+    let of = |data: &[u8]| tags(&mut File(data.to_vec()));
+    let t = of(TONE);
+    assert_eq!((&*t.title, &*t.artist, &*t.album), ("Ein Stück", "Somebody", "हिन्दी"));
+    let opus = include_bytes!("samples/opus.ogg");
+    assert!(open(opus).err().unwrap().contains("Opus"));
+}
+
+#[test]
+fn damaged_ogg_files() {
+    let mut seed = 9u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for round in 0..600 {
+        let mut data = [TONE, CLICKS, SIX][round % 3].to_vec();
+        for _ in 0..1 + random() % 5 {
+            let at = random() % if round % 2 == 0 { 4500 } else { data.len() };
+            data[at] = random() as u8;
+        }
+        if round % 5 == 0 {
+            data.truncate(random() % data.len());
+        }
+        if round % 4 != 0 {
+            crate::ogg::repair(&mut data); // Or pages with changes would be left out.
+        }
+        tags(&mut File(data.clone()));
+        if let Ok(mut s) = open(&data) {
+            rest(&mut s);
+            s.seek(random() as u64 % 200_000);
+            rest(&mut s);
+        }
+    }
+}

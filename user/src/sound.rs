@@ -283,5 +283,5 @@ impl Output {
 /// Whether a file can probably be played, by its name.
 pub fn is_sound(name: &str) -> bool {
     let end = name.rsplit('.').next().unwrap_or("");
-    ["mp3", "flac", "wav"].iter().any(|e| end.eq_ignore_ascii_case(e))
+    ["mp3", "flac", "ogg", "wav"].iter().any(|e| end.eq_ignore_ascii_case(e))
 }

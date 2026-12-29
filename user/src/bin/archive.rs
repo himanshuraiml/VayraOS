@@ -1,4 +1,4 @@
-//! Archive: shows what is in a zip or tar file, and unpacks it.
+//! Archive: shows what is in a zip, 7z or tar file, and unpacks it.
 #![no_std]
 #![no_main]
 
@@ -14,12 +14,19 @@ use vayra_user::archives::{self, stem, Entry, Progress};
 use vayra_user::files::{file_name, full_path};
 use vayra_user::gfx::{Font, Rect};
 use vayra_user::thread::{self, JoinHandle};
-use vayra_user::ui::{self, key, App, Ui};
+use vayra_user::ui::{self, key, App, Field, Ui};
 use vayra_user::*;
 
 entry!(main);
 
 const ROW: i32 = 28;
+
+#[derive(Clone)]
+enum Job {
+    List,
+    /// Everything, or the selected file or folder.
+    Unpack(Vec<String>),
+}
 
 enum Done {
     Listed(Vec<Entry>),
@@ -40,6 +47,11 @@ struct Archive {
     status: Result<String, String>,
     /// The folder that was made.
     made: Option<String>,
+    password: String,
+    /// What was done last: it is done again with a password.
+    job: Job,
+    /// Asking for the password.
+    dialog: Option<Field>,
 }
 
 /// Arguments: the archive, and the folder to unpack in, or else its own.
@@ -56,36 +68,45 @@ fn main(_: u64) -> u32 {
         visible: 1,
         progress: Arc::default(),
         work: None,
-        status: Ok("Open a zip or tar file from Files".into()),
+        status: Ok("Open a zip, 7z or tar file from Files".into()),
         made: None,
+        password: String::new(),
+        job: Job::List,
+        dialog: None,
     };
     if !app.path.is_empty() {
-        app.status = Ok("Reading ...".into());
-        let path = app.path.clone();
-        app.start(move |progress| archives::list(&path, progress).map(Done::Listed));
+        app.start(Job::List);
     }
     ui::run("archive", (600, 460), None, &mut app)
 }
 
 impl Archive {
-    fn start(&mut self, work: impl FnOnce(&Progress) -> Result<Done, String> + Send + 'static) {
+    fn start(&mut self, job: Job) {
         let progress = Arc::new(Progress::default());
         self.progress = progress.clone();
-        match thread::spawn(move || work(&progress)) {
+        (self.status, self.made, self.job) = (Ok(String::new()), None, job.clone());
+        let (path, password) = (self.path.clone(), self.password.clone());
+        let folder = trees::free_folder(&self.folder, stem(file_name(&path)));
+        let work = move || match job {
+            Job::List => archives::list(&path, &password, &progress).map(Done::Listed),
+            Job::Unpack(wanted) => archives::extract(&path, &password, &folder, &wanted, false, &progress)
+                .map(|count| Done::Unpacked(count, folder)),
+        };
+        match thread::spawn(work) {
             Ok(thread) => self.work = Some(thread),
             Err(_) => self.status = Err("Not enough memory".into()),
         }
     }
 
-    /// Everything, or the selected file or folder.
-    fn unpack(&mut self, wanted: Vec<String>) {
-        let path = self.path.clone();
-        let to = trees::free_folder(&self.folder, stem(file_name(&path)));
-        self.status = Ok(String::new());
-        self.made = None;
-        self.start(move |progress| {
-            archives::extract(&path, &to, &wanted, false, progress).map(|n| Done::Unpacked(n, to))
-        });
+    fn ask_password(&mut self, ui: &mut Ui) {
+        let Some(field) = &mut self.dialog else { return };
+        let title = if self.password.is_empty() { "This archive needs a password" } else { "Wrong password. Try again" };
+        let Some(answer) = ui.ask_name(title, field, "Open") else { return };
+        self.dialog = None;
+        if let Some(password) = answer {
+            self.password = password;
+            self.start(self.job.clone());
+        }
     }
 
     fn look_after_work(&mut self) {
@@ -102,8 +123,16 @@ impl Archive {
                 self.made = Some(folder);
                 Ok(text)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                if archives::is_about_password(&e) {
+                    self.dialog = Some(Field::secret());
+                }
+                Err(e)
+            }
         };
+        if self.dialog.is_some() {
+            return;
+        }
         if let (true, Ok(text)) | (_, Err(text)) = (self.made.is_some(), &self.status) {
             let _ = windows::notify(text);
         }
@@ -162,6 +191,8 @@ impl App for Archive {
         self.look_after_work();
         let t = ui.theme;
         let mut area = ui.area;
+        // What is behind a question gets nothing.
+        let held = self.dialog.is_some().then(|| ui.hold_event());
         let ready = self.work.is_none() && !self.entries.is_empty();
         let busy = self.work.is_some();
         let items = [
@@ -178,10 +209,10 @@ impl App for Archive {
             self.keys(k.code);
         }
         match pressed {
-            Some(0) => self.unpack(Vec::new()),
+            Some(0) => self.start(Job::Unpack(Vec::new())),
             Some(1) => {
                 let name = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
-                self.unpack(name.into_iter().collect());
+                self.start(Job::Unpack(name.into_iter().collect()));
             }
             Some(2) => {
                 if let Some(folder) = &self.made {
@@ -208,6 +239,10 @@ impl App for Archive {
         }
         if !self.path.is_empty() {
             ui.set_title(file_name(&self.path));
+        }
+        if let Some(held) = held {
+            ui.event = held;
+            self.ask_password(ui);
         }
     }
 

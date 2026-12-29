@@ -1,6 +1,12 @@
-//! Archives: `zip`, `tar`, and `tar` packed with `gzip`. Everything is read and written
-//! piece by piece, so that archives can be larger than the memory. Nothing in an archive is
-//! trusted: names cannot lead outside of the folder it is unpacked into.
+//! Archives: `zip`, `tar`, `tar` packed with `gzip`, and `7z`, which is only read. Everything
+//! is read and written piece by piece, so that archives can be larger than the memory. Nothing
+//! in an archive is trusted: names cannot lead outside of the folder it is unpacked into.
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+mod secret;
+mod seven;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -11,7 +17,7 @@ use miniz_oxide::deflate::core::{create_comp_flags_from_zip_params, CompressorOx
 use miniz_oxide::inflate::stream::InflateState;
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use crate::crc;
+use new_os_hal::crc;
 
 const PIECE: usize = 32 * 1024;
 const BLOCK: usize = 512;
@@ -52,6 +58,8 @@ pub enum Format {
     Zip,
     Tar,
     TarGz,
+    /// Is only read.
+    Seven,
 }
 
 impl Format {
@@ -61,6 +69,7 @@ impl Format {
         let ends = |all: &[&str]| all.iter().any(|e| name.ends_with(e));
         match () {
             _ if ends(&[".zip"]) => Some(Self::Zip),
+            _ if ends(&[".7z"]) => Some(Self::Seven),
             _ if ends(&[".tar"]) => Some(Self::Tar),
             _ if ends(&[".tar.gz", ".tgz"]) => Some(Self::TarGz),
             _ => None,
@@ -71,7 +80,7 @@ impl Format {
 /// The name of an archive without its ending: a good name for a folder.
 pub fn stem(name: &str) -> &str {
     let small = name.to_ascii_lowercase();
-    let end = [".tar.gz", ".tgz", ".tar", ".zip"].iter().find(|e| small.ends_with(*e));
+    let end = [".tar.gz", ".tgz", ".tar", ".zip", ".7z"].iter().find(|e| small.ends_with(*e));
     end.map_or(name, |e| &name[..name.len() - e.len()])
 }
 
@@ -93,18 +102,29 @@ fn safe_name(name: &str) -> Result<String> {
 }
 
 const DAMAGED: &str = "the archive is damaged";
+/// Ends of the messages by which a program knows that it has to ask for a password.
+pub const NEEDS_PASSWORD: &str = "needs a password";
+pub const WRONG_PASSWORD: &str = "the password is wrong";
+/// Not everything tells one from the other.
+const WRONG_OR_DAMAGED: &str = "the archive is damaged, or the password is wrong";
+
+/// Whether another password could help after this message.
+pub fn is_about_password(message: &str) -> bool {
+    [NEEDS_PASSWORD, WRONG_PASSWORD, WRONG_OR_DAMAGED].iter().any(|end| message.ends_with(end))
+}
 
 fn number(bytes: &[u8], at: usize, len: usize) -> u64 {
     let bytes = bytes.get(at..at + len).unwrap_or(&[]);
     bytes.iter().rev().fold(0, |n, b| n << 8 | *b as u64)
 }
 
-/// Goes through an archive from the start to the end.
-pub fn read(format: Format, source: &mut dyn Source, sink: &mut dyn Sink) -> Result<()> {
+/// Goes through an archive from the start to the end. `password`: empty if there is none.
+pub fn read(format: Format, source: &mut dyn Source, password: &str, sink: &mut dyn Sink) -> Result<()> {
     match format {
-        Format::Zip => read_zip(source, sink),
+        Format::Zip => read_zip(source, password, sink),
         Format::Tar => read_tar(&mut Plain { source, at: 0, end: u64::MAX }, sink),
         Format::TarGz => read_tar(&mut Gzip::open(source)?, sink),
+        Format::Seven => seven::read(source, password, sink),
     }
 }
 
@@ -123,6 +143,12 @@ struct Plain<'a> {
     source: &'a mut dyn Source,
     at: u64,
     end: u64,
+}
+
+impl Stream for Box<dyn Stream + '_> {
+    fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        (**self).next()
+    }
 }
 
 impl Stream for Plain<'_> {
@@ -149,12 +175,14 @@ struct Inflate<S> {
     input: Vec<u8>,
     used: usize,
     done: bool,
+    /// What follows is for somebody else.
+    leaves_rest: bool,
 }
 
 impl<S: Stream> Inflate<S> {
     fn new(from: S) -> Self {
         let state = InflateState::new_boxed(DataFormat::Raw);
-        Self { from, state, input: Vec::new(), used: 0, done: false }
+        Self { from, state, input: Vec::new(), used: 0, done: false, leaves_rest: false }
     }
 }
 
@@ -185,6 +213,10 @@ impl<S: Stream> Stream for Inflate<S> {
             if ended && !self.done {
                 return Err(DAMAGED.into());
             }
+        }
+        // Whoever gives this may have something to check at the end.
+        if !self.leaves_rest {
+            while self.from.next()?.is_some() {}
         }
         Ok(None)
     }
@@ -224,7 +256,7 @@ impl<'a> Gzip<'a> {
         }
         start += (flags & 2) as usize;
         let plain = Plain { source, at: start as u64, end: u64::MAX };
-        Ok(Self { inner: Inflate::new(plain), sum: 0, size: 0 })
+        Ok(Self { inner: Inflate { leaves_rest: true, ..Inflate::new(plain) }, sum: 0, size: 0 })
     }
 }
 
@@ -441,7 +473,7 @@ fn read_part(source: &mut dyn Source, at: u64, len: usize) -> Result<Vec<u8>> {
     Ok(all)
 }
 
-fn read_zip(source: &mut dyn Source, sink: &mut dyn Sink) -> Result<()> {
+fn read_zip(source: &mut dyn Source, password: &str, sink: &mut dyn Sink) -> Result<()> {
     // The table is described at the end, before a comment.
     let size = source.size();
     let tail = read_part(source, size.saturating_sub(65_557), size.min(65_557) as usize)?;
@@ -458,11 +490,15 @@ fn read_zip(source: &mut dyn Source, sink: &mut dyn Sink) -> Result<()> {
             return Err(DAMAGED.into());
         }
         let n = |offset, len| number(&table, at + offset, len);
-        let (flags, method, sum) = (n(8, 2), n(10, 2), n(16, 4) as u32);
+        let (flags, mut method, mut sum) = (n(8, 2), n(10, 2), Some(n(16, 4) as u32));
         let (packed, size, place) = (n(20, 4), n(24, 4), n(42, 4));
+        // With this flag the sum was not known yet when the file was begun.
+        let check = if flags & 8 != 0 { n(12, 2) >> 8 } else { n(16, 4) >> 24 };
         let (name_len, more) = (n(28, 2) as usize, n(30, 2) as usize + n(32, 2) as usize);
         let name = table.get(at + 46..at + 46 + name_len).ok_or(DAMAGED)?;
         let name = String::from_utf8_lossy(name).into_owned();
+        let extra = at + 46 + name_len..at + 46 + name_len + n(30, 2) as usize;
+        let extra = table.get(extra).ok_or(DAMAGED)?;
         at += 46 + name_len + more;
         if [packed, size, place].contains(&0xFFFF_FFFF) {
             return Err(LARGE.into());
@@ -479,39 +515,53 @@ fn read_zip(source: &mut dyn Source, sink: &mut dyn Sink) -> Result<()> {
             sink.end()?;
             continue;
         }
-        if flags & 1 != 0 {
-            return Err(format!("{name} is protected with a password, which is not supported"));
+        let is_secret = flags & 1 != 0;
+        if is_secret && password.is_empty() {
+            return Err(format!("{name} {NEEDS_PASSWORD}"));
         }
         let head = read_part(source, place, 30)?;
         if number(&head, 0, 4) != ZIP_FILE as u64 {
             return Err(DAMAGED.into());
         }
         let begin = place + 30 + number(&head, 26, 2) + number(&head, 28, 2);
-        let plain = Plain { source, at: begin, end: begin + packed };
-        let mut inflate;
-        let mut stored;
-        let stream: &mut dyn Stream = match method {
-            0 => {
-                stored = plain;
-                &mut stored
+        let mut plain = Plain { source, at: begin, end: begin + packed };
+        let unknown = || Err(format!("{name} is packed in a way that is not supported"));
+        let own: Box<dyn Stream + '_> = if !is_secret {
+            Box::new(plain)
+        } else if method == 99 {
+            let Some(aes) = secret::ZipAes::find(extra) else { return unknown() };
+            method = aes.method;
+            if aes.has_no_sum {
+                sum = None;
             }
-            8 => {
-                inflate = Inflate::new(plain);
-                &mut inflate
-            }
-            _ => return Err(format!("{name} is packed in a way that is not supported")),
+            Box::new(aes.open(plain, password)?)
+        } else if flags & (1 << 6 | 1 << 13) != 0 {
+            return unknown();
+        } else {
+            Box::new(secret::ZipOld::open(&mut plain, password, check as u8)?.of(plain))
         };
+        let mut stream: Box<dyn Stream + '_> = match method {
+            0 => own,
+            8 => Box::new(Inflate::new(own)),
+            _ => return unknown(),
+        };
+        let damaged = || Err(if is_secret { WRONG_OR_DAMAGED } else { DAMAGED }.into());
         let (mut got, mut own_sum) = (0u64, 0);
-        while let Some(part) = stream.next()? {
+        loop {
+            let part = match stream.next() {
+                Err(e) if e == DAMAGED => return damaged(),
+                part => part?,
+            };
+            let Some(part) = part else { break };
             got += part.len() as u64;
             if got > size {
-                return Err(DAMAGED.into()); // It could go on forever.
+                return damaged(); // It could go on forever.
             }
             own_sum = crc::extend(own_sum, &part);
             sink.data(&part)?;
         }
-        if got != size || own_sum != sum {
-            return Err(DAMAGED.into());
+        if got != size || sum.is_some_and(|s| s != own_sum) {
+            return damaged();
         }
         sink.end()?;
     }
@@ -638,6 +688,9 @@ impl Packed {
 
 impl<'a> Writer<'a> {
     pub fn new(format: Format, out: &'a mut dyn Output, time: u64) -> Result<Self> {
+        if format == Format::Seven {
+            return Err("7z archives can be opened, but not made".into());
+        }
         let mut out = Counted { out, len: 0 };
         let mut gzip = None;
         if format == Format::TarGz {
@@ -850,8 +903,12 @@ mod tests {
     }
 
     fn unpack(format: Format, data: &[u8]) -> Result<Vec<(Entry, Vec<u8>)>> {
+        unpack_secret(format, data, "")
+    }
+
+    fn unpack_secret(format: Format, data: &[u8], password: &str) -> Result<Vec<(Entry, Vec<u8>)>> {
         let mut all = All::default();
-        read(format, &mut Bytes(data.to_vec(), 1000), &mut all)?;
+        read(format, &mut Bytes(data.to_vec(), 1000), password, &mut all)?;
         assert_eq!(all.ended, all.files.len());
         Ok(all.files)
     }
@@ -900,7 +957,7 @@ mod tests {
             assert_eq!(unpack(format, &packed).unwrap(), samples(), "{format:?}");
             assert_eq!(packed.len() < 400_000, format != Format::Tar);
             let mut one = All { only: Some("b"), ..All::default() };
-            read(format, &mut Bytes(packed, 777), &mut one).unwrap();
+            read(format, &mut Bytes(packed, 777), "", &mut one).unwrap();
             assert_eq!(one.files.len(), 1);
             assert_eq!(one.files[0].1, [7; 512]);
         }
@@ -985,6 +1042,129 @@ mod tests {
         w.end().unwrap();
         w.finish().unwrap();
         out
+    }
+
+    macro_rules! samples {
+        ($($name:literal)*) => { [$(($name, &include_bytes!(concat!("samples/", $name))[..])),*] };
+    }
+    const PASSWORD: &str = "Schl\u{FC}ssel";
+
+    /// What is in all samples: the content of each file, sorted by name.
+    fn expected() -> [(&'static str, Vec<u8>); 3] {
+        let jump = |i: i32| [&[0xE8][..], &(0x4000 - i * 8).rem_euclid(1 << 20).to_le_bytes(), &[0x90, 0x8B]].concat();
+        let text = (0..500).map(|i| format!("line {i}\n")).collect::<String>();
+        [("code", (0..600).flat_map(jump).collect()), ("empty", vec![]), ("sub/नमस्ते.txt", text.into_bytes())]
+    }
+
+    fn check(name: &str, files: Vec<(Entry, Vec<u8>)>) {
+        let mut files: Vec<_> = files.into_iter().filter(|f| !f.0.is_folder).collect();
+        files.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        assert_eq!(files.len(), 3, "{name}");
+        for ((entry, data), (own_name, own)) in files.iter().zip(expected()) {
+            assert_eq!(entry.name, format!("in/{own_name}"), "{name}");
+            assert!(*data == own && entry.size == own.len() as u64, "{name}: {own_name}");
+        }
+    }
+
+    #[test]
+    fn opens_7z_files() {
+        for (name, data) in samples!["lzma2-x86.7z" "lzma.7z" "delta.7z" "deflate.7z" "copy.7z" "plain.7z" "bsd.7z"] {
+            let files = unpack(Format::Seven, data).unwrap();
+            assert!(files.iter().any(|f| f.0.is_folder && f.0.name == "in/void"), "{name}");
+            check(name, files);
+            // The last one, without the others of its folder.
+            let mut one = All { only: Some("in/sub/नमस्ते.txt"), ..All::default() };
+            read(Format::Seven, &mut Bytes(data.to_vec(), 99), "", &mut one).unwrap();
+            assert_eq!(one.files[0].1, expected()[2].1);
+        }
+        let [(_, zstd)] = samples!["zstd.7z"];
+        assert!(unpack(Format::Seven, zstd).unwrap_err().ends_with("not supported"));
+        assert!(unpack(Format::Seven, b"no archive").unwrap_err().ends_with("not a 7z file"));
+    }
+
+    #[test]
+    fn opens_archives_with_passwords() {
+        for (name, data) in samples!["old.zip" "aes128.zip" "aes192.zip" "aes256.zip" "secret.7z" "secret-names.7z"] {
+            let format = Format::of(name).unwrap();
+            let password = if name == "old.zip" { "open sesame" } else { PASSWORD };
+            check(name, unpack_secret(format, data, password).unwrap());
+            let missing = unpack(format, data).unwrap_err();
+            assert!(missing.ends_with(NEEDS_PASSWORD) && is_about_password(&missing), "{name}: {missing}");
+            for wrong in ["x", "schl\u{FC}ssel", "Schl\u{FC}ssel "] {
+                let wrong = unpack_secret(format, data, wrong).unwrap_err();
+                assert!(is_about_password(&wrong), "{name}: {wrong}");
+            }
+            // The names can be seen by everybody, unless they are secret as well.
+            let mut names = All { only: Some(""), ..All::default() };
+            let seen = read(format, &mut Bytes(data.to_vec(), 500), "", &mut names);
+            assert_eq!(seen.is_ok(), name != "secret-names.7z", "{name}");
+        }
+    }
+
+    /// 7-Zip packs programs like this: jumps are kept apart from the rest.
+    #[test]
+    fn opens_7z_with_four_streams() {
+        use lzma_rust2::filter::bcj2::{Bcj2Options, Bcj2Writer};
+        use lzma_rust2::Write;
+        let code = &expected()[0].1;
+        let mut w = Bcj2Writer::new([const { Vec::new() }; 4], &Bcj2Options::default()).unwrap();
+        w.write_all(code).unwrap();
+        let parts = w.finish().unwrap();
+        let number = |n: usize| [0xC0, n as u8, (n >> 8) as u8];
+        let mut table = vec![1, 4, 6, 0, 4, 9];
+        parts.iter().for_each(|p| table.extend(number(p.len())));
+        table.extend([0, 7, 0x0B, 1, 0, 1, 0x14, 3, 3, 1, 0x1B, 4, 1, 0, 1, 2, 3, 0x0C]);
+        table.extend(number(code.len()));
+        table.extend([0x0A, 1]);
+        table.extend(crc::crc32(code).to_le_bytes());
+        table.extend([0, 0, 5, 1, 0x11, 5, 0, b'a', 0, 0, 0, 0, 0]);
+        let packed = parts.concat();
+        assert!(parts.iter().all(|p| !p.is_empty()) || parts[2].is_empty());
+        let mut head = (packed.len() as u64).to_le_bytes().to_vec();
+        head.extend((table.len() as u64).to_le_bytes());
+        head.extend(crc::crc32(&table).to_le_bytes());
+        let sum = crc::crc32(&head).to_le_bytes();
+        let all = [b"7z\xBC\xAF\x27\x1C\0\x04", &sum[..], &head, &packed, &table].concat();
+        let files = unpack(Format::Seven, &all).unwrap();
+        assert!(files.len() == 1 && files[0].0.name == "a" && files[0].1 == *code);
+    }
+
+    /// Whatever is in it: no crash, no endless work, and nothing wrong that looks right.
+    #[test]
+    fn damaged_7z_files_are_harmless() {
+        let all = samples!["lzma2-x86.7z" "lzma.7z" "delta.7z" "deflate.7z" "plain.7z" "bsd.7z" "old.zip" "aes256.zip"];
+        let mut random = noise(1 << 20).into_iter().cycle();
+        for (name, data) in all {
+            let format = Format::of(name).unwrap();
+            // The table of this one is not packed, so that every byte of it matters.
+            for i in 0..if name == "plain.7z" { 20_000 } else { 400 } {
+                let mut bad = data.to_vec();
+                let at = random.next().unwrap() as usize * 256 + random.next().unwrap() as usize;
+                let at = at % bad.len();
+                bad[at] ^= random.next().unwrap() | 1;
+                if format == Format::Seven {
+                    if i % 8 == 0 {
+                        bad.truncate(at);
+                    }
+                    // As somebody would do it who wants to do harm: with right sums.
+                    repair(&mut bad);
+                }
+                let _ = unpack_secret(format, &bad, if name == "old.zip" { "open sesame" } else { PASSWORD });
+            }
+        }
+    }
+
+    fn repair(data: &mut [u8]) {
+        if data.len() < 32 {
+            return;
+        }
+        let (at, size) = (number(data, 12, 8) as usize, number(data, 20, 8) as usize);
+        let table = 32usize.checked_add(at).and_then(|at| data.get(at..at.checked_add(size)?));
+        if let Some(sum) = table.map(crc::crc32) {
+            data[28..32].copy_from_slice(&sum.to_le_bytes());
+        }
+        let sum = crc::crc32(&data[12..32]);
+        data[8..12].copy_from_slice(&sum.to_le_bytes());
     }
 
     #[test]

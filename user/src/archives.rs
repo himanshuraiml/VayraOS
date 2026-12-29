@@ -1,13 +1,13 @@
-//! Archives (`zip`, `tar`, `tar.gz`) on the disk: looking into them, unpacking and making
-//! them. The formats themselves are in `new_os_hal::archive`.
+//! Archives (`zip`, `7z`, `tar`, `tar.gz`) on the disk: looking into them, unpacking and
+//! making them. The formats themselves are in `vayra_archive`.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub use new_os_hal::archive::{stem, Entry, Format};
-use new_os_hal::archive::{self, Output, Sink, Source, Writer};
+use vayra_archive::{self as archive, Output, Sink, Source, Writer};
+pub use vayra_archive::{is_about_password, stem, Entry, Format, NEEDS_PASSWORD};
 
 use crate::files::{self, file_name, join, FileError, FsError, Kind};
 use crate::trees::{self, say, Outcome};
@@ -56,19 +56,19 @@ impl Source for Disk<'_> {
     }
 }
 
-fn read(path: &str, sink: &mut dyn Sink, progress: &Progress) -> Outcome {
-    let format = Format::of(path).ok_or_else(|| format!("{path}: only zip, tar and tar.gz are supported"))?;
+fn read(path: &str, password: &str, sink: &mut dyn Sink, progress: &Progress) -> Outcome {
+    let format = Format::of(path).ok_or_else(|| format!("{path}: only zip, 7z, tar and tar.gz are supported"))?;
     let stat = say(path, files::stat(path))?;
     if stat.kind == Kind::Dir {
         return Err(format!("{path}: is a folder"));
     }
     progress.total.store(stat.size, Ordering::Relaxed);
-    let result = archive::read(format, &mut Disk { path, size: stat.size, progress }, sink);
+    let result = archive::read(format, &mut Disk { path, size: stat.size, progress }, password, sink);
     result.map_err(|e| if e.starts_with('/') || e == "Cancelled" { e } else { format!("{path}: {e}") })
 }
 
-/// Names of what is inside.
-pub fn list(path: &str, progress: &Progress) -> Result<Vec<Entry>, String> {
+/// Names of what is inside. `password`: empty if none is known.
+pub fn list(path: &str, password: &str, progress: &Progress) -> Result<Vec<Entry>, String> {
     struct Names(Vec<Entry>);
     impl Sink for Names {
         fn begin(&mut self, entry: &Entry) -> Result<bool, String> {
@@ -87,7 +87,7 @@ pub fn list(path: &str, progress: &Progress) -> Result<Vec<Entry>, String> {
         }
     }
     let mut names = Names(Vec::new());
-    read(path, &mut names, progress)?;
+    read(path, password, &mut names, progress)?;
     Ok(names.0)
 }
 
@@ -147,17 +147,23 @@ impl Sink for Unpack<'_> {
 /// everything. Returns the number of files.
 pub fn extract(
     path: &str,
+    password: &str,
     folder: &str,
     wanted: &[String],
     replace: bool,
     progress: &Progress,
 ) -> Result<usize, String> {
+    let is_new = files::stat(folder).is_err();
     trees::make_folders(folder)?;
     let mut to = Unpack { folder, wanted, replace, open: None, count: 0 };
-    let result = read(path, &mut to, progress);
+    let result = read(path, password, &mut to, progress);
     // Half a file looks like a whole one.
     if let Some((unfinished, _)) = &to.open {
         let _ = files::remove(unfinished);
+    }
+    // With only empty folders in it, it is of no use: the next try makes it again.
+    if is_new && to.count == 0 && result.is_err() {
+        let _ = trees::remove(folder);
     }
     result.and_then(|_| say(folder, files::sync()))?;
     Ok(to.count)

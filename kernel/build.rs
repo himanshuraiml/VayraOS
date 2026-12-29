@@ -74,6 +74,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user");
     println!("cargo:rerun-if-changed=../abi/src");
     println!("cargo:rerun-if-changed=../hal/src");
+    println!("cargo:rerun-if-changed=../archive/src");
     println!("cargo:rerun-if-changed=../vault/src");
     println!("cargo:rerun-if-changed=../link/src");
     println!("cargo:rerun-if-changed=../web/src");

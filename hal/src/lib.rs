@@ -13,7 +13,6 @@ pub mod acpi;
 pub mod agent;
 pub mod ai_daemon;
 pub mod apps;
-pub mod archive;
 pub mod audio;
 pub mod bmp;
 pub mod boot;

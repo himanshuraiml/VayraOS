@@ -44,7 +44,7 @@ impl Mp3 {
         }
         let size = source.size();
         let data = read_exactly(source, start, AHEAD)?;
-        let first = frames(&data).next().ok_or("this is not an MP3, FLAC or WAV file")?;
+        let first = frames(&data).next().ok_or("this is not an MP3, FLAC, OGG or WAV file")?;
         let (rate, per_frame) = (first.sample_rate, first.samples as u64);
         if !(8000..=48_000).contains(&rate) {
             return Err("this MP3 file is damaged".into());
