@@ -6085,6 +6085,7 @@ def control_centre(tmp, start):
         yield f"volume saved ({vol})", 75 <= vol <= 85
         s.click(1182, 420)  # Settings button in footer row
         s.running("settings")
+        s.settle()  # What is typed before the window is there gets lost.
         page(s, "sound")
         s.settle("control-sound-settings")
         s.press("left")
@@ -6305,6 +6306,7 @@ def install(s, name="install"):
     s.keyboard("erase")
     s.settle(f"{name}-erase")
     s.press("ret")
+    s.move(5, 5)  # Buttons look different with the mouse over them.
 
 
 def installing(tmp, start):
