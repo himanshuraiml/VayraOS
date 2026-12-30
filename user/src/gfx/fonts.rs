@@ -122,10 +122,13 @@ impl Fonts {
 
     fn draw(&self, font: Font, part: &str) -> Option<Drawn> {
         // As in `scripts/bake_font`, so that all letters stand on the same line.
-        let (own, size, stand) = match font {
-            Font::Ui => (SANS, 15.0, 14.0),
-            Font::Title => (SANS_BOLD, 22.0, 22.0),
-            Font::Mono => (MONO, 15.0, 14.0),
+        let (own, size, stand, stronger) = match font {
+            Font::Small => (SANS, 12.0, 12.0, true),
+            Font::Ui => (SANS, 15.0, 14.0, true),
+            Font::Strong => (SANS_BOLD, 15.0, 14.0, true),
+            Font::Title => (SANS_BOLD, 22.0, 22.0, true),
+            Font::Huge => (SANS, 40.0, 38.0, false),
+            Font::Mono => (MONO, 15.0, 14.0, true),
         };
         let first = part.chars().next()?;
         let mut letters = Vec::new();
@@ -172,7 +175,8 @@ impl Fonts {
         let file = self.files[file].as_ref()?;
         // In a line of cells, everything has to fit into its own.
         let (mut squeeze, mut start) = (1.0, 0.0);
-        let mut advance = if width > 0.0 { (width + 0.3) as i32 + ((width + 0.3) % 1.0 >= 0.5) as i32 } else { 0 };
+        // Match `scripts/bake_font`: nearest integer advance without extra spacing bias.
+        let mut advance = if width > 0.0 && width < 4000.0 { (width + 0.5) as i32 } else { 0 };
         if font == Font::Mono {
             advance = text_width(part) as i32 * MONO_W;
             squeeze = if width > advance as f32 { advance as f32 / width } else { 1.0 };
@@ -209,8 +213,8 @@ impl Fonts {
                 let (i, j) = (i as i32 + left, j as i32 + top);
                 if (0..w).contains(&i) && (0..h).contains(&j) {
                     let c = c.clamp(0.0, 1.0);
-                    // A little stronger, like the letters that are ready.
-                    let strong = c * (1.35 - 0.35 * c);
+                    // Match the bake_font curve: smaller sizes are slightly stronger on dark ground.
+                    let strong = if stronger { c * (1.35 - 0.35 * c) } else { c };
                     let pixel = &mut coverage[(j * w + i) as usize];
                     *pixel = pixel.saturating_add((strong * 255.0) as u8);
                 }
