@@ -5779,7 +5779,7 @@ def terminal_tabs(tmp, start):
         s.open("term")
         window = s.settle()
         left = next(x for x in range(200, 640) if pixel(window, x, 400) == (0x12, 0x16, 0x24)) + 12
-        top = next(y for y in range(60, 400) if pixel(window, left, y) == (0x12, 0x16, 0x24)) + 12
+        top = next(y for y in range(100, 400) if pixel(window, left, y) == (0x12, 0x16, 0x24)) + 12  # Below the title and the tabs.
         row = lambda n: top + 18 * n + 9
         cell = lambda n: left + 9 * n + 4
         s.keyboard("cat wo\t\n")

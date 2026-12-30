@@ -439,6 +439,7 @@ impl Browser {
             return;
         } else if !search_active {
             ui.search(search_r, &mut self.start_search, "Search or enter website");
+            ui.canvas.outline(search_r, search_r.h / 2, t.border); // The ground may have its colour.
         }
         if pressed_empty_esc {
             self.tab.focus = Focus::Page;
@@ -628,6 +629,9 @@ impl Browser {
             let active = self.tab.focus == Focus::OwnSearch;
             let esc_empty = matches!(ui.key(), Some(k) if active && k.code == key::ESC && self.own_search.text.is_empty());
             let changed = ui.search(search_r, &mut self.own_search, hint);
+            if !ui.is_search_focused(search_r) {
+                ui.canvas.outline(search_r, search_r.h / 2, t.border);
+            }
             if changed {
                 self.tab.own_scroll = 0;
             }
