@@ -1,5 +1,4 @@
-//! Files: native multi-tab file manager combining the best of macOS Finder,
-//! Windows File Explorer, and Linux (Nautilus / Dolphin).
+//! Files: native multi-tab file manager using the VayraOS toolkit.
 #![no_std]
 #![no_main]
 
@@ -21,12 +20,12 @@ use vayra_user::files::{self, file_name, join, Kind};
 use vayra_user::gfx::{Font, Rect};
 use vayra_user::pictures::is_picture;
 use vayra_user::trees::{self, say, Outcome};
-use vayra_user::ui::{self, key, App, Event, Field, Ui};
+use vayra_user::ui::{self, key, App, Event, Field, MenuItem, TabAction, Ui};
 use vayra_user::windows::{self, ALT, CTRL, SHIFT};
 use vayra_user::*;
 
 use tab::{count, file_type_label, measure_path, parent, Order, SortBy, Tab, ViewMode, TRASH_DIR};
-use views::{NavAction, TabBarAction, INSPECTOR_W, SIDEBAR_W};
+use views::{EmptyAct, ToolAct, ToolbarState, INSPECTOR_W, INSPECTOR_WIDE_W, SIDEBAR_W, SIDEBAR_WIDE_W, STATUS_H};
 
 /// Clipboard prefixes (compatible with existing VayraOS Files clipboard format).
 const COPY: &str = "copy ";
@@ -36,7 +35,7 @@ const BOOKMARKS_FILE: &str = "/Documents/.files_bookmarks";
 /// Where the files in the trash were: for each a line with its name there, a tab, and its path.
 const ORIGINS: &str = "/.Trash/.origins";
 const MAX_TABS: usize = 20;
-/// From this width on, the places are beside the files.
+/// From this width on, the sidebar sits beside the files and search lives in the toolbar.
 const WIDE: i32 = 540;
 /// Beyond the keys in [`key`].
 const F3: i32 = 61;
@@ -45,13 +44,22 @@ const F5: i32 = 63;
 entry!(main);
 
 enum Dialog {
-    NewFolder(Field),
-    NewFile(Field),
-    /// Of this file.
-    Rename(String, Field),
+    /// Holds an optional inline error (for example when a name already exists).
+    NewFolder(Field, Option<String>),
+    NewFile(Field, Option<String>),
+    /// Original path, editable field, optional inline error.
+    Rename(String, Field, Option<String>),
     TrashConfirm(Vec<String>),
     DeletePermanent(Vec<String>),
     EmptyTrash,
+    /// Destination already exists during paste, move, or cross-pane transfer.
+    Conflict {
+        from: String,
+        to: String,
+        move_it: bool,
+        rest: Vec<(String, String, bool)>,
+        last_name: Option<String>,
+    },
     Properties {
         name: String,
         path: String,
@@ -63,11 +71,34 @@ enum Dialog {
     },
 }
 
+/// Action triggered by an item in the More menu.
+#[derive(Clone, Copy)]
+enum MenuAct {
+    Tool(ToolAct),
+    NewTab,
+    Duplicate,
+    Properties,
+    CopyAcross,
+    MoveAcross,
+    Refresh,
+    EditPath,
+    ToggleRecursive,
+}
+
+#[derive(Default)]
+struct ToolbarMemo {
+    more_r: Rect,
+    shown_sel: Vec<ToolAct>,
+    compact_nav: bool,
+    compact_tools: bool,
+    inline_search: bool,
+}
+
 struct Files {
     /// Tabs shown in the tab bar (primary pane).
     tabs: Vec<Tab>,
     active_tab: usize,
-    /// Optional secondary pane for Dolphin-style dual-pane split view.
+    /// Optional secondary pane for dual-pane split view.
     split: bool,
     right_tab: Tab,
     focus_right: bool,
@@ -78,14 +109,17 @@ struct Files {
     show_sidebar: bool,
     show_inspector: bool,
 
-    // Address & search inputs
+    // Address, search & menu state
     editing_address: bool,
     address_field: Field,
     search_open: bool,
-    /// Whether typing goes there, and not to the list.
-    search_focus: bool,
     search_field: Field,
-    /// Shown instead of the files, where there is no room for both.
+    want_search_focus: bool,
+    keep_search_focus: bool,
+    last_search_r: Rect,
+    more_open: bool,
+    toolbar_memo: ToolbarMemo,
+    /// Shown instead of the files when the window is too narrow for both.
     places_open: bool,
 
     // Sidebar data
@@ -119,10 +153,7 @@ fn main(_: u64) -> u32 {
     };
     let order = Order { hidden: false, sort: SortBy::Name, asc: true };
     let mut first = Tab::new("/");
-    if first
-        .navigate(&start, false, order)
-        .is_err()
-    {
+    if first.navigate(&start, false, order).is_err() {
         let _ = first.navigate("/", false, order);
     }
 
@@ -146,9 +177,13 @@ fn main(_: u64) -> u32 {
         editing_address: false,
         address_field: Field::default(),
         search_open: false,
-        search_focus: false,
-        places_open: false,
         search_field: Field::default(),
+        want_search_focus: false,
+        keep_search_focus: false,
+        last_search_r: Rect::default(),
+        more_open: false,
+        toolbar_memo: ToolbarMemo::default(),
+        places_open: false,
         places: Vec::new(),
         bookmarks: Vec::new(),
         used_bytes: 0,
@@ -200,10 +235,7 @@ impl Files {
         places.push(("Root".into(), "/".into()));
         if let Ok(entries) = files::list("/") {
             for e in entries {
-                if e.stat.kind == Kind::Dir
-                    && !e.name.starts_with('.')
-                    && e.name != "Documents"
-                {
+                if e.stat.kind == Kind::Dir && !e.name.starts_with('.') && e.name != "Documents" {
                     let path = join("/", &e.name);
                     places.push((e.name, path));
                     if places.len() >= 7 {
@@ -246,8 +278,8 @@ impl Files {
 
     fn update_usage(&mut self) {
         if let Ok(u) = files::usage() {
-            self.total_bytes = u.total_blocks * 4096;
-            self.used_bytes = u.total_blocks.saturating_sub(u.free_blocks) * 4096;
+            self.total_bytes = u.total_blocks.saturating_mul(4096);
+            self.used_bytes = u.total_blocks.saturating_sub(u.free_blocks).saturating_mul(4096);
         }
     }
 
@@ -257,10 +289,7 @@ impl Files {
         let sel = tab.selected.len();
         if sel > 1 {
             let bytes = tab.selected_size();
-            self.status = Ok(format!(
-                "{sel} of {all} selected ({})",
-                ui::size(bytes)
-            ));
+            self.status = Ok(format!("{sel} of {all} selected ({})", ui::size(bytes)));
         } else if !tab.search.is_empty() {
             self.status = Ok(format!("{} found", count(all, "item")));
         } else {
@@ -275,11 +304,10 @@ impl Files {
             files::full_path(path)
         };
         if target == TRASH_DIR && files::stat(TRASH_DIR).is_err() {
-            let _ = files::make_folder(TRASH_DIR); // Until something is deleted, there is none.
+            let _ = files::make_folder(TRASH_DIR);
         }
         let order = self.order;
-        let res = self.tab_mut().navigate(&target, true, order);
-        match res {
+        match self.tab_mut().navigate(&target, true, order) {
             Ok(()) => {
                 self.sync_search();
                 self.update_usage();
@@ -289,13 +317,15 @@ impl Files {
         }
     }
 
-    /// The search of the tab that is shown now.
+    /// Syncs the search field with the currently active tab.
     fn sync_search(&mut self) {
         self.editing_address = false;
         self.places_open = false;
+        self.more_open = false;
         self.search_field = Field::holding(&self.tab().search, false);
         self.search_open = !self.search_field.text.is_empty();
-        self.search_focus = false;
+        self.want_search_focus = false;
+        self.keep_search_focus = false;
     }
 
     fn focus_pane(&mut self, right: bool) {
@@ -340,7 +370,7 @@ impl Files {
 
     fn new_tab(&mut self, path: Option<&str>) {
         if self.tabs.len() >= MAX_TABS {
-            self.status = Err("There are too many tabs. Close one first".into());
+            self.status = Err("Too many tabs open. Close one first.".into());
             return;
         }
         let start = path
@@ -447,7 +477,6 @@ impl Files {
             let message = windows::encode(windows::request::CHOSEN, &[], path.as_bytes());
             self.done = env::windows().is_some_and(|w| w.send(&message).is_ok());
         } else {
-            // The archive app makes a folder next to the archive.
             let folder = parent(&path);
             let (app, args) = match () {
                 _ if sound::is_sound(&path) => ("music", &[&*path][..]),
@@ -458,7 +487,7 @@ impl Files {
                 _ => ("edit", &[&*path][..]),
             };
             if windows::launch(app, args).is_err() {
-                self.status = Err("Cannot open an app for this".into());
+                self.status = Err("Cannot open an app for this file.".into());
             }
         }
     }
@@ -480,45 +509,60 @@ impl Files {
         let desc = if paths.len() == 1 {
             String::from(file_name(&paths[0]))
         } else {
-            format!("{} items", paths.len())
+            count(paths.len(), "item")
         };
         self.status = match windows::copy(&payload) {
             true => Ok(format!("{done}: {desc}. Choose a folder and paste.")),
-            false => Err("The clipboard is not available".into()),
+            false => Err("The clipboard is not available.".into()),
         };
+    }
+
+    /// Runs a queue of copy/move transfers, pausing with a Conflict dialog if a target exists.
+    fn run_transfers(&mut self, mut queue: Vec<(String, String, bool)>, mut last_name: Option<String>) {
+        let mut res: Outcome = Ok(());
+        while let Some((from, to, move_it)) = queue.first().cloned() {
+            queue.remove(0);
+            if move_it && from == to {
+                continue;
+            }
+            if files::stat(&to).is_ok() {
+                self.dialog = Some(Dialog::Conflict { from, to, move_it, rest: queue, last_name });
+                self.refresh_both(None);
+                return;
+            }
+            let r = if move_it {
+                say(&from, files::rename(&from, &to))
+            } else {
+                trees::copy(&from, &to)
+            };
+            if let Err(e) = r {
+                res = Err(e);
+                break;
+            }
+            last_name = Some(String::from(file_name(&to)));
+        }
+        self.finish(res, last_name.as_deref());
     }
 
     fn paste(&mut self) {
         let text = windows::paste().unwrap_or_default();
         let dest = self.tab().folder.clone();
         if let Some(rest) = text.strip_prefix(COPY) {
-            let mut last_name = None;
-            let mut res: Outcome = Ok(());
-            for from in rest.lines().filter(|s| !s.is_empty()) {
-                let to = trees::free_name(from, &dest);
-                if let Err(e) = trees::copy(from, &to) {
-                    res = Err(e);
-                    break;
-                }
-                last_name = Some(String::from(file_name(&to)));
-            }
-            self.finish(res, last_name.as_deref());
+            let queue: Vec<_> = rest
+                .lines()
+                .filter(|s| !s.is_empty())
+                .map(|from| (String::from(from), trees::free_name(from, &dest), false))
+                .collect();
+            self.run_transfers(queue, None);
         } else if let Some(rest) = text.strip_prefix(CUT) {
-            let mut last_name = None;
-            let mut res: Outcome = Ok(());
-            for from in rest.lines().filter(|s| !s.is_empty()) {
-                let to = join(&dest, file_name(from));
-                if to != from {
-                    if let Err(e) = move_to(from, &to) {
-                        res = Err(e);
-                        break;
-                    }
-                    last_name = Some(String::from(file_name(&to)));
-                }
-            }
-            self.finish(res, last_name.as_deref());
+            let queue: Vec<_> = rest
+                .lines()
+                .filter(|s| !s.is_empty())
+                .map(|from| (String::from(from), join(&dest, file_name(from)), true))
+                .collect();
+            self.run_transfers(queue, None);
         } else {
-            self.status = Err("Copy or cut a file first".into());
+            self.status = Err("Copy or cut a file first.".into());
         }
     }
 
@@ -528,17 +572,11 @@ impl Files {
             return;
         }
         let dest = self.tab().folder.clone();
-        let mut last = None;
-        let mut res: Outcome = Ok(());
-        for from in &paths {
-            let to = trees::free_name(from, &dest);
-            if let Err(e) = trees::copy(from, &to) {
-                res = Err(e);
-                break;
-            }
-            last = Some(String::from(file_name(&to)));
-        }
-        self.finish(res, last.as_deref());
+        let queue: Vec<_> = paths
+            .iter()
+            .map(|from| (from.clone(), trees::free_name(from, &dest), false))
+            .collect();
+        self.run_transfers(queue, None);
     }
 
     fn copy_or_move_to_other(&mut self, move_it: bool) {
@@ -550,51 +588,27 @@ impl Files {
         if paths.is_empty() {
             return;
         }
-        let mut res: Outcome = Ok(());
-        for from in &paths {
-            let to = if move_it {
-                join(&dest, file_name(from))
-            } else {
-                trees::free_name(from, &dest)
-            };
-            if to == *from {
-                continue;
-            }
-            let r = if move_it {
-                move_to(from, &to)
-            } else {
-                trees::copy(from, &to)
-            };
-            if let Err(e) = r {
-                res = Err(e);
-                break;
-            }
-        }
-        self.finish(res, None);
-        if self.status.is_ok() {
+        let queue: Vec<_> = paths
+            .iter()
+            .map(|from| {
+                let to = if move_it {
+                    join(&dest, file_name(from))
+                } else {
+                    trees::free_name(from, &dest)
+                };
+                (from.clone(), to, move_it)
+            })
+            .collect();
+        let n = queue.len();
+        self.run_transfers(queue, None);
+        if self.dialog.is_none() && self.status.is_ok() {
             let verb = if move_it { "Moved" } else { "Copied" };
-            self.status = Ok(format!("{verb} {} to {dest}", count(paths.len(), "item")));
+            self.status = Ok(format!("{verb} {} to {dest}", count(n, "item")));
         }
     }
 
     fn move_to_trash(&mut self, paths: &[String]) {
-        if files::stat(TRASH_DIR).is_err() {
-            if let Err(e) = say(TRASH_DIR, files::make_folder(TRASH_DIR)) {
-                self.status = Err(e);
-                return;
-            }
-        }
-        let mut res: Outcome = Ok(());
-        let mut origins = origins();
-        for from in paths {
-            let to = trees::free_name(from, TRASH_DIR);
-            if let Err(e) = move_to(from, &to) {
-                res = Err(e);
-                break;
-            }
-            origins.push((file_name(&to).into(), from.clone()));
-        }
-        save_origins(&origins);
+        let res = paths.iter().try_for_each(|from| put_in_trash(from));
         self.finish(res, None);
     }
 
@@ -616,7 +630,9 @@ impl Files {
                 res = Err(e);
                 break;
             }
-            known.map(|i| origins.remove(i));
+            if let Some(i) = known {
+                origins.remove(i);
+            }
             last = folder;
         }
         save_origins(&origins);
@@ -676,7 +692,7 @@ impl Files {
         self.start("zip", &paths, doing, Some(file_name(&archive).into()));
     }
 
-    /// Runs a program that says how it went. `makes`: a new file to show then.
+    /// Runs a helper program that reports progress/outcome over `self.reports`.
     fn start(&mut self, name: &'static str, args: &[String], doing: String, makes: Option<String>) {
         let start = || {
             let console = self.reports.restrict(Rights::WRITE)?;
@@ -689,82 +705,115 @@ impl Files {
                 self.helper = Some(Helper { pid, name, said: String::new(), makes });
                 Ok(doing)
             }
-            Err(_) => Err("Not enough memory to do it".into()),
+            Err(_) => Err("Not enough memory to start this action.".into()),
         };
+    }
+
+    fn name_dialog(ui: &mut Ui, title: &str, field: &mut Field, ok: &str, note: Option<&str>) -> Option<Option<String>> {
+        let h = if note.is_some() { 184 } else { 158 };
+        let mut inside = ui.dialog(h, title);
+        let row = inside.cut_bottom(34);
+        let entered = ui.field(inside.cut_top(34), field);
+        if let Some(msg) = note {
+            inside.cut_top(6);
+            ui.canvas.label(inside.cut_top(20), msg, Font::Small, ui.theme.amber);
+        }
+        let yes = ui.main_button(Rect::new(row.right() - 104, row.y, 104, row.h), ok, ui.theme.button);
+        let no = ui.button(Rect::new(row.right() - 216, row.y, 104, row.h), "Cancel", true);
+        if no || ui.key().is_some_and(|k| k.code == key::ESC) {
+            return Some(None);
+        }
+        ((entered || yes) && !field.text.trim().is_empty()).then(|| Some(field.text.clone()))
     }
 
     fn answer_dialog(&mut self, ui: &mut Ui) {
         let Some(dialog) = &mut self.dialog else { return };
-        let answer: Option<Option<String>> = match dialog {
-            Dialog::NewFolder(f) => ui.ask_name("New folder", f, "Create"),
-            Dialog::NewFile(f) => ui.ask_name("New file", f, "Create"),
-            Dialog::Rename(_, f) => ui.ask_name("Rename", f, "Rename"),
+        enum Reply {
+            Cancel,
+            Text(String),
+            Choice(usize),
+        }
+        let reply: Option<Reply> = match dialog {
+            Dialog::NewFolder(f, note) => Self::name_dialog(ui, "New folder", f, "Create", note.as_deref())
+                .map(|opt| opt.map_or(Reply::Cancel, Reply::Text)),
+            Dialog::NewFile(f, note) => Self::name_dialog(ui, "New file", f, "Create", note.as_deref())
+                .map(|opt| opt.map_or(Reply::Cancel, Reply::Text)),
+            Dialog::Rename(from, f, note) => {
+                let title = format!("Rename \"{}\"", file_name(from));
+                Self::name_dialog(ui, &title, f, "Rename", note.as_deref())
+                    .map(|opt| opt.map_or(Reply::Cancel, Reply::Text))
+            }
             Dialog::TrashConfirm(paths) => {
                 let q = if paths.len() == 1 {
-                    format!("\"{}\" will be moved to Trash.", file_name(&paths[0]))
+                    format!("\"{}\" will move to Trash. You can restore it later.", file_name(&paths[0]))
                 } else {
-                    format!("{} items will be moved to Trash.", paths.len())
+                    format!("{} items will move to Trash. You can restore them later.", paths.len())
                 };
-                match ui.ask("Move to Trash?", &q, &["Cancel", "Move"], true) {
-                    None => None,
-                    Some(0) => Some(None),
-                    Some(_) => Some(Some(String::new())),
-                }
+                ui.ask("Move to Trash?", &q, &["Cancel", "Move"], true).map(Reply::Choice)
             }
             Dialog::DeletePermanent(paths) => {
                 let q = if paths.len() == 1 {
-                    format!("\"{}\" cannot be brought back.", file_name(&paths[0]))
+                    format!("\"{}\" will be removed and cannot be restored.", file_name(&paths[0]))
                 } else {
-                    format!("{} items cannot be brought back.", paths.len())
+                    format!("{} items will be removed and cannot be restored.", paths.len())
                 };
-                match ui.ask("Delete permanently?", &q, &["Cancel", "Delete"], true) {
-                    None => None,
-                    Some(0) => Some(None),
-                    Some(_) => Some(Some(String::new())),
-                }
+                ui.ask("Delete permanently?", &q, &["Cancel", "Delete"], true).map(Reply::Choice)
             }
             Dialog::EmptyTrash => {
-                match ui.ask("Empty Trash?", "All items in Trash will be removed forever.", &["Cancel", "Empty"], true) {
-                    None => None,
-                    Some(0) => Some(None),
-                    Some(_) => Some(Some(String::new())),
-                }
+                ui.ask("Empty Trash?", "All items in Trash will be removed permanently.", &["Cancel", "Empty Trash"], true)
+                    .map(Reply::Choice)
+            }
+            Dialog::Conflict { to, .. } => {
+                let q = format!("\"{}\" already exists here. Keep both, or move the old one to the Trash?", file_name(to));
+                ui.ask("Item already exists", &q, &["Cancel", "Replace", "Keep both"], false)
+                    .map(Reply::Choice)
             }
             Dialog::Properties { name, path, kind, size_bytes, files_n, dirs_n, capped } => {
                 let t = ui.theme;
-                let mut inside = ui.dialog(250, "Properties");
+                let mut inside = ui.dialog(276, "Info");
+                let icon_kind = if kind == "Folder" { tab::FileKind::Dir } else { tab::FileKind::of_name(name) };
+                let top = inside.cut_top(44);
+                icons::draw_entry_icon(&mut ui.canvas, Rect::new(top.x, top.y + 4, 32, 32), icon_kind, 32, t);
+                ui.canvas.label(Rect::new(top.x + 44, top.y + 2, (top.w - 44).max(0), 22), name, Font::Strong, t.text);
+                ui.canvas.label(Rect::new(top.x + 44, top.y + 22, (top.w - 44).max(0), 18), kind, Font::Small, t.muted);
+                inside.cut_top(8);
+                ui.canvas.fill(Rect::new(inside.x, inside.y, inside.w, 1), t.line);
+                inside.cut_top(8);
                 let mut line = |lbl: &str, val: &str| {
                     let r = inside.cut_top(24);
-                    ui.canvas.label(Rect::new(r.x, r.y, 92, r.h), lbl, Font::Ui, t.muted);
-                    ui.canvas.label(Rect::new(r.x + 96, r.y, r.w - 96, r.h), val, Font::Ui, t.text);
+                    ui.canvas.label(Rect::new(r.x, r.y, 84, r.h), lbl, Font::Small, t.muted);
+                    ui.canvas.label(Rect::new(r.x + 88, r.y, (r.w - 88).max(0), r.h), val, Font::Small, t.text);
                 };
-                line("Name:", name);
-                line("Type:", kind);
-                line("Location:", path);
+                line("Location", path);
                 let sz = format!("{}{}", ui::size(*size_bytes), if *capped { " or more" } else { "" });
-                line("Size:", &sz);
-                let contents = format!("{}, {}{}", count(*files_n, "file"), count(*dirs_n, "folder"), if *capped { " or more" } else { "" });
+                line("Size", &sz);
                 if kind == "Folder" {
-                    line("Contains:", &contents);
+                    let contents = format!(
+                        "{}, {}{}",
+                        count(*files_n, "file"),
+                        count(*dirs_n, "folder"),
+                        if *capped { " or more" } else { "" }
+                    );
+                    line("Contains", &contents);
                 }
                 let btn_row = inside.cut_bottom(34);
-                let ok = ui.main_button(Rect::new(btn_row.right() - 104, btn_row.y, 104, btn_row.h), "Close", 0x25_63EB);
+                let ok = ui.main_button(Rect::new(btn_row.right() - 104, btn_row.y, 104, btn_row.h), "Done", t.button);
                 let k = ui.key().map(|k| k.code);
                 if ok || k == Some(key::ESC) || k == Some(key::ENTER) {
-                    Some(None)
+                    Some(Reply::Cancel)
                 } else {
                     None
                 }
             }
         };
 
-        let Some(answer) = answer else { return };
+        let Some(reply) = reply else { return };
         let Some(dialog) = self.dialog.take() else { return };
-        let Some(name) = answer else { return };
 
-        match dialog {
-            Dialog::TrashConfirm(paths) => self.move_to_trash(&paths),
-            Dialog::DeletePermanent(paths) => {
+        match (dialog, reply) {
+            (_, Reply::Cancel) | (Dialog::TrashConfirm(_) | Dialog::DeletePermanent(_) | Dialog::EmptyTrash | Dialog::Conflict { .. }, Reply::Choice(0)) => {}
+            (Dialog::TrashConfirm(paths), Reply::Choice(_)) => self.move_to_trash(&paths),
+            (Dialog::DeletePermanent(paths), Reply::Choice(_)) => {
                 let mut res: Outcome = Ok(());
                 for p in &paths {
                     if let Err(e) = trees::remove(p) {
@@ -774,36 +823,80 @@ impl Files {
                 }
                 self.finish(res, None);
             }
-            Dialog::EmptyTrash => self.empty_trash(),
-            Dialog::Properties { .. } => {}
-            Dialog::Rename(from, _) => {
-                if name.contains('/') || name == "." || name == ".." {
-                    self.status = Err(format!("\"{name}\" cannot be used as a name"));
+            (Dialog::EmptyTrash, Reply::Choice(_)) => self.empty_trash(),
+            (Dialog::Conflict { from, to, move_it, rest, last_name }, Reply::Choice(choice)) => {
+                let dst_dir = parent(&to);
+                let result = if choice == 2 {
+                    // Keep both: choose a free name beside the existing item.
+                    let alt = trees::free_name(&from, &dst_dir);
+                    let r = if move_it {
+                        say(&from, files::rename(&from, &alt))
+                    } else {
+                        trees::copy(&from, &alt)
+                    };
+                    r.map(|()| String::from(file_name(&alt)))
+                } else {
+                    // Neither may lie in the other: what is in the folder that goes would go, too.
+                    let holds = |a: &str, b: &str| a == b || b.starts_with(&format!("{a}/"));
+                    if holds(&from, &to) || holds(&to, &from) {
+                        Err("One of them is inside the other. Nothing was replaced.".into())
+                    } else {
+                        // The old one goes to the Trash, from where it can be brought back.
+                        put_in_trash(&to)
+                            .and_then(|()| if move_it { move_to(&from, &to) } else { trees::copy(&from, &to) })
+                            .map(|()| String::from(file_name(&to)))
+                    }
+                };
+                match result {
+                    Ok(made) => self.run_transfers(rest, Some(made)),
+                    Err(e) => {
+                        self.finish(Err(e), last_name.as_deref());
+                    }
+                }
+            }
+            (Dialog::Rename(from, field, _), Reply::Text(name)) => {
+                if let Some(msg) = validate_name(&name) {
+                    self.dialog = Some(Dialog::Rename(from, field, Some(msg)));
                     return;
                 }
-                // A file that was found may be in another folder.
                 let path = join(&parent(&from), &name);
-                let res = if from == path { Ok(()) } else { move_to(&from, &path) };
+                if from != path && files::stat(&path).is_ok() {
+                    let msg = format!("\"{name}\" already exists. Choose another name.");
+                    self.dialog = Some(Dialog::Rename(from, field, Some(msg)));
+                    return;
+                }
+                let res = if from == path { Ok(()) } else { say(&from, files::rename(&from, &path)) };
                 self.finish(res, Some(&name));
             }
-            Dialog::NewFolder(_) => {
-                if name.contains('/') || name == "." || name == ".." {
-                    self.status = Err(format!("\"{name}\" cannot be used as a name"));
+            (Dialog::NewFolder(field, _), Reply::Text(name)) => {
+                if let Some(msg) = validate_name(&name) {
+                    self.dialog = Some(Dialog::NewFolder(field, Some(msg)));
                     return;
                 }
                 let path = join(&self.tab().folder, &name);
+                if files::stat(&path).is_ok() {
+                    let msg = format!("\"{name}\" already exists. Choose another name.");
+                    self.dialog = Some(Dialog::NewFolder(field, Some(msg)));
+                    return;
+                }
                 let res = say(&path, files::make_folder(&path));
                 self.finish(res, Some(&name));
             }
-            Dialog::NewFile(_) => {
-                if name.contains('/') || name == "." || name == ".." {
-                    self.status = Err(format!("\"{name}\" cannot be used as a name"));
+            (Dialog::NewFile(field, _), Reply::Text(name)) => {
+                if let Some(msg) = validate_name(&name) {
+                    self.dialog = Some(Dialog::NewFile(field, Some(msg)));
                     return;
                 }
                 let path = join(&self.tab().folder, &name);
-                let res = free(&path).and_then(|_| say(&path, files::create(&path)));
+                if files::stat(&path).is_ok() {
+                    let msg = format!("\"{name}\" already exists. Choose another name.");
+                    self.dialog = Some(Dialog::NewFile(field, Some(msg)));
+                    return;
+                }
+                let res = say(&path, files::create(&path));
                 self.finish(res, Some(&name));
             }
+            _ => {}
         }
     }
 
@@ -811,39 +904,244 @@ impl Files {
         if self.tab().selected.len() == 1 {
             if let Some(path) = self.tab().current_path() {
                 let field = Field::new(file_name(&path));
-                self.dialog = Some(Dialog::Rename(path, field));
+                self.dialog = Some(Dialog::Rename(path, field, None));
             }
         }
     }
 
-    fn keyboard(&mut self, ui: &mut Ui) {
-        let Some(k) = ui.key() else { return };
+    fn build_more_menu(&self) -> (Vec<MenuItem<'static>>, Vec<MenuAct>) {
+        let mut items: Vec<MenuItem<'static>> = Vec::new();
+        let mut acts: Vec<MenuAct> = Vec::new();
+        let memo = &self.toolbar_memo;
+        let tab = self.tab();
+        let some = !tab.selected.is_empty();
+        let one = tab.selected.len() == 1;
+        let is_trash = tab.is_trash();
+        let pinned = self.bookmarks.contains(&tab.folder);
 
-        // Escape exits address edit or search first
-        if k.code == key::ESC {
-            if self.editing_address {
-                self.editing_address = false;
-                return;
+        let mut push = |label: &'static str, icon: Option<&'static str>, enabled: bool, checked: bool, line: bool, act: MenuAct| {
+            items.push(MenuItem { label, icon, enabled, checked, line });
+            acts.push(act);
+        };
+
+        // Actions that did not fit in the toolbar at narrow widths.
+        if memo.compact_nav {
+            push("Forward  Alt+Right", Some("arrow-right"), !tab.forward.is_empty(), false, false, MenuAct::Tool(ToolAct::Forward));
+            push("Up  Alt+Up", Some("arrow-up"), tab.folder != "/", false, false, MenuAct::Tool(ToolAct::Up));
+        }
+        if memo.compact_tools {
+            let line = memo.compact_nav;
+            if is_trash {
+                push("Restore", Some("undo"), some, false, line, MenuAct::Tool(ToolAct::Restore));
+                push("Delete permanently  Del", Some("trash"), some, false, false, MenuAct::Tool(ToolAct::Delete));
+                push("Empty Trash", Some("trash"), !tab.items.is_empty(), false, false, MenuAct::Tool(ToolAct::EmptyTrash));
+            } else {
+                push("New folder  Ctrl+Shift+N", Some("new-folder"), true, false, line, MenuAct::Tool(ToolAct::NewFolder));
+                push("New file", Some("new-file"), true, false, false, MenuAct::Tool(ToolAct::NewFile));
             }
-            if self.search_open {
-                self.close_search();
-                return;
-            }
+            push("List view", Some("list"), true, self.view == ViewMode::List, true, MenuAct::Tool(ToolAct::View(ViewMode::List)));
+            push("Grid view", Some("grid"), true, self.view == ViewMode::Grid, false, MenuAct::Tool(ToolAct::View(ViewMode::Grid)));
+            push("Columns view", Some("columns"), true, self.view == ViewMode::Columns, false, MenuAct::Tool(ToolAct::View(ViewMode::Columns)));
         }
 
-        // If typing inside address or search bar, let the field handle regular keys
-        if self.editing_address || self.search_open && self.search_focus {
-            if k.ctrl() && k.char.to_ascii_lowercase() == 'l' {
-                self.editing_address = false;
-                return;
+        // Selection and editing actions not already displayed as icons in the toolbar.
+        let mut has_any = memo.compact_nav || memo.compact_tools;
+        let line_before_sel = has_any;
+        let mut added_sel = false;
+        let not_shown = |a: ToolAct| !memo.shown_sel.contains(&a);
+
+        if is_trash {
+            if not_shown(ToolAct::EmptyTrash) && !memo.compact_tools {
+                push("Empty Trash", Some("trash"), !tab.items.is_empty(), false, line_before_sel, MenuAct::Tool(ToolAct::EmptyTrash));
+                added_sel = true;
+                has_any = true;
             }
-            if self.search_open && matches!(k.code, key::ENTER | key::DOWN) {
-                // From the search into what it found.
-                self.search_focus = false;
-                if self.tab().cursor.is_none() {
-                    self.tab_mut().select_only(Some(0));
+        } else {
+            if some && not_shown(ToolAct::Rename) {
+                push("Rename  F2", Some("rename"), one, false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Rename));
+                added_sel = true;
+                has_any = true;
+            }
+            if some && not_shown(ToolAct::Copy) {
+                push("Copy  Ctrl+C", Some("copy"), some, false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Copy));
+                added_sel = true;
+                has_any = true;
+            }
+            if some && not_shown(ToolAct::Cut) {
+                push("Cut  Ctrl+X", Some("cut"), some, false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Cut));
+                added_sel = true;
+                has_any = true;
+            }
+            if not_shown(ToolAct::Paste) {
+                push("Paste  Ctrl+V", Some("paste"), true, false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Paste));
+                added_sel = true;
+                has_any = true;
+            }
+            if some && not_shown(ToolAct::Delete) {
+                push("Move to Trash  Del", Some("trash"), some, false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Delete));
+                added_sel = true;
+                has_any = true;
+            }
+            if some && not_shown(ToolAct::Compress) {
+                push("Compress as zip", Some("archive"), self.helper.is_none(), false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Compress));
+                added_sel = true;
+                has_any = true;
+            }
+            if some && env::link().is_some() && not_shown(ToolAct::Send) {
+                push("Send", Some("send"), one && self.helper.is_none(), false, line_before_sel && !added_sel, MenuAct::Tool(ToolAct::Send));
+                added_sel = true;
+                has_any = true;
+            }
+            if some {
+                push("Duplicate  Ctrl+Shift+D", Some("copy"), true, false, false, MenuAct::Duplicate);
+                added_sel = true;
+                has_any = true;
+            }
+            if self.split && some {
+                push("Copy to other pane", Some("copy"), true, false, false, MenuAct::CopyAcross);
+                push("Move to other pane", Some("cut"), true, false, false, MenuAct::MoveAcross);
+                added_sel = true;
+                has_any = true;
+            }
+        }
+        if one {
+            push("Info  Alt+Enter", Some("info"), true, false, line_before_sel && !added_sel, MenuAct::Properties);
+            has_any = true;
+        }
+
+        // View & panel toggles not currently shown in the toolbar.
+        let mut need_sep = has_any;
+        if not_shown(ToolAct::Preview) {
+            push("Preview pane  Ctrl+I", Some("info"), true, self.show_inspector, need_sep, MenuAct::Tool(ToolAct::Preview));
+            need_sep = false;
+            has_any = true;
+        }
+        if !memo.compact_tools && not_shown(ToolAct::Split) {
+            push("Split view  F3", Some("split"), true, self.split, need_sep, MenuAct::Tool(ToolAct::Split));
+            need_sep = false;
+            has_any = true;
+        }
+        if not_shown(ToolAct::Hidden) {
+            let icon = if self.order.hidden { "eye" } else { "eye-off" };
+            push("Hidden files  Ctrl+H", Some(icon), true, self.order.hidden, need_sep, MenuAct::Tool(ToolAct::Hidden));
+            need_sep = false;
+            has_any = true;
+        }
+        if !memo.compact_tools {
+            push("Sidebar  Ctrl+B", Some("sidebar"), true, self.show_sidebar, need_sep, MenuAct::Tool(ToolAct::Sidebar));
+            has_any = true;
+        }
+
+        // Navigation and window actions.
+        let pin_label = if pinned { "Unpin folder  Ctrl+D" } else { "Pin folder  Ctrl+D" };
+        push("New tab  Ctrl+T", Some("plus"), true, false, has_any, MenuAct::NewTab);
+        push(pin_label, Some("pin"), true, pinned, false, MenuAct::Tool(ToolAct::Pin));
+        if self.search_open || !self.tab().search.is_empty() {
+            push("Search subfolders", Some("search"), true, self.tab().search_recursive, false, MenuAct::ToggleRecursive);
+        }
+        push("Go to path  Ctrl+L", Some("open"), true, false, false, MenuAct::EditPath);
+        push("Refresh  F5", Some("refresh"), true, false, false, MenuAct::Refresh);
+
+        (items, acts)
+    }
+
+    fn run_menu_act(&mut self, act: MenuAct) {
+        match act {
+            MenuAct::Tool(t) => self.run_tool_act(t),
+            MenuAct::NewTab => self.new_tab(None),
+            MenuAct::Duplicate => self.duplicate_selected(),
+            MenuAct::Properties => self.open_properties(),
+            MenuAct::CopyAcross => self.copy_or_move_to_other(false),
+            MenuAct::MoveAcross => self.copy_or_move_to_other(true),
+            MenuAct::Refresh => self.refresh_both(None),
+            MenuAct::EditPath => {
+                self.editing_address = true;
+                self.address_field = Field::new(&self.tab().folder);
+            }
+            MenuAct::ToggleRecursive => {
+                self.tab_mut().search_recursive = !self.tab().search_recursive;
+                self.rebuild_all();
+            }
+        }
+    }
+
+    fn run_tool_act(&mut self, act: ToolAct) {
+        match act {
+            ToolAct::Back => self.go_back(),
+            ToolAct::Forward => self.go_forward(),
+            ToolAct::Up => self.go_up(),
+            ToolAct::Sidebar => self.show_sidebar = !self.show_sidebar,
+            ToolAct::Places => self.places_open = !self.places_open,
+            ToolAct::NewFolder => self.dialog = Some(Dialog::NewFolder(Field::new("New folder"), None)),
+            ToolAct::NewFile => self.dialog = Some(Dialog::NewFile(Field::new("New file.txt"), None)),
+            ToolAct::Rename => self.rename(),
+            ToolAct::Copy => self.put_on_clipboard(COPY),
+            ToolAct::Cut => self.put_on_clipboard(CUT),
+            ToolAct::Paste => self.paste(),
+            ToolAct::Delete => self.ask_delete(false),
+            ToolAct::Compress => self.compress(),
+            ToolAct::Send => self.send(),
+            ToolAct::Preview => self.show_inspector = !self.show_inspector,
+            ToolAct::Split => self.toggle_split(),
+            ToolAct::Hidden => {
+                self.order.hidden = !self.order.hidden;
+                self.refresh_both(None);
+            }
+            ToolAct::Restore => self.restore_selected(),
+            ToolAct::EmptyTrash => self.dialog = Some(Dialog::EmptyTrash),
+            ToolAct::Pin => self.toggle_bookmark(),
+            ToolAct::View(mode) => self.view = mode,
+            ToolAct::Navigate(_) => {}
+            ToolAct::EditAddress => {
+                self.editing_address = true;
+                self.address_field = Field::new(&self.tab().folder);
+            }
+            ToolAct::ToggleSearchStrip => {
+                if self.search_open {
+                    self.close_search();
+                } else {
+                    self.open_search();
                 }
             }
+            ToolAct::ToggleMore => self.more_open = !self.more_open,
+        }
+    }
+
+    fn keyboard(&mut self, ui: &mut Ui, search_had_focus: bool, prev_search_empty: bool) {
+        let Some(k) = ui.key() else { return };
+
+        // Typing inside the editable path bar keeps all regular keys there.
+        if self.editing_address {
+            if k.code == key::ESC || (k.ctrl() && k.char.to_ascii_lowercase() == 'l') {
+                self.editing_address = false;
+            }
+            return;
+        }
+
+        // `ui.search` leaves the key event in place: block every list action while search has focus.
+        if search_had_focus {
+            if k.ctrl() && k.char.to_ascii_lowercase() == 'l' {
+                ui.focus_search(None);
+                self.keep_search_focus = false;
+                self.editing_address = true;
+                self.address_field = Field::new(&self.tab().folder);
+            } else if matches!(k.code, key::ENTER | key::DOWN) {
+                ui.focus_search(None);
+                self.keep_search_focus = false;
+                if self.tab().cursor.is_none() && !self.tab().items.is_empty() {
+                    self.tab_mut().select_only(Some(0));
+                    self.update_status_summary();
+                }
+            } else if k.code == key::ESC && prev_search_empty {
+                ui.focus_search(None);
+                self.keep_search_focus = false;
+                self.search_open = false;
+            }
+            return;
+        }
+
+        if k.code == key::ESC && (self.search_open || !self.tab().search.is_empty()) {
+            self.close_search();
             return;
         }
 
@@ -887,11 +1185,11 @@ impl Files {
                     self.show_inspector = !self.show_inspector;
                     return;
                 }
-                (_, 'h') => return self.act(Act::Hidden),
+                (_, 'h') => return self.run_tool_act(ToolAct::Hidden),
                 (_, 'd') if k.shift() => return self.duplicate_selected(),
                 (_, 'd') => return self.toggle_bookmark(),
                 (_, 'n') if k.shift() => {
-                    self.dialog = Some(Dialog::NewFolder(Field::new("New folder")));
+                    self.dialog = Some(Dialog::NewFolder(Field::new("New folder"), None));
                     return;
                 }
                 (_, 'a') => {
@@ -913,7 +1211,7 @@ impl Files {
             }
         }
 
-        // Function & navigation keys
+        // Navigation & action keys
         let cols = if self.view == ViewMode::Grid {
             self.tab().grid_cols.max(1)
         } else {
@@ -933,7 +1231,7 @@ impl Files {
             key::UP => at.map_or(last, |i| i.saturating_sub(cols)),
             key::DOWN => at.map_or(0, |i| i.saturating_add(cols)),
             key::LEFT if self.view == ViewMode::Grid => at.map_or(0, |i| i.saturating_sub(1)),
-            key::RIGHT if self.view == ViewMode::Grid => at.map_or(0, |i| i + 1),
+            key::RIGHT if self.view == ViewMode::Grid => at.map_or(0, |i| i.saturating_add(1)),
             key::LEFT if self.view == ViewMode::Columns => return self.go_up(),
             key::RIGHT if self.view == ViewMode::Columns => {
                 if self.tab().current().is_some_and(|v| v.entry.stat.kind == Kind::Dir) {
@@ -942,21 +1240,16 @@ impl Files {
                 return;
             }
             key::PAGE_UP => at.map_or(0, |i| i.saturating_sub(step)),
-            key::PAGE_DOWN => at.map_or(0, |i| i + step),
+            key::PAGE_DOWN => at.map_or(last, |i| i.saturating_add(step)),
             key::HOME => 0,
             key::END => last,
             key::ENTER => return self.open_selected(),
             key::BACKSPACE => return self.go_up(),
-            key::F2 => {
-                return self.rename();
-            }
+            key::F2 => return self.rename(),
             F3 => return self.toggle_split(),
             F5 => return self.refresh_both(None),
-            key::DELETE => {
-                return self.ask_delete(k.shift());
-            }
+            key::DELETE => return self.ask_delete(k.shift()),
             _ => {
-                // A letter goes to the next name that begins with it.
                 let Some(c) = k.typed().filter(|c| *c != ' ') else { return };
                 let starts = |i: &usize| tab.items[*i].entry.name.to_lowercase().starts_with(c.to_ascii_lowercase());
                 let from = at.map_or(0, |i| i + 1);
@@ -981,14 +1274,18 @@ impl Files {
 
     fn open_search(&mut self) {
         self.search_open = true;
-        self.search_focus = true;
+        self.want_search_focus = true;
+        self.keep_search_focus = true;
         self.editing_address = false;
         self.search_field = Field::holding(&self.tab().search, false);
     }
 
     fn close_search(&mut self) {
         self.tab_mut().search.clear();
-        self.sync_search();
+        self.search_field = Field::default();
+        self.search_open = false;
+        self.want_search_focus = false;
+        self.keep_search_focus = false;
         self.rebuild_all();
     }
 
@@ -1006,8 +1303,14 @@ impl Files {
         if let Some(parent_path) = hit.parent_clicked {
             self.navigate_active(&parent_path);
         }
+        if let Some(empty_act) = hit.empty_act {
+            match empty_act {
+                EmptyAct::ClearSearch => self.close_search(),
+                EmptyAct::GoHome => self.navigate_active("/Documents"),
+                EmptyAct::NewFolder => self.run_tool_act(ToolAct::NewFolder),
+            }
+        }
         if hit.nothing || hit.clicked.is_some() {
-            self.search_focus = false;
             self.editing_address = false;
         }
         if hit.nothing {
@@ -1028,122 +1331,6 @@ impl Files {
         open
     }
 
-    /// Buttons in as many rows as they need.
-    fn draw_toolbar(&mut self, ui: &mut Ui, area: &mut Rect) {
-        let tab = self.tab();
-        let some = !tab.selected.is_empty();
-        let one = tab.selected.len() == 1;
-        let mut items = Vec::new();
-        if tab.is_trash() {
-            items.push((Act::Restore, "Restore", some));
-            items.push((Act::Delete, "Delete", some));
-            items.push((Act::EmptyTrash, "Empty Trash", !tab.items.is_empty()));
-        } else {
-            items.push((Act::NewFolder, "New folder", true));
-            items.push((Act::NewFile, "New file", true));
-            items.push((Act::Rename, "Rename", one));
-            items.push((Act::Copy, "Copy", some));
-            items.push((Act::Cut, "Cut", some));
-            items.push((Act::Paste, "Paste", true));
-            items.push((Act::Delete, "Delete", some));
-            items.push((Act::Compress, "Zip", some && self.helper.is_none()));
-            if self.split {
-                items.push((Act::CopyAcross, "Copy across", some));
-                items.push((Act::MoveAcross, "Move across", some));
-            }
-            if env::link().is_some() {
-                items.push((Act::Send, "Send", one && self.helper.is_none()));
-            }
-        }
-        const H: i32 = 27;
-        const VIEW_W: i32 = 30;
-        let views = [ViewMode::List, ViewMode::Grid, ViewMode::Columns];
-        let mut switches = vec![("Hidden", self.order.hidden), ("Split", self.split), ("Preview", self.show_inspector)];
-        if ui.area.w < WIDE {
-            switches.truncate(1); // No room for the others.
-        }
-        let width = |text: &str| Font::Ui.width(text) + 16;
-        let right_w = 3 * (VIEW_W + 4) + switches.iter().map(|s| width(s.0) + 4).sum::<i32>();
-        let left_w: i32 = items.iter().map(|i| width(i.1) + 5).sum();
-
-        // Where everything goes, before anything is drawn.
-        let left = area.x + 8;
-        let mut at = (left, area.y + 5);
-        let mut place = |w: i32| {
-            if at.0 + w > area.right() - 8 && at.0 > left {
-                at = (left, at.1 + H + 5);
-            }
-            let r = Rect::new(at.0, at.1, w, H);
-            at.0 += w + 5;
-            r
-        };
-        let buttons: Vec<Rect> = items.iter().map(|i| place(width(i.1))).collect();
-        if left_w + right_w + 24 <= area.w {
-            at.0 = area.right() - 4 - right_w;
-        } else if at.0 + right_w > area.right() - 4 {
-            at = (left, at.1 + H + 5);
-        }
-        let mut place = |w: i32| {
-            if at.0 + w > area.right() - 4 && at.0 > left {
-                at = (left, at.1 + H + 5);
-            }
-            let r = Rect::new(at.0, at.1, w, H);
-            at.0 += w + 4;
-            r
-        };
-        let view_buttons = views.map(|_| place(VIEW_W));
-        let switch_buttons: Vec<Rect> = switches.iter().map(|s| place(width(s.0))).collect();
-
-        let t = ui.theme;
-        let bar = area.cut_top(at.1 + H + 6 - area.y);
-        ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.border);
-        let mut chosen = None;
-        for ((act, label, enabled), r) in items.into_iter().zip(buttons) {
-            if ui.button(r, label, enabled) {
-                chosen = Some(act);
-            }
-        }
-        for (mode, r) in views.into_iter().zip(view_buttons) {
-            let active = self.view == mode;
-            if views::pill(ui, r, "", active) {
-                self.view = mode;
-            }
-            icons::view(&mut ui.canvas, r, mode, if active { t.accent } else { t.muted });
-        }
-        for (i, ((label, active), r)) in switches.into_iter().zip(switch_buttons).enumerate() {
-            if views::pill(ui, r, label, active) {
-                chosen = Some([Act::Hidden, Act::Split, Act::Preview][i]);
-            }
-        }
-        if let Some(act) = chosen {
-            self.act(act);
-        }
-    }
-
-    fn act(&mut self, act: Act) {
-        match act {
-            Act::NewFolder => self.dialog = Some(Dialog::NewFolder(Field::new("New folder"))),
-            Act::NewFile => self.dialog = Some(Dialog::NewFile(Field::new("New file.txt"))),
-            Act::Rename => self.rename(),
-            Act::Copy => self.put_on_clipboard(COPY),
-            Act::Cut => self.put_on_clipboard(CUT),
-            Act::Paste => self.paste(),
-            Act::Delete => self.ask_delete(false),
-            Act::CopyAcross => self.copy_or_move_to_other(false),
-            Act::MoveAcross => self.copy_or_move_to_other(true),
-            Act::Send => self.send(),
-            Act::Compress => self.compress(),
-            Act::Restore => self.restore_selected(),
-            Act::EmptyTrash => self.dialog = Some(Dialog::EmptyTrash),
-            Act::Hidden => {
-                self.order.hidden = !self.order.hidden;
-                self.refresh_both(None);
-            }
-            Act::Split => self.toggle_split(),
-            Act::Preview => self.show_inspector = !self.show_inspector,
-        }
-    }
-
     fn ask_delete(&mut self, forever: bool) {
         let paths = self.tab().selected_paths();
         if !paths.is_empty() {
@@ -1160,25 +1347,12 @@ struct Helper {
     makes: Option<String>,
 }
 
-/// What the buttons of the toolbar do.
-#[derive(Clone, Copy)]
-enum Act {
-    NewFolder,
-    NewFile,
-    Rename,
-    Copy,
-    Cut,
-    Paste,
-    Delete,
-    CopyAcross,
-    MoveAcross,
-    Send,
-    Compress,
-    Restore,
-    EmptyTrash,
-    Hidden,
-    Split,
-    Preview,
+fn validate_name(name: &str) -> Option<String> {
+    if name.contains('/') || name == "." || name == ".." {
+        Some(format!("\"{name}\" cannot be used as a file name."))
+    } else {
+        None
+    }
 }
 
 /// Names in the trash, and where they were.
@@ -1195,15 +1369,23 @@ fn save_origins(origins: &[(String, String)]) {
     let _ = trees::save(ORIGINS, text.as_bytes());
 }
 
-fn free(path: &str) -> Outcome {
-    match files::stat(path) {
-        Ok(_) => Err(format!("{} already exists here", file_name(path))),
-        Err(_) => Ok(()),
+/// Moves it to the Trash, and remembers where it was.
+fn put_in_trash(from: &str) -> Outcome {
+    if files::stat(TRASH_DIR).is_err() {
+        say(TRASH_DIR, files::make_folder(TRASH_DIR))?;
     }
+    let to = trees::free_name(from, TRASH_DIR);
+    move_to(from, &to)?;
+    let mut origins = origins();
+    origins.push((file_name(&to).into(), from.into()));
+    save_origins(&origins);
+    Ok(())
 }
 
 fn move_to(from: &str, to: &str) -> Outcome {
-    free(to)?;
+    if files::stat(to).is_ok() {
+        return Err(format!("{} already exists here.", file_name(to)));
+    }
     say(from, files::rename(from, to))
 }
 
@@ -1217,7 +1399,11 @@ impl App for Files {
         match (ended_child(sender, data), data.split_first()) {
             (Some((ended, status)), _) if ended == helper.pid => {
                 let said = helper.said.trim();
-                let said: String = said.strip_prefix(helper.name).and_then(|s| s.strip_prefix(": ")).unwrap_or(said).into();
+                let said: String = said
+                    .strip_prefix(helper.name)
+                    .and_then(|s| s.strip_prefix(": "))
+                    .unwrap_or(said)
+                    .into();
                 let makes = helper.makes.take();
                 self.helper = None;
                 if makes.is_some() {
@@ -1243,118 +1429,161 @@ impl App for Files {
             }
         }
 
-        let mut area = ui.area;
-
-        // 1. Multi-tab bar
-        if let Some(act) = views::draw_tab_bar(ui, &mut area, &self.tabs, self.active_tab) {
-            match act {
-                TabBarAction::Switch(i) => self.switch_tab(i),
-                TabBarAction::Close(i) => self.close_tab(i),
-                TabBarAction::NewTab => self.new_tab(None),
+        // Open More menu runs before controls so clicks and keys never leak behind it.
+        if self.more_open && self.dialog.is_none() {
+            let (menu_items, menu_acts) = self.build_more_menu();
+            let anchor = (self.toolbar_memo.more_r.right(), self.toolbar_memo.more_r.bottom() + 4);
+            if let Some(pick) = ui.menu(anchor, &menu_items) {
+                self.more_open = false;
+                if let Some(idx) = pick {
+                    if let Some(&act) = menu_acts.get(idx) {
+                        self.run_menu_act(act);
+                    }
+                }
             }
         }
 
-        // 2. Navigation / Breadcrumb / Address / Search bar
-        let cur_folder = self.tab().folder.clone();
+        let mut area = ui.area;
+
+        // 1. Tab bar only when more than one tab is open (Finder-style calm single-tab look).
+        if self.tabs.len() > 1 {
+            let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
+            if let Some(act) = ui.tabs(&mut area, &titles, self.active_tab) {
+                match act {
+                    TabAction::Show(i) => self.switch_tab(i),
+                    TabAction::Close(i) => self.close_tab(i),
+                    TabAction::New => self.new_tab(None),
+                }
+            }
+        }
+
+        // 2. Single unified toolbar.
         let narrow = ui.area.w < WIDE;
         if narrow && self.split {
             self.toggle_split();
         }
-        let can_back = !self.tab().back.is_empty();
-        let can_forward = !self.tab().forward.is_empty();
-        let can_up = cur_folder != "/";
-        let search_rec = self.tab().search_recursive;
+        let cur_folder = self.tab().folder.clone();
+        let prev_search_empty = self.search_field.text.trim().is_empty();
         let prev_search = self.search_field.text.clone();
-
-        if let Some(nav) = views::draw_nav_bar(
-            ui,
-            &mut area,
-            &cur_folder,
-            can_back,
-            can_forward,
-            can_up,
+        let tb_state = ToolbarState {
+            folder: &cur_folder,
+            can_back: !self.tab().back.is_empty(),
+            can_forward: !self.tab().forward.is_empty(),
+            can_up: cur_folder != "/",
             narrow,
-            self.bookmarks.contains(&cur_folder),
-            self.editing_address,
-            &mut self.address_field,
-            self.search_open,
-            self.search_focus,
-            &mut self.search_field,
-            search_rec,
-        ) {
-            match nav {
-                NavAction::Back => self.go_back(),
-                NavAction::Forward => self.go_forward(),
-                NavAction::Up => self.go_up(),
-                NavAction::Refresh => self.refresh_both(None),
-                NavAction::Navigate(p) => self.navigate_active(&p),
-                NavAction::EditAddress => {
-                    self.editing_address = true;
-                    self.address_field = Field::new(&cur_folder);
-                }
-                NavAction::SubmitAddress => {
-                    let typed = self.address_field.text.clone();
-                    self.navigate_active(&typed);
-                }
-                NavAction::ToggleSearch => {
-                    if self.search_open {
-                        self.close_search();
-                    } else {
-                        self.open_search();
-                    }
-                }
-                NavAction::FocusSearch => {
-                    self.search_focus = true;
-                    self.editing_address = false;
-                }
-                NavAction::Places => self.places_open = !self.places_open,
-                NavAction::Pin => self.toggle_bookmark(),
-                NavAction::ToggleRecursive => {
-                    self.tab_mut().search_recursive = !self.tab().search_recursive;
-                    self.rebuild_all();
-                }
-                NavAction::ClearSearch => {
-                    self.search_field.text.clear();
-                    self.tab_mut().search.clear();
-                    self.rebuild_all();
-                }
+            is_trash: self.tab().is_trash(),
+            trash_non_empty: !self.tab().items.is_empty(),
+            pinned: self.bookmarks.contains(&cur_folder),
+            has_sel: !self.tab().selected.is_empty(),
+            one_sel: self.tab().selected.len() == 1,
+            busy_helper: self.helper.is_some(),
+            has_link: env::link().is_some(),
+            view: self.view,
+            show_inspector: self.show_inspector,
+            split: self.split,
+            show_hidden: self.order.hidden,
+            editing_address: self.editing_address,
+            search_open: self.search_open || !self.tab().search.is_empty(),
+            more_open: self.more_open,
+            want_search_focus: self.want_search_focus,
+            keep_search_focus: self.keep_search_focus,
+            last_search_r: self.last_search_r,
+        };
+        let out = views::draw_toolbar(ui, &mut area, &tb_state, &mut self.address_field, &mut self.search_field);
+        self.toolbar_memo = ToolbarMemo {
+            more_r: out.more_r,
+            shown_sel: out.shown_sel,
+            compact_nav: out.compact_nav,
+            compact_tools: out.compact_tools,
+            inline_search: out.inline_search,
+        };
+        let mut search_r = out.search_r;
+        let mut search_changed = out.search_changed;
+        let mut search_had_focus = out.search_had_focus;
+        if let Some(p) = out.navigate {
+            self.navigate_active(&p);
+        }
+        if let Some(act) = out.act {
+            self.run_tool_act(act);
+        }
+
+        // 3. Optional search strip (shown only while searching, or on narrow windows when toggled).
+        let show_search_strip = self.search_open || !self.tab().search.is_empty();
+        if show_search_strip {
+            let rec = self.tab().search_recursive;
+            let count_now = self.tab().items.len();
+            let strip = views::draw_search_strip(
+                ui,
+                &mut area,
+                out.inline_search,
+                &mut self.search_field,
+                rec,
+                count_now,
+                self.want_search_focus,
+                self.keep_search_focus,
+                self.last_search_r,
+            );
+            if !out.inline_search {
+                search_r = strip.search_r;
+                search_changed = strip.search_changed;
+                search_had_focus = strip.search_had_focus;
+            }
+            if let Some(r) = strip.set_recursive {
+                self.tab_mut().search_recursive = r;
+                self.rebuild_all();
             }
         }
 
-        // Sync live search typing
-        if self.search_open && self.search_field.text != prev_search {
+        if !search_r.is_empty() {
+            self.last_search_r = search_r;
+            self.keep_search_focus = ui.is_search_focused(search_r);
+            self.want_search_focus = false;
+        }
+
+        // Sync live search typing (and keep the search strip visible when non-empty).
+        if search_changed || self.search_field.text != prev_search {
             self.tab_mut().search = self.search_field.text.clone();
+            if !self.search_field.text.is_empty() {
+                self.search_open = true;
+            }
             self.rebuild_all();
         }
 
-        // 3. Action toolbar + View toggles
-        self.draw_toolbar(ui, &mut area);
-
-        // 4. Bottom status bar
-        let status_r = area.cut_bottom(26);
+        // 4. Quiet bottom status bar (protects lower rounded corners too).
+        let status_r = area.cut_bottom(STATUS_H);
 
         if self.choose {
-            let row = area.cut_bottom(46);
+            let row = area.cut_bottom(48);
             ui.canvas.fill(row, ui.theme.sidebar);
-            ui.canvas.fill(Rect::new(row.x, row.y, row.w, 1), ui.theme.border);
+            ui.canvas.fill(Rect::new(row.x, row.y, row.w, 1), ui.theme.line);
             let is_file = self.tab().current().is_some_and(|i| i.entry.stat.kind != Kind::Dir);
-            let yes = Rect::new(row.right() - 104, row.y + 8, 94, 30);
-            let no = Rect::new(yes.x - 100, yes.y, 94, 30);
-            ui.canvas.label(Rect::new(row.x + 12, row.y, no.x - row.x - 20, row.h), "Choose a file for the other app", Font::Ui, ui.theme.text);
-            let escape = ui.key().is_some_and(|k| k.code == key::ESC) && !self.search_open && !self.editing_address;
+            let yes = Rect::new(row.right() - 104, row.y + 8, 92, 32);
+            let no = Rect::new(yes.x - 100, yes.y, 92, 32);
+            ui.canvas.label(
+                Rect::new(row.x + 16, row.y, (no.x - row.x - 24).max(0), row.h),
+                "Choose a file for the other app",
+                Font::Ui,
+                ui.theme.text,
+            );
+            let escape = ui.key().is_some_and(|k| k.code == key::ESC) && !search_had_focus && !self.editing_address;
             self.done |= ui.button(no, "Cancel", true) || escape;
-            if ui.button(yes, "Choose", is_file) {
-                self.open_selected();
+            if is_file {
+                if ui.main_button(yes, "Choose", ui.theme.button) {
+                    self.open_selected();
+                }
+            } else {
+                ui.button(yes, "Choose", false);
             }
         }
 
-        // 5. Optional Sidebar (auto-hidden on narrow widths)
+        // 5. Sidebar (auto-hidden on narrow widths).
         let use_sidebar = self.show_sidebar && !narrow;
         self.places_open &= narrow;
+        let sidebar_w = if ui.area.w >= 1100 { SIDEBAR_WIDE_W } else { SIDEBAR_W };
         let sidebar_r = if use_sidebar {
-            let r = Rect::new(area.x, area.y, SIDEBAR_W, area.h);
-            area.x += SIDEBAR_W;
-            area.w -= SIDEBAR_W;
+            let r = Rect::new(area.x, area.y, sidebar_w, area.h);
+            area.x += sidebar_w;
+            area.w = (area.w - sidebar_w).max(0);
             Some(r)
         } else {
             self.places_open.then_some(area)
@@ -1374,27 +1603,28 @@ impl App for Files {
             }
         }
 
-        // 6. Optional Inspector / Preview pane (skipped in Columns mode which includes preview)
+        // 6. Optional Inspector / Preview pane (Columns view includes it inline).
         let use_inspector = self.show_inspector && self.view != ViewMode::Columns && area.w >= 460;
         let inspector_r = if use_inspector {
-            let w = INSPECTOR_W.min(area.w / 3);
+            let base = if ui.area.w >= 1100 { INSPECTOR_WIDE_W } else { INSPECTOR_W };
+            let w = base.min(area.w / 3);
             let r = Rect::new(area.right() - w, area.y, w, area.h);
-            area.w -= w;
+            area.w = (area.w - w).max(0);
             Some(r)
         } else {
             None
         };
 
-        // 7. File view area (Single pane or Dolphin-style Dual-Pane Split)
+        // 7. File view area (single pane or dual-pane split).
         let mut open = false;
         let (order, view) = (self.order, self.view);
         if self.places_open {
-            // They take the whole place.
+            // Places fill the pane on narrow screens.
         } else if self.split {
             let half = area.w / 2;
-            let left_r = Rect::new(area.x, area.y, half - 1, area.h);
-            let right_r = Rect::new(area.x + half + 1, area.y, area.w - half - 1, area.h);
-            ui.canvas.fill(Rect::new(area.x + half - 1, area.y, 2, area.h), ui.theme.border);
+            let left_r = Rect::new(area.x, area.y, (half - 1).max(0), area.h);
+            let right_r = Rect::new(area.x + half, area.y, (area.w - half).max(0), area.h);
+            ui.canvas.fill(Rect::new(area.x + half - 1, area.y, 1, area.h), ui.theme.line);
 
             if ui.pressed(left_r).is_some() {
                 self.focus_pane(false);
@@ -1420,11 +1650,10 @@ impl App for Files {
                 open |= self.handle_view_hit(right_hit, ui);
             }
         } else {
-            let focus = true;
             let hit = match view {
-                ViewMode::List => views::draw_list_view(ui, area, &mut self.tabs[self.active_tab], order, focus),
-                ViewMode::Grid => views::draw_grid_view(ui, area, &mut self.tabs[self.active_tab], focus),
-                ViewMode::Columns => views::draw_columns_view(ui, area, &mut self.tabs[self.active_tab], focus),
+                ViewMode::List => views::draw_list_view(ui, area, &mut self.tabs[self.active_tab], order, true),
+                ViewMode::Grid => views::draw_grid_view(ui, area, &mut self.tabs[self.active_tab], true),
+                ViewMode::Columns => views::draw_columns_view(ui, area, &mut self.tabs[self.active_tab], true),
             };
             open |= self.handle_view_hit(hit, ui);
         }
@@ -1433,11 +1662,12 @@ impl App for Files {
             views::draw_inspector(ui, ir, self.tab());
         }
 
-        let free_bytes = self.total_bytes.saturating_sub(self.used_bytes);
-        let right_info = format!("{} free", ui::size(free_bytes));
-        views::draw_status_bar(ui, status_r, &self.status, &right_info);
+        // Only repeat free disk space in the status bar when the sidebar storage meter is hidden.
+        let free_text = (!use_sidebar && self.total_bytes > 0)
+            .then(|| format!("{} free", ui::size(self.total_bytes.saturating_sub(self.used_bytes))));
+        views::draw_status_bar(ui, status_r, &self.status, free_text.as_deref());
 
-        self.keyboard(ui);
+        self.keyboard(ui, search_had_focus, prev_search_empty);
         if open {
             self.open_selected();
         }

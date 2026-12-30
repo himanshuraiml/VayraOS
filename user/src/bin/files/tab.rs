@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use vayra_user::files::{self, file_name, join, Entry, Kind};
+use vayra_user::pictures;
 use vayra_user::trees::say;
 
 pub const TRASH_DIR: &str = "/.Trash";
@@ -42,6 +43,7 @@ pub enum ViewMode {
 pub enum FileKind {
     Dir,
     Text,
+    Pdf,
     Code,
     Audio,
     Film,
@@ -61,7 +63,8 @@ impl FileKind {
 
     pub fn of_name(name: &str) -> Self {
         match extension_lower(name).as_str() {
-            "txt" | "md" | "rtf" | "log" | "csv" | "doc" | "pdf" | "html" | "htm" => Self::Text,
+            "pdf" => Self::Pdf,
+            "txt" | "md" | "rtf" | "log" | "csv" | "doc" | "html" | "htm" => Self::Text,
             "rs" | "c" | "h" | "cpp" | "py" | "js" | "ts" | "sh" | "css" | "xml" | "asm" | "s" => {
                 Self::Code
             }
@@ -78,10 +81,11 @@ impl FileKind {
         match self {
             Self::Dir => 0x38_BDF8,
             Self::Text => 0x60_A5FA,
-            Self::Code => 0xA7_8BFA,
-            Self::Audio => 0xF4_72B6,
-            Self::Film => 0xF8_7171,
-            Self::Image => 0x34_D399,
+            Self::Pdf => 0xF8_7171,
+            Self::Code => 0x81_8C_F8,
+            Self::Audio => 0xFB_7185,
+            Self::Film => 0xA7_8BFA,
+            Self::Image => 0x2D_D4BF,
             Self::Archive => 0xFB_BF24,
             Self::Config => 0xFB_923C,
             Self::Data => 0x94_A3B8,
@@ -118,9 +122,7 @@ pub fn count(n: usize, what: &str) -> String {
 
 pub fn extension(name: &str) -> &str {
     match name.rfind('.') {
-        Some(dot) if dot > 0 && dot + 1 < name.len() => {
-            &name[dot + 1..]
-        }
+        Some(dot) if dot > 0 && dot + 1 < name.len() => &name[dot + 1..],
         _ => "",
     }
 }
@@ -247,8 +249,7 @@ impl Tab {
             .iter()
             .filter_map(|&i| self.items.get(i))
             .filter(|v| v.entry.stat.kind == Kind::File)
-            .map(|v| v.entry.stat.size)
-            .sum()
+            .fold(0u64, |sum, v| sum.saturating_add(v.entry.stat.size))
     }
 
     pub fn select_only(&mut self, index: Option<usize>) {
@@ -305,12 +306,7 @@ impl Tab {
         self.refresh_preview();
     }
 
-    pub fn navigate(
-        &mut self,
-        path: &str,
-        push_history: bool,
-        order: Order
-    ) -> Result<(), String> {
+    pub fn navigate(&mut self, path: &str, push_history: bool, order: Order) -> Result<(), String> {
         let target = files::full_path(path);
         let entries = say(&target, files::list(&target))?;
         if push_history && !self.folder.is_empty() && self.folder != target {
@@ -333,10 +329,7 @@ impl Tab {
         Ok(())
     }
 
-    pub fn go_back(
-        &mut self,
-        order: Order
-    ) -> Option<Result<(), String>> {
+    pub fn go_back(&mut self, order: Order) -> Option<Result<(), String>> {
         let prev = self.back.pop()?;
         let cur = self.folder.clone();
         match self.navigate(&prev, false, order) {
@@ -351,10 +344,7 @@ impl Tab {
         }
     }
 
-    pub fn go_forward(
-        &mut self,
-        order: Order
-    ) -> Option<Result<(), String>> {
+    pub fn go_forward(&mut self, order: Order) -> Option<Result<(), String>> {
         let next = self.forward.pop()?;
         let cur = self.folder.clone();
         match self.navigate(&next, false, order) {
@@ -369,11 +359,7 @@ impl Tab {
         }
     }
 
-    pub fn refresh(
-        &mut self,
-        select_name: Option<&str>,
-        order: Order
-    ) {
+    pub fn refresh(&mut self, select_name: Option<&str>, order: Order) {
         let before = self.cursor;
         match files::list(&self.folder) {
             Ok(entries) => {
@@ -504,17 +490,17 @@ impl Tab {
         }
         let is_dir = item.entry.stat.kind == Kind::Dir;
         if is_dir {
-            let mut file_count = 0;
-            let mut dir_count = 0;
+            let mut file_count = 0usize;
+            let mut dir_count = 0usize;
             let mut total_size = 0u64;
             let mut lines = Vec::new();
             if let Ok(entries) = files::list(&path) {
                 for e in &entries {
                     if e.stat.kind == Kind::Dir {
-                        dir_count += 1;
+                        dir_count = dir_count.saturating_add(1);
                     } else {
-                        file_count += 1;
-                        total_size += e.stat.size;
+                        file_count = file_count.saturating_add(1);
+                        total_size = total_size.saturating_add(e.stat.size);
                     }
                     if lines.len() < 12 {
                         let suffix = if e.stat.kind == Kind::Dir { "/" } else { "" };
@@ -528,7 +514,7 @@ impl Tab {
                 total_size,
                 file_count,
                 dir_count,
-                truncated: file_count + dir_count > lines.len(),
+                truncated: file_count.saturating_add(dir_count) > lines.len(),
                 lines,
                 is_binary: false,
             });
@@ -536,11 +522,12 @@ impl Tab {
         }
 
         let size = item.entry.stat.size;
+        let is_img = pictures::is_picture(&item.entry.name);
         let data = files::read(&path, 0).unwrap_or_default();
         let is_binary = data.iter().take(512).any(|&b| b == 0);
         let mut lines = Vec::new();
         let mut truncated = size > data.len() as u64;
-        if !is_binary && !data.is_empty() {
+        if !is_binary && !is_img && !data.is_empty() {
             let text = String::from_utf8_lossy(&data);
             for line in text.lines() {
                 if lines.len() >= 24 {
@@ -578,7 +565,7 @@ fn search_dir(
     }
     let Ok(entries) = files::list(dir) else { return };
     for e in entries {
-        *seen += 1;
+        *seen = seen.saturating_add(1);
         if out.len() >= MAX_SEARCH_RESULTS || *seen > MAX_SEARCHED {
             return;
         }
@@ -619,16 +606,16 @@ pub fn measure_path(path: &str) -> (u64, usize, usize, bool) {
     let mut capped = false;
     let mut stack = alloc::vec![String::from(path)];
     while let Some(cur) = stack.pop() {
-        if files_n + dirs_n >= MAX_SIZE_WALK_ITEMS {
+        if files_n.saturating_add(dirs_n) >= MAX_SIZE_WALK_ITEMS {
             capped = true;
             break;
         }
         let Ok(st) = files::stat(&cur) else { continue };
         if st.kind == Kind::File {
-            size += st.size;
-            files_n += 1;
+            size = size.saturating_add(st.size);
+            files_n = files_n.saturating_add(1);
         } else {
-            dirs_n += (cur != path) as usize;
+            dirs_n = dirs_n.saturating_add((cur != path) as usize);
             if let Ok(list) = files::list(&cur) {
                 for e in list {
                     stack.push(join(&cur, &e.name));
