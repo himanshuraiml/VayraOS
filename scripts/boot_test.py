@@ -6775,6 +6775,33 @@ def screens(tmp, start):
             yield f"{size}: a large window", large != before
 
 
+def gallery(tmp, start):
+    """Every app in a dark and a light theme, to look at (with SCREENSHOTS)."""
+    disk = new_disk(tmp, 32)
+    with start(disk, tmp, kind=Desktop) as s:
+        s.prompt()
+        for name in ["Projects", "Photos", "Letters"]:
+            s.run(f"mkdir /Documents/{name}")
+        s.run("echo Milk, bread and tea > /Documents/shopping.txt; echo '# Notes' > /Documents/notes.md")
+        s.run("echo theme=Midnight > /System/settings; sync")
+    for theme in ["Midnight", "Daylight"]:
+        look = lambda name: s.settle(f"gallery-{theme}-{name}")
+        with start(disk, tmp, kind=Desktop) as s:
+            s.prompt()
+            s.wait_for_desktop()
+            look("desktop")
+            s.press("meta_l")
+            look("launcher")
+            s.press("esc")
+            for app in APPS[1:]:
+                s.open(app)
+                look(app)
+                yield f"{app} is open", app in s.run("ps")
+                s.press("alt", "f4")
+                s.running(app, 0)
+            s.run("echo theme=Daylight > /System/settings; sync")
+
+
 def selftest_desktop():
     with tempfile.TemporaryDirectory() as tmp:
         log = boot(test_kernel, DONE, cpus=4, disk=new_disk(tmp, 16))
@@ -6830,6 +6857,7 @@ if __name__ == "__main__":
         "login": (storage, "password, lock screen and encrypted disk", login),
         "power-off": (storage, "shutting down and restarting", turning_off),
         "screens": (storage, "small and large screens", screens),
+        "gallery": (storage, "every app in a dark and a light theme", gallery),
         "link": (storage, "pairing two devices and sending files", link_devices, 3),
         "link-strangers": (storage, "strangers on the network", link_strangers, 3),
         "link-restarts": (storage, "finding the other device again", link_restarts, 2),
