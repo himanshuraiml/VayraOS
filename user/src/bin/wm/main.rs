@@ -247,6 +247,9 @@ pub struct Desktop {
     focus: bool,
     night_light: bool,
     brightness: i32,
+    settings_net: Option<(Cap, u64)>,
+    settings_prefs: Option<(u64, Cap)>,
+    sent_prefs: (i32, bool, bool, i32, bool, i32, i32),
     bar_hover: Option<BarItem>,
     dock_hover: Option<usize>,
     traffic_hover: Option<u64>,
@@ -433,6 +436,9 @@ fn run() -> Result<u32, String> {
         focus: false,
         night_light: false,
         brightness: 100,
+        settings_net: None,
+        settings_prefs: None,
+        sent_prefs: (100, false, false, 0, false, 0, 0),
         bar_hover: None,
         dock_hover: None,
         traffic_hover: None,
@@ -527,6 +533,12 @@ fn run() -> Result<u32, String> {
             }
         }
         d.control_tick(now);
+        if d.settings_net.as_ref().is_some_and(|(_, since)| now.saturating_sub(*since) >= 5_000) {
+            if let Some((reply, _)) = d.settings_net.take() {
+                let _ = reply.close();
+            }
+        }
+        d.sync_settings_prefs();
         d.panel_tick(now);
         d.menu_tick(now);
         d.launcher_tick(now);
@@ -575,6 +587,9 @@ impl Desktop {
         }
         if let Some(at) = self.control_next_wait(now) {
             until(at);
+        }
+        if let Some((_, since)) = self.settings_net {
+            until(since.saturating_add(5_000).max(now + 100));
         }
         for at in self.windows.iter().filter(|w| w.can_sleep()).filter_map(|w| w.hidden_at) {
             [SHORT_SLEEP_MS, self.sleep_after].map(|ms| at + ms).into_iter().filter(|t| *t > now).for_each(&mut until);
@@ -917,6 +932,11 @@ impl Desktop {
         self.set_menu(false);
         self.windows[i].minimized = false;
         let w = self.windows.remove(i);
+        if self.settings_prefs.is_some_and(|(pid, _)| pid == w.pid) {
+            if let Some((_, cap)) = self.settings_prefs.take() {
+                let _ = cap.close();
+            }
+        }
         self.windows.push(w);
         self.damage_window(self.windows.len() - 1);
         self.damage_bar();
@@ -927,6 +947,11 @@ impl Desktop {
     fn lower(&mut self, i: usize) {
         self.damage_window(i);
         let w = self.windows.remove(i);
+        if self.settings_prefs.is_some_and(|(pid, _)| pid == w.pid) {
+            if let Some((_, cap)) = self.settings_prefs.take() {
+                let _ = cap.close();
+            }
+        }
         self.windows.insert(0, w);
         self.damage_bar();
         self.damage_dock();
@@ -1010,6 +1035,11 @@ impl Desktop {
     fn remove(&mut self, i: usize) {
         self.damage_window(i);
         let w = self.windows.remove(i);
+        if self.settings_prefs.is_some_and(|(pid, _)| pid == w.pid) {
+            if let Some((_, cap)) = self.settings_prefs.take() {
+                let _ = cap.close();
+            }
+        }
         if let Some(events) = w.events {
             let _ = events.close();
         }
@@ -1319,6 +1349,11 @@ impl Desktop {
         }
         if let Some(i) = self.windows.iter().position(|w| w.full).filter(|i| *i != last) {
             let w = self.windows.remove(i);
+        if self.settings_prefs.is_some_and(|(pid, _)| pid == w.pid) {
+            if let Some((_, cap)) = self.settings_prefs.take() {
+                let _ = cap.close();
+            }
+        }
             self.windows.push(w);
             self.screen.add_damage(self.screen.area);
         }
@@ -1435,6 +1470,53 @@ impl Desktop {
                 if self.control.open {
                     self.damage_control();
                 }
+            }
+            (request::BRIGHTNESS, ..) if self.is_app(sender, "Settings") => {
+                self.brightness = a.clamp(30, 100);
+                self.screen.set_color_adjust(self.brightness, self.night_light);
+                if self.control.open {
+                    self.damage_control();
+                }
+            }
+            (request::NIGHT_LIGHT, ..) if self.is_app(sender, "Settings") => {
+                self.night_light = a != 0;
+                self.screen.set_color_adjust(self.brightness, self.night_light);
+                if self.control.open {
+                    self.damage_control();
+                }
+            }
+            (request::FOCUS, ..) if self.is_app(sender, "Settings") => {
+                self.focus = a != 0;
+                self.damage_bar();
+                if self.control.open {
+                    self.damage_control();
+                }
+            }
+            (request::NET_STATUS, .., Some(reply)) if self.is_app(sender, "Settings") => {
+                if env::network().is_none() {
+                    let _ = reply.try_send(b"unavailable");
+                    let _ = reply.close();
+                } else {
+                    if let Some((old, _)) = self.settings_net.replace((reply, time_ms())) {
+                        let _ = old.close();
+                    }
+                    self.ask_net_status(true);
+                    if self.control.net == control::NetState::Unavailable {
+                        if let Some((reply, _)) = self.settings_net.take() {
+                            let _ = reply.try_send(b"unavailable");
+                            let _ = reply.close();
+                        }
+                    }
+                }
+                return None;
+            }
+            (request::WATCH_PREFS, .., Some(reply)) if self.is_app(sender, "Settings") => {
+                if let Some((_, old)) = self.settings_prefs.replace((sender, reply)) {
+                    let _ = old.close();
+                }
+                self.sent_prefs = self.prefs_snapshot();
+                let _ = self.send_prefs(reply);
+                return None;
             }
             (request::KEYBOARD, ..) if self.is_system_app(sender) => {
                 self.keyboard.load();
@@ -1607,6 +1689,10 @@ impl Desktop {
             }
             NET_STATUS => {
                 self.handle_net_status(m);
+                if let Some((reply, _)) = self.settings_net.take() {
+                    let _ = reply.try_send(m);
+                    let _ = reply.close();
+                }
                 if let Some(cap) = from.cap {
                     let _ = cap.close();
                 }
@@ -2305,6 +2391,39 @@ impl Link {
 }
 
 impl Desktop {
+    fn prefs_snapshot(&self) -> (i32, bool, bool, i32, bool, i32, i32) {
+        (
+            self.brightness,
+            self.night_light,
+            self.focus,
+            self.volume,
+            self.muted,
+            self.screen.area.w,
+            self.screen.area.h,
+        )
+    }
+
+    fn send_prefs(&self, reply: Cap) -> Result<(), SysError> {
+        let (b, night, focus, vol, muted, sw, sh) = self.prefs_snapshot();
+        reply.try_send(&encode(0, &[b, night as i32, focus as i32, vol, muted as i32, sw, sh], &[]))
+    }
+
+    fn sync_settings_prefs(&mut self) {
+        let now = self.prefs_snapshot();
+        if now == self.sent_prefs {
+            return;
+        }
+        let Some((_, reply)) = self.settings_prefs else { return };
+        match self.send_prefs(reply) {
+            Ok(()) => self.sent_prefs = now,
+            Err(SysError::Closed) => {
+                self.settings_prefs = None;
+                let _ = reply.close();
+            }
+            Err(_) => {} // Settings is busy: it hears of it with the next event.
+        }
+    }
+
     fn lock_key(&mut self, code: i32) {
         let stroke = self.keyboard.stroke(code);
         let types = !stroke.ctrl() && self.keyboard.all().any(|l| !l.shown(stroke).is_empty());

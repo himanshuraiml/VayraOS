@@ -70,6 +70,16 @@ pub mod request {
     pub const FOLLOW: u8 = 26;
     /// 1 to cover the whole screen, 0 to be a window again.
     pub const FULL: u8 = 27;
+    /// Screen brightness in percent (30 to 100). From Settings.
+    pub const BRIGHTNESS: u8 = 28;
+    /// 1 for Night light on, 0 for off. From Settings.
+    pub const NIGHT_LIGHT: u8 = 29;
+    /// 1 for Focus mode on, 0 for off. From Settings.
+    pub const FOCUS: u8 = 30;
+    /// Asks the desktop to relay `netd`'s `STATUS` reply. Attached: where to reply. From Settings.
+    pub const NET_STATUS: u8 = 31;
+    /// Registers a reply endpoint for live display, focus and sound changes. From Settings.
+    pub const WATCH_PREFS: u8 = 32;
 }
 
 /// From the server to an app.
@@ -141,11 +151,16 @@ pub const DOCK_APPS: usize = 20;
 
 /// Pages of Settings that can be opened by argument (e.g. `settings link`) and searched
 /// from the launcher: `(argument, title, icon, colors, keywords)`.
-pub const SETTINGS_PAGES: [(&str, &str, &str, (u32, u32), &str); 10] = [
+pub const SETTINGS_PAGES: [(&str, &str, &str, (u32, u32), &str); 15] = [
     ("link", "Sutra Link", "phone-link", (0x22_D3EE, 0x08_91B2), "devices phone laptop pair code clipboard"),
+    ("network", "Network", "ethernet", (0x60_A5FA, 0x25_63EB), "ethernet cable ip address router dns internet"),
+    ("wifi", "Wi-Fi", "wifi-off", (0x94_A3B8, 0x47_5569), "wireless wlan internet network"),
+    ("bluetooth", "Bluetooth", "bluetooth", (0x60_A5FA, 0x25_63EB), "wireless headphones speaker pair"),
     ("appearance", "Appearance", "appearance", (0x81_8CF8, 0x4F_46E5), "look theme dark light color"),
     ("wallpaper", "Wallpaper", "wallpaper", (0x38_BDF8, 0x1D_4ED8), "background picture desktop"),
-    ("sound", "Sound", "audio", (0xF4_72B6, 0xDB_2777), "volume loud quiet"),
+    ("display", "Display", "display", (0x60_A5FA, 0x25_63EB), "screen brightness night light resolution size"),
+    ("sound", "Sound", "audio", (0xF4_72B6, 0xDB_2777), "volume loud quiet mute speaker"),
+    ("focus", "Focus", "moon", (0x81_8CF8, 0x4F_46E5), "quiet notifications bell do not disturb"),
     ("password", "Password", "lock", (0x34_D399, 0x05_9669), "lock login encryption security"),
     ("apps", "App Permissions", "capabilities", (0x60_A5FA, 0x25_63EB), "apps access files internet privacy"),
     ("time", "Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour keyboard language layout"),

@@ -453,7 +453,7 @@ impl Desktop {
         match item {
             Item::Ethernet => {
                 self.set_control(false);
-                self.launch("settings", &[], &[]);
+                self.launch("settings", &["network".into()], &[]);
             }
             Item::Link => {
                 self.set_control(false);
