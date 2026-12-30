@@ -1,6 +1,7 @@
 [package]
 name = "vayra_link"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "Pairing and encrypted connection between two VayraOS devices: SPAKE2 and Noise."
 

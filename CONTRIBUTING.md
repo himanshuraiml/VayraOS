@@ -73,5 +73,7 @@ MACHINE=pc python3 scripts/boot_test.py        # the version for Intel and AMD
 
 6. Open a pull request that says what changes, why, and which tests you ran.
 
+By sending a change you agree that it is given under the [Apache License 2.0](LICENSE), like the rest of VayraOS.
+
 New parts of others need a free licence that allows this use (MIT, BSD, Apache 2.0 or similar). Name where they
 come from and keep their licence file. For video formats, read [docs/CODECS.md](docs/CODECS.md) too.

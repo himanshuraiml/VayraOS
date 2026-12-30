@@ -1,6 +1,7 @@
 [package]
 name = "new_os_kernel"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "Minimal bare-metal aarch64 (ARM64) Rust microkernel for VayraOS."
 

@@ -1,0 +1,9 @@
+VayraOS
+Copyright 2026 Himanshu Rai
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository also contains work of others under their own licences, which are
+kept in the folders they apply to. Among them are script/quickjs, video/dav1d,
+video/libvpx, video/h265, opus/libopus, rar/libarchive, pdf/hayro*,
+picture/src/webp and user/fonts.

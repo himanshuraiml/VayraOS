@@ -1,6 +1,7 @@
 [package]
 name = "vayra_loader"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "Starts VayraOS on PCs with UEFI: becomes EFI/BOOT/BOOTX64.EFI."
 

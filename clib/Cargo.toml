@@ -1,6 +1,7 @@
 [package]
 name = "vayra_clib"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "A very small C library, for the free C code that VayraOS uses."
 

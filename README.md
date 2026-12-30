@@ -143,6 +143,14 @@ Building an operating system from scratch is a big, rewarding journey — and we
 
 ---
 
+## Licence
+
+VayraOS is free software under the [Apache License 2.0](LICENSE). Parts made by others keep their own licences, which are in their folders; see [NOTICE](NOTICE).
+
+The images on the Releases page contain no H.264 and H.265, because patents cover them in some countries. Videos in AV1, VP8 and VP9 play. [docs/CODECS.md](docs/CODECS.md) says more.
+
+---
+
 <div align="center">
 
 **Let's build something light, private, and genuinely useful — together.**

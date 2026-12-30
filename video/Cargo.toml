@@ -1,6 +1,7 @@
 [package]
 name = "vayra_video"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "Decodes the pictures of videos: AV1 with dav1d, VP8 and VP9 with libvpx, H.264 and H.265 with rust_h264 and rust_h265."
 

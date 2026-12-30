@@ -1,6 +1,7 @@
 [package]
 name = "vayra_web"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "Turns web pages into things to draw: HTML, a part of CSS, and layout. No scripts."
 

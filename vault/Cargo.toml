@@ -1,6 +1,7 @@
 [package]
 name = "vayra_vault"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 description = "Disk encryption of VayraOS: published algorithms put together, nothing invented."
 
