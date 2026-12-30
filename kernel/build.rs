@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 33] = [
+const APPS: [&str; 35] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
     "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "decoder", "soundd", "play", "music", "video", "view",
-    "archive", "unrar", "setup",
+    "archive", "unrar", "pdf", "pdfread", "setup",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 26] = [
@@ -87,6 +87,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../media/src");
     println!("cargo:rerun-if-changed=../picture/src");
     println!("cargo:rerun-if-changed=../script");
+    println!("cargo:rerun-if-changed=../pdf");
 
     let target_dir = Path::new(&out).join("user-target");
     let target = user_target();

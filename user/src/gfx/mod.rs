@@ -562,6 +562,7 @@ pub enum Icon {
     Videos,
     Pictures,
     Archive,
+    Pdf,
 }
 
 impl Icon {
@@ -579,6 +580,7 @@ impl Icon {
             Icon::Settings => "settings",
             Icon::Pictures => "pictures",
             Icon::Archive => "archive",
+            Icon::Pdf => "document",
         }
     }
 }

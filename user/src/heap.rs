@@ -3,6 +3,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use new_os_abi::syscall::SyscallNumber;
 use new_os_hal::heap::Pools;
@@ -117,6 +118,14 @@ pub(crate) fn reserve_again(start: usize, len: usize) {
     HOLES.lock().add(start, len);
 }
 
+static MOST: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// From now on the heap grows no larger. For programs that read what strangers made: they end
+/// before others have no memory left.
+pub fn limit_heap(bytes: usize) {
+    MOST.store(bytes, Relaxed);
+}
+
 struct UserHeap {
     lock: RawLock,
     pools: UnsafeCell<Pools>,
@@ -146,9 +155,13 @@ unsafe impl GlobalAlloc for UserHeap {
             let Some(wanted) = layout.size().max(MIN_CHUNKS).checked_add(layout.align()) else {
                 return null_mut();
             };
+            let left = MOST.load(Relaxed).saturating_sub(heap.size());
+            if wanted > left {
+                return null_mut();
+            }
             let growth = (heap.size() / 32).clamp(MIN_GROWTH, MAX_GROWTH);
             // Near the end of the memory there may still be room for only what is needed.
-            let mut regions = [growth, MIN_GROWTH, 0].into_iter().map(|least| map_mem(wanted.max(least).next_multiple_of(PAGE)));
+            let mut regions = [growth, MIN_GROWTH, 0].into_iter().map(|least| map_mem(wanted.max(least.min(left)).next_multiple_of(PAGE)));
             let Some(region) = regions.find_map(Result::ok) else {
                 return null_mut();
             };

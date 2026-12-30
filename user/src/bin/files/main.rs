@@ -453,6 +453,7 @@ impl Files {
                 _ if sound::is_sound(&path) => ("music", &[&*path][..]),
                 _ if movie::is_film(&path) => ("video", &[&*path][..]),
                 _ if is_picture(&path) => ("view", &[&*path][..]),
+                _ if path.to_lowercase().ends_with(".pdf") => ("pdf", &[&*path][..]),
                 _ if Format::of(&path).is_some() => ("archive", &[&*path, &*folder][..]),
                 _ => ("edit", &[&*path][..]),
             };

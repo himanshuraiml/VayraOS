@@ -1,0 +1,13 @@
+[package]
+name = "vayra_pdf"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[features]
+default = ["embed-fonts", "embed-cmaps"]
+embed-fonts = ["hayro/embed-fonts"]
+embed-cmaps = ["hayro/embed-cmaps"]
+
+[dependencies]
+hayro = { path = "hayro", default-features = false }

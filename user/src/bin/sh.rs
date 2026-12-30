@@ -21,7 +21,7 @@ Text:    echo  grep  sort  head  tail  wc
 System:  ps  free  df  sync  check  uname  net  service  sleep
 Network: get URL [FILE]   (FILE - shows it)
 Shell:   cd  pwd  clear  history  alias  export  env  help  exit
-Windows: edit FILE   files FOLDER   view PICTURE   notify TEXT
+Windows: edit FILE   files FOLDER   view PICTURE   pdf FILE   notify TEXT
 Demo:    hello  crash
 
 a | b    b reads what a writes     < file   read from a file
@@ -41,7 +41,7 @@ const OWN: [&str; 20] = [
 const PROGRAMS: &[&str] = &[
     "activity", "archive", "browser", "calc", "cat", "check", "cp", "crash", "df", "echo", "edit",
     "files", "free", "get", "grep", "head", "hello", "link", "ls", "mkdir", "music", "mv", "net",
-    "notify", "play", "ps", "rm", "settings", "sh", "sleep", "sort", "sum", "sync", "tail", "tar", "term",
+    "notify", "pdf", "play", "ps", "rm", "settings", "sh", "sleep", "sort", "sum", "sync", "tail", "tar", "term",
     "touch", "uname", "unzip", "video", "view", "wc", "zip",
 ];
 /// Runs whenever somebody starts to type commands.

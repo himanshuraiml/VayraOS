@@ -962,7 +962,7 @@ class Desktop(Shell):
             time.sleep(0.1)
 
 
-APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music", "video", "view", "archive"]
+APPS = ["launcher", "files", "edit", "term", "calc", "activity", "settings", "browser", "music", "video", "view", "archive", "pdf"]
 
 
 def dock_icon(app, w=1280, h=720):
@@ -4126,6 +4126,248 @@ def pictures(tmp, start):
         yield "GIF that moves", all(s.see(lambda p: near(pixel(p, x, y), c), 6) for c in [RED, BLUE, RED])
 
 
+def pdfs(tmp, start):
+    """Opens plain, rotated, password-protected, endless and damaged PDFs from Files."""
+
+    def make_pdf(objects, root=1, extra_trailer=""):
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for i, body in enumerate(objects, 1):
+            if isinstance(body, str):
+                body = body.encode()
+            offsets.append(len(out))
+            out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+        xref = len(out)
+        out += f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode()
+        for off in offsets[1:]:
+            out += f"{off:010d} 00000 n \n".encode()
+        out += f"trailer\n<< /Size {len(offsets)} /Root {root} 0 R {extra_trailer}>>\nstartxref\n{xref}\n%%EOF\n".encode()
+        return bytes(out)
+
+    def stream_obj(extra, data):
+        if isinstance(data, str):
+            data = data.encode()
+        return f"<< {extra} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+    def rc4(key, data):
+        box = list(range(256))
+        j = 0
+        for i in range(256):
+            j = (j + box[i] + key[i % len(key)]) & 255
+            box[i], box[j] = box[j], box[i]
+        i = j = 0
+        out = bytearray()
+        for b in data:
+            i = (i + 1) & 255
+            j = (j + box[i]) & 255
+            box[i], box[j] = box[j], box[i]
+            out.append(b ^ box[(box[i] + box[j]) & 255])
+        return bytes(out)
+
+    def make_three_pages():
+        c1 = stream_obj("", "1 0 0 rg 0 0 200 120 re f")
+        c2 = stream_obj("", "0 1 0 rg 0 0 120 200 re f")
+        c3 = stream_obj("", "0 0 1 rg 0 0 100 100 re f 1 1 0 rg 100 0 100 100 re f")
+        return make_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Contents 6 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 200] /Contents 7 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 8 0 R >>",
+            c1, c2, c3,
+        ])
+
+    def make_endless():
+        # Page 1 calls form XObject /F0 which nests 10 levels deep with 40 calls per level.
+        objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F0 5 0 R >> >> /Contents 16 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 17 0 R >>",
+        ]
+        # Objects 5..14 are forms F0..F9; object 15 is leaf F10.
+        for lvl in range(10):
+            body = b"/F1 Do\n" * 40
+            objs.append(stream_obj(f"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F1 {6 + lvl} 0 R >> >>", body))
+        objs.append(stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"n"))
+        objs.append(stream_obj("", b"/F0 Do"))
+        objs.append(stream_obj("", b"0 1 0 rg 0 0 100 100 re f"))
+        return make_pdf(objs)
+
+    def make_locked(user_pw, owner_pw):
+        pad_bytes = bytes([
+            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+            0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+        ])
+        pad = lambda pw: (pw.encode() + pad_bytes)[:32]
+        perms = (-3904) & 0xffffffff
+        doc_id = b"0123456789abcdef"
+        o_hash = hashlib.md5(pad(owner_pw)).digest()[:5]
+        o_val = rc4(o_hash, pad(user_pw))
+        key = hashlib.md5(pad(user_pw) + o_val + struct.pack("<I", perms) + doc_id).digest()[:5]
+        u_val = rc4(key, pad_bytes)
+        obj_key = hashlib.md5(key + struct.pack("<I", 4)[:3] + b"\x00\x00").digest()[:10]
+        enc = rc4(obj_key, b"0 1 0 rg 0 0 100 100 re f")
+        enc_dict = f"<< /Filter /Standard /V 1 /R 2 /P {perms - (1 << 32)} /O <{o_val.hex().upper()}> /U <{u_val.hex().upper()}> >>"
+        return make_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+            stream_obj("", enc),
+            enc_dict,
+        ], extra_trailer=f"/Encrypt 5 0 R /ID [<{doc_id.hex().upper()}> <{doc_id.hex().upper()}>] ")
+
+    RED, GREEN, BLUE, YELLOW, WHITE = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 255, 255)
+    near = lambda a, b: all(abs(x - y) < 20 for x, y in zip(a, b))
+    files = {
+        "a.pdf": make_three_pages(),
+        "b.PDF": make_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+            stream_obj("", "1 0 0 rg 0 0 100 100 re f"),
+        ]),
+        "c.pdf": make_endless(),
+        "d.pdf": make_locked("open", "owner"),
+        "e.pdf": b"%PDF-1.4 broken garbage not a real pdf",
+        "f.pdf": make_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /I 5 0 R >> >> /Contents 4 0 R >>",
+            stream_obj("", "100 0 0 100 0 0 cm /I Do"),
+            stream_obj("/Type /XObject /Subtype /Image /Width 6800 /Height 6800 /ColorSpace /DeviceGray /BitsPerComponent 1", "x"),
+        ]),
+    }
+    def row(p, y, x0, x1):
+        return [pixel(p, xx, y) for xx in range(x0, x1, 4)]
+
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        site.pages = {f"/{name}": ("application/pdf", data) for name, data in files.items()}
+        s.until("Desktop ready.")
+        for name in files:
+            s.run(f"get {site.plain}/{name} /Documents/{name}")
+        s.open("files")
+        # Open a.pdf with double click on first row in Files.
+        s.click(500, 223, times=2)
+        s.running("pdf")
+        s.running("pdfread")
+        # Display is 1280x720; PDF window (820x560 + 34 title) sits at (185, 54) .. (1005, 648); foot is y=620..648.
+        x, y = 595, 376
+        shows = lambda dx, dy, color, t=10: s.see(lambda p: near(pixel(p, x + dx, y + dy), color), t)
+        foot_band = lambda p: [pixel(p, xx, yy) for yy in range(622, 646, 2) for xx in range(195, 380, 4)]
+        yield "a double click shows page 1 (red)", shows(0, -40, RED)
+        foot_1 = foot_band(s.screenshot())
+
+        s.press("pgdn")
+        yield "Page Down moves forward", shows(0, 0, GREEN) or shows(0, -40, GREEN)
+        s.press("end")
+        yield "End shows page 3 (blue/yellow)", shows(-120, 0, BLUE) and shows(120, 0, YELLOW)
+        foot_3 = foot_band(s.screenshot())
+        yield "foot line changes with page", foot_1 != foot_3
+        s.press("r")
+        yield "Rotate turns two-colour page", shows(0, -120, BLUE) and shows(0, 120, YELLOW)
+        s.press("r")
+        s.press("r")
+        s.press("r")
+        s.press("home")
+        yield "Home returns to page 1", shows(0, -40, RED)
+        s.press("ctrl", "g")
+        time.sleep(0.3)
+        s.keyboard("2\n")
+        yield "Ctrl+G goes to page 2", shows(0, 0, GREEN) or shows(0, -40, GREEN)
+        s.press("equal")
+        s.press("equal")
+        s.settle("pdf-zoomed")
+        yield "zoom keeps page 2 visible", shows(0, 0, GREEN)
+        # Zoom to max and confirm it settles cleanly without spinning endlessly.
+        for _ in range(12):
+            s.press("equal")
+        s.settle("pdf-max")
+        snap_a = s.screenshot()
+        time.sleep(2)
+        snap_b = s.screenshot()
+        yield "max zoom settles without changing", row(snap_a, y, x - 200, x + 200) == row(snap_b, y, x - 200, x + 200)
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+        yield "closing window ends pdfread", "pdfread" not in s.run("ps")
+
+        # Uppercase .PDF opens too.
+        s.click(500, 223 + 34, times=2)
+        s.running("pdf")
+        yield "uppercase .PDF opens", shows(0, 0, RED)
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Endless page 1 (draws nothing, only spends time) followed by good page 2.
+        has_error = lambda p: near(pixel(p, x, 280), WHITE) and any(
+            abs(sum(pixel(p, xx, yy)) // 3 - 0x55) < 20
+            for yy in range(340, 420, 2) for xx in range(460, 730, 2)
+        )
+        # First open: still busy after 5 s, yet answers immediately when jumping to page 2.
+        s.click(500, 223 + 68, times=2)
+        s.running("pdf")
+        time.sleep(5.0)
+        yield "endless page is not given up after 5 s", not has_error(s.screenshot()) and "pdfread" in s.run("ps")
+        s.press("end")
+        yield "good page after endless page shows quickly", shows(0, 0, GREEN, 6)
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Second open: stay on page 1 until the 20 s limit fires (not before 15 s, within 30 s).
+        t_open = time.time()
+        s.click(500, 223 + 68, times=2)
+        s.running("pdf")
+        seen_error = s.see(has_error, 30)
+        elapsed = time.time() - t_open
+        yield f"endless page stops at its time limit ({elapsed:.1f}s)", seen_error and 15 <= elapsed <= 30 and "pdf" in s.run("ps")
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Password-protected PDF: blue Open button (0x2563EB) present before typing, after wrong, gone after right.
+        has_open_button = lambda p: any(
+            near(pixel(p, xx, yy), (0x25, 0x63, 0xEB))
+            for yy in range(280, 460, 4) for xx in range(520, 1000, 4)  # Each new window is further to the right.
+        )
+        s.click(500, 223 + 102, times=2)
+        s.running("pdf")
+        yield "password dialog is shown before typing", s.see(has_open_button, 6)
+        s.keyboard("wrong\n")
+        time.sleep(0.6)
+        yield "wrong password keeps dialog open", has_open_button(s.screenshot()) and not near(pixel(s.screenshot(), x, y), GREEN)
+        s.keyboard("open\n")
+        yield "right password opens encrypted PDF", shows(0, 0, GREEN, 12) and not has_open_button(s.screenshot())
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Damaged PDF shows a message, ends pdfread, and keeps the app running.
+        has_msg = lambda p: any(
+            sum(pixel(p, xx, yy)) // 3 > 90
+            for yy in range(340, 410, 2) for xx in range(440, 760, 4)
+        )
+        s.click(500, 223 + 136, times=2)
+        s.running("pdf")
+        s.see(lambda p: near(pixel(p, 595, 520), pixel(p, 595, 460)) and has_msg(p), 6)  # The window is there.
+        s.running("pdfread", 0)
+        s.settle("pdf-damaged")
+        yield "damaged PDF shows message and ends pdfread", has_msg(s.screenshot()) and re.search(r" pdf$", s.run("ps"), re.M) is not None
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # A picture of a few bytes that needs 45 MB, nearly all there is.
+        s.click(500, 223 + 150, times=2)
+        s.running("pdf")
+        end, free = time.time() + 6, []
+        while time.time() < end:
+            free += [int(kib) for kib in re.findall(r"(\d+) KiB free", s.run("free"))]
+        yield "a picture that wants all memory leaves some for others", free and min(free) > 8 << 10
+        s.open("calc")
+        yield "the viewer is still there", re.search(r" pdf$", s.run("ps"), re.M) is not None
+        s.press("alt", "f4")
+        s.running("calc", 0)
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+
 def archives(tmp, start):
     """Made here and unpacked there, and the other way around."""
     text = b"".join(b"line %d of a text\n" % i for i in range(20000))
@@ -5212,6 +5454,7 @@ if __name__ == "__main__":
         "settings": (storage, "Settings, wallpapers and cursors", settings_pages),
         "file-manager": (storage, "tabs, search and trash of Files", file_manager),
         "pictures": (storage, "the viewer for pictures", pictures),
+        "pdfs": (storage, "the app for PDFs", pdfs),
         "archives": (storage, "zip and tar", archives),
         "rar": (storage, "rar archives", rar_archives),
         "notifications": (storage, "notifications and old clipboards", notifications),
