@@ -671,6 +671,16 @@ impl Ui {
         self.canvas.set_clip(clip);
     }
 
+    /// Gives or removes keyboard focus on a search field drawn with [`Ui::search`].
+    pub fn focus_search(&mut self, r: Option<Rect>) {
+        self.search_focus = r;
+    }
+
+    /// Whether the search field at `r` currently holds keyboard focus.
+    pub fn is_search_focused(&self, r: Rect) -> bool {
+        self.search_focus == Some(r)
+    }
+
     /// Whether the pointer is inside `r`. Registers `r` during drawing so the window is
     /// redrawn only when the pointer moves between registered places.
     pub fn is_over(&mut self, r: Rect) -> bool {
@@ -1465,8 +1475,8 @@ impl Ui {
         }
     }
 
-    /// A field that gets the keyboard. Returns `true` on Enter.
-    pub fn field(&mut self, r: Rect, field: &mut Field) -> bool {
+    /// Handles keyboard input for a single-line field. Returns `true` on Enter.
+    fn field_keys(&mut self, field: &mut Field) -> bool {
         if let Some(k) = self.key() {
             match (k.code, k.shortcut()) {
                 (key::ENTER, _) => return true,
@@ -1483,15 +1493,49 @@ impl Ui {
                 _ => field.key(k),
             }
         }
-        self.draw_field(r, field, true);
         false
+    }
+
+    /// Draws the text, selection and caret of `field` inside `inner` without a frame.
+    fn draw_field_text(&mut self, inner: Rect, field: &Field, active: bool) {
+        let t = self.theme;
+        let text = field.shown();
+        let cur = clamp_boundary(&text, field.cursor);
+        let before = Font::Ui.width(&text[..cur]);
+        let left = inner.x - (before - inner.w + 4).max(0);
+        let y = inner.y + (inner.h - Font::Ui.height()) / 2;
+        let clip = self.canvas.clip();
+        self.canvas.set_clip(inner.inset(-3).intersect(clip));
+        if field.replace && !text.is_empty() {
+            let w = Font::Ui.width(&text);
+            self.canvas.fill(Rect::new(left, y, w, Font::Ui.height()), t.selection);
+        }
+        self.canvas.text(left, y, &text, Font::Ui, t.text);
+        if active {
+            self.canvas.fill(Rect::new(left + before, y, 2, Font::Ui.height()), t.accent);
+        }
+        self.canvas.set_clip(clip);
+    }
+
+    /// An editable single-line field without its own background or outline.
+    pub fn field_bare(&mut self, r: Rect, field: &mut Field) -> bool {
+        let entered = self.field_keys(field);
+        self.cursor(r.intersect(self.canvas.clip()), Cursor::Text);
+        self.typing.0 = true;
+        self.draw_field_text(r, field, true);
+        entered
+    }
+
+    /// A field that gets the keyboard. Returns `true` on Enter.
+    pub fn field(&mut self, r: Rect, field: &mut Field) -> bool {
+        let entered = self.field_keys(field);
+        self.draw_field(r, field, true);
+        entered
     }
 
     /// Draws a field; `active` if it gets the keyboard.
     pub fn draw_field(&mut self, r: Rect, field: &Field, active: bool) {
         let t = self.theme;
-        let text = field.shown();
-        let cur = clamp_boundary(&text, field.cursor);
         let over = self.is_over(r);
         self.cursor(r.intersect(self.canvas.clip()), Cursor::Text);
         self.typing.0 |= active;
@@ -1501,21 +1545,7 @@ impl Ui {
             self.canvas.outline(r.inset(-1), 9, mix(t.accent, t.window, 140));
             self.canvas.outline(r, 8, t.accent);
         }
-        let inner = r.inset(8);
-        let before = Font::Ui.width(&text[..cur]);
-        let left = inner.x - (before - inner.w + 4).max(0);
-        let y = r.y + (r.h - Font::Ui.height()) / 2;
-        let clip = self.canvas.clip();
-        self.canvas.set_clip(inner.inset(-3).intersect(clip));
-        if field.replace {
-            let w = Font::Ui.width(&text);
-            self.canvas.fill(Rect::new(left, y, w, Font::Ui.height()), t.selection);
-        }
-        self.canvas.text(left, y, &text, Font::Ui, t.text);
-        if active {
-            self.canvas.fill(Rect::new(left + before, y, 2, Font::Ui.height()), t.accent);
-        }
-        self.canvas.set_clip(clip);
+        self.draw_field_text(r.inset(8), field, active);
     }
 
     /// Darkens the window and draws a raised card in the middle. Returns the space inside.
