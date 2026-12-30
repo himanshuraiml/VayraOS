@@ -489,23 +489,29 @@ pub(crate) fn extract_fields<'a>(pdf: &'a Pdf, page: &Page<'a>) -> Vec<Field> {
     out
 }
 
-fn is_signed<'a>(pdf: &'a Pdf, acro: &Dict<'a>) -> bool {
+/// Whether the file is signed; `None` if that cannot be told, because not every field could be looked at.
+fn is_signed<'a>(pdf: &'a Pdf, acro: &Dict<'a>) -> Option<bool> {
     if acro.get::<u32>(b"SigFlags").unwrap_or(0) & SIG_FLAG_APPEND_ONLY != 0 {
-        return true;
+        return Some(true);
     }
     let Some(fields) = acro.get::<Array<'_>>(b"Fields") else {
-        return false;
+        return Some(false);
     };
+    if fields.raw_iter().nth(MAX_FIELD_NODES).is_some() {
+        return None;
+    }
     let mut visited = BTreeSet::new();
     let mut nodes_seen = 0usize;
     let mut stack: Vec<(Dict<'_>, bool, usize)> = Vec::new();
-    for item in fields.raw_iter().take(MAX_FIELD_NODES) {
+    for item in fields.raw_iter() {
         match item {
             MaybeRef::Ref(r) => {
                 let id: ObjectIdentifier = r.into();
                 if visited.insert(id) {
                     if let Some(d) = pdf.xref().get::<Dict<'_>>(id) {
                         stack.push((d, false, 0));
+                    } else if !is_nothing(pdf, id) {
+                        return None;
                     }
                 }
             }
@@ -515,7 +521,7 @@ fn is_signed<'a>(pdf: &'a Pdf, acro: &Dict<'a>) -> bool {
     }
     while let Some((dict, parent_is_sig, depth)) = stack.pop() {
         if nodes_seen >= MAX_FIELD_NODES {
-            break;
+            return None;
         }
         nodes_seen += 1;
         let is_sig = match dict.get::<Name<'_>>(b"FT").as_deref() {
@@ -524,28 +530,36 @@ fn is_signed<'a>(pdf: &'a Pdf, acro: &Dict<'a>) -> bool {
             None => parent_is_sig,
         };
         if is_sig && matches!(dict.get::<Object<'_>>(b"V"), Some(v) if !matches!(v, Object::Null(_))) {
-            return true;
+            return Some(true);
         }
-        if depth + 1 < MAX_TREE_DEPTH {
-            if let Some(kids) = dict.get::<Array<'_>>(b"Kids") {
-                for item in kids.raw_iter().take(MAX_FIELD_NODES) {
-                    match item {
-                        MaybeRef::Ref(r) => {
-                            let id: ObjectIdentifier = r.into();
-                            if visited.insert(id) {
-                                if let Some(kd) = pdf.xref().get::<Dict<'_>>(id) {
-                                    stack.push((kd, is_sig, depth + 1));
-                                }
+        if let Some(kids) = dict.get::<Array<'_>>(b"Kids") {
+            if depth + 1 >= MAX_TREE_DEPTH || kids.raw_iter().nth(MAX_FIELD_NODES).is_some() {
+                return None;
+            }
+            for item in kids.raw_iter() {
+                match item {
+                    MaybeRef::Ref(r) => {
+                        let id: ObjectIdentifier = r.into();
+                        if visited.insert(id) {
+                            if let Some(kd) = pdf.xref().get::<Dict<'_>>(id) {
+                                stack.push((kd, is_sig, depth + 1));
+                            } else if !is_nothing(pdf, id) {
+                                return None;
                             }
                         }
-                        MaybeRef::NotRef(Object::Dict(kd)) => stack.push((kd, is_sig, depth + 1)),
-                        _ => {}
                     }
+                    MaybeRef::NotRef(Object::Dict(kd)) => stack.push((kd, is_sig, depth + 1)),
+                    _ => {}
                 }
             }
         }
     }
-    false
+    Some(false)
+}
+
+/// Whether a reference leads to nothing, which the format allows: it is then the same as `null`.
+fn is_nothing(pdf: &Pdf, id: ObjectIdentifier) -> bool {
+    matches!(pdf.xref().get::<Object<'_>>(id), None | Some(Object::Null(_)))
 }
 
 struct XRefInfo {
@@ -1744,8 +1758,10 @@ pub(crate) fn form_lock(pdf: &Pdf) -> Option<NoFill> {
     }
     if let Some(catalog) = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()) {
         if let Some(acro) = catalog.get::<Dict<'_>>(b"AcroForm") {
-            if is_signed(pdf, &acro) {
-                return Some(NoFill::Signed);
+            match is_signed(pdf, &acro) {
+                Some(false) => {}
+                Some(true) => return Some(NoFill::Signed),
+                None => return Some(NoFill::Damaged),
             }
         }
     }
@@ -1765,8 +1781,10 @@ pub(crate) fn fill_form(pdf: &Pdf, entries: &[(u32, Entry)]) -> Result<Vec<u8>, 
     let acro_ref = catalog.get_ref(b"AcroForm").map(ObjectIdentifier::from);
     let acro = catalog.get::<Dict<'_>>(b"AcroForm");
     if let Some(ref a) = acro {
-        if is_signed(pdf, a) {
-            return Err(NoFill::Signed);
+        match is_signed(pdf, a) {
+            Some(false) => {}
+            Some(true) => return Err(NoFill::Signed),
+            None => return Err(NoFill::Damaged),
         }
     }
     if entries.is_empty() {

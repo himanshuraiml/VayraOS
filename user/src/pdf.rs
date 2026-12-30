@@ -218,9 +218,14 @@ pub struct LookData {
 
 impl LookData {
     pub fn approx_bytes(&self) -> usize {
-        self.text.len().saturating_mul(20)
-            + self.links.len().saturating_mul(64)
-            + self.fields.len().saturating_mul(128)
+        let links: usize = self.links.iter().map(|l| if let Target::Web(url) = &l.to { url.len() } else { 0 }).sum();
+        let fields: usize = self.fields.iter().map(|f| f.name.len() + match &f.kind {
+            FieldKind::Text { value, .. } => value.len(),
+            // Each text also has a place in the list, and the least the heap gives.
+            FieldKind::Choice { options, value, .. } => value.len() + options.iter().map(|o| o.len() + 40).sum::<usize>(),
+            FieldKind::Check { .. } | FieldKind::Radio { .. } => 0,
+        }).sum();
+        self.text.len() * 20 + self.links.len() * 64 + links + self.fields.len() * 160 + fields
     }
 }
 

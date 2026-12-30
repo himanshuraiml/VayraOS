@@ -883,6 +883,27 @@ fn a_bracket_that_closes_nothing_does_not_stop_filling_for_ever() {
 }
 
 #[test]
+fn a_signature_behind_too_many_or_too_deep_fields_is_not_overlooked() {
+    let (data, id) = make_text_form_pdf("");
+    let signature = "<< /FT /Sig /T (s) /V << /Type /Sig >> >>";
+    let deep = format!("{}{signature}{}", "<< /T (n) /Kids [".repeat(40), "] >>".repeat(40));
+    let many = format!("{signature} {}", "<< /FT /Tx >> ".repeat(10_001));
+    for fields in [String::from(signature), deep, many] {
+        let at = data.windows(9).position(|w| w == b"/Fields [").unwrap() + 9;
+        let mut signed = data.clone();
+        signed.splice(at..at, fields.bytes());
+        // The table at the end must fit again.
+        let xref = signed.windows(5).rposition(|w| w == b"\nxref").unwrap() + 1;
+        let from = signed.windows(10).rposition(|w| w == b"startxref\n").unwrap() + 10;
+        signed.truncate(from);
+        signed.extend_from_slice(format!("{xref}\n%%EOF\n").as_bytes());
+        let doc = Document::open(signed, "").unwrap();
+        assert!(doc.form_lock().is_some());
+        assert!(doc.fill(&[(id, Entry::Text("x".into()))]).is_err());
+    }
+}
+
+#[test]
 fn filling_a_file_with_xref_stream_writes_an_xref_stream() {
     let obj1 = b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>";
     let obj2 = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";

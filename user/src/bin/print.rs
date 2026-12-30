@@ -35,6 +35,8 @@ const MAX_POLL_ROUNDS: usize = 600;
 const RETRY_WAIT_MS: u64 = 2_000;
 const RETRY_STEP_MS: u64 = 100;
 const RETRY_LIMIT_MS: u64 = 30 * 60 * 1000;
+/// A3 with 600 dots per inch has 70 million.
+const MAX_PAPER_PIXELS: f64 = 150e6;
 const SEND_CHUNK: usize = 16 * 1024;
 const DEFAULT_MEDIA: &str = "iso_a4_210x297mm";
 const LETTER_MEDIA: &str = "na_letter_8.5x11in";
@@ -463,7 +465,7 @@ fn choose_format(info: &PrinterInfo) -> Result<(RasterKind, &'static str), &'sta
     }
 }
 
-fn choose_dpi(info: &PrinterInfo, kind: RasterKind, paper_pt: (f32, f32), budget: usize) -> (u32, u32) {
+fn choose_dpi(info: &PrinterInfo, kind: RasterKind, paper_pt: (f32, f32), budget: usize) -> Option<(u32, u32)> {
     let supported = match kind {
         RasterKind::Pwg => info.pwg_resolutions.clone(),
         RasterKind::Apple => info.urf_resolutions(),
@@ -486,10 +488,13 @@ fn choose_dpi(info: &PrinterInfo, kind: RasterKind, paper_pt: (f32, f32), budget
         let pw = round_usize(paper_pt.0 as f64 * dx as f64 / 72.0).max(1);
         let ph = round_usize(paper_pt.1 as f64 * dy as f64 / 72.0).max(1);
         if pw.checked_mul(ph).is_some_and(|n| n <= budget) {
-            return (dx, dy);
+            return Some((dx, dy));
         }
     }
-    candidates.last().copied().unwrap_or((150, 150))
+    // Lines are made one by one, so the paper may have more points than fit in memory, but not any number.
+    candidates.into_iter().rev().find(|&(dx, dy)| {
+        (paper_pt.0 as f64 * dx as f64 / 72.0) * (paper_pt.1 as f64 * dy as f64 / 72.0) <= MAX_PAPER_PIXELS
+    })
 }
 
 fn printer_supports_color(info: &PrinterInfo) -> bool {
@@ -561,6 +566,7 @@ fn page_placement(src_pt: (f32, f32), paper_pt: (f32, f32), dpi: (u32, u32)) -> 
     (turns, fit, paper_w, paper_h, dst_w, dst_h, off_x, off_y)
 }
 
+/// Adds a page. `false` if it takes too much memory.
 fn encode_page(
     raster: &mut Raster,
     drawn: &Drawn,
@@ -572,7 +578,7 @@ fn encode_page(
     is_back: bool,
     sheet_back: SheetBack,
     media: &str,
-) {
+) -> bool {
     let (_, _, paper_w, paper_h, dst_w, dst_h, off_x, off_y) = page_placement(src_pt, paper_pt, dpi);
     let ((cross_feed_transform, feed_transform), (flip_x, flip_y)) = ipp::back_transform(duplex, is_back, sheet_back);
     let color = if use_color { ColorMode::Srgb } else { ColorMode::Sgray };
@@ -597,7 +603,12 @@ fn encode_page(
     let white_row = vec![0xFFu8; line_bytes];
     let mut row = vec![0xFFu8; line_bytes];
 
+    // The page before it is there, too, and growing takes a second copy.
+    let most = raster.len() + (free_memory() / 4) as usize;
     for y in 0..paper_h {
+        if raster.len() > most {
+            return false;
+        }
         let orig_y = if flip_y { paper_h - 1 - y } else { y };
         if orig_y < off_y || orig_y >= off_y + dst_h || drawn.w == 0 || drawn.h == 0 {
             raster.line(&white_row);
@@ -628,6 +639,7 @@ fn encode_page(
         }
         raster.line(&row);
     }
+    true
 }
 
 fn spawn_send_thread(
@@ -841,7 +853,10 @@ impl PrintApp {
         let media = self.media_list.get(self.media_idx).cloned().unwrap_or_else(|| DEFAULT_MEDIA.into());
         let paper_pt = ipp::media_size_pt(&media).unwrap_or((595.28, 841.89));
         let budget = pixel_budget();
-        let dpi = choose_dpi(&printer, kind, paper_pt, budget);
+        let Some(dpi) = choose_dpi(&printer, kind, paper_pt, budget) else {
+            self.message = "This paper is too large to print on".into();
+            return;
+        };
         let mem_limit = ((free_memory() / 8) as usize).min(32 << 20).max(64 << 10);
         let name = printer_display_name(&printer, &addr);
         self.split_notice = false;
@@ -1066,13 +1081,14 @@ impl PrintApp {
                 Update::Page(drawn) => {
                     let mut flush_split = false;
                     let mut flush_final = false;
+                    let mut too_large = None;
                     if let Some(job) = &mut self.job {
                         if job.drawing {
                             job.drawing = false;
                             let src_pt = self.sizes.get(drawn.page).copied().unwrap_or((595.28, 841.89));
                             if let Some(mut raster) = job.raster.take() {
                                 let is_back = job.next_idx % 2 == 1;
-                                encode_page(
+                                let fits = encode_page(
                                     &mut raster,
                                     &drawn,
                                     src_pt,
@@ -1084,6 +1100,9 @@ impl PrintApp {
                                     job.sheet_back,
                                     &job.media,
                                 );
+                                if !fits {
+                                    too_large = Some(partial_error(job.sent_pages, job.pages.len(), "Not enough memory for this page"));
+                                }
                                 job.raster = Some(raster);
                                 job.encoded_in_part += 1;
                             }
@@ -1098,7 +1117,10 @@ impl PrintApp {
                             }
                         }
                     }
-                    if flush_final {
+                    if let Some(why) = too_large {
+                        self.message = why;
+                        self.job = None;
+                    } else if flush_final {
                         self.dispatch_raster(true);
                     } else if flush_split {
                         self.dispatch_raster(false);
