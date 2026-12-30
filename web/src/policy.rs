@@ -67,7 +67,9 @@ pub struct Policy {
 
 /// Scheme, host, port and path. Addresses are written as `Url` writes them.
 fn parts(address: &str) -> (&str, &str, &str, &str) {
-    let Some((scheme, rest)) = address.split_once("://") else {
+    let is_scheme = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+    // Only split on `://` if what precedes it is a scheme, so `data:...http://...` keeps `data`.
+    let Some((scheme, rest)) = address.split_once("://").filter(|(s, _)| is_scheme(s)) else {
         return (address.split(':').next().unwrap_or(""), "", "", "");
     };
     let (place, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
@@ -291,6 +293,10 @@ mod tests {
             ("*", "http://c.org/x.png", true),
             ("*", "data:image/png,x", false),
             ("data:", "data:image/png,x", true),
+            ("data:", "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>", true),
+            ("'self'", "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>", false),
+            ("*", "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>", false),
+            ("http:", "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>", false),
             ("https:", "https://c.org/", true),
             ("http:", "https://c.org/", true),
             ("https:", "http://c.org/", false),

@@ -25,12 +25,31 @@ const MAX_COOKIES: usize = 60;
 fn main(_: u64) -> u32 {
     let (Some(to), Some(address)) = (env::console(), env::args().get(1)) else { return 1 };
     let size = |i: usize| env::args().get(i).and_then(|a| a.parse().ok()).unwrap_or(0);
-    let extras = env::take_state().and_then(|s| Extras::decode(&s)).unwrap_or_default();
-    let result = load(address, (size(2), size(3)), &extras, to).unwrap_or_else(Loaded::Failed);
+    let state = env::take_state();
+    let result = if address == load::DATA {
+        let data = state.and_then(|s| String::from_utf8(s).ok());
+        data.as_deref().map_or_else(|| Err("this is not a valid picture".into()), |a| load_data(a, (size(2), size(3))))
+    } else {
+        let extras = state.and_then(|s| Extras::decode(&s)).unwrap_or_default();
+        load(address, (size(2), size(3)), &extras, to)
+    }
+    .unwrap_or_else(Loaded::Failed);
     answer(to, &result).is_err() as u32
 }
 
+/// Decodes a `data:` picture without touching the network.
+fn load_data(address: &str, wanted: (usize, usize)) -> Result<Loaded, String> {
+    let (_, data) = vayra_web::data_url(address).ok_or("this is not a valid picture")?;
+    let (picture, own) = pictures::decode_for(&data, wanted, MAX_UNPACKED).ok_or("this is not a picture")?.ok_or("this picture is damaged or too large")?;
+    let whole = (own.0 as i32, own.1 as i32);
+    let (pixels, size) = fit(picture, wanted);
+    Ok(Loaded::Picture(pixels, size, whole))
+}
+
 fn load(address: &str, wanted: (usize, usize), extras: &Extras, to: Cap) -> Result<Loaded, String> {
+    if vayra_web::is_data(address) {
+        return Err("this is not a valid address".into());
+    }
     let url = Url::parse(address).ok_or("this is not a valid address")?;
     // A file is saved as it comes, so it must not come compressed.
     let compressed = extras.save != Save::Always;

@@ -16,7 +16,7 @@ use vayra_web::css::{address_ends, Sheet};
 use vayra_web::policy::{Kind, Policy};
 use vayra_web::select::PageText;
 use vayra_web::style::{Display, Fit, Ground, Styles};
-use vayra_web::{decode, encode_address, layout_with, style_sheets, Document, Entered, Item, Page};
+use vayra_web::{decode, encode_address, is_data, layout_with, style_sheets, Document, Entered, Item, Page, MAX_DATA};
 
 use crate::letters::Letters;
 
@@ -56,6 +56,13 @@ impl Entered for Entries<'_> {
     fn file(&self, field: usize) -> Option<String> {
         self.0.files.get(self.0.keys.get(field)?).map(|f| f.name().into())
     }
+}
+
+/// Where a picture comes from: the web, or a `data:` address.
+#[derive(PartialEq, Eq)]
+pub enum Source {
+    Web(Url),
+    Data(String),
 }
 
 /// Something that the page needs.
@@ -122,7 +129,7 @@ fn with_addresses(text: &str, base: &Url) -> String {
     while let Some((from, to)) = address_ends(rest) {
         let address = &rest[from..to];
         out.push_str(&rest[..from]);
-        let kept = address.starts_with(['#', '\\']) || address.starts_with("data:") || address.len() > 2000;
+        let kept = address.starts_with(['#', '\\']) || is_data(address) || address.len() > 2000;
         match base.join(&encode_address(address)).filter(|_| !kept) {
             Some(url) => out.push_str(&alloc::format!("{url}")),
             None => out.push_str(address),
@@ -261,15 +268,23 @@ impl View {
     }
 
     /// Where the picture of an element is, as the page says it.
-    fn picture_address(&self, n: usize) -> Option<String> {
-        let attr = |name| self.doc.attr(n, name).map(str::trim).filter(|a| !a.is_empty() && !a.starts_with("data:"));
-        let first = |set: &str| set.split_ascii_whitespace().next().map(String::from);
-        if self.doc.tag(n) == "video" {
-            return attr("poster").map(String::from);
+    fn picture_address(&self, n: usize) -> Option<&str> {
+        let attr = |name| self.doc.attr(n, name).map(str::trim).filter(|a| !a.is_empty());
+        let real = |name| attr(name).filter(|a| !is_data(a));
+        fn first(set: &str) -> Option<&str> {
+            set.split_ascii_whitespace().next()
         }
-        // Many pages load pictures with scripts and keep the address elsewhere.
-        let address = ["data-src", "src", "data-original"].into_iter().find_map(attr).map(String::from);
-        address.or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first))
+        if self.doc.tag(n) == "video" {
+            return attr("poster");
+        }
+        // Many pages load pictures with scripts and keep the address elsewhere; prefer a real
+        // address over a `data:` placeholder.
+        ["data-src", "src", "data-original"]
+            .into_iter()
+            .find_map(real)
+            .or_else(|| ["data-srcset", "srcset"].into_iter().find_map(real).and_then(first))
+            .or_else(|| ["data-src", "src", "data-original"].into_iter().find_map(attr))
+            .or_else(|| ["data-srcset", "srcset"].into_iter().find_map(attr).and_then(first))
     }
 
     /// The picture behind an element.
@@ -283,24 +298,59 @@ impl View {
     }
 
     /// Of an image, or of the picture behind an element.
-    fn address_of(&self, n: usize) -> Option<String> {
-        if matches!(self.doc.tag(n), "img" | "video") { self.picture_address(n) } else { self.ground(n).map(|g| g.address.clone()) }
+    fn address_of(&self, n: usize) -> Option<&str> {
+        if matches!(self.doc.tag(n), "img" | "video") { self.picture_address(n) } else { self.ground(n).map(|g| g.address.as_ref()) }
+    }
+
+    fn shown_index(&self, address: &str) -> Option<usize> {
+        if is_data(address) && address.len() > MAX_DATA {
+            return None;
+        }
+        self.shown.get(address).copied()
     }
 
     /// The pictures that have a place on the page and were not asked for yet; the first
     /// ones first.
-    pub fn wanted_pictures(&mut self) -> Vec<(Url, Need)> {
-        let mut out: Vec<(Url, Need)> = Vec::new();
+    pub fn wanted_pictures(&mut self) -> Vec<(Source, Need)> {
+        let mut out: Vec<(Source, Need)> = Vec::new();
+        let mut blocked: BTreeSet<String> = BTreeSet::new();
+        // Elements share long addresses: each is compared once, not for every element. The place
+        // in `out`, or none if it is not wanted.
+        let mut met: BTreeMap<*const u8, Option<usize>> = BTreeMap::new();
         let shown = |n: &usize| matches!(self.doc.tag(*n), "img" | "video") && self.styles.as_ref().is_none_or(|s| s.of(&self.doc, *n).display != Display::None);
         let behind = self.page.items.iter().filter_map(|i| if let Item::Ground { node, .. } = i { Some(*node) } else { None });
         for n in (0..self.doc.nodes.len()).filter(shown).chain(behind.filter(|n| !matches!(self.doc.tag(*n), "img" | "video"))).collect::<Vec<_>>() {
-            let Some(address) = self.address_of(n).filter(|a| !self.asked.contains(a)) else { continue };
-            let Some(url) = self.resolve_part(&address) else { continue };
-            if !self.policy.allows(Kind::Picture, &alloc::format!("{url}"), "", false) {
-                self.asked.insert(address);
+            let Some(address) = self.address_of(n) else { continue };
+            let data = is_data(address);
+            if data && address.len() > MAX_DATA {
                 continue;
             }
-            let name = url.path.split('?').next().unwrap_or("").to_ascii_lowercase();
+            let at = address.as_ptr();
+            let before = met.get(&at).copied();
+            if before == Some(None) {
+                continue;
+            }
+            if before.is_none() && (self.asked.contains(address) || blocked.contains(address)) {
+                met.insert(at, None);
+                continue;
+            }
+            let (source, name) = if before.is_some() {
+                (None, String::new())
+            } else if data {
+                if !self.policy.allows(Kind::Picture, address, "", false) {
+                    blocked.insert(String::from(address));
+                    continue;
+                }
+                (Some(Source::Data(String::from(address))), String::new())
+            } else {
+                let Some(url) = self.resolve_part(address) else { continue };
+                if !self.policy.allows(Kind::Picture, &alloc::format!("{url}"), "", false) {
+                    blocked.insert(String::from(address));
+                    continue;
+                }
+                let name = url.path.split('?').next().unwrap_or("").to_ascii_lowercase();
+                (Some(Source::Web(url)), name)
+            };
             if [".avif", ".ico"].iter().any(|end| name.ends_with(end)) {
                 continue; // These cannot be shown.
             }
@@ -310,19 +360,31 @@ impl View {
                 _ => None,
             });
             let size = size.unwrap_or((0, 0));
-            let known = out.iter().position(|o| o.0 == url);
+            let known = before.flatten().or_else(|| out.iter().position(|o| Some(&o.0) == source.as_ref()));
+            if let Some(i) = known {
+                met.insert(at, Some(i));
+            }
             if let Some(Need::Picture(nodes, largest)) = known.map(|i| &mut out[i].1) {
                 nodes.push(self.keys[n]);
                 // One without a size needs all of it.
                 let any = *largest == (0, 0) || size == (0, 0);
                 *largest = if any { (0, 0) } else { (largest.0.max(size.0), largest.1.max(size.1)) };
-            } else if self.asked.len() + out.len() < MAX_PICTURES {
-                out.push((url, Need::Picture(Vec::from([self.keys[n]]), size)));
+            } else if let (Some(source), true) = (source, self.asked.len() + blocked.len() + out.len() < MAX_PICTURES) {
+                met.insert(at, Some(out.len()));
+                out.push((source, Need::Picture(Vec::from([self.keys[n]]), size)));
             }
         }
+        self.asked.extend(blocked);
         for (_, need) in &out {
             if let Need::Picture(keys, _) = need {
-                let addresses: Vec<String> = keys.iter().filter_map(|k| self.address_of(self.node(*k)?)).collect();
+                let mut addresses: BTreeSet<String> = BTreeSet::new();
+                for k in keys {
+                    if let Some(a) = self.node(*k).and_then(|n| self.address_of(n)) {
+                        if !self.asked.contains(a) && !addresses.contains(a) {
+                            addresses.insert(String::from(a));
+                        }
+                    }
+                }
                 self.asked.extend(addresses);
             }
         }
@@ -331,11 +393,20 @@ impl View {
 
     pub fn add_picture(&mut self, keys: &[u32], picture: Picture, natural: (i32, i32)) {
         let used: usize = self.pictures.iter().map(|p| p.pixels.len()).sum();
-        if used + picture.pixels.len() > MAX_PIXELS {
+        if used.saturating_add(picture.pixels.len()) > MAX_PIXELS {
             return;
         }
-        for address in keys.iter().filter_map(|k| self.address_of(self.node(*k)?)).collect::<Vec<_>>() {
-            self.shown.insert(address, self.pictures.len());
+        let index = self.pictures.len();
+        let mut addresses: BTreeSet<String> = BTreeSet::new();
+        for k in keys {
+            if let Some(a) = self.node(*k).and_then(|n| self.address_of(n)) {
+                if !self.shown.contains_key(a) && !addresses.contains(a) {
+                    addresses.insert(String::from(a));
+                }
+            }
+        }
+        for address in addresses {
+            self.shown.insert(address, index);
         }
         self.pictures.push(picture);
         self.natural.push(natural);
@@ -353,7 +424,7 @@ impl View {
         if self.doc.tag(node) == "canvas" {
             return self.canvases.get(self.keys.get(node)?);
         }
-        self.pictures.get(*self.shown.get(&self.address_of(node)?)?)
+        self.pictures.get(self.shown_index(self.address_of(node)?)?)
     }
 
     /// Takes over what a script has drawn (see `scripts::DRAWN`). Nothing in it is trusted.
@@ -382,7 +453,7 @@ impl View {
 
     /// The size that this picture has by itself.
     pub fn natural(&self, node: usize) -> Option<(i32, i32)> {
-        self.natural.get(*self.shown.get(&self.address_of(node)?)?).copied()
+        self.natural.get(self.shown_index(self.address_of(node)?)?).copied()
     }
 
     /// A drawing in the page itself, in this size.
@@ -524,8 +595,8 @@ impl View {
         let boxes = self.live || self.sheet.as_ref().is_some_and(|s| s.1.has_hover());
         if let Some(styles) = &self.styles {
             let size_of = |n: usize| match self.doc.tag(n) {
-                "img" => self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied(),
-                "video" => self.films.get(self.keys.get(n)?).copied().or_else(|| self.natural.get(*self.shown.get(&self.picture_address(n)?)?).copied()),
+                "img" => self.natural.get(self.shown_index(self.picture_address(n)?)?).copied(),
+                "video" => self.films.get(self.keys.get(n)?).copied().or_else(|| self.natural.get(self.shown_index(self.picture_address(n)?)?).copied()),
                 "svg" => Some(vayra_picture::svg::size(&self.doc, n)).map(|(w, h)| (w as i32, h as i32)),
                 _ => None,
             };
