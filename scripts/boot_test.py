@@ -6323,6 +6323,7 @@ def install_trouble(tmp, start):
     """Drives that do not fit, power cuts, and copies of the system that do not start."""
     stick, disk = make_stick(tmp), other_drive(f"{tmp}/drive.img", 1100)
     small = other_drive(f"{tmp}/small.img", 500)
+    number = int(os.environ.get("VAYRA_NUMBER", 1))  # Built into the system.
     before = digest(small)
     two = [*NETWORK, "-drive", f"file={small},if=none,format=raw,id=s", "-device", "ide-hd,drive=s,bus=ide.0,model=SMALL"]
 
@@ -6360,7 +6361,7 @@ def install_trouble(tmp, start):
         page = s.settle("install-again")
         yield "a stick that was forgotten is noticed", pixel(page, 640, 320) != pixel(page, 5, 320)
     yield "the other drive is not touched", digest(small) == before
-    yield "both copies are there", system_copy(disk, 1) == system_copy(disk, 2) == (1, 3, 1)
+    yield "both copies are there", system_copy(disk, 1) == system_copy(disk, 2) == (number, 3, 1)
 
     def boots(copy, extra=()):
         s = start(disk, stick="", extra=extra)
@@ -6369,10 +6370,10 @@ def install_trouble(tmp, start):
         return s
 
     # As after an update that never works: three attempts, then the old one again.
-    change_copy(disk, 2, 2, 3, 0)
+    change_copy(disk, 2, number + 1, 3, 0)
     for left in [2, 1, 0]:
         boots(2).cut_power()
-        yield f"{left} more attempts", system_copy(disk, 2) == (2, left, 0)
+        yield f"{left} more attempts", system_copy(disk, 2) == (number + 1, left, 0)
     # Another drive with files of VayraOS comes first, but they are not its own.
     other = new_disk(tmp, 16)
     with boots(1, ["-drive", f"file={other},if=none,format=raw,id=s", "-device", "ide-hd,drive=s,bus=ide.0"]) as s:
