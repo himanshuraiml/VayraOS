@@ -184,7 +184,7 @@ only passes unit tests does not count.
 - [x] Terminal and Editor with tabs; selecting and copying in Terminal, finding, replacing and colors in Editor
 - [x] Pictures (PNG, JPEG, WebP, GIF, SVG, BMP), with cropping and saving, and Archive (zip, 7z, rar, tar, tar.gz), opened from Files
 - [x] Videos: films in AV1, VP8 and VP9 with subtitles, also on the whole screen
-- [x] PDF: opens PDFs from Files; scrolling, zoom, turning, going to a page, passwords
+- [x] PDF: opens PDFs from Files; scrolling, zoom, turning, going to a page, passwords, finding and copying text, links, filling and saving forms, printing
 - [x] Notifications that can be read later, and the last texts of the clipboard
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
@@ -345,8 +345,13 @@ only passes unit tests does not count.
 may use nothing: no files, no network, no windows. A page that takes longer than 20 s or ends the reader is given up,
 and the others go on. A page that needs too much memory is drawn smaller and stretched.
 
-Not there yet: finding and copying text, links, forms, printing. Letters of fonts that are not in the file are missing
-if they are Chinese, Japanese, Russian or the like. Colours are not corrected by profiles, apart from CMYK.
+You can find and copy text across pages, follow links (Alt+Left goes back; addresses in the web are shown first and
+opened in the Browser), fill in forms and save them (the changes are added to the end of the file), and print with
+Ctrl+P. Forms in signed files and in files with a password cannot be filled in, and scripts in PDFs never run, so forms
+do not calculate. `print` sends the pages as pictures to a printer in the network (IPP; PWG Raster or Apple Raster),
+whose address must be typed in: it does not search for printers, and there is no USB printing. It was tried with Apple's
+printer simulator, not yet with a real printer. Letters of fonts that are not in the file are missing if they are Chinese, Japanese, Russian or the like.
+Colours are not corrected by profiles, apart from CMYK.
 
 ### Videos
 
