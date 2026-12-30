@@ -8,7 +8,7 @@ pub mod theme;
 use alloc::vec::Vec;
 use new_os_hal::text::is_mark;
 
-use aa_font::{AaGlyph, HD_ATLAS, HD_GLYPHS, UI_ATLAS, UI_GLYPHS};
+use aa_font::{AaGlyph, HD_ATLAS, HD_GLYPHS, HG_ATLAS, HG_GLYPHS, SB_ATLAS, SB_GLYPHS, SM_ATLAS, SM_GLYPHS, UI_ATLAS, UI_GLYPHS};
 use theme::Theme;
 
 pub const WHITE: u32 = 0xFF_FFFF;
@@ -27,11 +27,11 @@ impl Rect {
     }
 
     pub const fn right(self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
 
     pub const fn bottom(self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 
     pub const fn is_empty(self) -> bool {
@@ -48,8 +48,8 @@ impl Rect {
 
     pub fn intersect(self, o: Rect) -> Rect {
         let (x, y) = (self.x.max(o.x), self.y.max(o.y));
-        let w = self.right().min(o.right()) - x;
-        let h = self.bottom().min(o.bottom()) - y;
+        let w = self.right().min(o.right()).saturating_sub(x);
+        let h = self.bottom().min(o.bottom()).saturating_sub(y);
         Rect::new(x, y, w.max(0), h.max(0))
     }
 
@@ -61,16 +61,22 @@ impl Rect {
             return self;
         }
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
-        Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+        Rect::new(
+            x,
+            y,
+            self.right().max(o.right()).saturating_sub(x),
+            self.bottom().max(o.bottom()).saturating_sub(y),
+        )
     }
 
     /// Smaller by `d` on every side; larger if negative.
     pub const fn inset(self, d: i32) -> Rect {
-        Rect::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d)
+        let two = d.saturating_mul(2);
+        Rect::new(self.x.saturating_add(d), self.y.saturating_add(d), self.w.saturating_sub(two), self.h.saturating_sub(two))
     }
 
     pub const fn moved(self, dx: i32, dy: i32) -> Rect {
-        Rect::new(self.x + dx, self.y + dy, self.w, self.h)
+        Rect::new(self.x.saturating_add(dx), self.y.saturating_add(dy), self.w, self.h)
     }
 
     /// Splits off the top `h` rows.
@@ -90,8 +96,11 @@ impl Rect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
+    Small,
     Ui,
+    Strong,
     Title,
+    Huge,
     /// Every character is [`MONO_W`] wide.
     Mono,
 }
@@ -105,8 +114,11 @@ static MONO_FONT: &[u8; 95 * (MONO_W * MONO_H) as usize] = include_bytes!("mono_
 impl Font {
     pub const fn height(self) -> i32 {
         match self {
+            Font::Small => aa_font::SM_LINE_H as i32,
             Font::Ui => aa_font::UI_LINE_H as i32,
+            Font::Strong => aa_font::SB_LINE_H as i32,
             Font::Title => aa_font::HD_LINE_H as i32,
+            Font::Huge => aa_font::HG_LINE_H as i32,
             Font::Mono => MONO_H,
         }
     }
@@ -115,8 +127,11 @@ impl Font {
     fn glyph(self, c: char) -> Glyph<'static> {
         let index = if (' '..='~').contains(&c) { c } else { '?' } as usize - 32;
         let (glyphs, atlas): (&[AaGlyph; 95], &'static [u8]) = match self {
+            Font::Small => (&SM_GLYPHS, &SM_ATLAS),
             Font::Ui => (&UI_GLYPHS, &UI_ATLAS),
+            Font::Strong => (&SB_GLYPHS, &SB_ATLAS),
             Font::Title => (&HD_GLYPHS, &HD_ATLAS),
+            Font::Huge => (&HG_GLYPHS, &HG_ATLAS),
             Font::Mono => {
                 let size = (MONO_W * MONO_H) as usize;
                 let coverage = &MONO_FONT[index * size..][..size];
@@ -164,6 +179,9 @@ impl Font {
 
     /// How much of a text fits into `room`.
     pub fn fitting(self, text: &str, mut room: i32) -> usize {
+        if room <= 0 {
+            return 0;
+        }
         let mut end = 0;
         self.each(text, |part, g| {
             room -= g.advance;
@@ -202,6 +220,19 @@ pub fn mix(over: u32, under: u32, alpha: u32) -> u32 {
             & mask
     };
     blend(0xFF_00FF) | blend(0x00_FF00)
+}
+
+#[inline]
+fn darken(under: u32, alpha: u32) -> u32 {
+    let a = alpha.min(255);
+    let keep = 256 - (a + (a >> 7));
+    let rb = (((under & 0xFF_00FF) * keep) >> 8) & 0xFF_00FF;
+    let g = (((under & 0x00_FF00) * keep) >> 8) & 0x00_FF00;
+    rb | g
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
 }
 
 fn sqrt(x: f32) -> f32 {
@@ -276,7 +307,10 @@ impl Canvas {
 
     /// Draws `color` where a picture of coverage, one byte per pixel, says so.
     pub fn mask(&mut self, r: Rect, coverage: &[u8], color: u32) {
-        for (y, line) in (r.y..r.bottom()).zip(coverage.chunks_exact(r.w.max(1) as usize)) {
+        if r.is_empty() {
+            return;
+        }
+        for (y, line) in (r.y..r.bottom()).zip(coverage.chunks_exact(r.w as usize)) {
             let (start, pixels) = self.row(r.x, r.right(), y);
             for (p, a) in pixels.iter_mut().zip(line.iter().skip((start - r.x) as usize)) {
                 if *a > 0 {
@@ -288,7 +322,7 @@ impl Canvas {
 
     /// Draws a picture of `w` x `h` pixels (`0xAARRGGBB`), stretched to fill `r`.
     pub fn picture(&mut self, r: Rect, pixels: &[u32], w: i32, h: i32) {
-        if r.is_empty() || w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
+        if r.is_empty() || w <= 0 || h <= 0 || (pixels.len() as i64) < (w as i64 * h as i64) {
             return;
         }
         // Where a quarter and three quarters of each pixel fall in the picture.
@@ -319,6 +353,9 @@ impl Canvas {
     /// Calls `f(x, y, coverage)` for the edge pixels of the four corners, and `span` for
     /// the full part of each row.
     fn rounded(&mut self, r: Rect, radius: i32, mut row: impl FnMut(&mut Self, i32, i32, i32, u32)) {
+        if r.is_empty() {
+            return;
+        }
         let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
         for y in r.y.max(self.clip.y)..r.bottom().min(self.clip.bottom()) {
             let from_edge = (y - r.y).min(r.bottom() - 1 - y);
@@ -351,12 +388,16 @@ impl Canvas {
     }
 
     pub fn round_alpha(&mut self, r: Rect, radius: i32, color: u32, alpha: u32) {
+        if r.is_empty() || alpha == 0 {
+            return;
+        }
+        let alpha = alpha.min(255);
         self.rounded(r, radius, |c, x0, x1, y, coverage| {
             let a = coverage * alpha / 255;
             let row = c.row(x0, x1, y).1;
             if a == 255 {
                 row.fill(color);
-            } else {
+            } else if a > 0 {
                 row.iter_mut().for_each(|p| *p = mix(color, *p, a));
             }
         });
@@ -370,8 +411,222 @@ impl Canvas {
         });
     }
 
+    /// Masks the outside of the four rounded corners of `r` with `bg`.
+    pub fn round_corners(&mut self, r: Rect, radius: i32, bg: u32) {
+        if r.is_empty() || radius <= 0 {
+            return;
+        }
+        let radius = radius.min(r.w / 2).min(r.h / 2);
+        let y_max = self.clip.bottom();
+        let y_min = self.clip.y;
+        for j in 0..radius {
+            let (yt, yb) = (r.y + j, r.bottom() - 1 - j);
+            let show_t = yt >= y_min && yt < y_max;
+            let show_b = yb >= y_min && yb < y_max && yb != yt;
+            if !show_t && !show_b {
+                continue;
+            }
+            let dy = radius as f32 - j as f32 - 0.5;
+            for i in 0..radius {
+                let dx = radius as f32 - i as f32 - 0.5;
+                let inside = radius as f32 - sqrt(dx * dx + dy * dy) + 0.5;
+                if inside >= 1.0 {
+                    break;
+                }
+                let alpha = ((1.0 - inside.max(0.0)) * 255.0) as u32;
+                if alpha > 0 {
+                    for x in [r.x + i, r.right() - 1 - i] {
+                        if show_t {
+                            self.blend(x, yt, bg, alpha);
+                        }
+                        if show_b {
+                            self.blend(x, yb, bg, alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A soft one-pixel light highlight along the top edge and upper corners of `r`.
+    fn round_top_edge(&mut self, r: Rect, radius: i32, color: u32, alpha: u32) {
+        if r.is_empty() || alpha == 0 {
+            return;
+        }
+        let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
+        let alpha = alpha.min(255);
+        let (_, top) = self.row(r.x + radius, r.right() - radius, r.y);
+        top.iter_mut().for_each(|p| *p = mix(color, *p, alpha));
+        let y0 = r.y.max(self.clip.y);
+        let y1 = r.y.saturating_add(radius).min(self.clip.bottom());
+        for y in y0..y1 {
+            let j = y - r.y;
+            let dy = radius as f32 - j as f32 - 0.5;
+            let fade = (radius - j) as f32 / radius.max(1) as f32;
+            for i in 0..radius {
+                let dx = radius as f32 - i as f32 - 0.5;
+                let d = sqrt(dx * dx + dy * dy) - (radius as f32 - 0.5);
+                let a = ((1.0 - abs_f32(d)).max(0.0) * fade * alpha as f32) as u32;
+                if a > 0 {
+                    self.blend(r.x + i, y, color, a);
+                    self.blend(r.right() - 1 - i, y, color, a);
+                }
+            }
+        }
+    }
+
+    /// A soft drop shadow strictly outside `r`, fading to zero over `size` pixels.
+    pub fn shadow(&mut self, r: Rect, radius: i32, size: i32, strength: u32) {
+        if r.is_empty() || size <= 0 || strength == 0 {
+            return;
+        }
+        let size = size.min(64);
+        let strength = strength.min(255);
+        let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
+        // Quadratic falloff table indexed by integer pixel distance outside `r`.
+        let mut lut = [0u8; 65];
+        let denom = (size as u32) * (size as u32);
+        for d in 0..size as usize {
+            let rem = (size - d as i32) as u32;
+            lut[d] = (strength * rem * rem / denom) as u8;
+        }
+        let outer = r.inset(-size);
+        let mid_x0 = r.x.saturating_add(radius);
+        let mid_x1 = r.right().saturating_sub(radius);
+        let mid_y0 = r.y.saturating_add(radius);
+        let mid_y1 = r.bottom().saturating_sub(radius);
+        let size_f = size as f32;
+        let strength_f = strength as f32;
+        let y_start = outer.y.max(self.clip.y);
+        let y_end = outer.bottom().min(self.clip.bottom());
+        for y in y_start..y_end {
+            if y >= mid_y0 && y < mid_y1 {
+                // Straight left and right strips: skip the interior and avoid sqrt.
+                let (sx, left) = self.row(outer.x, r.x, y);
+                for (i, p) in left.iter_mut().enumerate() {
+                    let d = r.x.saturating_sub(sx.saturating_add(i as i32)).max(0) as usize;
+                    let a = lut[d.min(size as usize)] as u32;
+                    if a > 0 {
+                        *p = darken(*p, a);
+                    }
+                }
+                let (sx, right) = self.row(r.right(), outer.right(), y);
+                for (i, p) in right.iter_mut().enumerate() {
+                    let d = sx.saturating_add(i as i32).saturating_sub(r.right().saturating_sub(1)).max(0) as usize;
+                    let a = lut[d.min(size as usize)] as u32;
+                    if a > 0 {
+                        *p = darken(*p, a);
+                    }
+                }
+                continue;
+            }
+            // Top or bottom horizontal middle strip (no sqrt).
+            if y < r.y || y >= r.bottom() {
+                let d = if y < r.y { r.y - y } else { y - (r.bottom() - 1) } as usize;
+                let a = lut[d.min(size as usize)] as u32;
+                if a > 0 {
+                    for p in self.row(mid_x0, mid_x1, y).1 {
+                        *p = darken(*p, a);
+                    }
+                }
+            }
+            // Left and right corner bands.
+            let dy = if y < mid_y0 {
+                mid_y0 as f32 - y as f32 - 0.5
+            } else {
+                y as f32 - mid_y1 as f32 + 0.5
+            };
+            let dy2 = dy * dy;
+            let (sx, left) = self.row(outer.x, mid_x0, y);
+            for (i, p) in left.iter_mut().enumerate() {
+                let dx = mid_x0 as f32 - (sx + i as i32) as f32 - 0.5;
+                let dist = sqrt(dx * dx + dy2) - radius as f32 + 0.5;
+                if dist > 0.0 && dist < size_f {
+                    let t = 1.0 - dist / size_f;
+                    let a = (strength_f * t * t) as u32;
+                    if a > 0 {
+                        *p = darken(*p, a);
+                    }
+                }
+            }
+            let (sx, right) = self.row(mid_x1, outer.right(), y);
+            for (i, p) in right.iter_mut().enumerate() {
+                let dx = (sx + i as i32) as f32 - mid_x1 as f32 + 0.5;
+                let dist = sqrt(dx * dx + dy2) - radius as f32 + 0.5;
+                if dist > 0.0 && dist < size_f {
+                    let t = 1.0 - dist / size_f;
+                    let a = (strength_f * t * t) as u32;
+                    if a > 0 {
+                        *p = darken(*p, a);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An anti-aliased one-pixel line between two points.
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        self.line_width(x0, y0, x1, y1, 1.0, color);
+    }
+
+    /// An anti-aliased line with round caps and the given pixel thickness.
+    pub fn line_width(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: f32, color: u32) {
+        if self.clip.is_empty() {
+            return;
+        }
+        let width = width.clamp(0.5, 64.0);
+        if x0 == x1 && abs_f32(width - 1.0) < 0.01 {
+            let (ya, yb) = (y0.min(y1), y0.max(y1));
+            return self.fill(Rect::new(x0, ya, 1, yb.saturating_sub(ya).saturating_add(1)), color);
+        }
+        if y0 == y1 && abs_f32(width - 1.0) < 0.01 {
+            let (xa, xb) = (x0.min(x1), x0.max(x1));
+            return self.fill(Rect::new(xa, y0, xb.saturating_sub(xa).saturating_add(1), 1), color);
+        }
+        let dx = (x1 as i64 - x0 as i64) as f32;
+        let dy = (y1 as i64 - y0 as i64) as f32;
+        let len2 = dx * dx + dy * dy;
+        let hw = width * 0.5;
+        let pad = (hw + 1.5) as i32;
+        let min_x = x0.min(x1).saturating_sub(pad);
+        let max_x = x0.max(x1).saturating_add(pad);
+        let y_start = y0.min(y1).saturating_sub(pad).max(self.clip.y);
+        let y_end = y0.max(y1).saturating_add(pad).saturating_add(1).min(self.clip.bottom());
+        if y_start >= y_end || max_x < self.clip.x || min_x >= self.clip.right() {
+            return;
+        }
+        let span_pad = if abs_f32(dy) > 0.001 {
+            (hw + 1.5) * sqrt(len2) / abs_f32(dy)
+        } else {
+            (max_x - min_x) as f32
+        };
+        for y in y_start..y_end {
+            let (xs, xe) = if abs_f32(dy) > 0.001 {
+                let cx = x0 as f32 + (y as f32 - y0 as f32) * dx / dy;
+                ((cx - span_pad) as i32 - 1, (cx + span_pad) as i32 + 2)
+            } else {
+                (min_x, max_x.saturating_add(1))
+            };
+            let (sx, pixels) = self.row(xs.max(min_x), xe.min(max_x.saturating_add(1)), y);
+            let ry = y as f32 - y0 as f32;
+            for (i, p) in pixels.iter_mut().enumerate() {
+                let rx = (sx + i as i32) as f32 - x0 as f32;
+                let t = if len2 > 0.0001 { ((rx * dx + ry * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let (px, py) = (t * dx - rx, t * dy - ry);
+                let dist = sqrt(px * px + py * py);
+                let a = ((hw + 0.5 - dist).clamp(0.0, 1.0) * 255.0) as u32;
+                if a > 0 {
+                    *p = mix(color, *p, a);
+                }
+            }
+        }
+    }
+
     /// A one pixel wide outline.
     pub fn outline(&mut self, r: Rect, radius: i32, color: u32) {
+        if r.is_empty() {
+            return;
+        }
         let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
         self.fill(Rect::new(r.x + radius, r.y, r.w - 2 * radius, 1), color);
         self.fill(Rect::new(r.x + radius, r.bottom() - 1, r.w - 2 * radius, 1), color);
@@ -451,6 +706,9 @@ impl Canvas {
     /// Calls `f` for each pixel in the square `r` with the part of a picture of `size` x
     /// `size` pixels that it covers, as the numbers of these pixels.
     fn shrink(&mut self, r: Rect, size: usize, f: impl Fn(&mut dyn Iterator<Item = usize>, u32) -> u32) {
+        if r.is_empty() || size == 0 {
+            return;
+        }
         let part = |i: i32, all: i32| {
             let (i, all) = (i as usize, all as usize);
             i * size / all..((i + 1) * size).div_ceil(all)
@@ -501,25 +759,22 @@ impl Canvas {
 
     /// An app icon filling the square `r`.
     pub fn icon(&mut self, r: Rect, icon: Icon, theme: &Theme) {
+        if r.is_empty() {
+            return;
+        }
         let radius = r.w * 14 / 52;
         if icon == Icon::Launcher {
             let logo = if theme.is_light() { "logo/light" } else { "logo/dark" };
             self.emblem(r, logo, kit::LOGO);
-            return self.outline(r, radius, theme.border);
+            return self.round_top_edge(r, radius, WHITE, 65);
         }
-        // The colors of the kit.
-        let (top, bottom, main, accent) = match theme.is_light() {
-            true => (WHITE, 0xF1_F5F9, 0x0F_172A, 0x1D_4ED8),
-            false => (0x24_3047, 0x0F_172A, 0xF1_F5F9, 0x38_BDF8),
-        };
+        let (top, bottom) = icon.colors();
         self.round_gradient(r, radius, top, bottom);
-        self.outline(r, radius, theme.border);
+        self.round_top_edge(r, radius, WHITE, 90);
         let side = r.w * 30 / 52;
         let inner = Rect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
-        if icon == Icon::Videos {
-            return self.film(inner, main, accent);
-        }
-        self.symbol(inner, icon.symbol(), main, accent);
+        let name = if icon == Icon::Videos { "film" } else { icon.symbol() };
+        self.symbol(inner, name, WHITE, WHITE);
     }
 
     /// A screen with the sign for playing; the kit has none.
@@ -566,6 +821,23 @@ pub enum Icon {
 }
 
 impl Icon {
+    const fn colors(self) -> (u32, u32) {
+        match self {
+            Icon::Launcher | Icon::Files => (0x60_A5FA, 0x25_63EB),
+            Icon::Editor => (0xFB_BF24, 0xD9_7706),
+            Icon::Terminal => (0x33_4155, 0x0F_172A),
+            Icon::Calculator => (0xFB_923C, 0xEA_580C),
+            Icon::Activity => (0x34_D399, 0x05_9669),
+            Icon::Settings => (0x94_A3B8, 0x47_5569),
+            Icon::Browser => (0x22_D3EE, 0x02_84C7),
+            Icon::Music => (0xFB_7185, 0xE1_1D48),
+            Icon::Videos => (0xA7_8BFA, 0x6D_28D9),
+            Icon::Pictures => (0x2D_D4BF, 0x0D_9488),
+            Icon::Archive => (0xD6_9E5A, 0x85_4D0E),
+            Icon::Pdf => (0xF8_7171, 0xDC_2626),
+        }
+    }
+
     const fn symbol(self) -> &'static str {
         match self {
             Icon::Launcher => "app-grid",
