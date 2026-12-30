@@ -16,6 +16,11 @@ fn main() {
     for program in ["webload", "view", "print"] {
         println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=524288");
     }
+    // Sound decoders and TLS have large stack frames (26-38 KiB); `music` also decodes covers on
+    // a 512 KiB thread, and its main stack matches.
+    for program in ["music", "websound", "play", "video", "get", "websock"] {
+        println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=524288");
+    }
     // The decoders for films and Opus, and the PDF renderer, need a 1 MiB stack.
     for program in ["decoder", "pdfread"] {
         println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=1048576");
