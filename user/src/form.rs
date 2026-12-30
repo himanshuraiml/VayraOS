@@ -19,7 +19,7 @@ const PAD: i32 = 14;
 const MOST_W: i32 = 620;
 /// How far one step of the mouse wheel goes.
 const WHEEL: i32 = 48;
-const LINE: i32 = 20;
+const NOTE_LINE: i32 = 17;
 
 /// Behind the cards, and the cards.
 pub fn grounds(t: &Theme) -> (u32, u32) {
@@ -53,8 +53,8 @@ impl<'a> Page<'a> {
         let mut is_back = false;
         if back {
             let r = Rect::new(x - 8, head.y + 10, 34, 34);
-            ui.canvas.symbol(r.inset(6), "chevron-left", t.accent, t.accent);
-            is_back = ui.pressed(r).is_some() || ui.key().is_some_and(|k| k.code == key::ESC);
+            is_back = ui.icon_button(r, "chevron-left", "Back", true, false)
+                || ui.key().is_some_and(|k| k.code == key::ESC);
             x += 30;
         }
         let room = Rect::new(x, head.y + 6, head.right() - x - side, head.h - 6);
@@ -110,16 +110,16 @@ impl<'a> Page<'a> {
     pub fn caption(&mut self, text: &str) {
         let r = self.take(28);
         let t = self.theme();
-        self.ui.canvas.label(Rect::new(r.x + PAD, r.y, r.w - PAD, r.h), text, Font::Ui, t.muted);
+        self.ui.canvas.label(Rect::new(r.x + PAD, r.y, r.w - PAD, r.h), text, Font::Small, t.muted);
     }
 
     /// Words below a card, in as many lines as needed.
     pub fn note(&mut self, text: &str) {
         self.space(-8);
         let t = self.theme();
-        for line in lines(text, self.next.w - 2 * PAD) {
-            let r = self.take(LINE);
-            self.ui.canvas.label(Rect::new(r.x + PAD, r.y, r.w - PAD, r.h), line, Font::Ui, t.muted);
+        for line in lines_with(text, self.next.w - 2 * PAD, Font::Small) {
+            let r = self.take(NOTE_LINE);
+            self.ui.canvas.label(Rect::new(r.x + PAD, r.y, r.w - PAD, r.h), line, Font::Small, t.muted);
         }
         self.space(12);
     }
@@ -130,13 +130,12 @@ impl<'a> Page<'a> {
         Rect::new(r.x, r.y, r.w, 32)
     }
 
-    /// A card of this height. What is in it is added after this.
+    /// A card of this height, without outline. What is in it is added after this.
     pub fn card(&mut self, h: i32) -> Rect {
         let card = self.take(h);
         self.space(14);
         let t = self.theme();
         self.ui.canvas.round(card, 12, grounds(t).1);
-        self.ui.canvas.outline(card, 12, faint(t));
         (self.card, self.has_row) = (card, false);
         card.inset(PAD)
     }
@@ -149,14 +148,29 @@ impl<'a> Page<'a> {
 
     /// The next row of the card: what is inside of it, and all of it.
     pub fn row(&mut self) -> (Rect, Rect) {
+        self.row_at(0)
+    }
+
+    /// Same as [`Self::row`], with the hairline starting `inset` px after the left padding.
+    fn row_at(&mut self, inset: i32) -> (Rect, Rect) {
         let whole = Rect::new(self.card.x, self.card.bottom(), self.card.w, ROW);
         if self.has_row {
-            let line = Rect::new(whole.x + PAD, whole.y, whole.w - PAD, 1);
-            self.ui.canvas.fill(line, faint(self.ui.theme));
+            let x = whole.x + PAD + inset;
+            let w = (whole.right() - PAD - x).max(0);
+            self.ui.canvas.fill(Rect::new(x, whole.y, w, 1), self.ui.theme.line);
         }
         self.card.h += ROW;
         self.has_row = true;
-        (Rect::new(whole.x + PAD, whole.y, whole.w - 2 * PAD, ROW), whole)
+        (Rect::new(whole.x + PAD, whole.y, (whole.w - 2 * PAD).max(0), ROW), whole)
+    }
+
+    fn hover_row(&mut self, whole: Rect) -> bool {
+        let over = self.ui.is_over(whole);
+        if over {
+            let bg = self.ui.theme.hover;
+            self.ui.canvas.round(Rect::new(whole.x + 4, whole.y + 2, (whole.w - 8).max(0), (whole.h - 4).max(0)), 8, bg);
+        }
+        over
     }
 
     pub fn value(&mut self, name: &str, value: &str) {
@@ -166,27 +180,29 @@ impl<'a> Page<'a> {
     }
 
     fn at_right(&mut self, r: Rect, name: &str, value: &str) {
-        let most = r.w - Font::Ui.width(name) - 12;
+        let most = (r.w - Font::Ui.width(name) - 12).max(0);
         let w = Font::Ui.width(value).min(most);
         self.ui.canvas.label(Rect::new(r.right() - w, r.y, w, r.h), value, Font::Ui, self.ui.theme.muted);
     }
 
-    /// Leads to another page. `draw` draws the 24 x 24 pixels at the left.
+    /// Leads to another page. `draw` draws the 26 x 26 pixels at the left.
     pub fn link(&mut self, draw: impl FnOnce(&mut Ui, Rect), name: &str, value: &str) -> bool {
-        let (r, whole) = self.row();
+        let (r, whole) = self.row_at(38);
+        self.hover_row(whole);
         let t = self.theme();
         draw(self.ui, Rect::new(r.x, r.y + (r.h - 26) / 2, 26, 26));
         let chevron = Rect::new(r.right() - 14, r.y + (r.h - 16) / 2, 16, 16);
         self.ui.canvas.symbol(chevron, "chevron-right", t.muted, t.muted);
-        let r = Rect::new(r.x + 38, r.y, r.w - 38, r.h);
+        let r = Rect::new(r.x + 38, r.y, (r.w - 38).max(0), r.h);
         self.ui.canvas.label(r, name, Font::Ui, t.text);
-        self.at_right(Rect { w: r.w - 20, ..r }, name, value);
+        self.at_right(Rect { w: (r.w - 20).max(0), ..r }, name, value);
         self.ui.pressed(whole).is_some()
     }
 
     /// Something to do.
     pub fn action(&mut self, name: &str, is_danger: bool) -> bool {
         let (r, whole) = self.row();
+        self.hover_row(whole);
         let t = self.theme();
         let color = if is_danger { if t.is_light() { 0xDC_2626 } else { 0xFB_7185 } } else { t.accent };
         self.ui.canvas.label(r, name, Font::Ui, color);
@@ -195,13 +211,14 @@ impl<'a> Page<'a> {
 
     /// One of several, with a check mark if it is the one.
     pub fn choice(&mut self, name: &str, about: &str, chosen: bool) -> bool {
-        let (r, whole) = self.row();
+        let (r, whole) = self.row_at(30);
+        self.hover_row(whole);
         let t = self.theme();
         let check = Rect::new(r.x, r.y + (r.h - 18) / 2, 18, 18);
         if chosen {
             self.ui.canvas.symbol(check, "check", t.accent, t.accent);
         }
-        let r = Rect::new(r.x + 30, r.y, r.w - 30, r.h);
+        let r = Rect::new(r.x + 30, r.y, (r.w - 30).max(0), r.h);
         self.ui.canvas.label(r, name, Font::Ui, t.text);
         self.at_right(r, name, about);
         self.ui.pressed(whole).is_some() && !chosen
@@ -210,15 +227,11 @@ impl<'a> Page<'a> {
     /// Something that is on or off. Returns whether it was pressed.
     pub fn toggle(&mut self, name: &str, on: bool) -> bool {
         let (r, whole) = self.row();
+        let over = self.hover_row(whole);
         let t = self.theme();
-        self.ui.canvas.label(Rect { w: r.w - 52, ..r }, name, Font::Ui, t.text);
+        self.ui.canvas.label(Rect { w: (r.w - 52).max(0), ..r }, name, Font::Ui, t.text);
         let track = Rect::new(r.right() - 42, r.y + (r.h - 24) / 2, 42, 24);
-        match on {
-            true => self.ui.canvas.round_across(track, 12, 0x1D_4ED8, 0x06_B6D4),
-            false => self.ui.canvas.round(track, 12, if t.is_light() { 0xCB_D5E1 } else { t.border }),
-        }
-        let x = if on { track.right() - 12 } else { track.x + 12 };
-        self.ui.canvas.circle(x, track.y + 12, 9, WHITE);
+        self.ui.draw_toggle(track, on, over, false);
         self.ui.pressed(whole).is_some()
     }
 
@@ -237,36 +250,13 @@ impl<'a> Page<'a> {
     /// From 0 to 100. `held` is kept by the caller: whether the knob is being moved.
     /// Returns whether it was let go.
     pub fn slider(&mut self, name: &str, value: &mut i32, held: &mut bool) -> bool {
-        let (r, whole) = self.row();
+        let (r, _) = self.row();
         let t = self.theme();
         let name_w = Font::Ui.width(name) + 20;
         self.ui.canvas.label(r, name, Font::Ui, t.text);
         let text = alloc::format!("{value} %");
-        let track = Rect::new(r.x + name_w, r.y + r.h / 2 - 3, r.w - name_w - 66, 6);
-        let mut done = false;
-        let at = match self.ui.event {
-            Event::Down { x, y, .. } if whole.contains(x, y) && x > track.x - 12 && x < track.right() + 12 => {
-                *held = true;
-                Some(x)
-            }
-            Event::Drag { x, .. } if *held => Some(x),
-            Event::Up if *held => {
-                (*held, done) = (false, true);
-                None
-            }
-            _ => None,
-        };
-        if let Some(x) = at {
-            *value = ((x - track.x) * 100 / track.w.max(1)).clamp(0, 100);
-        }
-        let x = track.x + track.w * *value / 100;
-        self.ui.canvas.round(track, 3, if t.is_light() { 0xCB_D5E1 } else { t.border });
-        let full = Rect { w: x - track.x, ..track };
-        if full.w >= 6 {
-            self.ui.canvas.round_across(full, 3, 0x1D_4ED8, 0x06_B6D4);
-        }
-        self.ui.canvas.circle(x, r.y + r.h / 2, 11, t.border);
-        self.ui.canvas.circle(x, r.y + r.h / 2, 10, WHITE);
+        let slider_r = Rect::new(r.x + name_w - 10, r.y, (r.w - name_w - 46).max(21), r.h);
+        let done = self.ui.slider(slider_r, value, held);
         self.at_right(r, name, &text);
         done
     }
@@ -274,11 +264,12 @@ impl<'a> Page<'a> {
     /// How much of something is used, in percent.
     pub fn meter(&mut self, r: Rect, percent: i32) {
         let t = self.theme();
-        self.ui.canvas.round(r, r.h / 2, if t.is_light() { 0xE2_E8F0 } else { t.border });
-        let full = Rect { w: (r.w * percent / 100).max(r.h), ..r };
-        match percent > 90 {
+        let pct = percent.clamp(0, 100);
+        self.ui.canvas.round(r, r.h / 2, t.line);
+        let full = Rect { w: (r.w * pct / 100).max(r.h).min(r.w), ..r };
+        match pct > 90 {
             true => self.ui.canvas.round(full, r.h / 2, 0xF4_3F5E),
-            false => self.ui.canvas.round_across(full, r.h / 2, 0x1D_4ED8, 0x06_B6D4),
+            false => self.ui.canvas.round_across(full, r.h / 2, t.button, mix(t.accent, t.button, 96)),
         }
     }
 }
@@ -306,7 +297,12 @@ impl Page<'_> {
             c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 14, window.w / 3, 5), 2, theme.accent);
             c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 24, window.w / 2, 4), 2, theme.muted);
             let chosen = core::ptr::eq(theme, t);
+            let over = self.ui.is_over(all);
+            self.ui.canvas.round_corners(sample, 6, grounds(t).1);
             frame_sample(self.ui, sample, chosen);
+            if over && !chosen {
+                self.ui.canvas.outline(sample.inset(-1), 7, t.border);
+            }
             let color = if chosen { t.accent } else { t.text };
             self.ui.canvas.centered(Rect::new(all.x, sample.bottom() + 6, all.w, 26), theme.name, Font::Ui, color);
             if self.ui.pressed(all).is_some() && !chosen {
@@ -349,27 +345,26 @@ impl Samples {
 pub fn frame_sample(ui: &mut Ui, r: Rect, chosen: bool) {
     let t = ui.theme;
     if !chosen {
-        return ui.canvas.outline(r, 0, t.border);
+        return ui.canvas.outline(r, 6, t.line);
     }
     for i in 0..3 {
-        ui.canvas.outline(r.inset(-i), 0, t.accent);
+        ui.canvas.outline(r.inset(-i), 6 + i, t.accent);
     }
     let r = Rect::new(r.right() - 24, r.bottom() - 24, 18, 18);
     ui.canvas.circle(r.x + 9, r.y + 9, 9, t.accent);
     ui.canvas.symbol(r.inset(3), "check", WHITE, WHITE);
 }
 
-/// For lines that should hardly be seen.
-fn faint(t: &Theme) -> u32 {
-    mix(t.border, grounds(t).1, if t.is_light() { 130 } else { 110 })
-}
-
 /// Breaks a text between words.
 pub fn lines(text: &str, room: i32) -> Vec<&str> {
+    lines_with(text, room, Font::Ui)
+}
+
+fn lines_with(text: &str, room: i32, font: Font) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let mut end = Font::Ui.fitting(rest, room);
+        let mut end = font.fitting(rest, room.max(1));
         if end < rest.len() {
             end = rest[..end].rfind(' ').filter(|e| *e > 0).unwrap_or(end);
         }

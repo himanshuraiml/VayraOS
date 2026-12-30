@@ -4078,7 +4078,7 @@ def file_manager(tmp, start):
         for i in range(40):
             s.run(f"echo {i} > /Documents/n{i}")
         s.click(231, 127)  # Reload
-        s.click(759, 164)  # Icons
+        s.click(780, 164)  # Icons
         top = s.settle("files-grid")
         s.move(600, 400)
         s.events(("btn", {"button": "wheel-down", "down": True}))
@@ -5444,7 +5444,7 @@ def archives(tmp, start):
         s.press("f5")
         s.settle()
         s.click(500, 223)  # The folder `a`
-        s.click(620, 164)  # Zip
+        s.click(594, 164)  # Zip
         yield "Files compresses", eventually(lambda: "a copy.zip\n" in s.run("ls /Documents"))
         s.settle("files-compressed")
         yield "with all that is inside", "a/in/noise" in s.run("unzip -l '/Documents/a copy.zip'")
