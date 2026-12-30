@@ -403,8 +403,9 @@ Colours are not corrected by profiles, apart from CMYK.
 - [x] USB stick (`scripts/stick.sh`): try VayraOS, or install it on a drive
 - [x] Questions of the first start: place and keyboard, names and password, look, internet and privacy
 - [x] Two copies of the system; a new one that does not start three times is given up for the old one
+- [x] Foundation for system updates (`sysd`, signed manifests, `sysupdate` on the serial console, marking a copy as working after 30 s)
 - [ ] The first real laptop
-- [ ] Updates over the internet, and crash reports
+- [ ] Downloading updates over the internet with a Settings page, and crash reports
 - [ ] App installer
 
 ### How VayraOS is installed

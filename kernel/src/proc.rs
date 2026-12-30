@@ -5,6 +5,7 @@
 //! All of this state is guarded by one lock, held only for short, bounded work: what takes
 //! long is done without it (see [`Kernel::unlocked`]).
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -132,6 +133,8 @@ pub(crate) struct Kernel {
     device_events: u64,
     /// The disks that programs can use.
     pub disks: Vec<SharedDisk>,
+    /// Bounded windows onto `disks`, one per disk capability.
+    pub windows: Vec<DiskWindow>,
     /// Where programs send text. The desktop task receives it.
     console: Option<Cap>,
     pub screen_size: (u32, u32),
@@ -166,6 +169,7 @@ static KERNEL: KernelCell = KernelCell(UnsafeCell::new(Kernel {
     running: false,
     device_events: 0,
     disks: Vec::new(),
+    windows: Vec::new(),
     console: None,
     screen_size: (0, 0),
     changed: None,
@@ -286,10 +290,10 @@ pub fn halt_other_cpus() {
     }
 }
 
-/// Starts the self-test, which gets the raw disk if there is one.
-pub fn spawn_selftest(disk: Option<Disk>) -> Result<u32, SysError> {
+/// Starts the self-test, which gets the raw disk (or its files partition) if there is one.
+pub fn spawn_selftest(disk: Option<Disk>, files_part: Option<(u64, u64)>) -> Result<u32, SysError> {
     with_kernel(|k| {
-        let cap = k.attach_disk(disk)?;
+        let cap = k.attach_disk_part(disk, files_part)?.map(|(_, cap)| cap);
         k.spawn(Loaded::new("selftest")?, 0, 0, [cap, None])
     })
 }
@@ -298,6 +302,8 @@ pub fn spawn_selftest(disk: Option<Disk>) -> Result<u32, SysError> {
 /// `old_state` is a sector of a desktop state disk, for import.
 pub fn spawn_init(
     disk: Option<Disk>,
+    files_part: Option<(u64, u64)>,
+    system_parts: Option<[(u64, u64); 2]>,
     display: Option<&Display>,
     old_state: Option<&[u8]>,
     mac: Option<[u8; 6]>,
@@ -315,7 +321,17 @@ pub fn spawn_init(
             ..console
         };
         k.objects.retain(write_only);
-        let disk = k.attach_disk(disk)?;
+        let (disk_idx, disk) = match k.attach_disk_part(disk, files_part)? {
+            Some((idx, cap)) => (Some(idx), Some(cap)),
+            None => (None, None),
+        };
+        let (system_current, system_other) = match (disk_idx, system_parts) {
+            (Some(idx), Some([cur, oth])) => (
+                Some(k.attach_disk_window(idx, cur.0, cur.1)?),
+                Some(k.attach_disk_window(idx, oth.0, oth.1)?),
+            ),
+            _ => (None, None),
+        };
         let (screen, framebuffer) = match display {
             Some(display) => k.attach_display(display)?,
             None => (None, None),
@@ -330,6 +346,8 @@ pub fn spawn_init(
         for (tag, cap, data) in [
             (startup::CONSOLE, Some(write_only), &[][..]),
             (startup::DISK, disk, &[]),
+            (startup::SYSTEM_CURRENT, system_current, &[]),
+            (startup::SYSTEM_OTHER, system_other, &[]),
             (startup::SCREEN, screen, &[]),
             (startup::FRAMEBUFFER, framebuffer, &[]),
             (startup::OLD_STATE, None, old_state.unwrap_or(&[])),
@@ -355,7 +373,7 @@ pub fn spawn_init(
             ..start
         };
         for (name, drive) in drives {
-            let cap = k.attach_disk(Some(drive))?;
+            let cap = k.attach_disk_part(Some(drive), None)?.map(|(_, cap)| cap);
             let data = [&[startup::DRIVE], name.as_bytes()].concat();
             k.objects.send(start.object, Message { sender: SERVICE_PID, label: 0, data, cap });
         }
@@ -821,9 +839,17 @@ impl Kernel {
 
     fn abandon_disk(&mut self, pid: u32) {
         let mut was_busy = false;
-        for d in self.disks.iter_mut().filter(|d| d.owner == Some(pid)) {
-            d.owner = Some(NOBODY);
-            was_busy = true;
+        for d in &mut self.disks {
+            if d.owner == Some(pid) {
+                d.owner = Some(NOBODY);
+                was_busy = true;
+            }
+            if let Some(pos) = d.waiters.iter().position(|w| *w == pid) {
+                d.waiters.remove(pos);
+                if pos == 0 && d.owner.is_none() {
+                    was_busy = true;
+                }
+            }
         }
         if was_busy {
             self.settle_disk();
@@ -863,13 +889,45 @@ impl Kernel {
         }
     }
 
-    /// Makes `disk` available to programs. The kernel keeps the returned capability.
-    fn attach_disk(&mut self, disk: Option<Disk>) -> Result<Option<Cap>, SysError> {
+    /// Makes `disk` available to programs over `part` (or the whole disk if `None`).
+    /// The kernel keeps the returned capability and returns the disk index.
+    fn attach_disk_part(
+        &mut self,
+        disk: Option<Disk>,
+        part: Option<(u64, u64)>,
+    ) -> Result<Option<(usize, Cap)>, SysError> {
         let Some(disk) = disk else { return Ok(None) };
+        let (first, sectors) = part.unwrap_or((0, disk.sectors));
+        let end = first.checked_add(sectors).ok_or(SysError::Invalid)?;
+        if sectors == 0 || end > disk.sectors {
+            return Err(SysError::Invalid);
+        }
+        let mut waiters = VecDeque::new();
+        waiters.try_reserve_exact(MAX_PROCS).map_err(|_| SysError::NoMemory)?;
+        let cap = self.objects.create_device(Device::Disk).ok_or(SysError::NoMemory)?;
+        let index = self.disks.len();
+        self.objects.retain(cap);
+        self.disks.push(SharedDisk {
+            disk,
+            wait_id: cap.object,
+            owner: None,
+            owner_window: 0,
+            waiters,
+        });
+        self.windows.push(DiskWindow { object: cap.object, disk: index, first, sectors });
+        Ok(Some((index, cap)))
+    }
+
+    /// Creates another bounded capability onto an already attached disk.
+    fn attach_disk_window(&mut self, disk: usize, first: u64, sectors: u64) -> Result<Cap, SysError> {
+        let end = first.checked_add(sectors).ok_or(SysError::Invalid)?;
+        if sectors == 0 || end > self.disks[disk].disk.sectors {
+            return Err(SysError::Invalid);
+        }
         let cap = self.objects.create_device(Device::Disk).ok_or(SysError::NoMemory)?;
         self.objects.retain(cap);
-        self.disks.push(SharedDisk { disk, object: cap.object, owner: None });
-        Ok(Some(cap))
+        self.windows.push(DiskWindow { object: cap.object, disk, first, sectors });
+        Ok(cap)
     }
 
     /// The fonts, which are part of the kernel image, as memory that programs can only read.
@@ -970,12 +1028,34 @@ impl Kernel {
         }
     }
 
+    /// Wakes the task at the front of `number`'s queue, if it is blocked on that disk.
+    pub fn wake_next_disk_waiter(&mut self, number: usize) {
+        let (wait_id, front) = (self.disks[number].wait_id, self.disks[number].waiters.front().copied());
+        if let Some(pid) = front {
+            self.wake_disk_task(pid, wait_id);
+        }
+    }
+
+    fn wake_disk_task(&mut self, pid: u32, wait_id: u32) {
+        if let Some(slot) = self.slot_of(pid) {
+            if let Some(p) = self.procs[slot].as_mut().filter(|p| p.blocked_on[0] == Some(wait_id)) {
+                p.blocked_on = [None; 2];
+                self.sched.set_state(p.pid, TaskState::Ready);
+            }
+        }
+    }
+
     /// Lets waiting programs look at the disk again, and collects requests of programs
     /// that ended meanwhile.
     pub fn settle_disk(&mut self) {
         for i in 0..self.disks.len() {
             self.collect_abandoned_request(i);
-            self.wake_blocked(Some(self.disks[i].object));
+            let (wait_id, owner) = (self.disks[i].wait_id, self.disks[i].owner);
+            match owner {
+                Some(pid) if pid != NOBODY => self.wake_disk_task(pid, wait_id),
+                Some(_) => {}
+                None => self.wake_next_disk_waiter(i),
+            }
         }
     }
 
@@ -1179,10 +1259,23 @@ impl Kernel {
 /// A disk that programs can use, one request at a time.
 pub struct SharedDisk {
     pub disk: Disk,
-    /// Stands for it in capabilities.
-    pub object: u32,
+    /// Internal object ID waiters block on.
+    pub wait_id: u32,
     /// Whose request it is working on; [`NOBODY`] if that program is gone.
     pub owner: Option<u32>,
+    /// Window capability object that started the active request.
+    pub owner_window: u32,
+    /// Waiting task PIDs in FIFO order so no window can starve another.
+    pub waiters: VecDeque<u32>,
+}
+
+/// A capability's bounded sector window onto `Kernel::disks[disk]`.
+pub struct DiskWindow {
+    /// Stands for it in capabilities.
+    pub object: u32,
+    pub disk: usize,
+    pub first: u64,
+    pub sectors: u64,
 }
 
 fn stack_size(elf: &Elf) -> u64 {

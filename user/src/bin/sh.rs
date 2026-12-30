@@ -18,7 +18,7 @@ entry!(main);
 const HELP: &str = "\
 Files:   ls  cat  cp  mv  rm  mkdir  touch  zip  unzip  tar
 Text:    echo  grep  sort  head  tail  wc
-System:  ps  free  df  sync  check  uname  net  service  sleep
+System:  ps  free  df  sync  check  uname  net  service  sysupdate  sleep
 Network: get URL [FILE]   (FILE - shows it)
 Shell:   cd  pwd  clear  history  alias  export  env  help  exit
 Windows: edit FILE   files FOLDER   view PICTURE   pdf FILE   notify TEXT
@@ -41,7 +41,7 @@ const OWN: [&str; 20] = [
 const PROGRAMS: &[&str] = &[
     "activity", "archive", "browser", "calc", "cat", "check", "cp", "crash", "df", "echo", "edit",
     "files", "free", "get", "grep", "head", "hello", "link", "ls", "mkdir", "music", "mv", "net",
-    "notify", "pdf", "play", "ps", "rm", "settings", "sh", "sleep", "sort", "sum", "sync", "tail", "tar", "term",
+    "notify", "pdf", "play", "ps", "rm", "settings", "sh", "sleep", "sort", "sum", "sync", "sysupdate", "tail", "tar", "term",
     "touch", "uname", "unzip", "video", "view", "wc", "zip",
 ];
 /// Runs whenever somebody starts to type commands.
@@ -713,7 +713,9 @@ impl Machine {
         };
         let before: Vec<_> = stage.variables.iter().map(|(n, _)| (n, env::variable(n).map(String::from))).collect();
         stage.variables.iter().for_each(|(name, value)| env::set_variable(name, Some(value)));
-        let started = Command { name: program, args, ..like }.start();
+        // Only the serial shell holds `env::system()`, and only `sysupdate` receives it.
+        let system = (program == "sysupdate").then(env::system).flatten();
+        let started = Command { name: program, args, system, ..like }.start();
         before.into_iter().rev().for_each(|(name, value)| env::set_variable(name, value.as_deref()));
         started.map(Started::Program).map_err(|e| match e {
             SysError::NotFound => (NOT_FOUND, format!("{name}: no such command (try help)")),

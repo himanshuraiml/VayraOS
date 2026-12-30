@@ -6323,6 +6323,169 @@ def install_trouble(tmp, start):
         yield "a damaged copy is passed over", s.content("/Documents/a.txt") == "own\n"
 
 
+def update(tmp, start):
+    """Signed updates installed from the console, refusals, power cuts and fallback."""
+    def copy_valid(disk, number):
+        with open(disk, "rb") as f:
+            f.seek((65 + 256 * (number - 1)) << 20)
+            page = f.read(4096)
+        return len(page) == 4096 and page[:8] == b"VAYRASYS" and zlib.crc32(page[:-4]) == struct.unpack("<I", page[-4:])[0]
+
+    def copy_head(disk, number):
+        with open(disk, "rb") as f:
+            f.seek((65 + 256 * (number - 1)) << 20)
+            return f.read(4096)
+
+    def new_key(name):
+        path = os.path.join(tmp, name)
+        out = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "release.py"), "--new-key", path],
+            capture_output=True, text=True, check=True,
+        )
+        return path, out.stdout.strip()
+
+    def build_with(target_dir, pubkey, version):
+        env = dict(os.environ, VAYRA_UPDATE_KEY=pubkey, VAYRA_VERSION=version)
+        subprocess.run(
+            ["cargo", "build", "-q", "--release", "-p", "new_os_kernel", "--target", TARGET,
+             "--target-dir", target_dir],
+            cwd=ROOT, env=env, check=True,
+        )
+        return os.path.join(target_dir, TARGET, "release", "new_os_kernel")
+
+    def release(key, kernel_path, number, version, name, arch="x86_64"):
+        manifest = os.path.join(tmp, f"{name}.manifest")
+        image = os.path.join(tmp, f"{name}.image")
+        subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "release.py"),
+             "--key", key, "--kernel", kernel_path, "--number", str(number),
+             "--version", version, "--arch", arch, "--notes-text", "Update notes",
+             "--out-manifest", manifest, "--out-image", image],
+            check=True,
+        )
+        return manifest, image
+
+    key, pubkey = new_key("update.pem")
+    wrong_key, _ = new_key("wrong.pem")
+    yield "private key mode is 0600", (os.stat(key).st_mode & 0o777) == 0o600
+
+    update_dir = os.path.join(ROOT, "target", "pc-update")
+    v1_path = os.path.join(tmp, "kernel_v1")
+    v2_path = os.path.join(tmp, "kernel_v2")
+    shutil.copy2(build_with(update_dir, pubkey, "0.1.0"), v1_path)
+    shutil.copy2(build_with(update_dir, pubkey, "0.2.0"), v2_path)
+    subprocess.run(
+        ["cargo", "build", "-q", "--release", "-p", "vayra_loader", "--target", "x86_64-unknown-uefi",
+         "--target-dir", update_dir],
+        cwd=ROOT, check=True,
+    )
+
+    stick = make_start(os.path.join(tmp, "stick.img"), update_dir, v1_path, "live")
+    disk = other_drive(os.path.join(tmp, "drive.img"), 1100)
+    with start(disk, tmp, kind=Desktop, stick=stick, memory="1G") as s:
+        s.prompt()
+        s.wait_for_desktop()
+        s.running("setup")
+        install(s, "update-install")
+        yield "fresh install completed", s.see(lambda p: pixel(p, 830, 683) == (0x25, 0x63, 0xEB), 120)
+
+    good_m, good_i = release(key, v2_path, 2, "0.2.0", "good")
+    bad_sig_m, _ = release(wrong_key, v2_path, 2, "0.2.0", "badsig")
+    old_m, old_i = release(key, v1_path, 1, "0.1.0", "old")
+    arch_m, _ = release(key, v2_path, 2, "0.2.0", "arch", arch="aarch64")
+    v3_m, v3_i = release(key, v2_path, 3, "0.3.0", "v3")
+
+    changed_m_data = bytearray(open(good_m, "rb").read())
+    changed_m_data[-65] ^= 0x01  # Flips an ASCII byte in release notes before signature.
+    changed_i_data = bytearray(open(good_i, "rb").read())
+    changed_i_data[1000] ^= 0x01
+
+    with Site(tmp) as site:
+        site.pages = {
+            "/good.manifest": ("application/octet-stream", open(good_m, "rb").read()),
+            "/good.image": ("application/octet-stream", open(good_i, "rb").read()),
+            "/badsig.manifest": ("application/octet-stream", open(bad_sig_m, "rb").read()),
+            "/old.manifest": ("application/octet-stream", open(old_m, "rb").read()),
+            "/old.image": ("application/octet-stream", open(old_i, "rb").read()),
+            "/arch.manifest": ("application/octet-stream", open(arch_m, "rb").read()),
+            "/changed.manifest": ("application/octet-stream", bytes(changed_m_data)),
+            "/changed.image": ("application/octet-stream", bytes(changed_i_data)),
+            "/v3.manifest": ("application/octet-stream", open(v3_m, "rb").read()),
+            "/v3.image": ("application/octet-stream", open(v3_i, "rb").read()),
+        }
+        before = (copy_head(disk, 1), copy_head(disk, 2))
+        with start(disk, stick="", extra=NETWORK) as s:
+            s.until("[boot] copy 1 of")
+            s.prompt()
+            for name in site.pages:
+                s.run(f"get {site.plain}{name} /Documents{name}", 60)
+            s.run("sync")
+            status = s.run("sysupdate")
+            yield "initial status reports copy 1", "Running: 1 (0.1.0)" in status and "State: idle" in status
+            yield "child shell cannot call sysd", "not available" in s.run("sh -c sysupdate")
+            for label, m_file, i_file, expect in [
+                ("wrong signature refused", "badsig.manifest", "good.image", "signature"),
+                ("changed manifest refused", "changed.manifest", "good.image", "signature"),
+                ("lower number refused", "old.manifest", "old.image", "not newer"),
+                ("wrong arch refused", "arch.manifest", "good.image", "processor"),
+            ]:
+                out = s.run(f"sysupdate /Documents/{m_file} /Documents/{i_file}", 60)
+                yield f"{label}: {out!r}", expect in out
+            yield "refused updates left both copies untouched", (copy_head(disk, 1), copy_head(disk, 2)) == before
+
+        # Power cut while writing copy 2 (still valid at start) leaves copy 1 startable.
+        slow = [*NETWORK, "-drive", f"file={disk},if=none,format=raw,id=f,throttling.bps-write=5000000", "-device", FILE_DISK]
+        with start(None, stick="", extra=slow) as s:
+            s.until("[boot] copy 1 of")
+            s.prompt()
+            s.type("sysupdate /Documents/good.manifest /Documents/good.image\n")
+            eventually(lambda: not copy_valid(disk, 2), 30)
+            time.sleep(0.3)
+            s.cut_power()
+        yield "running copy untouched after power cut", copy_head(disk, 1) == before[0]
+        yield "other copy invalid after power cut", not copy_valid(disk, 2)
+
+        # Changed image fails read-back SHA-256 check, then good update installs into copy 2.
+        with start(disk, stick="", extra=NETWORK) as s:
+            s.until("[boot] copy 1 of")
+            s.prompt()
+            bad_img = s.run("sysupdate /Documents/good.manifest /Documents/changed.image", 120)
+            yield f"changed image refused: {bad_img!r}", "SHA-256" in bad_img
+            yield "running copy untouched after changed image", copy_head(disk, 1) == before[0]
+            yield "other copy invalid after changed image", not copy_valid(disk, 2)
+            out = s.run("sysupdate /Documents/good.manifest /Documents/good.image", 120)
+            yield f"good update installed: {out!r}", "Update installed" in out
+            yield "status is ready to restart", "ready to restart" in s.run("sysupdate")
+            yield "copy 2 staged with tries=3 works=0", system_copy(disk, 2) == (2, 3, 0)
+
+        # Desktop stays up for 30 s so sysd marks copy 2 as working.
+        with start(disk, tmp, kind=Desktop, stick="", memory="1G") as s:
+            s.until("[boot] copy 2 of")
+            s.prompt()
+            yield "running new version", "Running: 2 (0.2.0)" in s.run("sysupdate")
+            early, first = s.run("sysupdate /Documents/v3.manifest /Documents/v3.image", 60), copy_head(disk, 1)
+            yield f"while it is tried, the old one is not replaced: {early!r}", "still being tried" in early and first == before[0]
+            eventually(lambda: copy_valid(disk, 2) and system_copy(disk, 2)[2] == 1, 50)
+            yield "new copy marked working after 30s", system_copy(disk, 2) == (2, 2, 1)
+            # Stage update 3 onto copy 1, then never start the desktop so it fails three times.
+            out = s.run("sysupdate /Documents/v3.manifest /Documents/v3.image", 120)
+            yield f"update 3 staged: {out!r}", "Update installed" in out and system_copy(disk, 1) == (3, 3, 0)
+
+        for left in [2, 1, 0]:
+            with start(disk, stick="") as s:
+                s.until("[boot] copy 1 of")
+                s.prompt()
+            yield f"unverified update has {left} tries left", system_copy(disk, 1) == (3, left, 0)
+
+        with start(disk, stick="") as s:
+            s.until("[boot] copy 2 of")
+            s.prompt()
+            status = s.run("sysupdate")
+            yield "fell back to copy 2 and reported given up", (
+                "Running: 2 (0.2.0)" in status and "Last update given up: yes" in status
+            )
+
+
 def screens(tmp, start):
     """Sizes of real laptops, some larger than what fits into one request for memory."""
     for size in [(1440, 900), (1920, 1080), (2560, 1600)]:
@@ -6440,6 +6603,7 @@ if __name__ == "__main__":
         jobs["usb"] = (storage, "USB keyboards and mice", usb_input)
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
+        jobs["update"] = (storage, "signed system updates and fallback", update)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
         for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "splash", "link-desktops", "old-disk"]:
             del jobs[name]

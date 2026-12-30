@@ -102,6 +102,34 @@ fn all<T>(mut guid: efi::Guid) -> Vec<(efi::Handle, &'static T)> {
 struct Place {
     device: &'static block_io::Protocol,
     copy: Copy,
+    /// First sector of this partition on its drive, or 0 if firmware did not report it.
+    first: u64,
+}
+
+/// The first sector of a GPT partition on its drive, from its UEFI device path.
+fn partition_start(handle: efi::Handle) -> u64 {
+    use r_efi::protocols::device_path;
+    let Some(path) = protocol::<device_path::Protocol>(handle, device_path::PROTOCOL_GUID) else {
+        return 0;
+    };
+    let mut node = path as *const _ as *const u8;
+    // Bound the walk so a broken firmware path cannot loop forever.
+    for _ in 0..64 {
+        let header = unsafe { core::slice::from_raw_parts(node, 4) };
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if header[0] == 0x7F || len < 4 {
+            return 0;
+        }
+        // Media (4), Hard Drive (1), length >= 42, partition format GPT (2).
+        if header[0] == 4 && header[1] == 1 && len >= 42 {
+            let hd = unsafe { core::slice::from_raw_parts(node, 42) };
+            if hd[40] == 2 {
+                return u64::from_le_bytes(hd[8..16].try_into().expect("8 bytes"));
+            }
+        }
+        node = unsafe { node.add(len) };
+    }
+    0
 }
 
 /// Whole pages, because some drives only write to such addresses.
@@ -114,7 +142,7 @@ impl Place {
     /// Those on the drive with this number, as it stands in the options.
     fn all(drive: &str) -> Result<Vec<Self>, Stop> {
         let page = buffer(system::HEAD)?;
-        let parts = all::<block_io::Protocol>(block_io::PROTOCOL_GUID).into_iter().filter_map(|(_, device)| {
+        let parts = all::<block_io::Protocol>(block_io::PROTOCOL_GUID).into_iter().filter_map(|(handle, device)| {
             let media = unsafe { &*device.media };
             if !media.logical_partition || !media.media_present || media.block_size != 512 {
                 return None;
@@ -122,7 +150,8 @@ impl Place {
             read(device, 0, page).ok()?;
             let copy = Copy::decode(page).filter(|c| system::drive_option(&c.drive) == drive)?;
             let room = (media.last_block + 1).saturating_mul(512);
-            (copy.len.checked_add(system::HEAD as u64)? <= room).then_some(Self { device, copy })
+            let first = partition_start(handle);
+            (copy.len.checked_add(system::HEAD as u64)? <= room).then_some(Self { device, copy, first })
         });
         Ok(parts.collect())
     }
@@ -165,10 +194,11 @@ fn read(device: &block_io::Protocol, first: u64, data: &mut [u8]) -> Result<(), 
     Ok(())
 }
 
-/// The system, and which copy it is: on a USB stick there is only one, as a file.
-fn find_system(files: &Files, options: &str) -> Result<(&'static [u8], u32), Stop> {
+/// The system, which copy it is, and its first sector on the drive: on a USB stick there is
+/// only one, as a file.
+fn find_system(files: &Files, options: &str) -> Result<(&'static [u8], u32, u64), Stop> {
     let missing = match files.read("\\VayraOS\\kernel") {
-        Ok(file) => return Ok((file.leak(), 0)),
+        Ok(file) => return Ok((file.leak(), 0, 0)),
         Err(e) => Stop("read the system from the drive", e),
     };
     let copies = Place::all(option(options, "drive").ok_or(missing)?)?;
@@ -177,7 +207,7 @@ fn find_system(files: &Files, options: &str) -> Result<(&'static [u8], u32), Sto
     for i in system::order(&all) {
         copies[i].note_attempt();
         match copies[i].load() {
-            Ok(data) => return Ok((data, i as u32 + 1)),
+            Ok(data) => return Ok((data, i as u32 + 1, copies[i].first)),
             Err(e) => problem = e,
         }
     }
@@ -369,7 +399,7 @@ fn run(image: efi::Handle) -> Result<(), Stop> {
     let files = Files::open(image)?;
     let options = files.read("\\VayraOS\\options").unwrap_or_default();
     let options = core::str::from_utf8(&options).unwrap_or("").trim();
-    let (file, copy) = find_system(&files, options)?;
+    let (file, copy, copy_first) = find_system(&files, options)?;
     let broken = Stop("start: the system on the drive is damaged", efi::Status::LOAD_ERROR);
     let Some(kernel) = kernel::Kernel::parse(file) else { return Err(broken) };
 
@@ -392,6 +422,7 @@ fn run(image: efi::Handle) -> Result<(), Stop> {
     info.options[..len].copy_from_slice(&options.as_bytes()[..len]);
     info.options_len = len as u64;
     info.copy = copy;
+    info.copy_first = [copy_first as u32, (copy_first >> 32) as u32];
     if options.split_whitespace().any(|o| o == "live") {
         info.package = package(&files, file)?;
     }

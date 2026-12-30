@@ -206,10 +206,21 @@ pub fn start_devices(machine: &Machine) -> Devices {
         // After an installation also only what belongs to this one, not to another drive.
         let wanted = machine.options.split_whitespace().find_map(|o| o.strip_prefix("drive="));
         let is_own = |p: &gpt::Partition| wanted.is_none_or(|w| w == system::drive_option(&p.unique));
-        let part = disk.partitions().unwrap_or_default().into_iter().find(|p| p.kind == gpt::FILES && is_own(p));
-        if let Some(p) = part.filter(|p| p.last + 1 - p.first >= MIN_FS_SECTORS && found.files.is_none()) {
+        let parts = disk.partitions().unwrap_or_default();
+        let part = parts.iter().find(|p| p.kind == gpt::FILES && is_own(p));
+        if let Some(p) = part.filter(|p| part_len(p).is_some_and(|n| n >= MIN_FS_SECTORS) && found.files.is_none()) {
             kprintln!("[ahci] files are in its part from {} to {}", p.first, p.last);
-            found.files = Some(disk.limit(&p));
+            found.files_part = Some((p.first, part_len(p).expect("checked")));
+            if wanted.is_some() {
+                found.system_parts = system_parts(&parts, p, machine.info.copy_first());
+                if let Some([cur, oth]) = found.system_parts {
+                    kprintln!(
+                        "[ahci] system copies: current {}..={}, other {}..={}",
+                        cur.0, cur.0 + cur.1 - 1, oth.0, oth.0 + oth.1 - 1
+                    );
+                }
+            }
+            found.files = Some(disk);
         }
     }
     if found.files.is_none() {
@@ -223,6 +234,35 @@ pub fn start_devices(machine: &Machine) -> Devices {
     found.package = (start < end).then_some((start as usize, end as usize));
     kprintln!("[input] keyboard={} mouse={}", old >> input::KEYBOARD_IRQ & 1, old >> input::MOUSE_IRQ & 1);
     found
+}
+
+fn part_len(p: &gpt::Partition) -> Option<u64> {
+    p.last.checked_sub(p.first)?.checked_add(1)
+}
+
+fn disjoint(a: &gpt::Partition, b: &gpt::Partition) -> bool {
+    a.last < b.first || b.last < a.first
+}
+
+/// Finds the two system partitions on the same drive as `files` and orders them `(running, other)`.
+fn system_parts(parts: &[gpt::Partition], files: &gpt::Partition, running_first: u64) -> Option<[(u64, u64); 2]> {
+    if running_first == 0 {
+        return None;
+    }
+    let sys: alloc::vec::Vec<&gpt::Partition> = parts.iter().filter(|p| p.kind == gpt::SYSTEM).collect();
+    let [a, b] = sys.as_slice() else { return None };
+    let (a_len, b_len) = (part_len(a)?, part_len(b)?);
+    let min_sys = (system::HEAD / blk::SECTOR_SIZE) as u64;
+    if a_len < min_sys || b_len < min_sys || !disjoint(a, b) || !disjoint(a, files) || !disjoint(b, files) {
+        return None;
+    }
+    if a.first == running_first {
+        Some([(a.first, a_len), (b.first, b_len)])
+    } else if b.first == running_first {
+        Some([(b.first, b_len), (a.first, a_len)])
+    } else {
+        None
+    }
 }
 
 /// Masks interrupts and returns what [`irq_restore`] needs.

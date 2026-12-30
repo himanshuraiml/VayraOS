@@ -24,6 +24,7 @@ pub mod net;
 pub mod sound;
 pub mod splash;
 pub mod sync;
+pub mod system;
 pub mod thread;
 pub mod tls;
 pub mod opus;

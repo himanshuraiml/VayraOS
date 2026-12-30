@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 36] = [
+const APPS: [&str; 38] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
     "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "decoder", "soundd", "play", "music", "video", "view",
-    "archive", "unrar", "pdf", "pdfread", "print", "setup",
+    "archive", "unrar", "pdf", "pdfread", "print", "setup", "sysd", "sysupdate",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 26] = [
@@ -99,7 +99,31 @@ fn main() {
     let without: Vec<&str> = without.split([' ', ',']).filter(|w| !w.is_empty()).collect();
     assert!(without.iter().all(|w| CODECS.contains(w)), "VAYRA_WITHOUT can only name {CODECS:?}");
     let codecs: Vec<&str> = CODECS.into_iter().filter(|c| !without.contains(c)).collect();
+    println!("cargo:rerun-if-env-changed=VAYRA_UPDATE_KEY");
+    let update_key = env::var("VAYRA_UPDATE_KEY").ok();
+    if let Some(key) = &update_key {
+        assert!(
+            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "VAYRA_UPDATE_KEY must be exactly 64 hex digits"
+        );
+    }
+    println!("cargo:rerun-if-env-changed=VAYRA_VERSION");
+    let version = env::var("VAYRA_VERSION").ok();
+    if let Some(ver) = &version {
+        assert!(
+            !ver.is_empty() && ver.len() <= 32 && ver.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+            "VAYRA_VERSION must be 1 to 32 printable ASCII bytes"
+        );
+    }
     let mut cargo = Command::new(env::var("CARGO").unwrap());
+    match &update_key {
+        Some(key) => cargo.env("VAYRA_UPDATE_KEY", key),
+        None => cargo.env_remove("VAYRA_UPDATE_KEY"),
+    };
+    match &version {
+        Some(ver) => cargo.env("VAYRA_VERSION", ver),
+        None => cargo.env_remove("VAYRA_VERSION"),
+    };
     if arch == "x86_64" {
         cargo
             .env(format!("CARGO_TARGET_{}_LINKER", name.to_uppercase()), "rust-lld")

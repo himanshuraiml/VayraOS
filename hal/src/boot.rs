@@ -54,8 +54,10 @@ pub struct BootInfo {
     pub package: (u64, u64),
     /// Which copy of the system on the drive this is, from 1 on; 0 if it is none.
     pub copy: u32,
+    /// Low and high halves of the running copy's first sector on the drive, or 0 if unknown.
+    pub copy_first: [u32; 2],
     /// Zeros. A loader may be older than the kernel, so new things can only go here.
-    pub more: [u32; 61],
+    pub more: [u32; 59],
 }
 
 impl BootInfo {
@@ -66,6 +68,11 @@ impl BootInfo {
     pub fn options(&self) -> &str {
         let len = (self.options_len as usize).min(MAX_OPTIONS);
         core::str::from_utf8(&self.options[..len]).unwrap_or("").trim()
+    }
+
+    /// First sector on the drive of the running system copy, or 0 if unknown.
+    pub fn copy_first(&self) -> u64 {
+        self.copy_first[0] as u64 | (self.copy_first[1] as u64) << 32
     }
 }
 
