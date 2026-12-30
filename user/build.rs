@@ -42,6 +42,16 @@ fn main() {
     let number: u64 = env::var("VAYRA_NUMBER").map_or(1, |n| n.parse().expect("VAYRA_NUMBER must be a number"));
     assert!(number > 0, "VAYRA_NUMBER starts at 1");
     println!("cargo:rustc-env=VAYRA_NUMBER={number}");
+    println!("cargo:rerun-if-env-changed=VAYRA_UPDATE_URL");
+    if let Ok(url) = env::var("VAYRA_UPDATE_URL") {
+        assert!(
+            !url.is_empty()
+                && (url.starts_with("https://") || url.starts_with("http://"))
+                && url.bytes().all(|b| b.is_ascii_graphic())
+                && !url.contains(['?', '#']),
+            "VAYRA_UPDATE_URL must be an http:// or https:// base URL without query or fragment"
+        );
+    }
     // For a PC, ring's own build script adds them.
     if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
         add_ring_assembly();

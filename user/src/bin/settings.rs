@@ -16,6 +16,7 @@ use vayra_user::gfx::{Font, Rect};
 use vayra_user::settings::{Access, FileAccess, Name, WALLPAPERS};
 use vayra_user::trees::Outcome;
 use vayra_user::ui::{self, key, App, Event, Field, Ui};
+use vayra_user::updates::Phase;
 use vayra_user::windows::{encode, request, APPS};
 use vayra_user::*;
 use new_os_hal::keyboard::LAYOUTS;
@@ -30,6 +31,8 @@ const MIN_PASSWORD: usize = 4;
 const NARROW: i32 = 600;
 const LIST_W: i32 = 236;
 const BLUE: u32 = 0x25_63EB;
+const MAX_NOTE_LINES: usize = 80;
+const NOTE_LINE_H: i32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -41,6 +44,7 @@ enum Place {
     Apps,
     Time,
     Storage,
+    Update,
     About,
 }
 
@@ -49,7 +53,7 @@ const GROUPS: [(&str, &[Place]); 4] = [
     ("Connections", &[Place::Link]),
     ("Personal", &[Place::Appearance, Place::Wallpaper, Place::Sound]),
     ("Privacy", &[Place::Password, Place::Apps]),
-    ("System", &[Place::Time, Place::Storage, Place::About]),
+    ("System", &[Place::Time, Place::Storage, Place::Update, Place::About]),
 ];
 
 impl Place {
@@ -64,6 +68,7 @@ impl Place {
             Self::Apps => ("App Permissions", "capabilities", (0x60_A5FA, 0x25_63EB), "apps access files internet privacy"),
             Self::Time => ("Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour keyboard language layout"),
             Self::Storage => ("Storage", "storage", (0x94_A3B8, 0x47_5569), "disk space free"),
+            Self::Update => ("Software Update", "softbus", (0x38_BDF8, 0x25_63EB), "update software upgrade version download install restart"),
             Self::About => ("About", "info", (0x94_A3B8, 0x47_5569), "version memory processor system name device"),
         }
     }
@@ -103,6 +108,10 @@ struct Settings {
     names: [String; 2],
     /// The one that is being changed.
     naming: Option<(Name, Field)>,
+    update: updates::State,
+    update_trouble: String,
+    update_auto_check: bool,
+    update_auto_download: bool,
 }
 
 fn main(_: u64) -> u32 {
@@ -131,6 +140,10 @@ fn main(_: u64) -> u32 {
         link: link::State::default(),
         entering: None,
         forgetting: false,
+        update: updates::State::default(),
+        update_trouble: String::new(),
+        update_auto_check: settings::load_update_check(),
+        update_auto_download: settings::load_update_download(),
     };
     ui::run("settings", (860, 580), None, &mut app)
 }
@@ -149,7 +162,11 @@ impl App for Settings {
     fn frame(&mut self, ui: &mut Ui) {
         let held = (self.forgetting || self.naming.is_some()).then(|| ui.hold_event());
         if held == Some(Event::Tick) {
-            self.look_at_link();
+            match self.place {
+                Place::Link => self.look_at_link(),
+                Place::Update => self.look_at_update(),
+                _ => {}
+            }
         }
         let narrow = ui.area.w < NARROW;
         let mut page = ui.area;
@@ -211,6 +228,11 @@ impl Settings {
         match place {
             Place::Link => self.look_at_link(),
             Place::Sound => self.volume = settings::load_volume(), // The keys change it, too.
+            Place::Update => {
+                self.update_auto_check = settings::load_update_check();
+                self.update_auto_download = settings::load_update_download();
+                self.look_at_update();
+            }
             _ => {}
         }
     }
@@ -364,6 +386,7 @@ impl Settings {
             Place::Apps => self.apps(&mut p),
             Place::Time => self.time(&mut p),
             Place::Storage => storage(&mut p),
+            Place::Update => self.software_update(&mut p),
             Place::About => self.about(&mut p),
         }
         let (place, app) = (self.place, self.app);
@@ -861,5 +884,293 @@ impl Settings {
         if name == Name::Device {
             tell_desktop(request::DEVICE, 0);
         }
+    }
+}
+
+/// Software Update.
+impl Settings {
+    fn look_at_update(&mut self) {
+        match updates::status() {
+            Ok(state) => {
+                self.update = state;
+                self.update_trouble.clear();
+            }
+            Err(e) => self.update_trouble = e,
+        }
+    }
+
+    fn run_update_action(&mut self, result: Result<(), String>) {
+        self.message = result.err().unwrap_or_default();
+        self.look_at_update();
+    }
+
+    fn save_update_prefs(&mut self) {
+        let saved = settings::save_update_check(self.update_auto_check)
+            .and_then(|()| settings::save_update_download(self.update_auto_download));
+        self.keep(saved);
+        if let Err(e) = updates::set_prefs(self.update_auto_check, self.update_auto_download) {
+            self.message = e;
+        }
+        self.look_at_update();
+    }
+
+    fn software_update(&mut self, p: &mut Page) {
+        match p.ui.event {
+            Event::Tick => self.look_at_update(),
+            Event::None => p.ui.wake_in(LOOK_MS),
+            _ => {}
+        }
+        let running = if self.update.running_version.is_empty() {
+            String::from(system::RUNNING_VERSION)
+        } else if self.update.running_number > 0 {
+            format!("{} ({})", self.update.running_version, self.update.running_number)
+        } else {
+            self.update.running_version.clone()
+        };
+        if env::updates().is_none() {
+            update_card(p, "softbus", Place::Update.info().2, "Not available", "Updates are not available on this device.", None);
+            p.group(1);
+            p.value("Current version", system::RUNNING_VERSION);
+            p.note("Automatic updates require an installed PC system with two copies of VayraOS.");
+            return;
+        }
+        if !self.update_trouble.is_empty() && self.update.running_version.is_empty() {
+            update_card(p, "alerts", (0xFB_BF24, 0xD9_7706), "Not available", &self.update_trouble, None);
+            p.group(1);
+            p.value("Current version", system::RUNNING_VERSION);
+            return;
+        }
+        if !self.update.has_key {
+            update_card(p, "lock", (0x94_A3B8, 0x47_5569), "Not available", "No update key is built into this system.", None);
+            p.group(1);
+            p.value("Current version", &running);
+            return;
+        }
+        if self.update.given_up {
+            let msg = match self.update.given_up_number {
+                Some(n) => format!(
+                    "Version {n} did not start and was not kept. You are using {}.",
+                    self.update.running_version
+                ),
+                None => format!(
+                    "The last update did not start and was not kept. You are using {}.",
+                    self.update.running_version
+                ),
+            };
+            update_card(p, "alerts", (0xFB_BF24, 0xD9_7706), "Previous update failed", &msg, None);
+        }
+
+        let (title, body, icon, colors, meter) = match self.update.phase {
+            Phase::Idle if self.update.trying => (
+                String::from("Checking this version"),
+                String::from("Waiting for this system to finish starting before updating."),
+                "clock",
+                (0xFB_923C, 0xEA_580C),
+                None,
+            ),
+            Phase::Idle => (
+                String::from("Software Update"),
+                String::from("Press Check now to look for updates."),
+                "softbus",
+                Place::Update.info().2,
+                None,
+            ),
+            Phase::Checking => (
+                String::from("Checking for updates ..."),
+                String::from("Contacting the update server."),
+                "softbus",
+                Place::Update.info().2,
+                None,
+            ),
+            Phase::UpToDate => {
+                let checked = match self.update.checked_at {
+                    Some(at) => {
+                        let local = at.saturating_add_signed(self.zone as i64 * 60);
+                        format!("Last checked: {}, {}", time::date(local), time::clock(local))
+                    }
+                    None if self.update.checked_clock_bad => {
+                        String::from("Last checked just now (clock may be wrong).")
+                    }
+                    None => String::from("You have the latest version."),
+                };
+                (String::from("Up to date"), checked, "check", (0x34_D399, 0x05_9669), None)
+            }
+            Phase::Available => (
+                format!("Version {} is available", self.update.next_version),
+                String::from("Ready to download and install."),
+                "softbus",
+                Place::Update.info().2,
+                None,
+            ),
+            Phase::Downloading(pct) => (
+                format!("Downloading {} ...", self.update.next_version),
+                format!("{pct} %"),
+                "softbus",
+                Place::Update.info().2,
+                Some(pct as i32),
+            ),
+            Phase::Ready => {
+                let name = if self.update.next_version.is_empty() {
+                    String::from("Update is ready")
+                } else {
+                    format!("VayraOS {} is ready", self.update.next_version)
+                };
+                (name, String::from("Restart to finish updating."), "check", (0x34_D399, 0x05_9669), None)
+            }
+            Phase::Failed => {
+                let why = if !self.update.reason.is_empty() {
+                    self.update.reason.clone()
+                } else if !self.update_trouble.is_empty() {
+                    self.update_trouble.clone()
+                } else {
+                    String::from("Something went wrong.")
+                };
+                (String::from("Update failed"), why, "alerts", (0xFB_BF24, 0xD9_7706), None)
+            }
+        };
+        update_card(p, icon, colors, &title, &body, meter);
+
+        match self.update.phase {
+            Phase::Idle | Phase::UpToDate | Phase::Failed => {
+                if update_buttons(p, &[("Check now", true)]) == Some(0) {
+                    self.run_update_action(updates::check());
+                }
+            }
+            Phase::Available => match update_buttons(p, &[("Download and install", true), ("Check now", false)]) {
+                Some(0) => self.run_update_action(updates::install()),
+                Some(1) => self.run_update_action(updates::check()),
+                _ => {}
+            },
+            Phase::Checking | Phase::Downloading(_) => {
+                if update_buttons(p, &[("Cancel", false)]) == Some(0) {
+                    self.run_update_action(updates::cancel());
+                }
+            }
+            Phase::Ready => {
+                if update_buttons(p, &[("Restart now", true)]) == Some(0) {
+                    tell_desktop(request::RESTART, 0);
+                }
+                p.note("Otherwise, the new version is used the next time the computer starts.");
+            }
+        }
+
+        p.group(1);
+        p.value("Current version", &running);
+
+        if !self.update.next_notes.is_empty()
+            && matches!(self.update.phase, Phase::Available | Phase::Downloading(_) | Phase::Ready)
+        {
+            p.caption("Release notes");
+            draw_notes(p, &self.update.next_notes);
+        }
+
+        p.caption("Automatic updates");
+        p.group(2);
+        if p.toggle("Check every day", self.update_auto_check) {
+            self.update_auto_check = !self.update_auto_check;
+            self.save_update_prefs();
+        }
+        if p.toggle("Download by itself", self.update_auto_download) {
+            self.update_auto_download = !self.update_auto_download;
+            self.save_update_prefs();
+        }
+        p.note("Checks 5 minutes after startup and once a day. Never restarts without asking.");
+    }
+}
+
+/// A status card that wraps long text so wide and narrow layouts stay legible.
+fn update_card(p: &mut Page, icon: &str, colors: (u32, u32), title: &str, body: &str, meter: Option<i32>) {
+    let t = p.theme();
+    let text_w = (p.width() - 28 - 54).max(40);
+    let body_lines = form::lines(body, text_w);
+    let text_h = 22 + (body_lines.len().max(1) as i32) * NOTE_LINE_H;
+    let meter_h = if meter.is_some() { 20 } else { 0 };
+    let inner_h = text_h.max(40) + meter_h;
+    let r = p.card(inner_h + 28);
+    p.ui.canvas.tile(Rect::new(r.x, r.y, 40, 40), icon, colors);
+    p.ui.canvas.label(Rect::new(r.x + 54, r.y, text_w, 22), title, Font::Ui, t.text);
+    for (i, line) in body_lines.iter().enumerate() {
+        p.ui.canvas.label(Rect::new(r.x + 54, r.y + 22 + i as i32 * NOTE_LINE_H, text_w, NOTE_LINE_H), line, Font::Ui, t.muted);
+    }
+    if let Some(pct) = meter {
+        p.meter(Rect::new(r.x, r.y + text_h.max(40) + 8, r.w, 10), pct);
+    }
+}
+
+fn update_buttons(p: &mut Page, items: &[(&str, bool)]) -> Option<usize> {
+    let max_w = p.width();
+    let mut row_items: Vec<(usize, &str, bool, i32)> = Vec::new();
+    let mut used = 0i32;
+    let mut pressed = None;
+    let draw_row = |p: &mut Page, batch: &mut Vec<(usize, &str, bool, i32)>, hit: &mut Option<usize>| {
+        let row = p.button_row();
+        let mut x = row.x;
+        for (idx, label, main, w) in batch.drain(..) {
+            let r = Rect::new(x, row.y, w, 32);
+            let clicked = if main { p.ui.main_button(r, label, BLUE) } else { p.ui.button(r, label, true) };
+            if clicked {
+                *hit = Some(idx);
+            }
+            x += w + 8;
+        }
+    };
+    for (i, &(label, main)) in items.iter().enumerate() {
+        let w = (Font::Ui.width(label) + 28).min(max_w);
+        let gap = if row_items.is_empty() { 0 } else { 8 };
+        if !row_items.is_empty() && used + gap + w > max_w {
+            draw_row(p, &mut row_items, &mut pressed);
+            used = 0;
+        }
+        let gap = if row_items.is_empty() { 0 } else { 8 };
+        row_items.push((i, label, main, w));
+        used += gap + w;
+    }
+    if !row_items.is_empty() {
+        draw_row(p, &mut row_items, &mut pressed);
+    }
+    pressed
+}
+
+/// Renders untrusted release notes as plain wrapped text only, with line cap.
+fn draw_notes(p: &mut Page, raw: &str) {
+    let clean: String = raw
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            '\r' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let room = (p.width() - 28).max(40);
+    let mut shown: Vec<&str> = Vec::new();
+    let mut cut = false;
+    'outer: for para in clean.split('\n') {
+        if para.is_empty() {
+            if shown.len() >= MAX_NOTE_LINES {
+                cut = true;
+                break;
+            }
+            shown.push("");
+            continue;
+        }
+        for line in form::lines(para, room) {
+            if shown.len() >= MAX_NOTE_LINES {
+                cut = true;
+                break 'outer;
+            }
+            shown.push(line);
+        }
+    }
+    let t = p.theme();
+    let r = p.card((shown.len().max(1) as i32) * NOTE_LINE_H + 28);
+    for (i, line) in shown.iter().enumerate() {
+        if !line.is_empty() {
+            p.ui.canvas.label(Rect::new(r.x, r.y + i as i32 * NOTE_LINE_H, r.w, NOTE_LINE_H), line, Font::Ui, t.text);
+        }
+    }
+    if cut {
+        p.note("Release notes were shortened.");
     }
 }

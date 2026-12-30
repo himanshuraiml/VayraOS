@@ -18,6 +18,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::http::Url;
+
 pub const MAGIC: [u8; 8] = *b"VAYRAUPD";
 pub const VERSION: u32 = 1;
 pub const ARCH_X86_64: u32 = 1;
@@ -85,6 +87,31 @@ impl Error {
 pub fn is_valid_version(text: &str) -> bool {
     let bytes = text.as_bytes();
     (1..=MAX_VERSION_LEN).contains(&bytes.len()) && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+/// Whether `text` is safe to place in an update download URL: 1..=32 bytes of ASCII
+/// letters, digits, `.`, `-`, or `_`.
+pub fn is_safe_version(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (1..=MAX_VERSION_LEN).contains(&bytes.len())
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Whether a redirect target from `base` may be followed: never downgrades HTTPS to HTTP,
+/// allows HTTP only when `base` itself uses HTTP, and stays on `base`'s host and port
+/// (or GitHub's HTTPS release asset hosts when `base` is `github.com`).
+pub fn redirect_allowed(base: &Url, next: &Url) -> bool {
+    if !next.secure && base.secure {
+        return false;
+    }
+    if next.host == base.host && next.port == base.port {
+        return true;
+    }
+    base.secure
+        && base.host == "github.com"
+        && next.secure
+        && next.port == 443
+        && next.host.ends_with(".githubusercontent.com")
 }
 
 /// Encodes the unsigned body that precedes the Ed25519 signature.
@@ -332,5 +359,39 @@ mod tests {
         assert_eq!(parse_hex_key(&hex[..63]), None);
         assert_eq!(parse_hex_key(&format!("{hex}00")), None);
         assert_eq!(parse_hex_key(&hex.replace('a', "g")), None);
+    }
+
+    #[test]
+    fn checks_url_versions_and_redirects() {
+        for good in ["0.2.0", "1.0-rc_1", "v2026.12.30"] {
+            assert!(is_safe_version(good), "{good}");
+        }
+        assert!(is_safe_version(&"a".repeat(MAX_VERSION_LEN)));
+        for bad in ["", "a/b", "0.2.0?x=1", "0.2.0#f", "0.2.0 beta", "a\\b", "0.2.0%2f", "v\n"] {
+            assert!(!is_safe_version(bad), "{bad}");
+        }
+        assert!(!is_safe_version(&"a".repeat(MAX_VERSION_LEN + 1)));
+
+        let gh = Url::parse("https://github.com/himanshuraiml/VayraOS/releases").unwrap();
+        let asset = Url::parse("https://release-assets.githubusercontent.com/file").unwrap();
+        let objects = Url::parse("https://objects.githubusercontent.com/file").unwrap();
+        let gh_plain = Url::parse("http://github.com/himanshuraiml/VayraOS/releases").unwrap();
+        let asset_plain = Url::parse("http://objects.githubusercontent.com/file").unwrap();
+        let evil = Url::parse("https://evilgithubusercontent.com/file").unwrap();
+        let other = Url::parse("https://other.example/file").unwrap();
+        assert!(redirect_allowed(&gh, &Url::parse("https://github.com/download/v2").unwrap()));
+        assert!(redirect_allowed(&gh, &asset));
+        assert!(redirect_allowed(&gh, &objects));
+        assert!(!redirect_allowed(&gh, &gh_plain));
+        assert!(!redirect_allowed(&gh, &asset_plain));
+        assert!(!redirect_allowed(&gh, &evil));
+        assert!(!redirect_allowed(&gh, &other));
+
+        let local = Url::parse("http://10.0.2.2:8080").unwrap();
+        assert!(redirect_allowed(&local, &Url::parse("http://10.0.2.2:8080/alt").unwrap()));
+        assert!(!redirect_allowed(&local, &Url::parse("http://10.0.2.2:8081/alt").unwrap()));
+        assert!(!redirect_allowed(&local, &Url::parse("http://other.example:8080/alt").unwrap()));
+        let local_https = Url::parse("https://10.0.2.2:8443").unwrap();
+        assert!(!redirect_allowed(&local_https, &Url::parse("http://10.0.2.2:8443/alt").unwrap()));
     }
 }

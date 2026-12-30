@@ -5,7 +5,7 @@ Usage:
   scripts/release.py --new-key PATH
   scripts/release.py --key KEY.pem --kernel KERNEL --number N --version VER \
       [--notes FILE | --notes-text TEXT] [--arch x86_64|aarch64] \
-      --out-manifest OUT.manifest --out-image OUT.image
+      [--out-manifest vayraos-x86_64.manifest] [--out-image vayraos-x86_64.image]
 """
 import argparse
 import hashlib
@@ -71,8 +71,8 @@ def build_release(args):
     if not (1 <= args.number <= (1 << 64) - 1):
         sys.exit("release number must fit in 1..=u64::MAX")
     ver_bytes = args.version.encode("ascii", errors="strict")
-    if not (1 <= len(ver_bytes) <= MAX_VERSION_LEN) or not all(0x20 <= b <= 0x7E for b in ver_bytes):
-        sys.exit("version must be 1..=32 printable ASCII characters")
+    if not (1 <= len(ver_bytes) <= MAX_VERSION_LEN) or not re.fullmatch(rb"[A-Za-z0-9._-]+", ver_bytes):
+        sys.exit("version must be 1..=32 characters from A-Z, a-z, 0-9, '.', '-', '_'")
     if args.notes is not None and args.notes_text is not None:
         sys.exit("pass only one of --notes or --notes-text")
     if args.notes is not None:
@@ -142,20 +142,20 @@ def main():
     parser.add_argument("--key", help="private key PEM file")
     parser.add_argument("--kernel", help="built kernel image path")
     parser.add_argument("--number", type=int, help="monotonic update number (higher is newer)")
-    parser.add_argument("--version", help="version text (1..=32 printable ASCII)")
+    parser.add_argument("--version", help="version text (1..=32 chars: A-Z, a-z, 0-9, '.', '-', '_')")
     parser.add_argument("--arch", choices=sorted(ARCHS), default="x86_64", help="target architecture")
     parser.add_argument("--notes", help="UTF-8 release notes file (<= 8 KiB)")
     parser.add_argument("--notes-text", help="UTF-8 release notes text (<= 8 KiB)")
-    parser.add_argument("--out-manifest", help="output manifest path")
-    parser.add_argument("--out-image", help="output image path")
+    parser.add_argument("--out-manifest", default="vayraos-x86_64.manifest", help="output manifest path")
+    parser.add_argument("--out-image", default="vayraos-x86_64.image", help="output image path")
     args = parser.parse_args()
 
     if args.new_key is not None:
         create_key(args.new_key)
         return
-    required = [args.key, args.kernel, args.number, args.version, args.out_manifest, args.out_image]
+    required = [args.key, args.kernel, args.number, args.version]
     if any(v is None for v in required):
-        parser.error("pass --new-key PATH or all of --key, --kernel, --number, --version, --out-manifest, --out-image")
+        parser.error("pass --new-key PATH or all of --key, --kernel, --number, --version")
     build_release(args)
 
 

@@ -49,6 +49,7 @@ struct Env {
     system_current: Option<Cap>,
     system_other: Option<Cap>,
     system: Option<Cap>,
+    updates: Option<Cap>,
     variables: Vec<(String, String)>,
 }
 
@@ -111,6 +112,7 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     system_current: None,
     system_other: None,
     system: None,
+    updates: None,
     variables: Vec::new(),
 }));
 
@@ -190,6 +192,7 @@ pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
             startup::SYSTEM_CURRENT => e.system_current = r.cap,
             startup::SYSTEM_OTHER => e.system_other = r.cap,
             startup::SYSTEM => e.system = r.cap,
+            startup::UPDATES => e.updates = r.cap,
             startup::VARIABLES => {
                 let text = String::from_utf8_lossy(data);
                 let all = text.split_terminator('\0').filter_map(|v| v.split_once('='));
@@ -355,6 +358,11 @@ pub fn system_copies() -> Option<(Cap, Cap)> {
 /// The system update server, held only by the serial shell and `sysupdate`.
 pub fn system() -> Option<Cap> {
     env().system
+}
+
+/// The update download server, held only by `wm` and (restricted) Settings.
+pub fn updates() -> Option<Cap> {
+    env().updates
 }
 
 pub fn set_services(cap: Option<Cap>) {
@@ -753,6 +761,8 @@ pub struct Command<'a> {
     pub system_copies: Option<(Cap, Cap)>,
     /// The system update server, never inherited unless explicitly set.
     pub system: Option<Cap>,
+    /// The update download server, never inherited unless explicitly set.
+    pub updates: Option<Cap>,
 }
 
 impl<'a> Command<'a> {
@@ -784,6 +794,7 @@ impl<'a> Command<'a> {
             installs: false,
             system_copies: None,
             system: None,
+            updates: None,
         }
     }
 
@@ -829,6 +840,7 @@ impl<'a> Command<'a> {
                 (startup::SYSTEM_CURRENT, self.system_copies.map(|c| c.0)),
                 (startup::SYSTEM_OTHER, self.system_copies.map(|c| c.1)),
                 (startup::SYSTEM, self.system),
+                (startup::UPDATES, self.updates),
                 (startup::WINDOWS, self.windows),
                 (startup::NETWORK, self.network),
                 (startup::LINK, self.link),

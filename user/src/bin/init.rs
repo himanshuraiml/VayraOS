@@ -39,6 +39,7 @@ const NETD: usize = 1;
 const SOUNDD: usize = 2;
 const LINKD: usize = 3;
 const SYSD: usize = 4;
+const UPDATED: usize = 5;
 /// How long the desktop must stay up before the running system copy is marked working.
 const DESKTOP_OK_MS: u64 = 30_000;
 /// How long saving may take before the computer is turned off all the same.
@@ -88,6 +89,8 @@ struct Init {
     /// Labeled channels to `sysd` (present only when system copy partitions exist).
     sysd_init: Option<Cap>,
     sysd_admin: Option<Cap>,
+    /// Channel to `updated`, passed only to `wm`.
+    updated: Option<Cap>,
     /// When `wm` was last started, and whether it already stayed healthy long enough.
     wm_started_at: Option<u64>,
     desktop_ok: bool,
@@ -120,6 +123,7 @@ fn run() -> Result<u32, SysError> {
         splash,
         sysd_init: None,
         sysd_admin: None,
+        updated: None,
         wm_started_at: None,
         desktop_ok: false,
         desktop_ok_sent: false,
@@ -149,6 +153,7 @@ fn run() -> Result<u32, SysError> {
         }
         init.sysd_init = init.only(SYSD, sys::role::INIT);
         init.sysd_admin = init.only(SYSD, sys::role::ADMIN);
+        init.updated = init.add("updated", None, None, env::network());
     }
     init.keep_running()
 }
@@ -184,7 +189,7 @@ impl Init {
         files: Option<Cap>,
         network: Option<Cap>,
     ) -> Option<Cap> {
-        let has_device = name == "linkd" || device.is_some();
+        let has_device = matches!(name, "linkd" | "updated") || device.is_some();
         let clients = has_device.then(|| endpoint().ok()).flatten();
         self.services.push(Service {
             name,
@@ -224,6 +229,7 @@ impl Init {
             network_device: s.device.filter(|_| i == NETD),
             sound_device: s.device.filter(|_| i == SOUNDD),
             system_copies: env::system_copies().filter(|_| i == SYSD),
+            system: self.sysd_admin.filter(|_| i == UPDATED),
             files: s.files,
             network: s.network,
             sound: None,
@@ -466,6 +472,7 @@ impl Init {
             sound: if is_desktop { self.sound } else { env::sound() },
             services: Some(if is_desktop { self.desktop } else { self.admin }),
             system: (!is_desktop).then_some(self.sysd_admin).flatten(),
+            updates: is_desktop.then_some(self.updated).flatten(),
             ..Command::new(PROGRAMS[i], if is_desktop { &[] } else { &login })
         };
         match command.start() {

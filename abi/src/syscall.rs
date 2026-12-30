@@ -349,6 +349,8 @@ pub mod startup {
     pub const SYSTEM_OTHER: u8 = 29;
     /// Attached: the system update server, with the right to query and install updates.
     pub const SYSTEM: u8 = 30;
+    /// Attached: the update download server (`init`, `wm`, and a restricted label for Settings).
+    pub const UPDATES: u8 = 31;
 }
 
 /// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.
