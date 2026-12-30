@@ -2494,6 +2494,33 @@ def sound_card(heard, chip="hda-output"):
     return ["-audiodev", f"wav,id=s,path={heard},out.frequency=48000,out.channels=2,out.format=s16", *device]
 
 
+def progressive_jpeg(w, h):
+    """Minimal valid progressive JPEG (SOF2, YCbCr 4:4:4, DC=0 and AC=0 -> gray)."""
+    blocks = (w // 8) * (h // 8)
+    dqt = b"\xff\xdb" + struct.pack(">HB", 67, 0) + bytes([16] * 64)
+    sof2 = b"\xff\xc2" + struct.pack(">HBHHB", 17, 8, h, w, 3) + bytes([1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0])
+    # One-symbol Huffman tables: code 0 (length 1) is SSSS 0 (DC) or EOB (AC); code 1 is unused.
+    bits = bytes([1] + [0] * 15)
+    dht_dc = b"\xff\xc4" + struct.pack(">HB", 20, 0x00) + bits + b"\x00"
+    dht_ac = b"\xff\xc4" + struct.pack(">HB", 20, 0x10) + bits + b"\x00"
+    sos_dc = b"\xff\xda" + struct.pack(">HB", 12, 3) + b"\x01\x00\x02\x00\x03\x00\x00\x00\x00"
+    dc_data = bytes((blocks * 3 + 7) // 8)
+    ac_scans = b"".join(
+        b"\xff\xda" + struct.pack(">HB", 8, 1) + bytes([c, 0x00]) + b"\x01\x3f\x00" + bytes((blocks + 7) // 8)
+        for c in (1, 2, 3)
+    )
+    return b"\xff\xd8" + dqt + sof2 + dht_dc + dht_ac + sos_dc + dc_data + ac_scans + b"\xff\xd9"
+
+
+def mp3_with_cover(mp3, jpeg):
+    """Prepends an ID3v2.3 APIC front cover picture to an MP3 file."""
+    apic = b"\x00image/jpeg\x00\x03\x00" + jpeg
+    frame = b"APIC" + struct.pack(">IH", len(apic), 0) + apic
+    n = len(frame)
+    size = bytes(((n >> 21) & 0x7F, (n >> 14) & 0x7F, (n >> 7) & 0x7F, n & 0x7F))
+    return b"ID3\x03\x00\x00" + size + frame + mp3
+
+
 def sound(tmp, start):
     """QEMU writes what is heard to a file."""
     heard = f"{tmp}/heard.wav"
@@ -2564,6 +2591,19 @@ def sound(tmp, start):
         s.press("ret")
         yield "FLAC, with its picture", s.see(lambda p: sum(row.count(bytes((252, 0, 0))) for row in p) > 5000)
         s.settle("music-cover")
+        s.press("alt", "f4")
+        s.running("music", 0)
+        # Keep sound muted so heard.wav stays unchanged for the checks below.
+        # A large progressive JPEG cover (1600x1200, SOF2) goes through zune-jpeg's progressive path.
+        site.pages["/cover.mp3"] = "audio/mpeg", mp3_with_cover(song, progressive_jpeg(1600, 1200))
+        for old in ["/Documents/a.wav", "/Documents/Album/b.mp3", "/Documents/Album/c.wav", "/Documents/song.flac"]:
+            s.run(f"rm {old}")
+        s.run(f"get {site.plain}/cover.mp3 /Documents/cover.mp3")
+        s.open("music")
+        s.press("ret")
+        time.sleep(2)
+        yield "progressive JPEG cover plays and Music stays alive", "music" in s.run("ps")
+        s.settle("music-progressive-cover")
         s.command("quit")
         s.p.wait()
         with open(heard, "rb") as f:
