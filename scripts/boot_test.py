@@ -1546,7 +1546,7 @@ def link_desktops(tmp, start):
     phone.running("settings")
     phone.settle()
     phone.settle("link-phone-list")
-    phone.click(200, 180)  # Sutra Link
+    phone.click(200, 122)  # Sutra Link device card
     phone.settle("link-phone")
     laptop.settle("link-laptop")
     laptop.click(500, 240)  # Show a code
@@ -1556,11 +1556,11 @@ def link_desktops(tmp, start):
     eventually(lambda: "Nearby" in phone.run("link"))
     time.sleep(1)
     phone.settle("link-found")
-    phone.click(200, 281)
+    phone.click(200, 282)
     phone.settle("link-entering")
     for d in code:  # With the keys on the screen
         x, y = (1, 3) if d == "0" else ((int(d) - 1) % 3, (int(d) - 1) // 3)
-        phone.click(116 + 84 * x, 211 + 42 * y)
+        phone.click(116 + 84 * x, 214 + 42 * y)
     yield "paired on the screen", linked(laptop, phone)
     time.sleep(1)
     laptop.settle("link-laptop-paired")
@@ -1808,9 +1808,9 @@ def settings_pages(tmp, start):
             s.see(lambda p: pixel(p, 60, 100) != pixel(midnight, 60, 100))
             orbit = s.settle()
         yield "and shown", pixel(orbit, 60, 100) != pixel(midnight, 60, 100)
-        s.click(230, 300)  # Appearance, in the list
+        page(s, "appearance")
         s.settle()
-        s.click(612, 213)  # Daylight
+        s.click(612, 232)  # Daylight
         yield "theme", s.see(lambda p: sum(pixel(p, 700, 500)) > 600) and "theme=Daylight" in settings(s)
         yield "it leaves a chosen wallpaper alone", pixel(s.settle("settings-light"), 60, 100) == pixel(orbit, 60, 100)
         page(s, "background")
@@ -1818,13 +1818,14 @@ def settings_pages(tmp, start):
         yield "wallpaper of the theme", s.see(lambda p: sum(pixel(p, 60, 100)) > 500)
         s.settle("settings-light-wallpaper")
         page(s, "volume")
-        s.click(809, 186)
+        s.click(797, 186)
         s.settle("settings-sound")
         loud = next((int(v[7:]) for v in settings(s) if v.startswith("volume=")), 0)
         yield f"volume with the mouse: {loud}", 75 <= loud <= 85
         s.press("left")
         s.settle()
         yield "and with keys", f"volume={loud - 5}" in settings(s)
+        s.press("down")  # Focus
         s.press("down")  # Password
         s.keyboard("one")
         s.settle("settings-keys")
@@ -1992,7 +1993,7 @@ def login(tmp, start):
         s.open("settings")
         page(s, "password")
         s.keyboard("second")
-        s.click(500, 522)  # Remove
+        s.click(500, 536)  # Remove
         time.sleep(0.5)
         s.settle("password-removed")
         s.run("sync")
@@ -2326,7 +2327,7 @@ def app_files(tmp, start):
         yield "deleted", s.run("ls /Documents") == "work/\n"
         s.open("settings")
         dark = pixel(s.settle(), 5, 500)
-        s.click(612, 213)  # Daylight
+        s.click(612, 232)  # Daylight
         yield "theme changes everywhere", s.see(lambda p: sum(pixel(p, 5, 500)) > 3 * sum(dark) + 100)
         s.settle("daylight")
         yield "theme is stored", s.content("/System/settings") == "theme=Daylight\n"
@@ -6290,7 +6291,8 @@ def digest(path):
         return hashlib.file_digest(f, "sha1").hexdigest()
 
 
-NEXT, BACK = (885, 683), (395, 683)
+NEXT, BACK = (800, 686), (480, 686)
+TRY = (527, 450)
 
 
 def install(s, name="install"):
@@ -6316,7 +6318,8 @@ def installing(tmp, start):
         s.wait_for_desktop()
         s.running("setup")
         s.settle("install-welcome")
-        s.click(*BACK)
+        s.click(*TRY)
+        s.click(*NEXT)
         s.running("setup", 0)
         desktop = s.settle("install-try")
         s.run("echo mine > /Documents/a.txt; sync")
@@ -6343,7 +6346,7 @@ def installing(tmp, start):
         s.press("meta_l")
         s.press("alt", "f4")
         yield "nothing else can be opened", s.settle() == first
-        s.click(640, 228)  # English (UK)
+        s.click(640, 274)  # English (UK)
         s.press("shift", "3")
         s.press("backslash")
         for _ in range(1):
@@ -6368,7 +6371,7 @@ def installing(tmp, start):
         s.press("ret")
         time.sleep(1)
         s.settle("setup-privacy")
-        s.click(640, 293)  # Scripts
+        s.click(640, 348)  # Scripts
         s.settle("setup-no-scripts")
         s.press("ret")
         s.settle("setup-ready")
@@ -6463,7 +6466,7 @@ def install_trouble(tmp, start):
         s.prompt()
         s.running("setup")
         page = s.settle("install-again")
-        yield "a stick that was forgotten is noticed", pixel(page, 640, 320) != pixel(page, 5, 320)
+        yield "a stick that was forgotten is noticed", pixel(page, 640, 367) != pixel(page, 5, 367)
     yield "the other drive is not touched", digest(small) == before
     yield "both copies are there", system_copy(disk, 1) == system_copy(disk, 2) == (number, 3, 1)
 
@@ -6746,7 +6749,7 @@ def update_online(tmp, start):
             s.running("setup")
             s.run("echo setup=done > /System/settings; sync")
 
-        def main_button(s, x=402):
+        def main_button(s, x=420):
             """Waits for a blue button that reaches at least to `x`; "Cancel" is not blue."""
             def blue(p):
                 r, g, b = pixel(p, x, 236)
@@ -6775,7 +6778,7 @@ def update_online(tmp, start):
             s.settle("update-online-initial")
 
             # Turn "Download by itself" off so Check now stops at Available first.
-            s.click(930, 420)
+            s.click(930, 377)
             s.settle("update-online-manual-toggle")
             yield "auto-download switch is saved", "update_auto_download=0" in s.content("/System/settings")
 

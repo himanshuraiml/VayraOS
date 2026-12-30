@@ -16,7 +16,7 @@ const HEAD: i32 = 54;
 /// Between the edge of a card and what is in it.
 const PAD: i32 = 14;
 /// The widest a card gets.
-const MOST_W: i32 = 620;
+const MOST_W: i32 = 680;
 /// How far one step of the mouse wheel goes.
 const WHEEL: i32 = 48;
 const NOTE_LINE: i32 = 17;
@@ -78,7 +78,7 @@ impl<'a> Page<'a> {
 
     /// Must be called when everything is there.
     pub fn end(self) {
-        let height = self.next.y + *self.scroll - self.view.y + 12;
+        let height = self.next.y + *self.scroll - self.view.y + 20;
         *self.scroll = (*self.scroll).min((height - self.view.h).max(0));
         let track = self.view.inset(3);
         self.ui.scrollbar(track, *self.scroll as usize, self.view.h as usize, height as usize);
@@ -281,30 +281,39 @@ impl Page<'_> {
         let t = self.theme();
         let mut to = None;
         let columns = if self.width() < 440 { 2 } else { 4 };
-        let inside = self.card(4 / columns * 112 + 20);
+        let inside = self.card(4 / columns * 116 + 16);
         let w = (inside.w + 12) / columns;
         for (i, theme) in THEMES.iter().enumerate() {
-            let (x, y) = (i as i32 % columns * w, i as i32 / columns * 112);
-            let all = Rect::new(inside.x + x, inside.y + y, w - 12, 104);
-            let sample = Rect::new(all.x, all.y, all.w, 72);
+            let (x, y) = (i as i32 % columns * w, i as i32 / columns * 116);
+            let all = Rect::new(inside.x + x, inside.y + y, w - 12, 108);
+            let sample = Rect::new(all.x, all.y, all.w, 76);
             samples.draw(self.ui, sample, settings::wallpaper_of(i));
-            // A window on it.
-            let window = Rect::new(sample.x + sample.w / 5, sample.y + 16, sample.w * 3 / 5, 42);
+            // A mini window in the colors of this theme.
+            let win_w = (sample.w * 7 / 10).max(40);
+            let win_h = 48;
+            let window = Rect::new(sample.x + (sample.w - win_w) / 2, sample.y + (sample.h - win_h) / 2 + 2, win_w, win_h);
             let c = &mut self.ui.canvas;
-            c.round(window, 5, theme.window);
-            c.outline(window, 5, theme.border);
-            c.fill(Rect::new(window.x + 1, window.y + 8, window.w / 3, 28), theme.sidebar);
-            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 14, window.w / 3, 5), 2, theme.accent);
-            c.round(Rect::new(window.x + window.w / 3 + 8, window.y + 24, window.w / 2, 4), 2, theme.muted);
+            c.round(window, 6, theme.window);
+            let side_w = (window.w / 3).max(16);
+            c.fill(Rect::new(window.x + 2, window.y + 12, side_w, window.h - 16), theme.sidebar);
+            c.fill(Rect::new(window.x + 2 + side_w, window.y + 12, 1, window.h - 16), theme.line);
+            for (d, dot_col) in [0xFF_5F57u32, 0xFE_BC2E, 0x28_C840].into_iter().enumerate() {
+                c.circle(window.x + 8 + d as i32 * 6, window.y + 6, 2, dot_col);
+            }
+            c.round(Rect::new(window.x + side_w + 8, window.y + 18, (window.w - side_w - 16) * 2 / 3, 5), 2, theme.accent);
+            c.round(Rect::new(window.x + side_w + 8, window.y + 28, (window.w - side_w - 16).max(4), 4), 2, theme.muted);
+            c.round(Rect::new(window.x + side_w + 8, window.y + 36, (window.w - side_w - 22).max(4), 4), 2, theme.line);
+            c.outline(window, 6, theme.border);
             let chosen = core::ptr::eq(theme, t);
             let over = self.ui.is_over(all);
-            self.ui.canvas.round_corners(sample, 6, grounds(t).1);
+            self.ui.canvas.round_corners(sample, 8, grounds(t).1);
             frame_sample(self.ui, sample, chosen);
             if over && !chosen {
-                self.ui.canvas.outline(sample.inset(-1), 7, t.border);
+                self.ui.canvas.outline(sample.inset(-1), 9, t.border);
             }
             let color = if chosen { t.accent } else { t.text };
-            self.ui.canvas.centered(Rect::new(all.x, sample.bottom() + 6, all.w, 26), theme.name, Font::Ui, color);
+            let font = if chosen { Font::Strong } else { Font::Ui };
+            self.ui.canvas.centered(Rect::new(all.x, sample.bottom() + 6, all.w, 26), theme.name, font, color);
             if self.ui.pressed(all).is_some() && !chosen {
                 to = Some(i);
             }
@@ -343,16 +352,20 @@ impl Samples {
 }
 
 pub fn frame_sample(ui: &mut Ui, r: Rect, chosen: bool) {
+    frame_sample_r(ui, r, 8, chosen);
+}
+
+pub fn frame_sample_r(ui: &mut Ui, r: Rect, radius: i32, chosen: bool) {
     let t = ui.theme;
     if !chosen {
-        return ui.canvas.outline(r, 6, t.line);
+        return ui.canvas.outline(r, radius, t.line);
     }
     for i in 0..3 {
-        ui.canvas.outline(r.inset(-i), 6 + i, t.accent);
+        ui.canvas.outline(r.inset(-i), radius + i, t.accent);
     }
-    let r = Rect::new(r.right() - 24, r.bottom() - 24, 18, 18);
-    ui.canvas.circle(r.x + 9, r.y + 9, 9, t.accent);
-    ui.canvas.symbol(r.inset(3), "check", WHITE, WHITE);
+    let badge = Rect::new(r.right() - 24, r.bottom() - 24, 18, 18);
+    ui.canvas.circle(badge.x + 9, badge.y + 9, 9, t.accent);
+    ui.canvas.symbol(badge.inset(3), "check", WHITE, WHITE);
 }
 
 /// Breaks a text between words.
