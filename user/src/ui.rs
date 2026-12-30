@@ -671,6 +671,16 @@ impl Ui {
         self.canvas.set_clip(clip);
     }
 
+    /// Gives or removes keyboard focus on a search field drawn with [`Ui::search`].
+    pub fn focus_search(&mut self, r: Option<Rect>) {
+        self.search_focus = r;
+    }
+
+    /// Whether the search field at `r` currently holds keyboard focus.
+    pub fn is_search_focused(&self, r: Rect) -> bool {
+        self.search_focus == Some(r)
+    }
+
     /// Whether the pointer is inside `r`. Registers `r` during drawing so the window is
     /// redrawn only when the pointer moves between registered places.
     pub fn is_over(&mut self, r: Rect) -> bool {

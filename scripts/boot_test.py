@@ -1623,7 +1623,7 @@ def link_desktops(tmp, start):
 
     laptop.open("files")
     laptop.press("down")
-    laptop.click(731, 174)  # Send
+    laptop.click(826, 111)  # Send
     yield "Files sends a file", eventually(
         lambda: "pasted.txt" in phone.run("ls /Documents/Received"))
     laptop.settle("link-files")
@@ -1645,7 +1645,7 @@ def link_desktops(tmp, start):
         laptop.settle()
     phone.cut_power()
     yield "both off", eventually(lambda: "Looking for" in laptop.run("link"), 40)
-    laptop.click(902, 191)
+    laptop.click(826, 111)  # Send (fails with peer off)
     laptop.settle("link-files-failed")
     network.close()
 
@@ -2265,10 +2265,10 @@ def app_files(tmp, start):
     with start(files, tmp, kind=Desktop) as s:
         s.until("Desktop ready.")
         s.open("files")
-        s.click(170, 164)  # New folder
+        s.click(928, 101)  # New folder
         s.keyboard("work\n")
         s.settle()
-        s.click(256, 164)  # New file
+        s.click(964, 101)  # New file
         s.keyboard("plan.txt\n")
         s.settle()
         yield "created", s.run("ls /Documents") == "plan.txt\nwork/\n"
@@ -3318,10 +3318,10 @@ def videos(tmp, start):
         out = s.run("ps")
         yield "closing it ends everything", "decoder" not in out
         s.open("files")
-        s.click(500, 223, times=2)  # a.srt or a.webm
+        s.click(500, 168, times=2)  # a.srt or a.webm
         s.settle()
         s.press("alt", "f4")
-        s.click(500, 253, times=2)
+        s.click(500, 200, times=2)
         s.running("video")
         yield "Files opens films", shows("green", 8)
         s.press("alt", "f4")
@@ -3995,7 +3995,7 @@ def file_manager(tmp, start):
         for path, text in [("a.txt", "a long text here"), ("b.txt", "b"), ("plan.txt", "plan it"), ("work/deep/planet.md", "far")]:
             s.run(f"echo {text} > /Documents/{path}")
         ls = lambda folder="/Documents": s.run(f"ls {folder}").split()
-        row = lambda i: (500, 223 + 30 * i)
+        row = lambda i: (500, 168 + 32 * i)
         s.open("files")
         s.click(*row(3), times=2)
         s.running("edit")
@@ -4009,7 +4009,7 @@ def file_manager(tmp, start):
         yield "a double click opens the editor", s.content("/Documents/plan.txt") == "now plan it\n"
 
         s.click(*row(1))  # a.txt, which becomes the last one:
-        s.click(990, 195)  # by size
+        s.click(964, 138)  # by size
         s.settle("files-sorted")
         s.press("delete")
         s.settle()
@@ -4025,14 +4025,14 @@ def file_manager(tmp, start):
         s.press("ret")
         s.settle()
         yield "nothing selected, nothing deleted", ls() == ["b.txt", "plan.txt", "work/"]
-        s.click(350, 195)  # by name again
+        s.click(350, 138)  # by name again
 
         s.press("ctrl", "f")
         s.keyboard("planet")
         s.settle()
-        s.click(900, 161)  # Subfolders
+        s.click(969, 142)  # Subfolders
         s.settle("files-search")
-        s.click(400, 161)
+        s.click(733, 101)
         s.press("ret")
         s.press("f2")
         s.settle()
@@ -4053,14 +4053,14 @@ def file_manager(tmp, start):
         s.press("ret")
         s.settle()
         yield "into the trash", ls("/Documents/work/deep") == []
-        s.click(166, 339)  # Trash
+        s.click(198, 299)  # Trash
         s.settle("files-trash")
         s.press("m")
-        s.click(150, 164)  # Restore
+        s.click(928, 101)  # Restore
         s.settle()
         yield "and back to its own folder", ls("/Documents/work/deep") == ["moon.md"] and "a.txt" in ls("/.Trash")
 
-        s.click(166, 228)  # Home
+        s.click(198, 173)  # Home
         s.press("b")
         s.press("f3")
         s.settle("files-split")
@@ -4071,15 +4071,16 @@ def file_manager(tmp, start):
         s.click(400, 500)
         s.press("b")
         s.settle()
-        s.click(690, 164)  # Copy across
+        s.click(1000, 101)  # More
+        s.click(920, 171)  # Copy to other pane
         s.settle("files-across")
         yield f"copied to the other side: {ls('/Documents/work')}", ls("/Documents/work") == ["b.txt", "deep/"] and "b.txt" in ls()
         s.press("f3")
 
         for i in range(40):
             s.run(f"echo {i} > /Documents/n{i}")
-        s.click(231, 127)  # Reload
-        s.click(780, 164)  # Icons
+        s.press("f5")  # Reload
+        s.click(851, 101)  # Grid
         top = s.settle("files-grid")
         s.move(600, 400)
         s.events(("btn", {"button": "wheel-down", "down": True}))
@@ -4129,7 +4130,7 @@ def pictures(tmp, start):
         for name in files:
             s.run(f"get {site.plain}/{name} /Documents/{name}")
         s.open("files")
-        s.click(500, 223, times=2)
+        s.click(500, 168, times=2)
         s.running("view")
         x, y = 565 + 30, 340 + 30  # The second window
         shows = lambda dx, dy, color: s.see(lambda p: near(pixel(p, x + dx, y + dy), color))
@@ -4331,7 +4332,7 @@ def pdfs(tmp, start):
             s.run(f"get {site.plain}/{name} /Documents/{name}")
         s.open("files")
         # Open a.pdf with double click on first row in Files.
-        s.click(500, 223, times=2)
+        s.click(500, 168, times=2)
         s.running("pdf")
         s.running("pdfread")
         # Display is 1280x720; PDF window (820x560 + 34 title) sits at (185, 54) .. (1005, 648); foot is y=620..648.
@@ -4375,7 +4376,7 @@ def pdfs(tmp, start):
         yield "closing window ends pdfread", "pdfread" not in s.run("ps")
 
         # Uppercase .PDF opens too.
-        s.click(500, 223 + 34, times=2)
+        s.click(500, 168 + 32, times=2)
         s.running("pdf")
         yield "uppercase .PDF opens", shows(0, 0, RED)
         s.press("alt", "f4")
@@ -4387,7 +4388,7 @@ def pdfs(tmp, start):
             for yy in range(340, 420, 2) for xx in range(460, 730, 2)
         )
         # First open: still busy after 5 s, yet answers immediately when jumping to page 2.
-        s.click(500, 223 + 68, times=2)
+        s.click(500, 168 + 64, times=2)
         s.running("pdf")
         time.sleep(5.0)
         yield "endless page is not given up after 5 s", not has_error(s.screenshot()) and "pdfread" in s.run("ps")
@@ -4398,7 +4399,7 @@ def pdfs(tmp, start):
 
         # Second open: stay on page 1 until the 20 s limit fires (not before 15 s, within 30 s).
         t_open = time.time()
-        s.click(500, 223 + 68, times=2)
+        s.click(500, 168 + 64, times=2)
         s.running("pdf")
         seen_error = s.see(has_error, 30)
         elapsed = time.time() - t_open
@@ -4411,7 +4412,7 @@ def pdfs(tmp, start):
             near(pixel(p, xx, yy), (0x25, 0x63, 0xEB))
             for yy in range(280, 460, 4) for xx in range(520, 1000, 4)  # Each new window is further to the right.
         )
-        s.click(500, 223 + 102, times=2)
+        s.click(500, 168 + 96, times=2)
         s.running("pdf")
         yield "password dialog is shown before typing", s.see(has_open_button, 6)
         s.keyboard("wrong\n")
@@ -4427,7 +4428,7 @@ def pdfs(tmp, start):
             sum(pixel(p, xx, yy)) // 3 > 90
             for yy in range(340, 410, 2) for xx in range(440, 760, 4)
         )
-        s.click(500, 223 + 136, times=2)
+        s.click(500, 168 + 128, times=2)
         s.running("pdf")
         s.see(lambda p: near(pixel(p, 595, 520), pixel(p, 595, 460)) and has_msg(p), 6)  # The window is there.
         s.running("pdfread", 0)
@@ -4437,7 +4438,7 @@ def pdfs(tmp, start):
         s.running("pdf", 0)
 
         # A picture of a few bytes that needs 45 MB, nearly all there is.
-        s.click(500, 223 + 150, times=2)
+        s.click(500, 168 + 160, times=2)
         s.running("pdf")
         end, free = time.time() + 6, []
         while time.time() < end:
@@ -4491,7 +4492,7 @@ def pdf_text(tmp, start):
     def open_doc(s, name):
         names = [line.strip() for line in s.run("ls /Documents").splitlines() if line.strip()]
         row_i = names.index(name)
-        s.click(500, 223 + 34 * row_i, times=2)
+        s.click(500, 168 + 32 * row_i, times=2)
 
     def paste_to_file(s, name):
         s.open("edit")
@@ -4607,7 +4608,7 @@ def pdf_links(tmp, start):
             s.until("Desktop ready.")
             s.run(f"get {site.plain}/links.pdf /Documents/links.pdf")
             s.open("files")
-            s.click(500, 223, times=2)
+            s.click(500, 168, times=2)
             s.running("pdf")
             # Locate the red/blue top strip of page 1 (200x100 scaled to window width ~796 px).
             s.see(lambda p: any(near(pixel(p, xx, 220), (255, 0, 0)) for xx in range(250, 500, 10)), 10)
@@ -4677,7 +4678,7 @@ def pdf_forms(tmp, start):
     def open_doc(s, name):
         names = [line.strip() for line in s.run("ls /Documents").splitlines() if line.strip()]
         row_i = names.index(name)
-        s.click(500, 223 + 34 * row_i, times=2)
+        s.click(500, 168 + 32 * row_i, times=2)
 
     def blue_save_btn(p):
         blue = [(xx, yy) for yy in range(120, 560, 4) for xx in range(350, 1050, 4)
@@ -5219,7 +5220,7 @@ def printing(tmp, start):
         s.until("Desktop ready.")
         s.run(f"get {site.plain}/test.pdf /Documents/test.pdf")
         s.open("files")
-        s.click(500, 223, times=2)
+        s.click(500, 168, times=2)
         s.running("pdf")
         s.running("pdfread")
         s.settle()
@@ -5429,7 +5430,7 @@ def archives(tmp, start):
 
         s.run("cp /new/ours.zip /Documents/a.zip")
         s.open("files")
-        s.click(500, 253, times=2)  # Below the folder `x`
+        s.click(500, 200, times=2)  # Below the folder `x`
         s.running("archive")
         s.settle("archive")
         s.press("ret")
@@ -5444,8 +5445,8 @@ def archives(tmp, start):
         s.settle()
         s.press("f5")
         s.settle()
-        s.click(500, 223)  # The folder `a`
-        s.click(594, 164)  # Zip
+        s.click(500, 168)  # The folder `a`
+        s.click(700, 101)  # Zip
         yield "Files compresses", eventually(lambda: "a copy.zip\n" in s.run("ls /Documents"))
         s.settle("files-compressed")
         yield "with all that is inside", "a/in/noise" in s.run("unzip -l '/Documents/a copy.zip'")
@@ -5455,7 +5456,7 @@ def archives(tmp, start):
         s.run("cp /new/old.zip /Documents/a.zip")
         s.run("rm -r /Documents/a '/Documents/a 2' '/Documents/a copy.zip'")
         s.open("files")
-        s.click(500, 253, times=2)
+        s.click(500, 200, times=2)
         s.running("archive")
         s.settle()
         s.press("ret")
@@ -5537,7 +5538,7 @@ def rar_archives(tmp, start):
 
         s.run("cp solid5.rar /Documents/a.rar")
         s.open("files")
-        s.click(500, 223, times=2)
+        s.click(500, 168, times=2)
         s.running("archive")
         s.settle("archive-rar")
         s.press("ret")
@@ -5616,7 +5617,7 @@ def notifications(tmp, start):
         s.type(f"echo {HINDI} > /Documents/{HINDI}.txt\n")
         s.prompt()
         s.open("files")
-        s.click(500, 223, times=2)
+        s.click(500, 168, times=2)
         s.running("edit")
         s.settle("hindi-names")
         s.press("end")
