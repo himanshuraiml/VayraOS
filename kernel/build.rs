@@ -115,7 +115,10 @@ fn main() {
             "VAYRA_VERSION must be 1 to 32 printable ASCII bytes"
         );
     }
+    println!("cargo:rerun-if-env-changed=VAYRA_NUMBER");
+    let number = env::var("VAYRA_NUMBER").unwrap_or_else(|_| "1".into());
     let mut cargo = Command::new(env::var("CARGO").unwrap());
+    cargo.env("VAYRA_NUMBER", number); // Checked by the build script of the programs.
     match &update_key {
         Some(key) => cargo.env("VAYRA_UPDATE_KEY", key),
         None => cargo.env_remove("VAYRA_UPDATE_KEY"),

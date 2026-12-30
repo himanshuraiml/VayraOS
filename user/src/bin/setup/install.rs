@@ -90,7 +90,7 @@ impl Job {
         for id in &mut ids {
             random(id).ok()?;
         }
-        Install::new(Whole(target.drive), target.sectors, ids, &all[loader], &all[system]).map(Self)
+        Install::new(Whole(target.drive), target.sectors, ids, &all[loader], &all[system], vayra_user::system::number()).map(Self)
     }
 
     pub fn percent(&self) -> i32 {

@@ -37,6 +37,11 @@ fn main() {
             "VAYRA_VERSION must be 1 to 32 printable ASCII bytes"
         );
     }
+    // The number of this system among all that are given out: only a higher one is an update.
+    println!("cargo:rerun-if-env-changed=VAYRA_NUMBER");
+    let number: u64 = env::var("VAYRA_NUMBER").map_or(1, |n| n.parse().expect("VAYRA_NUMBER must be a number"));
+    assert!(number > 0, "VAYRA_NUMBER starts at 1");
+    println!("cargo:rustc-env=VAYRA_NUMBER={number}");
     // For a PC, ring's own build script adds them.
     if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
         add_ring_assembly();

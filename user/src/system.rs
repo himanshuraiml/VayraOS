@@ -8,6 +8,16 @@ use new_os_hal::update::MAX_MANIFEST_LEN;
 
 use crate::*;
 
+/// The number of this system, in the form in which `scripts/release.py` looks for it: a signed
+/// description must not name another one.
+pub const NUMBER_MARK: &str = concat!("VAYRA-NUMBER:", env!("VAYRA_NUMBER"), ":");
+
+/// The number that is built into this system. What the drive says about it could be older: the
+/// first installers always wrote 1.
+pub fn number() -> u64 {
+    core::hint::black_box(NUMBER_MARK).split(':').nth(1).and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
+}
+
 /// Labels of capabilities sent to `sysd`. Unlabeled capabilities are ignored.
 pub mod role {
     /// May query status and install updates. Given only to the serial shell.

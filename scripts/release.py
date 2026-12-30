@@ -10,6 +10,7 @@ Usage:
 import argparse
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -88,6 +89,11 @@ def build_release(args):
 
     if os.path.realpath(args.kernel) == os.path.realpath(args.out_image):
         sys.exit("kernel path and --out-image must be different files")
+
+    with open(args.kernel, "rb") as f:
+        numbers = set(re.findall(rb"VAYRA-NUMBER:(\d+):", f.read()))
+    if numbers != {str(args.number).encode()}:
+        sys.exit(f"this system was built with VAYRA_NUMBER {sorted(numbers)}, not {args.number}")
 
     digest = hashlib.sha256()
     image_len = 0

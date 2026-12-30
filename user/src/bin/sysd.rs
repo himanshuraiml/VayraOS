@@ -175,7 +175,7 @@ impl Server {
             other.is_some_and(|o| o.drive == c.drive && o.number > c.number && !o.works && o.tries == 0)
         });
         Status {
-            running: cur.map(|c| c.number),
+            running: cur.map(|c| c.number.max(vayra_user::system::number())),
             version: cur.map(|_| String::from(RUNNING_VERSION)),
             given_up,
             state: self.state.clone(),
@@ -357,7 +357,8 @@ impl Server {
         if !cur.works {
             return Err("the running system is still being tried; wait half a minute");
         }
-        if decoded.manifest.number <= cur.number {
+        // Both: an old system that was signed once must not come back, whatever the drive says.
+        if decoded.manifest.number <= cur.number.max(vayra_user::system::number()) {
             return Err("update is not newer than the running system");
         }
         if let Some(other) = read_copy(self.other) {

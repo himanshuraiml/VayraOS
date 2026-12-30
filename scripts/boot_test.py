@@ -6363,8 +6363,8 @@ def update(tmp, start):
         )
         return path, out.stdout.strip()
 
-    def build_with(target_dir, pubkey, version):
-        env = dict(os.environ, VAYRA_UPDATE_KEY=pubkey, VAYRA_VERSION=version)
+    def build_with(target_dir, pubkey, version, number):
+        env = dict(os.environ, VAYRA_UPDATE_KEY=pubkey, VAYRA_VERSION=version, VAYRA_NUMBER=str(number))
         subprocess.run(
             ["cargo", "build", "-q", "--release", "-p", "new_os_kernel", "--target", TARGET,
              "--target-dir", target_dir],
@@ -6391,8 +6391,10 @@ def update(tmp, start):
     update_dir = os.path.join(ROOT, "target", "pc-update")
     v1_path = os.path.join(tmp, "kernel_v1")
     v2_path = os.path.join(tmp, "kernel_v2")
-    shutil.copy2(build_with(update_dir, pubkey, "0.1.0"), v1_path)
-    shutil.copy2(build_with(update_dir, pubkey, "0.2.0"), v2_path)
+    shutil.copy2(build_with(update_dir, pubkey, "0.1.0", 11), v1_path)
+    shutil.copy2(build_with(update_dir, pubkey, "0.2.0", 12), v2_path)
+    v3_path = os.path.join(tmp, "kernel_v3")
+    shutil.copy2(build_with(update_dir, pubkey, "0.3.0", 13), v3_path)
     subprocess.run(
         ["cargo", "build", "-q", "--release", "-p", "vayra_loader", "--target", "x86_64-unknown-uefi",
          "--target-dir", update_dir],
@@ -6408,11 +6410,11 @@ def update(tmp, start):
         install(s, "update-install")
         yield "fresh install completed", s.see(lambda p: pixel(p, 830, 683) == (0x25, 0x63, 0xEB), 120)
 
-    good_m, good_i = release(key, v2_path, 2, "0.2.0", "good")
-    bad_sig_m, _ = release(wrong_key, v2_path, 2, "0.2.0", "badsig")
-    old_m, old_i = release(key, v1_path, 1, "0.1.0", "old")
-    arch_m, _ = release(key, v2_path, 2, "0.2.0", "arch", arch="aarch64")
-    v3_m, v3_i = release(key, v2_path, 3, "0.3.0", "v3")
+    good_m, good_i = release(key, v2_path, 12, "0.2.0", "good")
+    bad_sig_m, _ = release(wrong_key, v2_path, 12, "0.2.0", "badsig")
+    old_m, old_i = release(key, v1_path, 11, "0.1.0", "old")
+    arch_m, _ = release(key, v2_path, 12, "0.2.0", "arch", arch="aarch64")
+    v3_m, v3_i = release(key, v3_path, 13, "0.3.0", "v3")
 
     changed_m_data = bytearray(open(good_m, "rb").read())
     changed_m_data[-65] ^= 0x01  # Flips an ASCII byte in release notes before signature.
@@ -6432,6 +6434,10 @@ def update(tmp, start):
             "/v3.manifest": ("application/octet-stream", open(v3_m, "rb").read()),
             "/v3.image": ("application/octet-stream", open(v3_i, "rb").read()),
         }
+        yield "the installer writes the number of the system", system_copy(disk, 1) == system_copy(disk, 2) == (11, 3, 1)
+        # As the first installers did. The number in the system itself still keeps older ones out.
+        change_copy(disk, 1, 1, 3, 1)
+        change_copy(disk, 2, 1, 3, 1)
         before = (copy_head(disk, 1), copy_head(disk, 2))
         with start(disk, stick="", extra=NETWORK) as s:
             s.until("[boot] copy 1 of")
@@ -6440,7 +6446,7 @@ def update(tmp, start):
                 s.run(f"get {site.plain}{name} /Documents{name}", 60)
             s.run("sync")
             status = s.run("sysupdate")
-            yield "initial status reports copy 1", "Running: 1 (0.1.0)" in status and "State: idle" in status
+            yield "initial status reports copy 1", "Running: 11 (0.1.0)" in status and "State: idle" in status
             yield "child shell cannot call sysd", "not available" in s.run("sh -c sysupdate")
             for label, m_file, i_file, expect in [
                 ("wrong signature refused", "badsig.manifest", "good.image", "signature"),
@@ -6475,33 +6481,33 @@ def update(tmp, start):
             out = s.run("sysupdate /Documents/good.manifest /Documents/good.image", 120)
             yield f"good update installed: {out!r}", "Update installed" in out
             yield "status is ready to restart", "ready to restart" in s.run("sysupdate")
-            yield "copy 2 staged with tries=3 works=0", system_copy(disk, 2) == (2, 3, 0)
+            yield "copy 2 staged with tries=3 works=0", system_copy(disk, 2) == (12, 3, 0)
 
         # Desktop stays up for 30 s so sysd marks copy 2 as working.
         with start(disk, tmp, kind=Desktop, stick="", memory="1G") as s:
             s.until("[boot] copy 2 of")
             s.prompt()
-            yield "running new version", "Running: 2 (0.2.0)" in s.run("sysupdate")
+            yield "running new version", "Running: 12 (0.2.0)" in s.run("sysupdate")
             early, first = s.run("sysupdate /Documents/v3.manifest /Documents/v3.image", 60), copy_head(disk, 1)
             yield f"while it is tried, the old one is not replaced: {early!r}", "still being tried" in early and first == before[0]
             eventually(lambda: copy_valid(disk, 2) and system_copy(disk, 2)[2] == 1, 50)
-            yield "new copy marked working after 30s", system_copy(disk, 2) == (2, 2, 1)
+            yield "new copy marked working after 30s", system_copy(disk, 2) == (12, 2, 1)
             # Stage update 3 onto copy 1, then never start the desktop so it fails three times.
             out = s.run("sysupdate /Documents/v3.manifest /Documents/v3.image", 120)
-            yield f"update 3 staged: {out!r}", "Update installed" in out and system_copy(disk, 1) == (3, 3, 0)
+            yield f"update 3 staged: {out!r}", "Update installed" in out and system_copy(disk, 1) == (13, 3, 0)
 
         for left in [2, 1, 0]:
             with start(disk, stick="") as s:
                 s.until("[boot] copy 1 of")
                 s.prompt()
-            yield f"unverified update has {left} tries left", system_copy(disk, 1) == (3, left, 0)
+            yield f"unverified update has {left} tries left", system_copy(disk, 1) == (13, left, 0)
 
         with start(disk, stick="") as s:
             s.until("[boot] copy 2 of")
             s.prompt()
             status = s.run("sysupdate")
             yield "fell back to copy 2 and reported given up", (
-                "Running: 2 (0.2.0)" in status and "Last update given up: yes" in status
+                "Running: 12 (0.2.0)" in status and "Last update given up: yes" in status
             )
 
 

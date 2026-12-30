@@ -53,6 +53,8 @@ pub struct Install<'a, D> {
     id: Id,
     loader: &'a [u8],
     system: &'a [u8],
+    /// Of the system, for the page about each copy.
+    number: u64,
     options: String,
     stage: Stage,
 }
@@ -60,7 +62,7 @@ pub struct Install<'a, D> {
 impl<'a, D: Drive> Install<'a, D> {
     /// `None` if the drive is too small, or the system too large. `random`: different for
     /// every installation.
-    pub fn new(drive: D, sectors: u64, mut random: [Id; 4], loader: &'a [u8], system: &'a [u8]) -> Option<Self> {
+    pub fn new(drive: D, sectors: u64, mut random: [Id; 4], loader: &'a [u8], system: &'a [u8], number: u64) -> Option<Self> {
         for id in &mut random {
             // What marks a random number of this kind.
             id[7] = id[7] & 0x0F | 0x40;
@@ -71,7 +73,7 @@ impl<'a, D: Drive> Install<'a, D> {
         let parts = system::divide(sectors, random)?;
         let room = (parts[1].last + 1 - parts[1].first) as usize * SECTOR;
         let options = alloc::format!("drive={} setup", system::drive_option(&id));
-        (HEAD + system.len() <= room).then_some(Self { drive, sectors, parts, id, loader, system, options, stage: Stage::Clear })
+        (HEAD + system.len() <= room).then_some(Self { drive, sectors, parts, id, loader, system, number, options, stage: Stage::Clear })
     }
 
     pub fn stage(&self) -> Stage {
@@ -118,7 +120,7 @@ impl<'a, D: Drive> Install<'a, D> {
             }
             Stage::Heads => {
                 // It works: this is the system that is running now.
-                let head = Copy { works: true, ..Copy::new(self.id, 1, self.system) }.encode();
+                let head = Copy { works: true, ..Copy::new(self.id, self.number, self.system) }.encode();
                 self.flush()?;
                 for i in 1..3 {
                     self.put(self.parts[i].first, &head)?;
@@ -314,7 +316,7 @@ mod tests {
         fn install(&mut self, system: &[u8]) -> Result<usize, Problem> {
             let (sectors, left) = (self.sectors, self.left);
             let ids = [[1; 16], [2; 16], [3; 16], [4; 16]];
-            let mut job = Install::new(&mut *self, sectors, ids, &[7; 100_000], system).unwrap();
+            let mut job = Install::new(&mut *self, sectors, ids, &[7; 100_000], system, 5).unwrap();
             let mut last = 0;
             while job.step()? != Stage::Done {
                 assert!((last..100).contains(&job.percent()));
@@ -385,7 +387,7 @@ mod tests {
     fn what_does_not_fit() {
         let new = |sectors, len| {
             let mut m = Memory::new(sectors);
-            Install::new(&mut m, sectors, [[0; 16]; 4], &[1], &vec![0; len]).is_some()
+            Install::new(&mut m, sectors, [[0; 16]; 4], &[1], &vec![0; len], 1).is_some()
         };
         assert!(new(1024 * MIB, 1000));
         assert!(!new(1023 * MIB, 1000));
