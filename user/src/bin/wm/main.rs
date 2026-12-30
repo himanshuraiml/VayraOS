@@ -29,7 +29,7 @@ use vayra_user::link::role;
 use vayra_user::settings::Name;
 use vayra_user::ui::key;
 use vayra_user::gfx::kit;
-use vayra_user::windows::{AppInfo, Cursor, MAX_CURSORS, SETUP};
+use vayra_user::windows::{AppInfo, Cursor, MAX_CURSORS, PRINT, SETUP};
 use vayra_user::windows::{app, decode, encode, event, request, ALT, APPS, CHOOSE, DOCK_APPS, DOWNLOADS};
 use vayra_user::*;
 
@@ -1213,6 +1213,19 @@ impl Desktop {
                 let mut parts = text.split('\0');
                 let name = parts.next()?;
                 let args: Vec<_> = parts.map(String::from).collect();
+                if name == PRINT.name {
+                    if self.focused != Some(sender) || args.len() != 1 || !args[0].starts_with('/') {
+                        return cap;
+                    }
+                    match self.passed_on(&args, sender) {
+                        Some(mut opened) if opened.len() == 1 => {
+                            opened[0].write = false;
+                            self.start(&PRINT, &args, &opened, None);
+                        }
+                        _ => self.show_notice("An app tried to open a file it may not use".into()),
+                    }
+                    return cap;
+                }
                 match app(name).and_then(|_| self.passed_on(&args, sender)) {
                     None if app(name).is_none() => {}
                     Some(opened) => self.launch(name, &args, &opened),

@@ -37,6 +37,7 @@ pub mod hda;
 pub mod heap;
 pub mod highlight;
 pub mod http;
+pub mod ipp;
 pub mod saved;
 pub mod image_hdr;
 pub mod legacy;

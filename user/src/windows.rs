@@ -303,6 +303,22 @@ pub const SETUP: AppInfo = AppInfo {
     access: access(FileAccess::Settings, false),
 };
 
+/// Sends one PDF file to a network printer. It is not in [`APPS`]: only the focused app may
+/// launch it with a single file to read.
+pub const PRINT: AppInfo = AppInfo {
+    name: "print",
+    title: "Print",
+    icon: Icon::Pdf,
+    continues: false,
+    keeps_data: true,
+    access: access(FileAccess::Opened, true),
+};
+
+/// Opens the Print window for a single file.
+pub fn print(path: &str) -> bool {
+    path.starts_with('/') && launch(PRINT.name, &[path]).is_ok()
+}
+
 pub fn app(name: &str) -> Option<&'static AppInfo> {
     APPS.iter().find(|a| a.name == name)
 }

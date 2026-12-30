@@ -13,7 +13,7 @@ fn main() {
     // The engine for scripts stops them when they use too much of it (see `webscript`).
     println!("cargo:rustc-link-arg-bin=webscript=--defsym=STACK_WANTED=2097152");
     // Some kinds of JPEG need much of it.
-    for program in ["webload", "view"] {
+    for program in ["webload", "view", "print"] {
         println!("cargo:rustc-link-arg-bin={program}=--defsym=STACK_WANTED=524288");
     }
     // The decoders for films and Opus, and the PDF renderer, need a 1 MiB stack.

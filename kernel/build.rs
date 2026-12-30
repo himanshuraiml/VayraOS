@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 35] = [
+const APPS: [&str; 36] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
     "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "decoder", "soundd", "play", "music", "video", "view",
-    "archive", "unrar", "pdf", "pdfread", "setup",
+    "archive", "unrar", "pdf", "pdfread", "print", "setup",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 26] = [

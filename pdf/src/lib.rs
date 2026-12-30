@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use hayro::hayro_interpret::{InterpreterSettings, TransformExt};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
@@ -14,6 +15,10 @@ use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings};
+
+mod forms;
+mod links;
+mod text;
 
 /// Why opening or drawing a PDF failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +35,75 @@ pub struct Page {
     pub w: usize,
     pub h: usize,
     pub pixels: Vec<u32>,
+}
+
+/// One character of a page: `text[i]` is at `places[i]`. Where a space or a new line was added, the place has no width.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
+    pub text: Vec<char>,
+    pub places: Vec<Place>,
+    pub links: Vec<Link>,
+    pub fields: Vec<Field>,
+}
+
+/// In points from the top left corner of the page as `size()` and `draw()` show it (crop box and page rotation applied), x0<=x1, y0<=y1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+/// A link annotation on a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub place: Place,
+    pub to: Target,
+}
+
+/// Where a link leads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Page { page: usize, y: Option<f32> },
+    Web(String),
+}
+
+/// A form widget shown on a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub id: u32,
+    pub place: Place,
+    pub kind: Kind,
+    pub name: String,
+    pub read_only: bool,
+}
+
+/// What a form field holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    Text { value: String, lines: bool, secret: bool, most: Option<usize> },
+    Check { on: bool },
+    /// One of a group: choosing it takes the others of its group back.
+    Radio { on: bool },
+    Choice { options: Vec<String>, chosen: Option<usize>, value: String, free: bool },
+}
+
+/// A new value to write into a form field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Text(String),
+    On(bool),
+    Choose(usize),
+}
+
+/// Why filling a form failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoFill {
+    Locked,
+    Signed,
+    Damaged,
+    ReadOnly,
 }
 
 /// An opened PDF document.
@@ -113,6 +187,29 @@ impl Document {
 
         let pixels = pixmap.data().iter().map(|p| 0xFF00_0000 | ((p.r as u32) << 16) | ((p.g as u32) << 8) | p.b as u32).collect();
         Ok(Page { w, h, pixels })
+    }
+
+    /// Reads the text, links and form fields of `page`.
+    pub fn look(&self, page: usize) -> Result<Look, Trouble> {
+        let pdf_page = self.pdf.pages().get(page).ok_or(Trouble::Damaged)?;
+        let (pw, ph) = pdf_page.render_dimensions();
+        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+            return Err(Trouble::Damaged);
+        }
+        let (text, places) = text::extract_text(pdf_page);
+        let links = links::extract_links(&self.pdf, pdf_page);
+        let fields = forms::extract_fields(&self.pdf, pdf_page);
+        Ok(Look { text, places, links, fields })
+    }
+
+    /// Bytes to be added to the end of the file (an incremental update) so that the fields have these entries and every reader shows them.
+    pub fn fill(&self, entries: &[(u32, Entry)]) -> Result<Vec<u8>, NoFill> {
+        forms::fill_form(&self.pdf, entries)
+    }
+
+    /// Reports whether forms in this document cannot be filled (locked, signed, or damaged xref).
+    pub fn form_lock(&self) -> Option<NoFill> {
+        forms::form_lock(&self.pdf)
     }
 }
 

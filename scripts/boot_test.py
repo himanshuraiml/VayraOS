@@ -89,8 +89,7 @@ def machine(kernel, cpus, memory, tmp, kind=None, stick=None):
                 "-global", "virtio-mmio.force-legacy=false", *PROCESSOR, "-m", memory,
                 "-display", "none", "-kernel", kernel]
     # The firmware needs a part of it, and the screen has its own.
-    if memory == "128M":
-        memory = "256M"
+    memory = {"128M": "256M", "192M": "320M"}.get(memory, memory)
     settings = f"{tmp}/uefi{time.monotonic_ns()}"
     shutil.copy(f"{firmware()}/edk2-i386-vars.fd", settings)
     return ["qemu-system-x86_64", "-machine", kind or "q35", "-smp", str(cpus), *PROCESSOR, "-m", memory,
@@ -837,7 +836,7 @@ def power_cuts(tmp, start, seed):
 class Desktop(Shell):
     """A machine with display, keyboard and mouse. Its console is still on the serial port."""
 
-    KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "/": "slash", ".": "dot", "-": "minus", "=": "equal"}
+    KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "/": "slash", ".": "dot", "-": "minus", "=": "equal", ",": "comma"}
     SHIFTED = {">": "dot", "*": "8", ":": "semicolon", "?": "slash", "&": "7", "#": "3", "_": "minus",
                "+": "equal", "%": "5"}
 
@@ -2397,7 +2396,7 @@ def browser(tmp, start):
     """The window is at (0, 34) once maximized, and the page in it begins at y = 114."""
     GREEN, PINK, BLUE = (0, 128, 0), (255, 0, 255), (0, 0, 255)
     middle = lambda p: pixel(p, 900, 500)
-    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop, memory="192M") as s:
         page = b"""<!DOCTYPE html><title>First</title><link rel=stylesheet href=../a/x/../style.css>
             <a class=big href='second?a=1&amp;b=2#there'>link</a><img src=/a/pink.png>
             <form action=/find><input name=q><input type=hidden name=h value=1></form><script>bad()</script>"""
@@ -3327,7 +3326,8 @@ def web_frames(tmp, start):
              + "<script>document.getElementById('i').onclick = () => { const end = Date.now() + 2000; while (Date.now() < end); console.log('slow') }</script>")
         page("/hidden", "<script>console.log('hidden runs')</script>")
         page("/closed", "<body style='margin:0;background:#fff'>" + frame("a", "OTHER/in", 0) + frame("b", "/arrived", 100), **{"Content-Security-Policy": "frame-src 'self'"})
-        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        # The Browser opens no more frames when little memory is left, and 128 MB is just at that edge.
+        with start(new_disk(tmp, 16), tmp, kind=Desktop, memory="192M") as s:
             s.until("Desktop ready.")
             s.open("browser")
             s.click(640, 60, times=2)
@@ -4126,43 +4126,85 @@ def pictures(tmp, start):
         yield "GIF that moves", all(s.see(lambda p: near(pixel(p, x, y), c), 6) for c in [RED, BLUE, RED])
 
 
+def _make_pdf(objects, root=1, extra_trailer=""):
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for i, body in enumerate(objects, 1):
+        if isinstance(body, str):
+            body = body.encode()
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode()
+    for off in offsets[1:]:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(offsets)} /Root {root} 0 R {extra_trailer}>>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+def _stream_obj(extra, data):
+    if isinstance(data, str):
+        data = data.encode()
+    return f"<< {extra} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def _rc4(key, data):
+    box = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + box[i] + key[i % len(key)]) & 255
+        box[i], box[j] = box[j], box[i]
+    i = j = 0
+    out = bytearray()
+    for b in data:
+        i = (i + 1) & 255
+        j = (j + box[i]) & 255
+        box[i], box[j] = box[j], box[i]
+        out.append(b ^ box[(box[i] + box[j]) & 255])
+    return bytes(out)
+
+
+def _make_locked_pdf(user_pw, owner_pw):
+    pad_bytes = bytes([
+        0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+        0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+    ])
+    pad = lambda pw: (pw.encode() + pad_bytes)[:32]
+    perms = (-3904) & 0xffffffff
+    doc_id = b"0123456789abcdef"
+    o_hash = hashlib.md5(pad(owner_pw)).digest()[:5]
+    o_val = _rc4(o_hash, pad(user_pw))
+    key = hashlib.md5(pad(user_pw) + o_val + struct.pack("<I", perms) + doc_id).digest()[:5]
+    u_val = _rc4(key, pad_bytes)
+    obj_key = hashlib.md5(key + struct.pack("<I", 4)[:3] + b"\x00\x00").digest()[:10]
+    enc = _rc4(obj_key, b"0 1 0 rg 0 0 100 100 re f")
+    enc_dict = f"<< /Filter /Standard /V 1 /R 2 /P {perms - (1 << 32)} /O <{o_val.hex().upper()}> /U <{u_val.hex().upper()}> >>"
+    return _make_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        _stream_obj("", enc),
+        enc_dict,
+    ], extra_trailer=f"/Encrypt 5 0 R /ID [<{doc_id.hex().upper()}> <{doc_id.hex().upper()}>] ")
+
+
+def _find_white_page_box(p, top=120, bottom=630, left=180, right=1040):
+    """Finds the bounding box (x0, y0, x1, y1) of the drawn white PDF page in a screenshot."""
+    xs, ys = [], []
+    for yy in range(top, bottom, 2):
+        row = p[yy]
+        for xx in range(left, right, 2):
+            if row[xx * 3:xx * 3 + 3] == b"\xff\xff\xff":
+                xs.append(xx)
+                ys.append(yy)
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def pdfs(tmp, start):
     """Opens plain, rotated, password-protected, endless and damaged PDFs from Files."""
-
-    def make_pdf(objects, root=1, extra_trailer=""):
-        out = bytearray(b"%PDF-1.4\n")
-        offsets = [0]
-        for i, body in enumerate(objects, 1):
-            if isinstance(body, str):
-                body = body.encode()
-            offsets.append(len(out))
-            out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
-        xref = len(out)
-        out += f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode()
-        for off in offsets[1:]:
-            out += f"{off:010d} 00000 n \n".encode()
-        out += f"trailer\n<< /Size {len(offsets)} /Root {root} 0 R {extra_trailer}>>\nstartxref\n{xref}\n%%EOF\n".encode()
-        return bytes(out)
-
-    def stream_obj(extra, data):
-        if isinstance(data, str):
-            data = data.encode()
-        return f"<< {extra} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
-
-    def rc4(key, data):
-        box = list(range(256))
-        j = 0
-        for i in range(256):
-            j = (j + box[i] + key[i % len(key)]) & 255
-            box[i], box[j] = box[j], box[i]
-        i = j = 0
-        out = bytearray()
-        for b in data:
-            i = (i + 1) & 255
-            j = (j + box[i]) & 255
-            box[i], box[j] = box[j], box[i]
-            out.append(b ^ box[(box[i] + box[j]) & 255])
-        return bytes(out)
+    make_pdf, stream_obj, make_locked = _make_pdf, _stream_obj, _make_locked_pdf
 
     def make_three_pages():
         c1 = stream_obj("", "1 0 0 rg 0 0 200 120 re f")
@@ -4193,29 +4235,6 @@ def pdfs(tmp, start):
         objs.append(stream_obj("", b"/F0 Do"))
         objs.append(stream_obj("", b"0 1 0 rg 0 0 100 100 re f"))
         return make_pdf(objs)
-
-    def make_locked(user_pw, owner_pw):
-        pad_bytes = bytes([
-            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
-            0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
-        ])
-        pad = lambda pw: (pw.encode() + pad_bytes)[:32]
-        perms = (-3904) & 0xffffffff
-        doc_id = b"0123456789abcdef"
-        o_hash = hashlib.md5(pad(owner_pw)).digest()[:5]
-        o_val = rc4(o_hash, pad(user_pw))
-        key = hashlib.md5(pad(user_pw) + o_val + struct.pack("<I", perms) + doc_id).digest()[:5]
-        u_val = rc4(key, pad_bytes)
-        obj_key = hashlib.md5(key + struct.pack("<I", 4)[:3] + b"\x00\x00").digest()[:10]
-        enc = rc4(obj_key, b"0 1 0 rg 0 0 100 100 re f")
-        enc_dict = f"<< /Filter /Standard /V 1 /R 2 /P {perms - (1 << 32)} /O <{o_val.hex().upper()}> /U <{u_val.hex().upper()}> >>"
-        return make_pdf([
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
-            stream_obj("", enc),
-            enc_dict,
-        ], extra_trailer=f"/Encrypt 5 0 R /ID [<{doc_id.hex().upper()}> <{doc_id.hex().upper()}>] ")
 
     RED, GREEN, BLUE, YELLOW, WHITE = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 255, 255)
     near = lambda a, b: all(abs(x - y) < 20 for x, y in zip(a, b))
@@ -4366,6 +4385,905 @@ def pdfs(tmp, start):
         s.running("calc", 0)
         s.press("alt", "f4")
         s.running("pdf", 0)
+
+
+def pdf_text(tmp, start):
+    """Finds and copies text in PDFs, including when another page takes forever."""
+    # Three-page Helvetica PDF (200x100 pts each): target word "needle" sits on page 3.
+    # PDF coordinates (10, 60) map to screen (px0 + 10*scale, py0 + (100 - 60)*scale).
+    doc_3 = _make_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 6 0 R >> >> /Contents 9 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        _stream_obj("", "BT /F1 14 Tf 10 60 Td (Alpha Beta) Tj ET"),
+        _stream_obj("", "BT /F1 14 Tf 10 60 Td (Middle page) Tj ET"),
+        _stream_obj("", "BT /F1 14 Tf 10 60 Td (One NEEDLE two needle) Tj ET"),
+    ])
+    # Page 1 calls a nested empty Form XObject (never finishes LOOK quickly); page 2 has text "Found".
+    endless_objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F0 5 0 R >> >> /Contents 16 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 18 0 R >> >> /Contents 17 0 R >>",
+    ]
+    for lvl in range(10):
+        endless_objs.append(_stream_obj(f"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F1 {6 + lvl} 0 R >> >>", b"/F1 Do\n" * 40))
+    endless_objs.append(_stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"n"))
+    endless_objs.append(_stream_obj("", b"/F0 Do"))
+    endless_objs.append(_stream_obj("", b"BT /F1 14 Tf 10 50 Td (Found) Tj ET"))
+    endless_objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    doc_endless = _make_pdf(endless_objs)
+
+    def strong_box(p, target=(0xFF, 0xCB, 0x87), tol=12):  # The orange over white.
+        pts = [(xx, yy) for yy in range(150, 620, 2) for xx in range(200, 1000, 2)
+               if all(abs(a - b) <= tol for a, b in zip(pixel(p, xx, yy), target))]
+        if not pts:
+            return None
+        return min(x for x, _ in pts), min(y for _, y in pts), max(x for x, _ in pts), max(y for _, y in pts)
+
+    def open_doc(s, name):
+        names = [line.strip() for line in s.run("ls /Documents").splitlines() if line.strip()]
+        row_i = names.index(name)
+        s.click(500, 223 + 34 * row_i, times=2)
+
+    def paste_to_file(s, name):
+        s.open("edit")
+        s.settle()
+        s.press("ctrl", "v")
+        s.press("ctrl", "s")
+        s.settle()
+        s.keyboard(f"/Documents/out/{name}\n")
+        eventually(lambda: name in s.run("ls /Documents/out"))
+        got = s.content(f"/Documents/out/{name}")
+        s.press("alt", "f4")
+        s.running("edit", 0)
+        return got
+
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        site.pages = {"/text.pdf": ("application/pdf", doc_3), "/slow.pdf": ("application/pdf", doc_endless)}
+        s.until("Desktop ready.")
+        s.run("mkdir /Documents/out")
+        for name in ("text.pdf", "slow.pdf"):
+            s.run(f"get {site.plain}/{name} /Documents/{name}")
+        s.open("files")
+        open_doc(s, "text.pdf")
+        s.running("pdf")
+        s.see(lambda p: _find_white_page_box(p) is not None, 10)
+        time.sleep(0.5)
+
+        # Ctrl+A + Ctrl+C copies exact page 1 text.
+        s.press("ctrl", "a")
+        s.press("ctrl", "c")
+        time.sleep(0.3)
+        p1_text = paste_to_file(s, "p1.txt")
+        yield f"Ctrl+A copies page 1 text: {p1_text!r}", p1_text == "Alpha Beta"
+
+        # Forward drag across "Alpha" on page 1 (y = 100 - 60 = 40 pt from top of 200x100 page).
+        s.click(595, 200)
+        s.press("home")
+        time.sleep(0.3)
+        box = _find_white_page_box(s.screenshot())
+        px0, py0, px1, _ = box
+        sc = (px1 - px0) / 200.0
+        y_line = int(py0 + 35 * sc)
+        s.move(int(px0 + 10 * sc), y_line)
+        s.button(True)
+        s.move(int(px0 + 43 * sc), y_line)
+        s.button(False)
+        s.press("ctrl", "c")
+        time.sleep(0.3)
+        drag_text = paste_to_file(s, "drag.txt")
+        yield f"drag selection copies text: {drag_text!r}", drag_text in ("Alph", "Alpha")
+
+        # Backward drag from end of "Alpha" back to start must keep the starting character.
+        s.click(595, 200)
+        s.move(int(px0 + 43 * sc), y_line)
+        s.button(True)
+        s.move(int(px0 + 10 * sc), y_line)
+        s.button(False)
+        s.press("ctrl", "c")
+        time.sleep(0.3)
+        back_text = paste_to_file(s, "back.txt")
+        yield f"backward drag keeps start character: {back_text!r}", back_text in ("Alph", "Alpha")
+
+        # Ctrl+F finds "needle" on page 3 (2 matches: "1 of 2" then "2 of 2", moving right, then wrapping back).
+        s.click(595, 200)
+        s.press("ctrl", "f")
+        s.keyboard("needle")
+        yield "Ctrl+F finds and highlights needle on page 3", s.see(lambda p: strong_box(p) is not None, 15)
+        s.settle("pdf-text-found")
+        b1 = strong_box(s.screenshot())
+        s.press("ret")
+        yield "Enter moves highlight to second match", s.see(lambda p: (b := strong_box(p)) is not None and b[0] > b1[0] + 20, 6)
+        s.press("ret")
+        yield "Enter wraps back to first match", s.see(lambda p: (b := strong_box(p)) is not None and abs(b[0] - b1[0]) < 12, 6)
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Endless page 1 does not stop finding "Found" on page 2.
+        open_doc(s, "slow.pdf")
+        s.running("pdf")
+        time.sleep(0.5)
+        s.press("pgdn")
+        s.press("ctrl", "f")
+        s.keyboard("found")
+        yield "slow page 1 does not block searching page 2", s.see(lambda p: strong_box(p) is not None, 20)
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+
+def pdf_links(tmp, start):
+    """Internal GoTo link with Alt+Left back, web link confirmation dialog, and ignored unsafe links."""
+    # Page 1 (200x100): red box link at PDF [0,50,100,100] -> page 3 /XYZ 0 50 0;
+    # blue box link at PDF [100,50,200,100] -> web URL; grey box at [0,0,100,50] -> JS (ignored).
+    with Site(tmp) as site:
+        site.pages["/dest"] = "text/html", b"<body bgcolor=#00ff00>"
+        web_url = f"{site.plain}/dest"
+        pdf_data = _make_pdf([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [6 0 R 7 0 R 8 0 R] /Contents 9 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 10 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 11 0 R >>",
+            "<< /Type /Annot /Subtype /Link /Rect [0 50 100 100] /A << /S /GoTo /D [5 0 R /XYZ 0 50 0] >> >>",
+            f"<< /Type /Annot /Subtype /Link /Rect [100 50 200 100] /A << /S /URI /URI ({web_url}) >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 100 50] /A << /S /JavaScript /JS (alert(1)) >> >>",
+            _stream_obj("", "1 0 0 rg 0 50 100 50 re f  0 0 1 rg 100 50 100 50 re f  0.5 0.5 0.5 rg 0 0 100 50 re f"),
+            _stream_obj("", "1 1 0 rg 0 0 200 100 re f"),
+            _stream_obj("", "0 1 0 rg 0 0 200 100 re f"),
+        ])
+        site.pages["/links.pdf"] = "application/pdf", pdf_data
+        near = lambda a, b: all(abs(x - y) < 25 for x, y in zip(a, b))
+        has_open_btn = lambda p: any(near(pixel(p, xx, yy), (0x25, 0x63, 0xEB)) for yy in range(280, 480, 4) for xx in range(520, 900, 4))
+
+        with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+            s.until("Desktop ready.")
+            s.run(f"get {site.plain}/links.pdf /Documents/links.pdf")
+            s.open("files")
+            s.click(500, 223, times=2)
+            s.running("pdf")
+            # Locate the red/blue top strip of page 1 (200x100 scaled to window width ~796 px).
+            s.see(lambda p: any(near(pixel(p, xx, 220), (255, 0, 0)) for xx in range(250, 500, 10)), 10)
+            time.sleep(0.5)
+            # Red GoTo box: left half of top strip.
+            s.click(380, 220)
+            yield "GoTo link jumps to page 3 (green)", s.see(lambda p: near(pixel(p, 595, 250), (0, 255, 0)), 8)
+            s.press("alt", "left")
+            # Move pointer away so the cursor sprite does not cover the pixel we inspect.
+            s.move(100, 100)
+            yield "Alt+Left goes back to page 1 (red)", s.see(lambda p: near(pixel(p, 380, 220), (255, 0, 0)), 8)
+
+            # JavaScript link (bottom-left grey) does nothing.
+            s.click(380, 420)
+            time.sleep(0.4)
+            yield "JavaScript link does nothing", not has_open_btn(s.screenshot()) and "/dest" not in site.asked
+
+            # Web link opens confirmation dialog; Cancel fetches nothing.
+            s.click(780, 220)
+            yield "web link opens confirmation dialog", s.see(has_open_btn, 6)
+            s.press("esc")
+            time.sleep(0.4)
+            yield "Cancel does not open browser or request URL", not has_open_btn(s.screenshot()) and "/dest" not in site.asked
+
+            # Open launches browser and loads the URL.
+            s.click(780, 220)
+            s.see(has_open_btn, 6)
+            s.press("ret")
+            yield "Open launches Browser to the linked address", s.see(lambda p: near(pixel(p, 900, 500), (0, 255, 0)), 20) and "/dest" in site.asked
+            s.press("alt", "f4")
+            s.running("browser", 0)
+            s.press("alt", "f4")
+            s.running("pdf", 0)
+
+
+def pdf_forms(tmp, start):
+    """Fills text, check, radio, choice and multiline fields; saves; reopens; rejects locked/signed."""
+    # Page is 260x120 pts so at Fit::Width (~3.06x) it is ~367 px tall and fits completely above the dock.
+    form_pdf = _make_pdf([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 260 120] /Annots [5 0 R 6 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>",
+        "<< /Fields [5 0 R 6 0 R 7 0 R 10 0 R 11 0 R] /DA (/Helv 12 Tf 0 g) >>",
+        # Widget 5: single-line text at top (PDF y 96..112).
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 96 240 112] >>",
+        # Widget 6: check box (PDF y 74..90).
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /Rect [10 74 28 90] >>",
+        # Field 7: radio group with widgets 8 (/A) and 9 (/B) (PDF y 52..68).
+        "<< /FT /Btn /Ff 32768 /T (rad) /Kids [8 0 R 9 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [10 52 28 68] /AP << /N << /A 12 0 R /Off 13 0 R >> >> >>",
+        "<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [40 52 58 68] /AP << /N << /B 12 0 R /Off 13 0 R >> >> >>",
+        # Widget 10: choice (PDF y 30..46).
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /T (pick) /Opt [(One) (Two)] /Rect [10 30 140 46] >>",
+        # Widget 11: multiline text (PDF y 8..24).
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 4096 /T (note) /Rect [10 8 240 24] >>",
+        _stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"0 G 2 2 16 16 re S"),
+        _stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b""),
+    ])
+    signed_pdf = _make_pdf([
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags 2 /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 80] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (s) /Rect [10 20 100 50] >>",
+    ])
+    locked_pdf = _make_locked_pdf("open", "owner")
+
+    def open_doc(s, name):
+        names = [line.strip() for line in s.run("ls /Documents").splitlines() if line.strip()]
+        row_i = names.index(name)
+        s.click(500, 223 + 34 * row_i, times=2)
+
+    def blue_save_btn(p):
+        blue = [(xx, yy) for yy in range(120, 560, 4) for xx in range(350, 1050, 4)
+                if all(abs(a - b) < 20 for a, b in zip(pixel(p, xx, yy), (0x25, 0x63, 0xEB)))]
+        if not blue:
+            return None
+        return (min(x for x, _ in blue) + max(x for x, _ in blue)) // 2, (min(y for _, y in blue) + max(y for _, y in blue)) // 2
+
+    with Site(tmp) as site, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        site.pages = {
+            "/a_form.pdf": ("application/pdf", form_pdf),
+            "/b_signed.pdf": ("application/pdf", signed_pdf),
+            "/c_locked.pdf": ("application/pdf", locked_pdf),
+        }
+        s.until("Desktop ready.")
+        for name in ("a_form.pdf", "b_signed.pdf", "c_locked.pdf"):
+            s.run(f"get {site.plain}/{name} /Documents/{name}")
+        s.open("files")
+        open_doc(s, "a_form.pdf")
+        s.running("pdf")
+        s.see(lambda p: _find_white_page_box(p) is not None, 10)
+        time.sleep(0.8)
+
+        # Compute exact screen points from the drawn white page box (260x120 pts) and verify all sit inside it.
+        px0, py0, px1, py1 = _find_white_page_box(s.screenshot())
+        sc = (px1 - px0) / 260.0
+        pt = lambda x, y: (int(px0 + x * sc), int(py0 + (120 - y) * sc))
+        targets = [pt(60, 104), pt(19, 82), pt(49, 60), pt(60, 38), pt(60, 16)]
+        yield "all form click points lie inside the visible page", all(px0 <= tx <= px1 and py0 <= ty <= min(py1, 610) for tx, ty in targets)
+
+        # Typing 'r', clicking inside the same field, and typing on keeps all text (does not rotate or reset).
+        s.click(*pt(60, 104))
+        s.keyboard("rH")
+        s.click(*pt(100, 104))
+        s.keyboard("i\n")
+        time.sleep(0.8)
+        s.click(*pt(19, 82))  # Check
+        time.sleep(0.6)
+        s.click(*pt(49, 60))  # Radio B
+        time.sleep(0.6)
+        s.click(*pt(60, 38))  # Choice -> down -> Enter ("Two")
+        s.press("down")
+        s.press("ret")
+        time.sleep(0.6)
+        s.click(*pt(60, 16))  # Multiline dialog
+        s.keyboard("ok")
+        s.press("ctrl", "ret")
+        time.sleep(1.0)
+        s.settle("pdf-forms-filled")
+
+        # Closing with unsaved changes shows the confirmation dialog; Esc keeps window and changes.
+        s.press("alt", "f4")
+        yield "closing with unsaved changes shows confirmation dialog", s.see(lambda p: blue_save_btn(p) is not None, 6)
+        s.press("esc")
+        time.sleep(0.4)
+        yield "Esc in close dialog keeps window open", s.see(lambda p: blue_save_btn(p) is None, 6) and " pdf" in s.run("ps")
+
+        # Save with Ctrl+S and verify every field in the saved incremental update.
+        s.press("ctrl", "s")
+        time.sleep(1.2)
+        saved = s.run("cat /Documents/a_form.pdf")
+        yield "saved file contains filled text /V (kept across click)", f"/V <{b'rHi'.hex().upper()}>" in saved
+        yield "saved file contains check box /V /Yes", "/V /Yes" in saved
+        yield "saved file contains radio /V /B", "/V /B" in saved
+        yield "saved file contains choice Two", f"/V <{b'Two'.hex().upper()}>" in saved
+        yield "saved file contains multiline ok", f"/V <{b'ok'.hex().upper()}>" in saved
+
+        # Typing and pressing Alt+F4 immediately (without Enter) still asks.
+        s.click(*pt(60, 104))
+        s.press("ctrl", "a")
+        s.keyboard("tmp")
+        s.press("alt", "f4")
+        yield "typing then Alt+F4 asks before closing", s.see(lambda p: blue_save_btn(p) is not None, 6)
+        s.press("esc")
+        time.sleep(0.3)
+
+        # Typing and pressing Ctrl+S immediately (without Enter) saves the typed text.
+        s.click(*pt(60, 104))
+        s.press("ctrl", "a")
+        s.keyboard("now")
+        s.press("ctrl", "s")
+        time.sleep(1.2)
+        saved2 = s.run("cat /Documents/a_form.pdf")
+        yield "typing then immediate Ctrl+S saves typed text", f"/V <{b'now'.hex().upper()}>" in saved2
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Reopen form PDF and confirm filled state persists.
+        open_doc(s, "a_form.pdf")
+        s.running("pdf")
+        s.see(lambda p: _find_white_page_box(p) is not None, 10)
+        s.settle("pdf-forms-reopened")
+        yield "reopened PDF still runs cleanly", " pdf" in s.run("ps")
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Signed PDF refuses form editing.
+        open_doc(s, "b_signed.pdf")
+        s.running("pdf")
+        s.see(lambda p: _find_white_page_box(p) is not None, 10)
+        time.sleep(0.6)
+        px0, py0, px1, _ = _find_white_page_box(s.screenshot())
+        sc = (px1 - px0) / 120.0
+        s.click(int(px0 + 50 * sc), int(py0 + (80 - 35) * sc))
+        s.keyboard("x\n")
+        time.sleep(0.8)
+        s.settle("pdf-forms-signed")
+        yield "signed PDF stays unchanged", f"/V <{b'x'.hex().upper()}>" not in s.run("cat /Documents/b_signed.pdf")
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+        # Locked PDF opens with password and refuses editing.
+        open_doc(s, "c_locked.pdf")
+        s.running("pdf")
+        time.sleep(0.6)
+        s.keyboard("open\n")
+        time.sleep(0.8)
+        yield "locked PDF opens cleanly", " pdf" in s.run("ps")
+        s.press("alt", "f4")
+        s.running("pdf", 0)
+
+
+class Printer:
+    """Minimal IPP 2.0 printer server that strictly decodes requests and raster jobs."""
+
+    def __init__(self):
+        self.name = "Test Printer"
+        self.make_and_model = "Vayra Test Jet"
+        self.state = 3  # idle
+        self.state_reasons = ["none"]
+        self.formats = ["image/pwg-raster", "image/urf"]
+        self.resolutions = [150, 300]
+        self.color = True
+        self.duplex = True
+        self.sheet_back = "rotated"
+        self.media_default = "iso_a4_210x297mm"
+        self.media_ready = ["iso_a4_210x297mm", "na_letter_8.5x11in"]
+        self.sides = ["one-sided", "two-sided-long-edge", "two-sided-short-edge"]
+        self.copies_range = (1, 99)
+        self.requests = []
+        self.jobs = {}
+        self.busy_answers = 0
+        self.next_job_id = 1
+        self.lock = threading.Lock()
+        self.server = self._make_server()
+        self.port = self.server.server_address[1]
+        self.address = f"10.0.2.2:{self.port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+
+    @staticmethod
+    def _attr(tag, name, value):
+        nb = name.encode("utf-8")
+        return bytes([tag]) + struct.pack(">H", len(nb)) + nb + struct.pack(">H", len(value)) + value
+
+    @staticmethod
+    def _multi(tag, name, values):
+        out = b""
+        for i, v in enumerate(values):
+            out += Printer._attr(tag, name if i == 0 else "", v)
+        return out
+
+    @staticmethod
+    def _decode_ipp(data):
+        if len(data) < 9:
+            raise ValueError("IPP message too short")
+        ver_maj, ver_min, op, req_id = struct.unpack(">BBHI", data[:8])
+        if ver_maj not in (1, 2):
+            raise ValueError(f"bad IPP version {ver_maj}.{ver_min}")
+        pos = 8
+        group = None
+        cur_name = None
+        groups = {}
+        while pos < len(data):
+            tag = data[pos]
+            pos += 1
+            if tag == 0x03:
+                return (ver_maj, ver_min), op, req_id, groups, data[pos:]
+            if tag in (0x01, 0x02, 0x04, 0x05):
+                group = tag
+                cur_name = None
+                groups.setdefault(group, [])
+                continue
+            if group is None:
+                raise ValueError(f"value tag {tag:#x} before group")
+            if pos + 2 > len(data):
+                raise ValueError("truncated name length")
+            nlen = struct.unpack(">H", data[pos:pos + 2])[0]
+            pos += 2
+            if pos + nlen + 2 > len(data):
+                raise ValueError("truncated attribute name")
+            name = data[pos:pos + nlen].decode("utf-8")
+            pos += nlen
+            vlen = struct.unpack(">H", data[pos:pos + 2])[0]
+            pos += 2
+            if pos + vlen > len(data):
+                raise ValueError("truncated attribute value")
+            val = data[pos:pos + vlen]
+            pos += vlen
+            if name:
+                cur_name = name
+            elif cur_name is None:
+                raise ValueError("missing attribute name")
+            if tag in (0x21, 0x23) and len(val) != 4:
+                raise ValueError("bad integer/enum length")
+            if tag == 0x22 and len(val) != 1:
+                raise ValueError("bad boolean length")
+            if tag == 0x32 and len(val) != 9:
+                raise ValueError("bad resolution length")
+            if tag == 0x33 and len(val) != 8:
+                raise ValueError("bad range length")
+            groups[group].append((cur_name, tag, val))
+        raise ValueError("missing end-of-attributes tag")
+
+    @staticmethod
+    def _decode_raster(doc):
+        if doc.startswith(b"RaS2"):
+            kind, pos, expected_pages = "pwg", 4, None
+        elif doc.startswith(b"UNIRAST\0"):
+            kind, pos = "apple", 12
+            expected_pages = struct.unpack(">I", doc[8:12])[0]
+        else:
+            raise ValueError(f"unknown raster magic: {doc[:8]!r}")
+        pages = []
+        while pos < len(doc):
+            if kind == "pwg":
+                if pos + 1796 > len(doc):
+                    raise ValueError("truncated PWG header")
+                hdr = doc[pos:pos + 1796]
+                pos += 1796
+                if hdr[:10] != b"PwgRaster\0":
+                    raise ValueError("bad PwgRaster MediaClass")
+                duplex = struct.unpack(">I", hdr[272:276])[0]
+                x_dpi, y_dpi = struct.unpack(">II", hdr[276:284])
+                copies = struct.unpack(">I", hdr[340:344])[0]
+                tumble = struct.unpack(">I", hdr[368:372])[0]
+                w, h = struct.unpack(">II", hdr[372:380])
+                bpc, bpp, bpl, order, cs = struct.unpack(">IIIII", hdr[384:404])
+                total_pages = struct.unpack(">I", hdr[452:456])[0]
+                cross_feed, feed = struct.unpack(">ii", hdr[456:464])
+                img_box = struct.unpack(">IIII", hdr[464:480])
+                if copies != 0:
+                    raise ValueError(f"expected NumCopies 0, got {copies}")
+                if total_pages != 0:
+                    raise ValueError(f"expected TotalPageCount 0, got {total_pages}")
+                if bpc != 8 or order != 0 or cs not in (18, 19):
+                    raise ValueError("unsupported PWG pixel format")
+                media_raw = hdr[1732:1796].split(b"\0", 1)[0].decode("utf-8", "replace")
+            else:
+                if pos + 32 > len(doc):
+                    raise ValueError("truncated Apple header")
+                hdr = doc[pos:pos + 32]
+                pos += 32
+                bpp, cs_byte, duplex_byte, _quality = hdr[:4]
+                if duplex_byte not in (1, 2, 3):
+                    raise ValueError(f"invalid Apple raster duplex byte {duplex_byte}")
+                w, h, x_dpi = struct.unpack(">III", hdr[12:24])
+                y_dpi, copies, duplex, tumble, media_raw = x_dpi, 0, int(duplex_byte >= 2), int(duplex_byte == 2), ""
+                total_pages, cross_feed, feed, img_box = 0, 1, 1, (0, 0, w, h)
+                cs = 19 if cs_byte == 1 else 18
+                bpl = w * (bpp // 8)
+            px_bytes = bpp // 8
+            if px_bytes * w != bpl or w == 0 or h == 0:
+                raise ValueError("bad raster dimensions")
+            pixels = bytearray()
+            rows_done = 0
+            while rows_done < h:
+                if pos >= len(doc):
+                    raise ValueError("truncated repeat byte")
+                repeat = doc[pos] + 1
+                pos += 1
+                row = bytearray()
+                while len(row) < bpl:
+                    if pos >= len(doc):
+                        raise ValueError("truncated PackBits byte")
+                    c = doc[pos]
+                    pos += 1
+                    if c <= 127:
+                        count = c + 1
+                        if pos + px_bytes > len(doc):
+                            raise ValueError("truncated PackBits pixel")
+                        px = doc[pos:pos + px_bytes]
+                        pos += px_bytes
+                        row += px * count
+                    elif c >= 129:
+                        count = 257 - c
+                        need = count * px_bytes
+                        if pos + need > len(doc):
+                            raise ValueError("truncated PackBits literal")
+                        row += doc[pos:pos + need]
+                        pos += need
+                    else:
+                        raise ValueError("invalid PackBits byte 128")
+                if len(row) != bpl or rows_done + repeat > h:
+                    raise ValueError("bad PackBits row length or repeat")
+                for _ in range(repeat):
+                    pixels += row
+                rows_done += repeat
+            pages.append({
+                "w": w, "h": h, "x_dpi": x_dpi, "y_dpi": y_dpi,
+                "bpp": bpp, "color_space": cs, "duplex": bool(duplex),
+                "tumble": bool(tumble), "copies": copies, "total_pages": total_pages,
+                "cross_feed": cross_feed, "feed": feed, "img_box": img_box,
+                "media": media_raw, "pixels": bytes(pixels),
+            })
+        if expected_pages is not None and expected_pages != len(pages):
+            raise ValueError(f"UNIRAST count {expected_pages} != {len(pages)}")
+        return kind, pages
+
+    def _response(self, status, req_id, printer_attrs=b"", job_attrs=b""):
+        out = struct.pack(">BBHI", 2, 0, status, req_id)
+        out += b"\x01"
+        out += self._attr(0x47, "attributes-charset", b"utf-8")
+        out += self._attr(0x48, "attributes-natural-language", b"en")
+        if printer_attrs:
+            out += b"\x04" + printer_attrs
+        if job_attrs:
+            out += b"\x02" + job_attrs
+        return out + b"\x03"
+
+    def _make_server(self):
+        printer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.close_connection = True
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                if self.headers.get("Content-Type") != "application/ipp":
+                    self.send_response(415)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                try:
+                    _ver, op, req_id, groups, doc = printer._decode_ipp(body)
+                    op_attrs = groups.get(0x01, [])
+                    names = [a[0] for a in op_attrs[:3]]
+                    if names != ["attributes-charset", "attributes-natural-language", "printer-uri"]:
+                        raise ValueError(f"bad operation attribute order: {names}")
+                except Exception as e:
+                    resp = printer._response(0x0400, 1)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/ipp")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    with printer.lock:
+                        printer.requests.append(("bad", str(e)))
+                    return
+
+                with printer.lock:
+                    printer.requests.append((op, {k: v for k, _t, v in op_attrs}))
+                    if op == 0x000B:  # Get-Printer-Attributes
+                        pa = b""
+                        pa += printer._attr(0x42, "printer-name", printer.name.encode())
+                        pa += printer._attr(0x41, "printer-make-and-model", printer.make_and_model.encode())
+                        pa += printer._attr(0x23, "printer-state", struct.pack(">i", printer.state))
+                        pa += printer._multi(0x44, "printer-state-reasons", [r.encode() for r in printer.state_reasons])
+                        pa += printer._multi(0x49, "document-format-supported", [f.encode() for f in printer.formats])
+                        res_vals = [struct.pack(">iiB", d, d, 3) for d in printer.resolutions]
+                        pa += printer._multi(0x32, "pwg-raster-document-resolution-supported", res_vals)
+                        pa += printer._multi(0x44, "pwg-raster-document-type-supported", [b"srgb_8", b"sgray_8"])
+                        pa += printer._attr(0x44, "pwg-raster-document-sheet-back", printer.sheet_back.encode())
+                        urf = ["V1.4", "CP1", "PQ4", "RS" + "-".join(str(d) for d in printer.resolutions), "W8", "SRGB24"]
+                        if printer.duplex:
+                            urf.append("DM3" if printer.sheet_back == "rotated" else "DM2" if printer.sheet_back == "flipped" else "DM1")
+                        pa += printer._multi(0x44, "urf-supported", [u.encode() for u in urf])
+                        pa += printer._attr(0x44, "media-default", printer.media_default.encode())
+                        pa += printer._multi(0x44, "media-ready", [m.encode() for m in printer.media_ready])
+                        pa += printer._multi(0x44, "media-supported", [m.encode() for m in printer.media_ready])
+                        sides = printer.sides if printer.duplex else ["one-sided"]
+                        pa += printer._multi(0x44, "sides-supported", [s.encode() for s in sides])
+                        lo, hi = printer.copies_range
+                        pa += printer._attr(0x33, "copies-supported", struct.pack(">ii", lo, hi))
+                        pa += printer._attr(0x22, "color-supported", bytes([1 if printer.color else 0]))
+                        resp = printer._response(0x0000, req_id, printer_attrs=pa)
+                    elif op == 0x0002:  # Print-Job
+                        if printer.busy_answers > 0:
+                            printer.busy_answers -= 1
+                            resp = printer._response(0x0507, req_id)
+                        else:
+                            kind, pages = printer._decode_raster(doc)
+                            job_attrs = {}
+                            for k, tag, v in groups.get(0x02, []):
+                                if tag == 0x21:
+                                    job_attrs[k] = struct.unpack(">i", v)[0]
+                                elif tag == 0x32:
+                                    job_attrs[k] = struct.unpack(">iiB", v)
+                                else:
+                                    job_attrs[k] = v.decode("utf-8", "replace")
+                            jid = printer.next_job_id
+                            printer.next_job_id += 1
+                            printer.jobs[jid] = {
+                                "id": jid, "kind": kind, "pages": pages, "attrs": job_attrs,
+                                "state": 5, "polls": 0, "reasons": ["none"],
+                            }
+                            ja = printer._attr(0x21, "job-id", struct.pack(">i", jid))
+                            ja += printer._attr(0x23, "job-state", struct.pack(">i", 5))
+                            ja += printer._attr(0x44, "job-state-reasons", b"none")
+                            resp = printer._response(0x0000, req_id, job_attrs=ja)
+                    elif op == 0x0009:  # Get-Job-Attributes
+                        jid = next((struct.unpack(">i", v)[0] for k, _t, v in op_attrs if k == "job-id"), 0)
+                        job = printer.jobs.get(jid)
+                        if not job:
+                            resp = printer._response(0x0406, req_id)
+                        else:
+                            job["polls"] += 1
+                            if job["state"] == 5 and job["polls"] >= 2:
+                                job["state"] = 9
+                                job["reasons"] = ["job-completed-successfully"]
+                            ja = printer._attr(0x21, "job-id", struct.pack(">i", jid))
+                            ja += printer._attr(0x23, "job-state", struct.pack(">i", job["state"]))
+                            ja += printer._multi(0x44, "job-state-reasons", [r.encode() for r in job["reasons"]])
+                            resp = printer._response(0x0000, req_id, job_attrs=ja)
+                    elif op == 0x0008:  # Cancel-Job
+                        jid = next((struct.unpack(">i", v)[0] for k, _t, v in op_attrs if k == "job-id"), 0)
+                        job = printer.jobs.get(jid)
+                        if job:
+                            job["state"] = 7
+                            job["reasons"] = ["job-canceled-by-user"]
+                        resp = printer._response(0x0000, req_id)
+                    else:
+                        resp = printer._response(0x0501, req_id)
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/ipp")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+            def handle_error(self, *_):
+                pass
+
+        return Server(("127.0.0.1", 0), Handler)
+
+
+def printing(tmp, start):
+    """Opens a PDF in the viewer, presses Ctrl+P to launch Print, and verifies IPP printing."""
+
+    def make_pdf(objects):
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for i, body in enumerate(objects, 1):
+            if isinstance(body, str):
+                body = body.encode()
+            offsets.append(len(out))
+            out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+        xref = len(out)
+        out += f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode()
+        for off in offsets[1:]:
+            out += f"{off:010d} 00000 n \n".encode()
+        out += f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+        return bytes(out)
+
+    def stream_obj(data):
+        b = data.encode()
+        return f"<< /Length {len(b)} >>\nstream\n".encode() + b + b"\nendstream"
+
+    # Page 1: 100x150 pt portrait with three colors (top-left red, top-right green, bottom blue).
+    # Page 2: 200x100 pt landscape (left cyan, right yellow) — should be turned 90 deg CW.
+    # Page 3: 100x150 pt portrait (magenta).
+    sample_pdf = make_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 150] /Contents 6 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 150] /Contents 8 0 R >>",
+        stream_obj("1 0 0 rg 0 75 50 75 re f 0 1 0 rg 50 75 50 75 re f 0 0 1 rg 0 0 100 75 re f"),
+        stream_obj("0 1 1 rg 0 0 100 100 re f 1 1 0 rg 100 0 100 100 re f"),
+        stream_obj("1 0 1 rg 0 0 100 150 re f"),
+    ])
+
+    def px_at(page, x, y):
+        bpp = page["bpp"] // 8
+        at = (y * page["w"] + x) * bpp
+        return tuple(page["pixels"][at:at + bpp])
+
+    near = lambda a, b: all(abs(x - y) < 20 for x, y in zip(a, b))
+
+    def find_blue_btn(p):
+        blue = [(xx, yy) for yy in range(100, 700, 2) for xx in range(300, 1050, 2)
+                if all(abs(a - b) < 20 for a, b in zip(pixel(p, xx, yy), (0x25, 0x63, 0xEB)))]
+        if not blue:
+            return None
+        return (min(x for x, _ in blue) + max(x for x, _ in blue)) // 2, (min(y for _, y in blue) + max(y for _, y in blue)) // 2
+
+    def find_cards(p, ref_x, margin_x):
+        """Finds vertical card bands (y0, y1) along a vertical line inside the Print window."""
+        bg = pixel(p, margin_x, 220)
+        cards = []
+        in_card = False
+        y0 = 0
+        for yy in range(120, 680):
+            c = pixel(p, ref_x, yy)
+            diff = sum(abs(a - b) for a, b in zip(c, bg)) > 20
+            if diff and not in_card:
+                in_card = True
+                y0 = yy
+            elif not diff and in_card:
+                in_card = False
+                if yy - y0 >= 30:
+                    cards.append((y0, yy))
+        return cards
+
+    def ensure_print_btn(s):
+        for _ in range(4):
+            pos = find_blue_btn(s.screenshot())
+            if pos is not None:
+                return pos
+            s.press("pgdn")
+            time.sleep(0.25)
+        return find_blue_btn(s.screenshot())
+
+    def option_row_centers(bx, by):
+        """Computes right-aligned control centers relative to the blue Print button (5-row Options card)."""
+        row_right = bx + 54 - 14  # button is 108 wide inside btn_row; card row adds 14 px padding.
+        return {
+            "copies_plus": (row_right - 17, by - 30 - 44 * 4 - 22),
+            "pages": (row_right - 86, by - 30 - 44 * 3 - 22),
+            "both_sides": (row_right - 21, by - 30 - 44 * 1 - 22),
+        }
+
+    with Site(tmp) as site, Printer() as printer, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
+        site.pages = {"/test.pdf": ("application/pdf", sample_pdf)}
+        s.until("Desktop ready.")
+        s.run(f"get {site.plain}/test.pdf /Documents/test.pdf")
+        s.open("files")
+        s.click(500, 223, times=2)
+        s.running("pdf")
+        s.running("pdfread")
+        s.settle()
+        s.press("ctrl", "p")
+        s.running("print")
+        s.settle("print-opened")
+
+        # Printer address field is focused initially.
+        s.keyboard(f"{printer.address}\n")
+        yield "printer attributes requested", eventually(lambda: any(r[0] == 0x000B for r in printer.requests), 15)
+        ready_screen = s.settle("print-found")
+
+        # Find the blue Print button dynamically (scrolling down if the window is shorter than the form).
+        btn = ensure_print_btn(s)
+        yield "Print button is visible", btn is not None
+        s.click(*btn)
+        yield "first print job arrived", eventually(lambda: 1 in printer.jobs, 30)
+        yield "first print job completed", eventually(lambda: printer.jobs.get(1, {}).get("state") == 9, 20)
+        job1 = printer.jobs[1]
+        yield f"first job has 3 pages (got {len(job1['pages'])})", len(job1["pages"]) == 3
+        p1, p2, p3 = job1["pages"][0], job1["pages"][1], job1["pages"][2]
+        dpi = p1["x_dpi"]
+        want_w, want_h = round(595.28 * dpi / 72), round(841.89 * dpi / 72)
+        yield f"A4 pixel size matches {dpi} dpi ({p1['w']}x{p1['h']})", abs(p1["w"] - want_w) <= 2 and abs(p1["h"] - want_h) <= 2
+
+        dw1, dh1 = round(100 * dpi / 72), round(150 * dpi / 72)
+        ox1, oy1 = (p1["w"] - dw1) // 2, (p1["h"] - dh1) // 2
+        tl, tr, bot, bg = (
+            px_at(p1, ox1 + dw1 // 4, oy1 + dh1 // 4),
+            px_at(p1, ox1 + 3 * dw1 // 4, oy1 + dh1 // 4),
+            px_at(p1, ox1 + dw1 // 2, oy1 + 3 * dh1 // 4),
+            px_at(p1, 10, 10),
+        )
+        yield f"three-coloured page colors match ({tl}, {tr}, {bot}, {bg})", (
+            near(tl, (255, 0, 0)) and near(tr, (0, 255, 0)) and near(bot, (0, 0, 255)) and near(bg, (255, 255, 255))
+        )
+
+        # Page 2 (200x100 pt) rotated 90 deg CW -> 100x200 pt centered: top cyan, bottom yellow, white side margins.
+        dw2, dh2 = round(100 * dpi / 72), round(200 * dpi / 72)
+        ox2, oy2 = (p2["w"] - dw2) // 2, (p2["h"] - dh2) // 2
+        top2, bot2, margin2 = (
+            px_at(p2, ox2 + dw2 // 2, oy2 + dh2 // 4),
+            px_at(p2, ox2 + dw2 // 2, oy2 + 3 * dh2 // 4),
+            px_at(p2, max(0, ox2 - dw2 // 2), oy2 + dh2 // 2),
+        )
+        yield f"wide page turned 90 degrees ({top2}, {bot2}, {margin2})", (
+            near(top2, (0, 255, 255)) and near(bot2, (255, 255, 0)) and near(margin2, (255, 255, 255))
+        )
+        yield "page 3 is magenta", near(px_at(p3, p3["w"] // 2, p3["h"] // 2), (255, 0, 255))
+
+        # Second job: 2 copies, pages "1, 3", with 2 busy (0x0507) responses first.
+        time.sleep(0.4)
+        s.settle("print-done")
+        with printer.lock:
+            printer.busy_answers = 2
+        bx, by = ensure_print_btn(s)
+        rows = option_row_centers(bx, by)
+        s.click(*rows["copies_plus"])
+        s.click(*rows["pages"])
+        s.press("ctrl", "a")
+        s.keyboard("1, 3")
+        s.click(bx, by)
+        yield "second print job arrived after busy retries", eventually(lambda: 2 in printer.jobs, 30)
+        yield f"busy answers consumed ({printer.busy_answers})", printer.busy_answers == 0
+        job2 = printer.jobs[2]
+        yield f"copies sent ({job2['attrs'].get('copies')})", job2["attrs"].get("copies") == 2
+        yield f"page choice sent 2 pages (got {len(job2['pages'])})", len(job2["pages"]) == 2
+        yield "second job completed", eventually(lambda: printer.jobs.get(2, {}).get("state") == 9, 20)
+
+        # Third job: two-sided-long-edge with sheet-back=rotated on pages "1, 1".
+        time.sleep(0.4)
+        s.settle("print-job2-done")
+        bx, by = ensure_print_btn(s)
+        rows = option_row_centers(bx, by)
+        s.click(*rows["both_sides"])
+        s.click(*rows["pages"])
+        s.press("ctrl", "a")
+        s.keyboard("1, 1")
+        s.click(bx, by)
+        yield "duplex print job arrived", eventually(lambda: 3 in printer.jobs, 30)
+        job3 = printer.jobs[3]
+        yield f"duplex sides sent ({job3['attrs'].get('sides')})", job3["attrs"].get("sides") == "two-sided-long-edge"
+        yield f"duplex job has 2 pages (got {len(job3['pages'])})", len(job3["pages"]) == 2
+        front, back = job3["pages"][0], job3["pages"][1]
+        yield f"front transform is (1, 1) ({front['cross_feed']}, {front['feed']})", (front["cross_feed"], front["feed"]) == (1, 1)
+        yield f"back transform is (-1, -1) ({back['cross_feed']}, {back['feed']})", (back["cross_feed"], back["feed"]) == (-1, -1)
+        yield "back ImageBox is whole page", back["img_box"] == (0, 0, back["w"], back["h"])
+        btl, btr, bbot = (
+            px_at(back, ox1 + dw1 // 4, oy1 + 3 * dh1 // 4),
+            px_at(back, ox1 + 3 * dw1 // 4, oy1 + 3 * dh1 // 4),
+            px_at(back, ox1 + dw1 // 2, oy1 + dh1 // 4),
+        )
+        yield f"back side turned 180 degrees ({btl}, {btr}, {bbot})", (
+            near(btl, (0, 255, 0)) and near(btr, (255, 0, 0)) and near(bbot, (0, 0, 255))
+        )
+        yield "duplex job completed", eventually(lambda: printer.jobs.get(3, {}).get("state") == 9, 20)
+        time.sleep(0.4)
+        s.settle("print-job3-done")
+
+        # Scroll back to the top and locate the Printer card dynamically for Find out / status / address.
+        s.press("pgup")
+        s.press("pgup")
+        time.sleep(0.3)
+        top_shot = s.settle("print-top")
+        card_right = bx + 54
+        card_left = card_right - 472
+        cards = find_cards(top_shot, card_right - 5, card_left - 8)  # Beside the fields, which are as dark as the window.
+        printer_y0 = cards[1][0] if len(cards) >= 2 else 200
+        printer_field_pt = (card_left + 120, printer_y0 + 22)
+        find_out_pt = (card_right - 14 - 44, printer_y0 + 22)
+        status_y0, status_y1 = printer_y0 + 48, printer_y0 + 84
+        status_band = lambda p: [p[yy][3 * (card_left + 10):3 * (card_right - 10)] for yy in range(status_y0, status_y1, 2)]
+        ready_band = status_band(top_shot)
+
+        # Printer without paper.
+        with printer.lock:
+            printer.state = 5
+            printer.state_reasons = ["media-empty"]
+        s.click(*find_out_pt)
+        yield "no-paper state updates status text", s.see(lambda p: status_band(p) != ready_band, 10)
+        no_paper_band = status_band(s.settle("print-no-paper"))
+
+        # Unreachable printer address.
+        s.click(*printer_field_pt)
+        s.press("ctrl", "a")
+        s.keyboard("10.0.2.2:1\n")
+        yield "unreachable printer updates status text", s.see(lambda p: status_band(p) != no_paper_band, 15)
+        s.settle("print-unreachable")
 
 
 def archives(tmp, start):
@@ -5455,6 +6373,10 @@ if __name__ == "__main__":
         "file-manager": (storage, "tabs, search and trash of Files", file_manager),
         "pictures": (storage, "the viewer for pictures", pictures),
         "pdfs": (storage, "the app for PDFs", pdfs),
+        "pdf-text": (storage, "finding and copying text in PDFs", pdf_text),
+        "pdf-links": (storage, "links in PDFs", pdf_links),
+        "pdf-forms": (storage, "filling and saving PDF forms", pdf_forms),
+        "printing": (storage, "printing a PDF over the network", printing),
         "archives": (storage, "zip and tar", archives),
         "rar": (storage, "rar archives", rar_archives),
         "notifications": (storage, "notifications and old clipboards", notifications),

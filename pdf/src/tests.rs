@@ -572,3 +572,504 @@ fn a_font_that_begins_at_a_gigantic_code_takes_no_memory() {
     let page = Document::open(pdf, "").unwrap().draw(0, 1.0, 60 * 60).unwrap();
     assert!(near(pixel(&page, 30, 45), 0x0000ff, 2));
 }
+
+fn look_str(look: &Look) -> String {
+    look.text.iter().collect()
+}
+
+fn make_text_pdf(media: &str, extra_page: &str, content: &[u8]) -> Vec<u8> {
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox {media} {extra_page} /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>").into_bytes(),
+    );
+    let _font = b.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    let _content = b.stream("", content);
+    b.finish(catalog, "")
+}
+
+fn count_dark(page: &Page, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
+    let mut dark = 0usize;
+    for y in y0.min(page.h)..y1.min(page.h) {
+        for x in x0.min(page.w)..x1.min(page.w) {
+            let p = pixel(page, x, y);
+            if (p & 0xff) < 120 && ((p >> 8) & 0xff) < 120 && ((p >> 16) & 0xff) < 120 {
+                dark += 1;
+            }
+        }
+    }
+    dark
+}
+
+#[test]
+fn look_extracts_text_spaces_newlines_and_places() {
+    let pdf = make_text_pdf("[0 0 200 100]", "", b"BT /F1 12 Tf 10 80 Td (Hi) Tj 24 0 Td (Go) Tj -24 -20 Td (End) Tj ET");
+    let doc = Document::open(pdf, "").unwrap();
+    let look = doc.look(0).unwrap();
+    assert_eq!(look.text.len(), look.places.len());
+    assert_eq!(look_str(&look), "Hi Go\nEnd");
+
+    // Synthetic space and newline must have zero width.
+    let sp = look.text.iter().position(|&c| c == ' ').unwrap();
+    assert_eq!(look.places[sp].x0, look.places[sp].x1);
+    let nl = look.text.iter().position(|&c| c == '\n').unwrap();
+    assert_eq!(look.places[nl].x0, look.places[nl].x1);
+
+    // First glyph 'H' sits near PDF (10, 80) -> screen top-left y ~ 10..23.
+    let h = look.places[0];
+    assert!(h.x0 <= h.x1 && h.y0 <= h.y1);
+    assert!(h.x0 >= 8.0 && h.x0 <= 12.0, "h.x0={}", h.x0);
+    assert!(h.y0 >= 8.0 && h.y1 <= 26.0, "h.y={}..{}", h.y0, h.y1);
+}
+
+#[test]
+fn look_handles_rotate_90_and_nonzero_crop_box() {
+    let pdf = make_text_pdf("[0 0 200 150]", "/CropBox [20 10 120 70] /Rotate 90", b"BT /F1 12 Tf 30 30 Td (A) Tj ET");
+    let doc = Document::open(pdf, "").unwrap();
+    assert_eq!(doc.size(0), Some((60.0, 100.0)));
+    let look = doc.look(0).unwrap();
+    assert_eq!(look_str(&look), "A");
+    let p = look.places[0];
+    assert!(p.x0 <= p.x1 && p.y0 <= p.y1);
+    assert!(p.x0 >= 10.0 && p.x1 <= 40.0, "x={}..{}", p.x0, p.x1);
+    assert!(p.y0 >= 5.0 && p.y1 <= 30.0, "y={}..{}", p.y0, p.y1);
+}
+
+#[test]
+fn look_handles_turned_text_invisible_text_and_false_bold() {
+    let turned = make_text_pdf("[0 0 200 200]", "", b"BT /F1 12 Tf 0 1 -1 0 50 20 Tm (Hello) Tj 0 -16 Td (World) Tj ET");
+    let doc = Document::open(turned, "").unwrap();
+    assert_eq!(look_str(&doc.look(0).unwrap()), "Hello\nWorld");
+
+    let invisible = make_text_pdf("[0 0 120 60]", "", b"BT /F1 12 Tf 3 Tr 10 30 Td (OCR) Tj ET");
+    let doc = Document::open(invisible, "").unwrap();
+    assert_eq!(look_str(&doc.look(0).unwrap()), "OCR");
+    let page = doc.draw(0, 1.0, 120 * 60).unwrap();
+    assert_eq!(count_dark(&page, 0, 0, page.w, page.h), 0);
+
+    let bold = make_text_pdf("[0 0 120 60]", "", b"BT /F1 12 Tf 1 0 0 1 10 30 Tm (Hi) Tj 1 0 0 1 10.3 30 Tm (Hi) Tj ET");
+    let doc = Document::open(bold, "").unwrap();
+    assert_eq!(look_str(&doc.look(0).unwrap()), "Hi");
+}
+
+#[test]
+fn look_extracts_type0_tounicode_and_splits_ligatures() {
+    let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+3 beginbfchar
+<0001> <0041>
+<0002> <0042>
+<0003> <00660069>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end";
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 60] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>".to_vec());
+    let _f0 = b.add(b"<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>".to_vec());
+    let _cid = b.add(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>".to_vec());
+    let _tu = b.stream("", cmap);
+    let _content = b.stream("", b"BT /F1 12 Tf 10 30 Td <000100020003> Tj ET");
+    let doc = Document::open(b.finish(catalog, ""), "").unwrap();
+    let look = doc.look(0).unwrap();
+    assert_eq!(look_str(&look), "ABfi");
+    let f = look.places[2];
+    let i = look.places[3];
+    assert!(f.x0 < f.x1 && i.x0 < i.x1);
+    assert!((f.x1 - i.x0).abs() < 0.1, "f={f:?} i={i:?}");
+}
+
+#[test]
+fn look_extracts_valid_links_and_drops_unsafe_or_hidden_ones() {
+    let long_uri = format!("https://example.com/{}", "a".repeat(2005));
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R /Dests << /Old [4 0 R /FitH 60] >> /Names << /Dests 15 0 R >> >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec());
+    let _p1 = b.add(
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 16 0 R 17 0 R 18 0 R] >>".to_vec(),
+    );
+    let _p2 = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_vec());
+    let _a_http = b.add(b"<< /Type /Annot /Subtype /Link /Rect [0 0 20 10] /A << /S /URI /URI (http://a.example) >> >>".to_vec());
+    let _a_https = b.add(b"<< /Type /Annot /Subtype /Link /Rect [20 0 40 10] /A << /S /URI /URI (https://b.example) >> >>".to_vec());
+    let _a_mail = b.add(b"<< /Type /Annot /Subtype /Link /Rect [40 0 60 10] /A << /S /URI /URI (mailto:x@y.z) >> >>".to_vec());
+    let _a_goto_xyz = b.add(b"<< /Type /Annot /Subtype /Link /Rect [60 0 80 10] /A << /S /GoTo /D [4 0 R /XYZ 0 75 0] >> >>".to_vec());
+    let _a_goto_num = b.add(b"<< /Type /Annot /Subtype /Link /Rect [80 0 100 10] /A << /S /GoTo /D [1 /FitH 80] >> >>".to_vec());
+    let _a_dest_dict = b.add(b"<< /Type /Annot /Subtype /Link /Rect [100 0 120 10] /Dest /Old >>".to_vec());
+    let _a_dest_tree = b.add(b"<< /Type /Annot /Subtype /Link /Rect [120 0 140 10] /A << /S /GoTo /D (Named) >> >>".to_vec());
+    let _a_js = b.add(b"<< /Type /Annot /Subtype /Link /Rect [0 20 20 30] /A << /S /JavaScript /JS (alert(1)) >> >>".to_vec());
+    let _a_launch = b.add(b"<< /Type /Annot /Subtype /Link /Rect [20 20 40 30] /A << /S /Launch /F (sh) >> >>".to_vec());
+    let _a_bad_uri = b.add(b"<< /Type /Annot /Subtype /Link /Rect [40 20 60 30] /A << /S /URI /URI (javascript:alert(1)) >> >>".to_vec());
+    // Self-referencing name tree node containing (Named).
+    let _tree = b.add(b"<< /Kids [15 0 R] /Names [(Named) [4 0 R /FitH 90]] >>".to_vec());
+    let _a_long = b.add(format!("<< /Type /Annot /Subtype /Link /Rect [60 20 80 30] /A << /S /URI /URI ({long_uri}) >> >>").into_bytes());
+    let _a_nonascii = b.add(b"<< /Type /Annot /Subtype /Link /Rect [80 20 100 30] /A << /S /URI /URI <687474703A2F2F61C3A4> >> >>".to_vec());
+    let _a_hidden = b.add(b"<< /Type /Annot /Subtype /Link /F 2 /Rect [100 20 120 30] /A << /S /URI /URI (https://hidden.example) >> >>".to_vec());
+
+    let doc = Document::open(b.finish(catalog, ""), "").unwrap();
+    let links = doc.look(0).unwrap().links;
+    assert_eq!(links.len(), 7, "links={links:?}");
+    assert_eq!(links[0].to, Target::Web("http://a.example".into()));
+    assert_eq!(links[1].to, Target::Web("https://b.example".into()));
+    assert_eq!(links[2].to, Target::Web("mailto:x@y.z".into()));
+    assert_eq!(links[3].to, Target::Page { page: 1, y: Some(25.0) });
+    assert_eq!(links[4].to, Target::Page { page: 1, y: Some(20.0) });
+    assert_eq!(links[5].to, Target::Page { page: 1, y: Some(40.0) });
+    assert_eq!(links[6].to, Target::Page { page: 1, y: Some(10.0) });
+}
+
+fn make_text_form_pdf(extra_field: &str) -> (Vec<u8>, u32) {
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [6 0 R] /Contents 4 0 R >>".to_vec());
+    let _content = b.stream("", b"1 0 0 rg 10 10 30 30 re f");
+    let _acro = b.add(b"<< /Fields [6 0 R] /NeedAppearances true /DA (/Helv 12 Tf 0 g) >>".to_vec());
+    let field = b.add(
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [60 40 180 70] /P 3 0 R {extra_field} >>").into_bytes(),
+    );
+    (b.finish(catalog, ""), field as u32)
+}
+
+#[test]
+fn filling_a_text_field_updates_value_and_draws_only_inside_the_field() {
+    let (pdf, id) = make_text_form_pdf("");
+    let doc = Document::open(pdf.clone(), "").unwrap();
+    let before = doc.draw(0, 1.0, 200 * 100).unwrap();
+
+    let tail = doc.fill(&[(id, Entry::Text("Hello".into()))]).unwrap();
+    assert!(tail.starts_with(b"\n"));
+    let mut filled = pdf;
+    filled.extend_from_slice(&tail);
+
+    let doc2 = Document::open(filled.clone(), "").unwrap();
+    let fields = doc2.look(0).unwrap().fields;
+    assert_eq!(fields.len(), 1);
+    assert!(matches!(&fields[0].kind, Kind::Text { value, .. } if value == "Hello"));
+
+    let after = doc2.draw(0, 1.0, 200 * 100).unwrap();
+    // Inside widget [60, 40, 180, 70] -> screen y 30..60.
+    assert!(count_dark(&after, 60, 30, 180, 60) > 15);
+    // Rest of page stays identical.
+    assert!(near(pixel(&after, 20, 75), 0xff0000, 2));
+    assert_eq!(pixel(&after, 10, 10), pixel(&before, 10, 10));
+    assert_eq!(count_dark(&after, 50, 0, 200, 28), 0);
+
+    // Fill a second time on top of the incremental update.
+    let tail2 = doc2.fill(&[(id, Entry::Text("World".into()))]).unwrap();
+    filled.extend_from_slice(&tail2);
+    let doc3 = Document::open(filled, "").unwrap();
+    let fields3 = doc3.look(0).unwrap().fields;
+    assert!(matches!(&fields3[0].kind, Kind::Text { value, .. } if value == "World"));
+}
+
+#[test]
+fn filling_umlauts_cyrillic_and_comb_field_works() {
+    let (pdf, id) = make_text_form_pdf("");
+    let doc = Document::open(pdf.clone(), "").unwrap();
+    let tail = doc.fill(&[(id, Entry::Text("äöü Привет".into()))]).unwrap();
+    let mut filled = pdf;
+    filled.extend_from_slice(&tail);
+    let doc2 = Document::open(filled, "").unwrap();
+    assert!(matches!(&doc2.look(0).unwrap().fields[0].kind, Kind::Text { value, .. } if value == "äöü Привет"));
+
+    let (comb_pdf, cid) = make_text_form_pdf("/Ff 16777216 /MaxLen 4");
+    let cdoc = Document::open(comb_pdf.clone(), "").unwrap();
+    let ctail = cdoc.fill(&[(cid, Entry::Text("ABCDEF".into()))]).unwrap();
+    let mut cfilled = comb_pdf;
+    cfilled.extend_from_slice(&ctail);
+    let cdoc2 = Document::open(cfilled, "").unwrap();
+    assert!(matches!(&cdoc2.look(0).unwrap().fields[0].kind, Kind::Text { value, most: Some(4), .. } if value == "ABCD"));
+}
+
+#[test]
+fn forms_support_inheritance_cycles_xfa_check_radio_and_choice() {
+    // XFA without /Fields exposes no fields.
+    let mut bx = Builder::new();
+    let cat = bx.add(b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /XFA [] >> >>".to_vec());
+    let _pgs = bx.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _pg = bx.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R] >>".to_vec());
+    let _w = bx.add(b"<< /Type /Annot /Subtype /Widget /FT /Tx /Rect [10 10 50 30] >>".to_vec());
+    assert!(Document::open(bx.finish(cat, ""), "").unwrap().look(0).unwrap().fields.is_empty());
+
+    // Parent/Kids with inheritance, cycle, pushbutton omitted, check, radio group, choice.
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Annots [6 0 R 7 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>".to_vec());
+    let _acro = b.add(b"<< /Fields [5 0 R 8 0 R 11 0 R 12 0 R] >>".to_vec());
+    let _parent_tx = b.add(b"<< /FT /Tx /T (group) /Kids [6 0 R 5 0 R] /V (init) >>".to_vec());
+    let w_tx = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 5 0 R /T (item) /Rect [10 100 100 120] >>".to_vec()) as u32;
+    let w_chk = b.add(b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /Rect [10 70 30 90] >>".to_vec()) as u32;
+    let _radio_grp = b.add(b"<< /FT /Btn /Ff 32768 /T (rad) /Kids [9 0 R 10 0 R] >>".to_vec());
+    let w_r1 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 8 0 R /Rect [10 40 30 60] /AP << /N << /A 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let w_r2 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 8 0 R /Rect [40 40 60 60] /AP << /N << /B 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let w_ch = b.add(b"<< /Type /Annot /Subtype /Widget /FT /Ch /T (pick) /Opt [(v1) (v2)] /Rect [10 10 100 30] >>".to_vec()) as u32;
+    let _w_push = b.add(b"<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (btn) /Rect [120 10 160 30] >>".to_vec());
+    let _ap_on = b.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"0 G 2 2 16 16 re S");
+    let _ap_off = b.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"");
+    let pdf = b.finish(catalog, "");
+
+    let doc = Document::open(pdf.clone(), "").unwrap();
+    let fields = doc.look(0).unwrap().fields;
+    assert_eq!(fields.len(), 5, "pushbutton must be omitted: {fields:?}");
+    assert_eq!(fields[0].name, "group.item");
+    assert!(matches!(&fields[0].kind, Kind::Text { value, .. } if value == "init"));
+
+    let tail = doc
+        .fill(&[
+            (w_chk, Entry::On(true)),
+            (w_r2, Entry::On(true)),
+            (w_ch, Entry::Choose(1)),
+            (w_tx, Entry::Text("done".into())),
+        ])
+        .unwrap();
+    let mut filled = pdf;
+    filled.extend_from_slice(&tail);
+    let doc2 = Document::open(filled, "").unwrap();
+    let f2 = doc2.look(0).unwrap().fields;
+    assert!(f2.iter().any(|f| f.id == w_chk && matches!(f.kind, Kind::Check { on: true })));
+    assert!(f2.iter().any(|f| f.id == w_r1 && matches!(f.kind, Kind::Radio { on: false })));
+    assert!(f2.iter().any(|f| f.id == w_r2 && matches!(f.kind, Kind::Radio { on: true })));
+    assert!(f2.iter().any(|f| f.id == w_ch && matches!(&f.kind, Kind::Choice { chosen: Some(1), value, .. } if value == "v2")));
+    assert!(f2.iter().any(|f| f.id == w_tx && matches!(&f.kind, Kind::Text { value, .. } if value == "done")));
+}
+
+#[test]
+fn fill_rejects_locked_signed_readonly_and_missing_startxref() {
+    let locked = Document::open(make_encrypted_pdf("u", "o"), "u").unwrap();
+    assert_eq!(locked.fill(&[]), Err(NoFill::Locked));
+
+    let mut bs = Builder::new();
+    let cat = bs.add(b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /SigFlags 2 /Fields [] >> >>".to_vec());
+    let _pgs = bs.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _pg = bs.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 80] >>".to_vec());
+    let signed = Document::open(bs.finish(cat, ""), "").unwrap();
+    assert_eq!(signed.fill(&[]), Err(NoFill::Signed));
+
+    let (ro_pdf, ro_id) = make_text_form_pdf("/Ff 1");
+    let ro = Document::open(ro_pdf, "").unwrap();
+    assert_eq!(ro.fill(&[(ro_id, Entry::Text("x".into()))]), Err(NoFill::ReadOnly));
+
+    let mut broken = make_text_form_pdf("").0;
+    let marker = b"startxref\n";
+    let pos = broken.windows(marker.len()).position(|w| w == marker).unwrap() + marker.len();
+    broken[pos..pos + 3].copy_from_slice(b"999");
+    let bad = Document::open(broken, "").unwrap();
+    assert_eq!(bad.fill(&[]), Err(NoFill::Damaged));
+}
+
+#[test]
+fn a_bracket_that_closes_nothing_does_not_stop_filling_for_ever() {
+    let (data, id) = make_text_form_pdf("");
+    let at = data.windows(10).rposition(|w| w == b"trailer\n<<").unwrap() + 10;
+    for stray in [" /X [ > ]", " /X << ) >>", " /X }", " /X ]"] {
+        let mut bad = data.clone();
+        bad.splice(at..at, stray.bytes());
+        if let Ok(doc) = Document::open(bad, "") {
+            let _ = doc.fill(&[(id, Entry::Text("x".into()))]);
+        }
+    }
+}
+
+#[test]
+fn filling_a_file_with_xref_stream_writes_an_xref_stream() {
+    let obj1 = b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>";
+    let obj2 = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+    let obj3 = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 60] /Annots [5 0 R] >>";
+    let header = format!("1 0 2 {} 3 {} ", obj1.len() + 1, obj1.len() + obj2.len() + 2);
+    let mut stm = header.as_bytes().to_vec();
+    let first = stm.len();
+    stm.extend_from_slice(obj1);
+    stm.push(b'\n');
+    stm.extend_from_slice(obj2);
+    stm.push(b'\n');
+    stm.extend_from_slice(obj3);
+    let z_stm = zlib_stored(&stm);
+
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let off4 = out.len();
+    out.extend_from_slice(b"4 0 obj\n<< /Fields [5 0 R] >>\nendobj\n");
+    let off5 = out.len();
+    out.extend_from_slice(b"5 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (f) /Rect [10 10 110 40] >>\nendobj\n");
+    let off6 = out.len();
+    out.extend_from_slice(
+        format!("6 0 obj\n<< /Type /ObjStm /N 3 /First {first} /Filter /FlateDecode /Length {} >>\nstream\n", z_stm.len()).as_bytes(),
+    );
+    out.extend_from_slice(&z_stm);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off7 = out.len();
+    let mut xref_data = Vec::new();
+    let mut push = |kind: u8, f2: u32, f3: u16| {
+        xref_data.push(kind);
+        xref_data.extend_from_slice(&f2.to_be_bytes());
+        xref_data.extend_from_slice(&f3.to_be_bytes());
+    };
+    push(0, 0, 65535);
+    push(2, 6, 0);
+    push(2, 6, 1);
+    push(2, 6, 2);
+    push(1, off4 as u32, 0);
+    push(1, off5 as u32, 0);
+    push(1, off6 as u32, 0);
+    push(1, off7 as u32, 0);
+    let z_xref = zlib_stored(&xref_data);
+
+    out.extend_from_slice(
+        format!("7 0 obj\n<< /Type /XRef /Size 8 /Root 1 0 R /W [1 4 2] /Filter /FlateDecode /Length {} >>\nstream\n", z_xref.len()).as_bytes(),
+    );
+    out.extend_from_slice(&z_xref);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    out.extend_from_slice(format!("startxref\n{off7}\n%%EOF\n").as_bytes());
+
+    let doc = Document::open(out.clone(), "").unwrap();
+    let tail = doc.fill(&[(5, Entry::Text("Stream!".into()))]).unwrap();
+    assert!(tail.windows(11).any(|w| w == b"/Type /XRef"));
+    out.extend_from_slice(&tail);
+    let doc2 = Document::open(out, "").unwrap();
+    assert!(matches!(&doc2.look(0).unwrap().fields[0].kind, Kind::Text { value, .. } if value == "Stream!"));
+}
+
+#[test]
+fn damaged_files_do_no_harm_during_look_and_fill() {
+    let form = make_text_form_pdf("").0;
+    let samples = [
+        BASIC.to_vec(),
+        make_encrypted_pdf("u", "o"),
+        form,
+    ];
+    let mut rng = 0x517c_c1b7_2722_0a95_u64;
+    let mut next = |bound: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng as usize) % bound
+    };
+    for sample in &samples {
+        let mut buf = sample.clone();
+        for _ in 0..300 {
+            let at = next(buf.len());
+            let saved = buf[at];
+            buf[at] = next(256) as u8;
+            if let Ok(doc) = Document::open(buf.clone(), "u") {
+                for p in 0..doc.len().min(2) {
+                    if let Ok(look) = doc.look(p) {
+                        for f in look.fields.iter().take(4) {
+                            let entry = match f.kind {
+                                Kind::Text { .. } => Entry::Text("x".into()),
+                                Kind::Check { .. } | Kind::Radio { .. } => Entry::On(true),
+                                Kind::Choice { .. } => Entry::Choose(0),
+                            };
+                            let _ = doc.fill(&[(f.id, entry)]);
+                        }
+                    }
+                }
+            }
+            buf[at] = saved;
+        }
+    }
+}
+
+#[test]
+fn skewed_text_stays_on_one_line() {
+    // Horizontal baseline with heavy shear (c = 0.5) must not break inside the word.
+    let pdf = make_text_pdf("[0 0 200 100]", "", b"BT /F1 12 Tf 1 0 0.5 1 20 40 Tm (Skewed) Tj ET");
+    let doc = Document::open(pdf, "").unwrap();
+    let look = doc.look(0).unwrap();
+    assert_eq!(look_str(&look), "Skewed");
+}
+
+#[test]
+fn type3_font_without_tounicode_uses_ascii_codes_and_font_matrix() {
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 80] /Resources << /Font << /T3 4 0 R >> >> /Contents 8 0 R >>".to_vec());
+    let _f = b.add(
+        b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /gA 5 0 R /gB 6 0 R >> /Encoding << /Type /Encoding /Differences [65 /gA /gB] >> /FirstChar 65 /LastChar 66 /Widths [60 70] >>".to_vec(),
+    );
+    let _ga = b.stream("", b"60 0 d0 0 0 50 70 re f");
+    let _gb = b.stream("", b"70 0 d0 0 0 60 70 re f");
+    let _pad = b.add(b"<< >>".to_vec());
+    let _content = b.stream("", b"BT /T3 20 Tf 10 30 Td (AB) Tj ET");
+    let doc = Document::open(b.finish(catalog, ""), "").unwrap();
+    let look = doc.look(0).unwrap();
+    assert_eq!(look_str(&look), "AB");
+    let a = look.places[0];
+    let b_p = look.places[1];
+    assert!(a.x0 >= 8.0 && a.x0 <= 12.0, "a={a:?}");
+    // Width 60 * FontMatrix 0.01 * size 20 = 12 points.
+    assert!((a.x1 - a.x0 - 12.0).abs() < 1.0, "a={a:?}");
+    assert!((b_p.x1 - b_p.x0 - 14.0).abs() < 1.0, "b={b_p:?}");
+}
+
+#[test]
+fn radio_kids_that_repeat_ft_still_share_their_parent_field() {
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 80] /Annots [6 0 R 7 0 R] >>".to_vec());
+    let _acro = b.add(b"<< /Fields [5 0 R] >>".to_vec());
+    let _grp = b.add(b"<< /FT /Btn /Ff 32768 /T (choice) /Kids [6 0 R 7 0 R] >>".to_vec());
+    let r1 = b.add(b"<< /Type /Annot /Subtype /Widget /FT /Btn /Parent 5 0 R /Rect [10 10 30 30] /AP << /N << /One 8 0 R /Off 9 0 R >> >> >>".to_vec()) as u32;
+    let r2 = b.add(b"<< /Type /Annot /Subtype /Widget /FT /Btn /Parent 5 0 R /Rect [40 10 60 30] /AP << /N << /Two 8 0 R /Off 9 0 R >> >> >>".to_vec()) as u32;
+    let _on = b.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"0 G 2 2 16 16 re S");
+    let _off = b.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"");
+    let pdf = b.finish(catalog, "");
+    let doc = Document::open(pdf.clone(), "").unwrap();
+    let t1 = doc.fill(&[(r1, Entry::On(true))]).unwrap();
+    let mut f1 = pdf.clone();
+    f1.extend_from_slice(&t1);
+    let doc1 = Document::open(f1.clone(), "").unwrap();
+    let t2 = doc1.fill(&[(r2, Entry::On(true))]).unwrap();
+    let mut f2 = f1;
+    f2.extend_from_slice(&t2);
+    let doc2 = Document::open(f2, "").unwrap();
+    let fields = doc2.look(0).unwrap().fields;
+    assert!(fields.iter().any(|f| f.id == r1 && matches!(f.kind, Kind::Radio { on: false })));
+    assert!(fields.iter().any(|f| f.id == r2 && matches!(f.kind, Kind::Radio { on: true })));
+}
+
+#[test]
+fn check_widgets_and_radios_in_unison_toggle_same_on_state_together() {
+    let mut b = Builder::new();
+    let catalog = b.add(b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".to_vec());
+    let _pages = b.add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    let _page = b.add(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 160 80] /Annots [6 0 R 7 0 R 8 0 R 10 0 R 11 0 R 12 0 R] >>".to_vec());
+    let _acro = b.add(b"<< /Fields [5 0 R 9 0 R] >>".to_vec());
+    let _chk = b.add(b"<< /FT /Btn /T (agree) /Kids [6 0 R 7 0 R 8 0 R] >>".to_vec());
+    let c1 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [10 40 30 60] /AP << /N << /Yes 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let c2 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [40 40 60 60] /AP << /N << /Yes 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let c3 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [70 40 90 60] /AP << /N << /Other 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    // Radio + RadiosInUnison = (1 << 15) | (1 << 25) = 33587200.
+    let _rad = b.add(b"<< /FT /Btn /Ff 33587200 /T (uni) /Kids [10 0 R 11 0 R 12 0 R] >>".to_vec());
+    let u1 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [10 10 30 30] /AP << /N << /A 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let u2 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [40 10 60 30] /AP << /N << /A 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let u3 = b.add(b"<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [70 10 90 30] /AP << /N << /B 13 0 R /Off 14 0 R >> >> >>".to_vec()) as u32;
+    let _on = b.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"0 G 2 2 16 16 re S");
+    let _off = b.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"");
+    let pdf = b.finish(catalog, "");
+    let doc = Document::open(pdf.clone(), "").unwrap();
+    let tail = doc.fill(&[(c1, Entry::On(true)), (u1, Entry::On(true))]).unwrap();
+    let mut filled = pdf;
+    filled.extend_from_slice(&tail);
+    let doc2 = Document::open(filled, "").unwrap();
+    let fields = doc2.look(0).unwrap().fields;
+    assert!(fields.iter().any(|f| f.id == c1 && matches!(f.kind, Kind::Check { on: true })));
+    assert!(fields.iter().any(|f| f.id == c2 && matches!(f.kind, Kind::Check { on: true })));
+    assert!(fields.iter().any(|f| f.id == c3 && matches!(f.kind, Kind::Check { on: false })));
+    assert!(fields.iter().any(|f| f.id == u1 && matches!(f.kind, Kind::Radio { on: true })));
+    assert!(fields.iter().any(|f| f.id == u2 && matches!(f.kind, Kind::Radio { on: true })));
+    assert!(fields.iter().any(|f| f.id == u3 && matches!(f.kind, Kind::Radio { on: false })));
+}

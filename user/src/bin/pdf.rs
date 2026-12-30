@@ -1,47 +1,71 @@
-//! PDF viewer: shows pages one below another using the isolated `pdfread` helper.
-//! Opens only the single file it was started with.
+//! PDF viewer: pages, find, text selection, safe links, AcroForm editing, saving and printing.
+//! Heavy parsing and rendering run inside the isolated `pdfread` helper.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+#[path = "pdf/coords.rs"]
+mod coords;
+#[path = "pdf/find.rs"]
+mod find;
+#[path = "pdf/form.rs"]
+mod form;
+#[path = "pdf/select.rs"]
+mod select;
+
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use coords::{
+    capture_anchor, compute_layout, hit_page, page_at, page_rect, place_to_rect, rect_contains_pt, rotated_pt, scale_matches, screen_to_pt,
+    visible_range, Layout, GAP,
+};
+use find::FindState;
+use form::{FormState, MultiAction, TabResult};
+use select::{hit_char, line_bounds, word_bounds, Selection, TextPos};
+
 use vayra_user::files::{self, file_name, full_path};
 use vayra_user::gfx::{Font, Rect};
-use vayra_user::pdf::{expected_pixels, fit_scale_for, pixel_budget, Drawn, Failure, Reader, Update};
+use vayra_user::pdf::{
+    expected_pixels, fit_scale_for, pixel_budget, DocBytes, Drawn, Failure, FieldKind, Job, Link, LookData, Reader,
+    Target, Update, MAX_FILL_BYTES,
+};
 use vayra_user::thread::{self, JoinHandle};
+use vayra_user::trees;
 use vayra_user::ui::{self, key, App, Event, Field, Ui};
+use vayra_user::windows::{self, Cursor, ALT};
 use vayra_user::*;
 
 entry!(main);
 
-const GAP: i64 = 12;
 const FOOT_H: i32 = 28;
 const STEP: f32 = 1.25;
 const MIN_SCALE: f32 = 0.1;
 const MAX_SCALE: f32 = 8.0;
 const WHEEL_PX: f64 = 48.0;
 const ARROW_PX: f64 = 48.0;
-/// Show a placeholder while a page draws for longer than this.
 const DRAWING_HINT_MS: u64 = 300;
-/// Preempt an off-screen page after this long if a visible page waits.
 const PREEMPT_MS: u64 = 1500;
+const MAX_HISTORY: usize = 50;
+const KEY_F3: i32 = 61;
+const COMPARE_CHUNK: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fit {
     Width,
     Page,
-    Fixed(u32), // bits of f32
+    Fixed(u32),
 }
 
 struct CachedPage {
     page: usize,
     scale: f32,
     turns: u8,
+    gen: u64,
     w: usize,
     h: usize,
     pixels: Vec<u32>,
@@ -54,110 +78,187 @@ impl CachedPage {
     }
 }
 
-struct Layout {
-    tops: Vec<i64>,
-    heights: Vec<i64>,
-    widths: Vec<i64>,
-    total_h: i64,
-    max_w: i64,
+struct CachedLook {
+    data: LookData,
+    stamp: u64,
+    gen: u64,
 }
 
-fn rotated_pt(size: (f32, f32), turns: u8) -> (f32, f32) {
-    if turns & 1 != 0 { (size.1, size.0) } else { size }
+#[derive(Clone, Copy)]
+struct HistoryPlace {
+    page: usize,
+    y_pt: f32,
 }
 
-fn compute_layout(sizes: &[(f32, f32)], scale: f32, turns: u8) -> Layout {
-    let mut tops = Vec::with_capacity(sizes.len());
-    let mut heights = Vec::with_capacity(sizes.len());
-    let mut widths = Vec::with_capacity(sizes.len());
-    let mut y = GAP;
-    let mut max_w = 0_i64;
-    for &s in sizes {
-        let (pw, ph) = rotated_pt(s, turns);
-        let w = (pw as f64 * scale as f64).clamp(1.0, 1_000_000_000.0) as i64;
-        let h = (ph as f64 * scale as f64).clamp(1.0, 1_000_000_000.0) as i64;
-        tops.push(y);
-        widths.push(w);
-        heights.push(h);
-        y = y.saturating_add(h).saturating_add(GAP);
-        max_w = max_w.max(w);
-    }
-    Layout { tops, heights, widths, total_h: y, max_w }
+#[derive(Clone, Copy)]
+enum AfterSave {
+    Stay,
+    Close,
+    Print,
 }
 
-/// First page whose bottom is at or below `y`.
-fn page_at(layout: &Layout, y: f64) -> usize {
-    if layout.tops.is_empty() {
-        return 0;
-    }
-    let yi = y.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
-    for (i, (&top, &h)) in layout.tops.iter().zip(&layout.heights).enumerate() {
-        if yi < top.saturating_add(h).saturating_add(GAP / 2) {
-            return i;
-        }
-    }
-    layout.tops.len() - 1
+#[derive(Clone, Copy)]
+enum AfterApply {
+    Save(AfterSave),
+    Print,
 }
 
-/// Visible page range (inclusive).
-fn visible_range(layout: &Layout, scroll_y: f64, area_h: i32) -> (usize, usize) {
-    if layout.tops.is_empty() {
-        return (0, 0);
-    }
-    let first = page_at(layout, scroll_y);
-    let last = page_at(layout, scroll_y + area_h.max(1) as f64);
-    (first, last.max(first))
-}
-
-/// Anchor inside the page currently centered in the viewport so zooming/resizing keeps it steady.
-fn capture_anchor(layout: &Layout, scroll_x: f64, scroll_y: f64, area: Rect) -> Option<(usize, f64, f64)> {
-    if layout.tops.is_empty() {
-        return None;
-    }
-    let mid_y = scroll_y + area.h as f64 * 0.5;
-    let p = page_at(layout, mid_y);
-    let top = layout.tops[p] as f64;
-    let h = layout.heights[p].max(1) as f64;
-    let fy = ((mid_y - top) / h).clamp(0.0, 1.0);
-    let w = layout.widths[p] as f64;
-    let fx = if w <= area.w as f64 {
-        0.5
-    } else {
-        let left = (area.w as f64 - w) * 0.5;
-        ((scroll_x + area.w as f64 * 0.5 - left) / w.max(1.0)).clamp(0.0, 1.0)
-    };
-    Some((p, fx, fy))
+enum Dialog {
+    Password { field: Field, wrong: bool },
+    GoTo { field: Field },
+    OpenWeb(String),
+    MailTo(String),
+    UnsavedClose,
+    SaveBeforePrint,
+    ReplaceExternal(AfterSave),
+    Notice(String, String),
 }
 
 fn cache_budget() -> usize {
     ((free_memory() / 8) as usize).clamp(8 << 20, 64 << 20)
 }
 
-fn scale_matches(a: f32, b: f32) -> bool {
-    let tol = (a.max(b) * 0.005).max(0.0005);
-    (a - b).abs() <= tol
+fn look_budget() -> usize {
+    ((free_memory() / 16) as usize).clamp(2 << 20, 16 << 20)
 }
 
-fn load_file_bytes(path: &str) -> Result<Arc<Vec<u8>>, String> {
+fn load_file_bytes(path: &str) -> Result<DocBytes, String> {
     let size = files::stat(path).map_err(|e| format!("{e}"))?.size;
     if size > free_memory() / 4 {
         return Err("This PDF is too large for the free memory".into());
     }
-    files::read_all(path).map(Arc::new).map_err(|e| format!("{e}"))
+    let bytes = files::read_all(path).map(Arc::new).map_err(|e| format!("{e}"))?;
+    Ok(DocBytes::new(bytes))
 }
 
-enum Dialog {
-    Password { field: Field, wrong: bool },
-    GoTo { field: Field },
+fn file_equals_doc(path: &str, expected: &DocBytes) -> bool {
+    let Ok(st) = files::stat(path) else { return false };
+    let total = expected.len() as u64;
+    if st.size != total {
+        return false;
+    }
+    let mut off = 0usize;
+    let total_usize = expected.len();
+    let mut disk_buf = Vec::with_capacity(COMPARE_CHUNK.min(total_usize));
+    while off < total_usize {
+        let want = COMPARE_CHUNK.min(total_usize - off);
+        disk_buf.clear();
+        while disk_buf.len() < want {
+            let Ok(part) = files::read(path, (off + disk_buf.len()) as u64) else {
+                return false;
+            };
+            if part.is_empty() {
+                return false;
+            }
+            let take = part.len().min(want - disk_buf.len());
+            disk_buf.extend_from_slice(&part[..take]);
+        }
+        let exp = expected.copy_range(off, want);
+        if disk_buf != exp {
+            return false;
+        }
+        off += want;
+    }
+    true
+}
+
+fn save_doc_parts(path: &str, doc: &DocBytes) -> Result<(), String> {
+    let tmp = trees::saving_name(path);
+    let res = (|| -> Result<(), files::FileError> {
+        files::create(&tmp)?;
+        let mut at = 0u64;
+        doc.for_each_part(|part| {
+            files::write(&tmp, at, part)?;
+            at += part.len() as u64;
+            Ok(())
+        })?;
+        files::rename(&tmp, path)?;
+        files::sync()
+    })();
+    if res.is_err() {
+        let _ = files::remove(&tmp);
+    }
+    trees::say(path, res)
+}
+
+fn url_is_safe_to_open(url: &str) -> bool {
+    !url.is_empty() && url.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+fn shorten_middle(text: &str, max_w: i32) -> String {
+    if Font::Ui.width(text) <= max_w {
+        return String::from(text);
+    }
+    let dots_w = Font::Ui.width("...");
+    let half = ((max_w - dots_w) / 2).max(12);
+    let head_end = Font::Ui.fitting(text, half);
+    let mut tail_start = text.len();
+    while tail_start > head_end {
+        let prev = text[..tail_start].chars().next_back().map_or(0, char::len_utf8);
+        let cand = tail_start - prev;
+        if Font::Ui.width(&text[cand..]) > half {
+            break;
+        }
+        tail_start = cand;
+    }
+    format!("{}...{}", &text[..head_end], &text[tail_start..])
+}
+
+/// Line 1 shows the scheme and host with the END of the host always visible; line 2 shows the rest shortened in the middle.
+fn display_url_two_lines(url: &str, max_w: i32) -> (String, String) {
+    let w = max_w.max(80);
+    let (scheme_host, rest) = if let Some(i) = url.find("://") {
+        let after = i + 3;
+        let end = url[after..].find(['/', '?', '#']).map_or(url.len(), |s| after + s);
+        (&url[..end], &url[end..])
+    } else {
+        (url, "")
+    };
+    let line1 = if Font::Ui.width(scheme_host) <= w {
+        String::from(scheme_host)
+    } else {
+        let dots_w = Font::Ui.width("...");
+        let tail_budget = (w - dots_w).max(24);
+        let mut start = scheme_host.len();
+        while start > 0 {
+            let prev = scheme_host[..start].chars().next_back().map_or(0, char::len_utf8);
+            let cand = start - prev;
+            if Font::Ui.width(&scheme_host[cand..]) > tail_budget {
+                break;
+            }
+            start = cand;
+        }
+        format!("...{}", &scheme_host[start..])
+    };
+    let line2 = if rest.is_empty() { String::new() } else { shorten_middle(rest, w) };
+    (line1, line2)
+}
+
+#[derive(Clone, Copy)]
+enum Tool {
+    Prev,
+    Next,
+    ZoomOut,
+    ZoomIn,
+    Find,
+    Save,
+    Print,
+    Width,
+    Page,
+    Hundred,
+    Rotate,
 }
 
 struct PdfApp {
     path: String,
-    loading: Option<JoinHandle<Result<Arc<Vec<u8>>, String>>>,
-    data: Option<Arc<Vec<u8>>>,
+    loading: Option<JoinHandle<Result<DocBytes, String>>>,
+    data: Option<DocBytes>,
+    /// Exact document bytes last read from or saved to disk for full external-change detection.
+    orig_doc: Option<DocBytes>,
     reader: Option<Reader>,
     sizes: Vec<(f32, f32)>,
     message: String,
+    foot_note: Option<(String, u64)>,
     dialog: Option<Dialog>,
     fit: Fit,
     scale: f32,
@@ -165,13 +266,37 @@ struct PdfApp {
     scroll_x: f64,
     scroll_y: f64,
     held: Option<(i32, i32)>,
+    down_pos: Option<(i32, i32)>,
+    mouse_at: Option<(i32, i32)>,
+    hover_link: Option<Link>,
+    hover_text: bool,
+    hover_field: Option<(usize, u32)>,
+    history: Vec<HistoryPlace>,
     cache: Vec<CachedPage>,
+    looks: BTreeMap<usize, CachedLook>,
     cache_budget: usize,
+    look_budget: usize,
     pixel_budget: usize,
     stamp: u64,
     last_area: Rect,
     foot_page_rect: Rect,
     pending_scale_at: Option<u64>,
+    find: FindState,
+    selection: Selection,
+    /// Pages that were stopped because others waited.
+    slow_draws: BTreeSet<usize>,
+    slow_looks: BTreeSet<usize>,
+    pending_copy: Option<(TextPos, TextPos)>,
+    pending_tab: Option<(usize, bool, usize)>,
+    form: FormState,
+    /// Action requested while edits are still being applied or reloaded.
+    after_apply: Option<AfterApply>,
+    /// True once a document reload was started after `FILL` so we wait until `pdfread` finishes.
+    reloading: bool,
+    /// True while reverting a failed reload so we never loop trying to reload broken bytes.
+    reverting: bool,
+    /// Incremented on each fill so old bitmaps and looks stay visible until redrawn for the new version.
+    doc_gen: u64,
 }
 
 fn main(_: u64) -> u32 {
@@ -179,9 +304,11 @@ fn main(_: u64) -> u32 {
         path: String::new(),
         loading: None,
         data: None,
+        orig_doc: None,
         reader: None,
         sizes: Vec::new(),
         message: "Open a PDF from Files".into(),
+        foot_note: None,
         dialog: None,
         fit: Fit::Width,
         scale: 1.0,
@@ -189,13 +316,32 @@ fn main(_: u64) -> u32 {
         scroll_x: 0.0,
         scroll_y: 0.0,
         held: None,
+        down_pos: None,
+        mouse_at: None,
+        hover_link: None,
+        hover_text: false,
+        hover_field: None,
+        history: Vec::new(),
         cache: Vec::new(),
+        looks: BTreeMap::new(),
         cache_budget: 8 << 20,
+        look_budget: 2 << 20,
         pixel_budget: 64 * 64,
         stamp: 1,
         last_area: Rect::default(),
         foot_page_rect: Rect::default(),
         pending_scale_at: None,
+        find: FindState::new(),
+        selection: Selection::new(),
+        slow_draws: BTreeSet::new(),
+        slow_looks: BTreeSet::new(),
+        pending_copy: None,
+        pending_tab: None,
+        form: FormState::new(),
+        after_apply: None,
+        reloading: false,
+        reverting: false,
+        doc_gen: 0,
     };
     if let Some(arg) = env::args().get(1) {
         let path = full_path(arg);
@@ -210,13 +356,22 @@ fn main(_: u64) -> u32 {
 }
 
 impl PdfApp {
+    fn set_note(&mut self, msg: impl Into<String>) {
+        self.foot_note = Some((msg.into(), time_ms().saturating_add(4000)));
+    }
+
+    fn is_applying(&self) -> bool {
+        self.form.filling || self.reloading || !self.form.pending.is_empty()
+    }
+
     fn look_after_loading(&mut self) -> bool {
         let Some(handle) = self.loading.take_if(|h| h.is_finished()) else {
             return false;
         };
         match handle.join() {
-            Ok(data) => {
-                self.data = Some(data);
+            Ok(doc) => {
+                self.orig_doc = Some(doc.clone());
+                self.data = Some(doc);
                 self.open_with_password(String::new());
             }
             Err(why) => self.message = why,
@@ -228,8 +383,21 @@ impl PdfApp {
         let Some(data) = self.data.clone() else { return };
         self.sizes.clear();
         self.cache.clear();
+        self.looks.clear();
+        self.selection.clear();
+        self.pending_copy = None;
+        self.pending_tab = None;
+        self.slow_draws.clear();
+        self.slow_looks.clear();
+        self.find.close_bar();
+        self.form = FormState::new();
+        self.after_apply = None;
+        self.history.clear();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.reloading = false;
+        self.reverting = false;
+        self.doc_gen = 0;
         match Reader::start(data, password) {
             Ok(r) => {
                 self.reader = Some(r);
@@ -240,6 +408,31 @@ impl PdfApp {
                 self.message = "Cannot start the PDF reader".into();
             }
         }
+    }
+
+    fn same_group_radios(&self, f: &vayra_user::pdf::FormField) -> Vec<u32> {
+        if f.name.is_empty() || !matches!(f.kind, FieldKind::Radio { .. }) {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for cached in self.looks.values() {
+            for other in &cached.data.fields {
+                if other.id != f.id && other.name == f.name && matches!(other.kind, FieldKind::Radio { .. }) {
+                    ids.push(other.id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn try_activate_field(&mut self, page: usize, f: &vayra_user::pdf::FormField) {
+        if let Some(why) = self.reader.as_ref().and_then(Reader::form_lock) {
+            self.form.blur(false);
+            self.set_note(FormState::fill_error_message(why));
+            return;
+        }
+        let group = self.same_group_radios(f);
+        self.form.activate_field(page, f, &group);
     }
 
     fn compute_scale(&self, area: Rect) -> f32 {
@@ -337,6 +530,40 @@ impl PdfApp {
         self.clamp_scroll(area);
     }
 
+    fn go_to_page_y(&mut self, page: usize, y_pt: Option<f32>, area: Rect, remember: bool) {
+        if self.sizes.is_empty() {
+            return;
+        }
+        if remember {
+            let cur_layout = compute_layout(&self.sizes, self.scale, self.turns);
+            let cur_p = page_at(&cur_layout, self.scroll_y + 10.0);
+            let y_off = ((self.scroll_y - cur_layout.tops[cur_p] as f64) / self.scale.max(0.01) as f64).max(0.0) as f32;
+            if self.history.len() >= MAX_HISTORY {
+                self.history.remove(0);
+            }
+            self.history.push(HistoryPlace { page: cur_p, y_pt: y_off });
+        }
+        let page = page.min(self.sizes.len() - 1);
+        let layout = compute_layout(&self.sizes, self.scale, self.turns);
+        let offset = y_pt.unwrap_or(0.0).max(0.0) as f64 * self.scale as f64;
+        self.scroll_y = (layout.tops[page] as f64 + offset - GAP as f64).max(0.0);
+        self.clamp_scroll(area);
+    }
+
+    fn scroll_place_into_view(&mut self, page: usize, place: vayra_user::pdf::Place, area: Rect) {
+        if page >= self.sizes.len() {
+            return;
+        }
+        let layout = compute_layout(&self.sizes, self.scale, self.turns);
+        let pr = page_rect(&layout, page, area, self.scroll_x, self.scroll_y);
+        let r = place_to_rect(self.sizes[page], pr, self.scale, self.turns, place);
+        if r.y < area.y + 8 || r.bottom() > area.bottom() - 8 {
+            let target_y = self.scroll_y + (r.y - area.y) as f64 - area.h as f64 * 0.35;
+            self.scroll_y = target_y;
+            self.clamp_scroll(area);
+        }
+    }
+
     fn clamp_scroll(&mut self, area: Rect) {
         let layout = compute_layout(&self.sizes, self.scale, self.turns);
         let max_y = layout.total_h.saturating_sub(area.h as i64).max(0) as f64;
@@ -345,7 +572,6 @@ impl PdfApp {
         self.scroll_x = self.scroll_x.clamp(-max_x, max_x);
     }
 
-    /// Chosen render scale for `page` given a pixel budget, respecting any per-page cap.
     fn target_scale(&self, page: usize, per_page_pixels: usize) -> Option<f32> {
         let &size = self.sizes.get(page)?;
         let limit = self.reader.as_ref().map_or(f32::INFINITY, |r| r.most_scale(page));
@@ -353,7 +579,9 @@ impl PdfApp {
     }
 
     fn has_exact(&self, page: usize, scale: f32) -> bool {
-        self.cache.iter().any(|c| c.page == page && c.turns == self.turns && scale_matches(c.scale, scale))
+        self.cache
+            .iter()
+            .any(|c| c.page == page && c.turns == self.turns && c.gen == self.doc_gen && scale_matches(c.scale, scale))
     }
 
     fn touch_cache(&mut self, page: usize) -> Option<&CachedPage> {
@@ -364,21 +592,23 @@ impl PdfApp {
     }
 
     fn insert_cache(&mut self, drawn: Drawn, visible: (usize, usize)) {
-        self.cache.retain(|c| c.page != drawn.page);
+        let page = drawn.page;
+        self.cache.retain(|c| c.page != page);
         self.stamp += 1;
         self.cache.push(CachedPage {
-            page: drawn.page,
+            page,
             scale: drawn.scale,
             turns: drawn.turns,
+            gen: self.doc_gen,
             w: drawn.w,
             h: drawn.h,
             pixels: drawn.pixels,
             stamp: self.stamp,
         });
+        self.forget_shown_values(page);
         let budget = self.cache_budget;
         let is_vis = |p: usize| p >= visible.0 && p <= visible.1;
         while self.cache.iter().map(CachedPage::bytes).sum::<usize>() > budget && self.cache.len() > 1 {
-            // Never evict a visible page for a non-visible one.
             let victim = self
                 .cache
                 .iter()
@@ -387,11 +617,10 @@ impl PdfApp {
                 .min_by_key(|(_, c)| c.stamp)
                 .map(|(i, _)| i)
                 .or_else(|| {
-                    if is_vis(drawn.page) {
+                    if is_vis(page) {
                         self.cache.iter().enumerate().min_by_key(|(_, c)| c.stamp).map(|(i, _)| i)
                     } else {
-                        // Do not keep a prefetched page that would push out a visible one.
-                        self.cache.iter().position(|c| c.page == drawn.page)
+                        self.cache.iter().position(|c| c.page == page)
                     }
                 });
             match victim {
@@ -403,16 +632,118 @@ impl PdfApp {
         }
     }
 
+    /// The values typed here are needed until both the picture and the fields of the page are of the new version.
+    fn forget_shown_values(&mut self, page: usize) {
+        let drawn = self.cache.iter().any(|c| c.page == page && c.gen == self.doc_gen);
+        if let Some(look) = self.looks.get(&page).filter(|l| drawn && l.gen == self.doc_gen) {
+            self.form.clear_drawn_page(&look.data, self.doc_gen);
+        }
+    }
+
+    fn insert_look(&mut self, look: LookData, visible: (usize, usize)) {
+        if self.find.needs_page(look.page) {
+            self.find.scan_look(&look);
+        }
+        let page = look.page;
+        self.stamp += 1;
+        self.looks.insert(page, CachedLook { data: look, stamp: self.stamp, gen: self.doc_gen });
+        self.forget_shown_values(page);
+        let budget = self.look_budget;
+        let is_vis = |p: usize| p >= visible.0 && p <= visible.1;
+        while self.looks.values().map(|c| c.data.approx_bytes()).sum::<usize>() > budget && self.looks.len() > 1 {
+            let victim = self
+                .looks
+                .iter()
+                .filter(|(&p, _)| !is_vis(p))
+                .min_by_key(|(_, c)| c.stamp)
+                .map(|(&p, _)| p)
+                .or_else(|| self.looks.iter().min_by_key(|(_, c)| c.stamp).map(|(&p, _)| p));
+            match victim {
+                Some(p) => {
+                    if let Some(ev) = self.looks.remove(&p) {
+                        self.selection.keep_if_needed(&ev.data);
+                    }
+                }
+                None => break,
+            }
+        }
+        self.advance_pending_tab(page);
+    }
+
+    fn advance_pending_tab(&mut self, arrived_page: usize) {
+        let Some((mut want_page, back, origin)) = self.pending_tab else { return };
+        if arrived_page != want_page {
+            return;
+        }
+        let n = self.sizes.len();
+        if n == 0 {
+            self.pending_tab = None;
+            return;
+        }
+        loop {
+            if let Some(cached) = self.looks.get(&want_page) {
+                if self.form.tab_continue(want_page, back, &cached.data).is_some() {
+                    self.pending_tab = None;
+                    return;
+                }
+            }
+            let next = if back { (want_page + n - 1) % n } else { (want_page + 1) % n };
+            if next == origin {
+                self.pending_tab = None;
+                return;
+            }
+            want_page = next;
+            self.pending_tab = Some((want_page, back, origin));
+            let known = self.looks.contains_key(&want_page);
+            let bad = self.reader.as_ref().is_some_and(|r| r.is_look_bad(want_page));
+            if !known && !bad {
+                return;
+            }
+        }
+    }
+
+    fn try_finish_pending_copy(&mut self) {
+        let Some((a, b)) = self.pending_copy else { return };
+        let mut failed = false;
+        for p in a.page..=b.page {
+            let ready = self.looks.contains_key(&p) || self.selection.has_snapshot(p);
+            let bad = self.reader.as_ref().is_some_and(|r| r.is_look_bad(p));
+            if !ready && !bad {
+                return;
+            }
+            failed |= bad && !ready;
+        }
+        self.pending_copy = None;
+        let looks = &self.looks;
+        if let Some(text) = self.selection.copy_text(|p| looks.get(&p).map(|c| &c.data)) {
+            let _ = windows::copy(&text);
+        }
+        if failed {
+            self.set_note("Some pages could not be read and were left out.");
+        } else if self.foot_note.as_ref().is_some_and(|(m, _)| m == "Copying ...") {
+            self.foot_note = None;
+        }
+    }
+
     fn poll_reader(&mut self, area: Rect) -> bool {
         let layout = compute_layout(&self.sizes, self.scale, self.turns);
         let vis = visible_range(&layout, self.scroll_y, area.h);
         let Some(reader) = &mut self.reader else { return false };
         match reader.poll() {
             Update::Busy => true,
-            Update::Idle => false,
+            Update::Idle => {
+                if self.reloading && !reader.is_busy() {
+                    self.reloading = false;
+                    self.reverting = false;
+                    // Keep old looks alive for selection, find and focus; visible stale looks refresh automatically.
+                    return true;
+                }
+                false
+            }
             Update::Opened(sizes) => {
                 self.sizes = sizes;
                 self.cache_budget = cache_budget();
+                self.look_budget = look_budget();
                 self.pixel_budget = pixel_budget();
                 self.message.clear();
                 self.scale = self.compute_scale(area);
@@ -447,10 +778,81 @@ impl PdfApp {
                 true
             }
             Update::PageFailed(_) => true,
+            Update::Look(look) => {
+                self.insert_look(look, vis);
+                self.try_finish_pending_copy();
+                true
+            }
+            Update::LookFailed(page) => {
+                self.find.mark_page_failed(page);
+                self.advance_pending_tab(page);
+                self.try_finish_pending_copy();
+                true
+            }
+            Update::Filled(tail) => {
+                self.form.filling = false;
+                if tail.is_empty() {
+                    self.form.in_flight_ids.clear();
+                    return true;
+                }
+                if let Some(ref mut doc) = self.data {
+                    if doc.tails_len().saturating_add(tail.len()) > (free_memory() / 4) as usize || doc.tails_len().saturating_add(tail.len()) > MAX_FILL_BYTES {
+                        self.form.revert_in_flight();
+                        self.after_apply = None;
+                        self.set_note("This entry was not kept. Save the file and open it again to go on.");
+                    } else {
+                        doc.tails.push(tail);
+                        self.form.dirty = true;
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                        self.form.mark_applied_gen(self.doc_gen);
+                        let cloned = doc.clone();
+                        self.reloading = true;
+                        self.reverting = false;
+                        let started = self.reader.as_mut().is_some_and(|r| r.reload_bytes(cloned));
+                        if !started {
+                            let _ = doc.tails.pop();
+                            self.form.dirty = !doc.tails.is_empty();
+                            self.form.revert_in_flight();
+                            self.after_apply = None;
+                            self.reloading = false;
+                            self.set_note("The entry could not be applied");
+                        }
+                    }
+                }
+                true
+            }
+            Update::FillFailed(why) => {
+                self.form.filling = false;
+                self.form.revert_in_flight();
+                self.after_apply = None;
+                self.set_note(FormState::fill_error_message(why));
+                true
+            }
+            Update::ReloadFailed => {
+                self.form.filling = false;
+                self.form.revert_in_flight();
+                self.after_apply = None;
+                self.reloading = false;
+                if !self.reverting {
+                    if let Some(ref mut doc) = self.data {
+                        let _ = doc.tails.pop();
+                        self.form.dirty = !doc.tails.is_empty();
+                        self.doc_gen = self.doc_gen.wrapping_add(1);
+                        let reverted = doc.clone();
+                        self.reverting = true;
+                        let started = self.reader.as_mut().is_some_and(|r| r.reload_bytes(reverted));
+                        self.reloading = started;
+                        if !started {
+                            self.reverting = false;
+                        }
+                    }
+                    self.set_note("The entry could not be applied");
+                }
+                true
+            }
         }
     }
 
-    /// Picks what to draw next without thrashing the cache or stalling on off-screen pages.
     fn request_needed(&mut self, area: Rect) -> Option<u64> {
         if self.sizes.is_empty() {
             return None;
@@ -462,15 +864,15 @@ impl PdfApp {
             }
             self.pending_scale_at = None;
         }
+
         let layout = compute_layout(&self.sizes, self.scale, self.turns);
         let (first, last) = visible_range(&layout, self.scroll_y, area.h);
         let vis_count = (last - first + 1).max(1);
         let budget = self.cache_budget;
         let px_budget = self.pixel_budget;
-        // Divide cache budget across visible pages (in pixels) so they never evict each other.
         let per_vis_px = (budget / 4 / vis_count).min(px_budget).max(64 * 64);
 
-        let mut needed_vis = Vec::new();
+        let mut needed_vis_draw = Vec::new();
         for p in first..=last {
             if self.reader.as_ref().is_some_and(|r| r.is_bad(p)) {
                 continue;
@@ -482,19 +884,44 @@ impl PdfApp {
                 continue;
             };
             if !self.has_exact(p, scale) {
-                needed_vis.push((p, scale));
+                needed_vis_draw.push((p, scale));
             }
         }
 
-        // Preempt an off-screen page that has run > 1.5 s when a visible page is waiting.
-        if !needed_vis.is_empty() {
-            if let Some((flight_page, elapsed)) = self.reader.as_ref().and_then(Reader::in_flight) {
-                let is_vis = flight_page >= first && flight_page <= last;
-                if !is_vis && elapsed >= PREEMPT_MS {
-                    if let Some(r) = &mut self.reader {
-                        if r.cancel_current() {
-                            return Some(40);
+        let needed_vis_look: Vec<usize> = (first..=last)
+            .filter(|&p| self.looks.get(&p).is_none_or(|c| c.gen != self.doc_gen) && self.reader.as_ref().is_some_and(|r| !r.is_look_bad(p)))
+            .collect();
+
+        let pending_copy_page = self.pending_copy.and_then(|(a, b)| {
+            (a.page..=b.page).find(|&p| {
+                !self.looks.contains_key(&p) && !self.selection.has_snapshot(p) && self.reader.as_ref().is_some_and(|r| !r.is_look_bad(p))
+            })
+        });
+        let pending_tab_page = self.pending_tab.map(|(p, _, _)| p).filter(|&p| !self.looks.contains_key(&p) && self.reader.as_ref().is_some_and(|r| !r.is_look_bad(p)));
+
+        // Preempt slow off-screen drawing or background look when a higher-priority job waits.
+        if let Some((job, elapsed)) = self.reader.as_ref().and_then(Reader::in_flight) {
+            let (Job::Draw(on) | Job::Look(on)) = job else { return Some(40) };
+            let looking = matches!(job, Job::Look(_));
+            let visible = on >= first && on <= last;
+            // What waits for this page to be done. Its own other half does not count, and neither do pages known to be slow.
+            let draw_waits = needed_vis_draw.iter().any(|d| (looking || d.0 != on) && !self.slow_draws.contains(&d.0));
+            let look_waits = needed_vis_look.iter().any(|&p| p != on && !self.slow_looks.contains(&p));
+            let asked_waits = [pending_copy_page, pending_tab_page].into_iter().flatten().any(|p| p != on);
+            let search_waits = (visible || looking) && self.find.waits_besides(on);
+            let anything = draw_waits || look_waits || asked_waits || search_waits || !self.form.pending.is_empty();
+            let should_preempt = anything && elapsed >= PREEMPT_MS;
+            if should_preempt {
+                if let Some(r) = &mut self.reader {
+                    if r.cancel_current() {
+                        // It gets its turn again when nothing else is left to do.
+                        if looking {
+                            self.slow_looks.insert(on);
+                            self.find.put_last(on);
+                        } else {
+                            self.slow_draws.insert(on);
                         }
+                        return Some(40);
                     }
                 }
             }
@@ -504,7 +931,21 @@ impl PdfApp {
             return None;
         }
 
-        for (p, scale) in needed_vis {
+        // Priority 1: queued form fills.
+        if !self.form.pending.is_empty() && !self.reloading {
+            let batch = core::mem::take(&mut self.form.pending);
+            if let Some(reader) = &mut self.reader {
+                if reader.fill(&batch) {
+                    self.form.in_flight_ids = batch.iter().map(|(id, _)| *id).collect();
+                    self.form.filling = true;
+                    return Some(40);
+                }
+                self.form.pending = batch;
+            }
+        }
+
+        // Priority 2: visible page bitmaps.
+        for &(p, scale) in needed_vis_draw.iter().filter(|d| !self.slow_draws.contains(&d.0)) {
             if let Some(reader) = &mut self.reader {
                 if reader.draw(p, scale, self.turns, px_budget) {
                     return Some(40);
@@ -512,7 +953,23 @@ impl PdfApp {
             }
         }
 
-        // Prefetch neighbors only if they fit alongside all visible and other cached neighbor pages.
+        // Priority 3: pending Ctrl+C / Tab looks, then visible page looks.
+        if let Some(p) = pending_copy_page.or(pending_tab_page) {
+            if let Some(reader) = &mut self.reader {
+                if reader.look(p) {
+                    return Some(40);
+                }
+            }
+        }
+        for &p in needed_vis_look.iter().filter(|p| !self.slow_looks.contains(p)) {
+            if let Some(reader) = &mut self.reader {
+                if reader.look(p) {
+                    return Some(40);
+                }
+            }
+        }
+
+        // Priority 4: prefetch neighbors if they fit in remaining bitmap budget.
         let mut neighbors = Vec::new();
         if last + 1 < self.sizes.len() {
             neighbors.push(last + 1);
@@ -536,8 +993,7 @@ impl PdfApp {
                 .filter(|c| c.page != p && ((c.page >= first && c.page <= last) || neighbors.contains(&c.page)))
                 .map(CachedPage::bytes)
                 .sum();
-            let left_bytes = budget.saturating_sub(used_bytes);
-            if need_bytes <= left_bytes {
+            if need_bytes <= budget.saturating_sub(used_bytes) {
                 if let Some(reader) = &mut self.reader {
                     if reader.draw(p, scale, self.turns, px_budget) {
                         return Some(40);
@@ -545,7 +1001,103 @@ impl PdfApp {
                 }
             }
         }
+
+        // Priority 5: background search across remaining pages (skipping already-failed pages and borrowing cached looks).
+        while let Some(p) = self.find.next_page_to_scan() {
+            if self.reader.as_ref().is_some_and(|r| r.is_look_bad(p)) {
+                self.find.mark_page_failed(p);
+                continue;
+            }
+            if let Some(cached) = self.looks.get(&p) {
+                self.find.scan_look(&cached.data);
+                continue;
+            }
+            if let Some(reader) = &mut self.reader {
+                if reader.look(p) {
+                    return Some(40);
+                }
+            }
+            break;
+        }
+
+        // Priority 6: visible pages that took too long while others waited.
+        if let Some(reader) = &mut self.reader {
+            let started = needed_vis_draw.iter().any(|&(p, scale)| reader.draw(p, scale, self.turns, px_budget)) || needed_vis_look.iter().any(|&p| reader.look(p));
+            if started {
+                return Some(40);
+            }
+        }
         None
+    }
+
+    fn request_save(&mut self, after: AfterSave, ui: &mut Ui) {
+        self.form.commit_active();
+        if self.path.is_empty() || self.data.is_none() {
+            return;
+        }
+        if self.is_applying() {
+            self.after_apply = Some(AfterApply::Save(after));
+            self.set_note("Saving ...");
+            return;
+        }
+        self.start_save(after, ui);
+    }
+
+    fn start_save(&mut self, after: AfterSave, ui: &mut Ui) {
+        if self.path.is_empty() || self.data.is_none() {
+            return;
+        }
+        if let Some(ref orig) = self.orig_doc {
+            if !file_equals_doc(&self.path, orig) {
+                self.dialog = Some(Dialog::ReplaceExternal(after));
+                return;
+            }
+        }
+        self.finish_save(after, ui);
+    }
+
+    fn finish_save(&mut self, after: AfterSave, ui: &mut Ui) {
+        let Some(ref doc) = self.data else { return };
+        match save_doc_parts(&self.path, doc) {
+            Ok(()) => {
+                self.orig_doc = Some(doc.clone());
+                self.form.dirty = false;
+                self.set_note("Saved");
+                match after {
+                    AfterSave::Stay => {}
+                    AfterSave::Close => ui.quit = true,
+                    AfterSave::Print => {
+                        let _ = windows::print(&self.path);
+                    }
+                }
+            }
+            Err(why) => {
+                self.dialog = Some(Dialog::Notice("Could not save".into(), why));
+            }
+        }
+    }
+
+    fn request_print(&mut self) {
+        self.form.commit_active();
+        if self.path.is_empty() {
+            return;
+        }
+        if self.is_applying() {
+            self.after_apply = Some(AfterApply::Print);
+            return;
+        }
+        self.start_print();
+    }
+
+    fn start_print(&mut self) {
+        if self.path.is_empty() {
+            return;
+        }
+        if self.form.dirty {
+            self.dialog = Some(Dialog::SaveBeforePrint);
+        } else {
+            let _ = windows::print(&self.path);
+        }
     }
 
     fn handle_dialog(&mut self, ui: &mut Ui, area: Rect) -> bool {
@@ -577,18 +1129,172 @@ impl PdfApp {
                 Some(None) => ui.wake_in(0),
                 None => self.dialog = Some(Dialog::GoTo { field }),
             },
+            Dialog::OpenWeb(url) => {
+                let mut inside = ui.dialog(170, "Open this address in the Browser?");
+                let row = inside.cut_bottom(34);
+                let (l1, l2) = display_url_two_lines(&url, inside.w - 4);
+                ui.canvas.label(inside.cut_top(22), &l1, Font::Ui, ui.theme.text);
+                if !l2.is_empty() {
+                    ui.canvas.label(inside.cut_top(22), &l2, Font::Ui, ui.theme.text);
+                }
+                let enter = ui.key().is_some_and(|k| k.code == key::ENTER);
+                let esc = ui.key().is_some_and(|k| k.code == key::ESC);
+                let open = ui.main_button(Rect::new(row.right() - 104, row.y, 104, row.h), "Open", 0x25_63EB) || enter;
+                let cancel = ui.button(Rect::new(row.right() - 216, row.y, 104, row.h), "Cancel", true) || esc;
+                if open {
+                    if url_is_safe_to_open(&url) {
+                        let _ = windows::launch("browser", &[&url]);
+                    } else {
+                        self.set_note("This address cannot be opened");
+                    }
+                    ui.wake_in(0);
+                } else if cancel {
+                    ui.wake_in(0);
+                } else {
+                    self.dialog = Some(Dialog::OpenWeb(url));
+                }
+            }
+            Dialog::MailTo(url) => {
+                let shown = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("mailto:") { &url[7..] } else { &url };
+                match ui.ask("Email address", shown, &["Cancel", "Copy"], false) {
+                    Some(1) => {
+                        let _ = windows::copy(shown);
+                        ui.wake_in(0);
+                    }
+                    Some(_) => ui.wake_in(0),
+                    None => self.dialog = Some(Dialog::MailTo(url)),
+                }
+            }
+            Dialog::UnsavedClose => match ui.ask("Save changes?", "Your form changes are not saved.", &["Cancel", "Discard", "Save"], false) {
+                Some(0) => ui.wake_in(0),
+                Some(1) => ui.quit = true,
+                Some(2) => self.request_save(AfterSave::Close, ui),
+                _ => self.dialog = Some(Dialog::UnsavedClose),
+            },
+            Dialog::SaveBeforePrint => match ui.ask("Save changes?", "Save the changes before printing?", &["Cancel", "Save and print"], false) {
+                Some(1) => self.request_save(AfterSave::Print, ui),
+                Some(0) => ui.wake_in(0),
+                _ => self.dialog = Some(Dialog::SaveBeforePrint),
+            },
+            Dialog::ReplaceExternal(after) => match ui.ask("Replace the file?", "The file was changed by another program. Replace it?", &["Cancel", "Replace"], true) {
+                Some(1) => self.finish_save(after, ui),
+                Some(0) => ui.wake_in(0),
+                _ => self.dialog = Some(Dialog::ReplaceExternal(after)),
+            },
+            Dialog::Notice(title, msg) => match ui.ask(&title, &msg, &["OK"], false) {
+                Some(_) => ui.wake_in(0),
+                None => self.dialog = Some(Dialog::Notice(title, msg)),
+            },
         }
         true
     }
 
-    fn handle_input(&mut self, ui: &mut Ui, area: Rect) {
+    fn update_hover(&mut self, area: Rect) {
+        self.hover_link = None;
+        self.hover_text = false;
+        self.hover_field = None;
+        let Some((sx, sy)) = self.mouse_at else { return };
+        let layout = compute_layout(&self.sizes, self.scale, self.turns);
+        let Some((p, pr)) = hit_page(&layout, area, self.scroll_x, self.scroll_y, sx, sy) else { return };
+        let Some(cached) = self.looks.get(&p) else { return };
+        let (px, py) = screen_to_pt(self.sizes[p], pr, self.scale, self.turns, sx as f32, sy as f32);
+        if let Some(f) = cached.data.fields.iter().find(|f| !f.read_only && rect_contains_pt(f.place, px, py)) {
+            self.hover_field = Some((p, f.id));
+            return;
+        }
+        if let Some(link) = cached.data.links.iter().find(|l| rect_contains_pt(l.place, px, py)) {
+            self.hover_link = Some(link.clone());
+            return;
+        }
+        if hit_char(&cached.data.places, &cached.data.text, px, py, true).is_some() {
+            self.hover_text = true;
+        }
+    }
+
+    fn extend_selection_at(&mut self, area: Rect, x: i32, y: i32) {
+        let layout = compute_layout(&self.sizes, self.scale, self.turns);
+        let cx = x.clamp(area.x + 2, area.right().saturating_sub(2).max(area.x + 2));
+        let cy = y.clamp(area.y + 2, area.bottom().saturating_sub(2).max(area.y + 2));
+        if let Some((p, pr)) = hit_page(&layout, area, self.scroll_x, self.scroll_y, cx, cy) {
+            if let Some(cached) = self.looks.get(&p) {
+                let (px, py) = screen_to_pt(self.sizes[p], pr, self.scale, self.turns, cx as f32, cy as f32);
+                if let Some(idx) = hit_char(&cached.data.places, &cached.data.text, px, py, false) {
+                    self.selection.extend_to(p, idx);
+                }
+            }
+        }
+    }
+
+    fn handle_mouse(&mut self, ui: &mut Ui, area: Rect) {
         if self.sizes.is_empty() {
             return;
         }
         match ui.event {
-            Event::Down { x, y, .. } if area.contains(x, y) => self.held = Some((x, y)),
+            Event::Down { x, y, clicks } if area.contains(x, y) => {
+                self.down_pos = Some((x, y));
+                self.mouse_at = Some((x, y));
+                self.find.active = false;
+                let layout = compute_layout(&self.sizes, self.scale, self.turns);
+                // Let clicks inside an open choice dropdown reach the menu before blurring.
+                if let Some(menu) = &self.form.choice {
+                    if menu.page < self.sizes.len() {
+                        let mpr = page_rect(&layout, menu.page, area, self.scroll_x, self.scroll_y);
+                        if let Some((_, pr)) = self.form.choice_popup_rect(ui.area, self.sizes[menu.page], mpr, self.scale, self.turns) {
+                            if pr.contains(x, y) {
+                                self.held = None;
+                                ui.wake_in(0);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some((p, pr)) = hit_page(&layout, area, self.scroll_x, self.scroll_y, x, y) {
+                    if let Some(cached) = self.looks.get(&p) {
+                        let (px, py) = screen_to_pt(self.sizes[p], pr, self.scale, self.turns, x as f32, y as f32);
+                        // Form field click takes precedence over text selection/pan.
+                        if let Some(f) = cached.data.fields.iter().find(|f| !f.read_only && rect_contains_pt(f.place, px, py)).cloned() {
+                            self.selection.clear();
+                            self.pending_copy = None;
+                            self.try_activate_field(p, &f);
+                            self.held = None;
+                            ui.wake_in(0);
+                            return;
+                        }
+                        self.form.blur(true);
+                        if cached.data.links.iter().any(|l| rect_contains_pt(l.place, px, py)) {
+                            self.held = None;
+                            return;
+                        }
+                        if let Some(idx) = hit_char(&cached.data.places, &cached.data.text, px, py, true) {
+                            let shift = ui.modifiers & windows::SHIFT != 0;
+                            self.pending_copy = None;
+                            if clicks >= 3 {
+                                let (a, b) = line_bounds(&cached.data.text, idx);
+                                self.selection.select_range(p, a, b);
+                            } else if clicks == 2 {
+                                let (a, b) = word_bounds(&cached.data.text, idx);
+                                self.selection.select_range(p, a, b);
+                            } else if shift {
+                                self.selection.shift_click(p, idx);
+                            } else {
+                                self.selection.begin_drag(p, idx);
+                            }
+                            self.held = None;
+                            ui.wake_in(0);
+                            return;
+                        }
+                    }
+                }
+                self.form.blur(true);
+                self.selection.clear();
+                self.pending_copy = None;
+                self.held = Some((x, y));
+            }
             Event::Drag { x, y } => {
-                if let Some((ox, oy)) = self.held.replace((x, y)) {
+                self.mouse_at = Some((x, y));
+                if self.selection.dragging {
+                    self.extend_selection_at(area, x, y);
+                } else if let Some((ox, oy)) = self.held.replace((x, y)) {
                     self.scroll_x -= (x - ox) as f64;
                     self.scroll_y -= (y - oy) as f64;
                     self.clamp_scroll(area);
@@ -596,46 +1302,210 @@ impl PdfApp {
                     self.held = None;
                 }
             }
-            Event::Up => self.held = None,
+            Event::Up => {
+                if let Some((dx, dy)) = self.down_pos.take() {
+                    let moved = self.mouse_at.is_some_and(|(mx, my)| (mx - dx).abs() > 4 || (my - dy).abs() > 4);
+                    if !moved && !self.selection.dragging {
+                        let layout = compute_layout(&self.sizes, self.scale, self.turns);
+                        if let Some((p, pr)) = hit_page(&layout, area, self.scroll_x, self.scroll_y, dx, dy) {
+                            if let Some(cached) = self.looks.get(&p) {
+                                let (px, py) = screen_to_pt(self.sizes[p], pr, self.scale, self.turns, dx as f32, dy as f32);
+                                if let Some(link) = cached.data.links.iter().find(|l| rect_contains_pt(l.place, px, py)).cloned() {
+                                    match link.to {
+                                        Target::Page { page, y } => self.go_to_page_y(page, y, area, true),
+                                        Target::Web(url) if url.len() >= 7 && url[..7].eq_ignore_ascii_case("mailto:") => {
+                                            self.dialog = Some(Dialog::MailTo(url));
+                                        }
+                                        Target::Web(url) if url_is_safe_to_open(&url) => {
+                                            self.dialog = Some(Dialog::OpenWeb(url));
+                                        }
+                                        Target::Web(_) => self.set_note("This address cannot be opened"),
+                                    }
+                                    ui.wake_in(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.selection.dragging = false;
+                self.held = None;
+            }
             Event::Wheel(steps) => {
-                self.scroll_y += steps as f64 * WHEEL_PX;
-                self.clamp_scroll(area);
+                if self.form.choice.is_none() {
+                    self.scroll_y += steps as f64 * WHEEL_PX;
+                    self.clamp_scroll(area);
+                }
             }
             _ => {}
         }
-        if let Some(k) = ui.key() {
-            let page_step = (area.h as f64 * 0.9).max(64.0);
-            let mut acted = true;
-            match (k.code, k.typed()) {
-                _ if k.shortcut() == Some(b'g') => {
-                    self.dialog = Some(Dialog::GoTo { field: Field::new(&format!("{}", self.current_page(area) + 1)) });
+    }
+
+    fn handle_keys(&mut self, ui: &mut Ui, area: Rect) {
+        let Some(k) = ui.key() else { return };
+        if k.code == key::TAB {
+            if let Some(why) = self.reader.as_ref().and_then(Reader::form_lock) {
+                if self.looks.values().any(|l| !l.data.fields.is_empty()) {
+                    self.set_note(FormState::fill_error_message(why));
+                    ui.wake_in(0);
                 }
-                (key::UP, _) => self.scroll_y -= ARROW_PX,
-                (key::DOWN, _) => self.scroll_y += ARROW_PX,
-                (key::LEFT, _) => self.scroll_x -= ARROW_PX,
-                (key::RIGHT, _) => self.scroll_x += ARROW_PX,
-                (key::PAGE_UP, _) => self.scroll_y -= page_step,
-                (key::PAGE_DOWN, _) => self.scroll_y += page_step,
-                (_, Some(' ')) if k.shift() => self.scroll_y -= page_step,
-                (_, Some(' ')) => self.scroll_y += page_step,
-                (key::HOME, _) => self.scroll_y = 0.0,
-                (key::END, _) => {
-                    let layout = compute_layout(&self.sizes, self.scale, self.turns);
-                    self.scroll_y = layout.total_h.saturating_sub(area.h as i64).max(0) as f64;
-                }
-                (_, Some('-')) => self.zoom_by(1.0 / STEP, area),
-                (_, Some('+' | '=')) => self.zoom_by(STEP, area),
-                (_, Some('w' | 'W' | '0')) => self.set_fit(Fit::Width, area),
-                (_, Some('p' | 'P')) => self.set_fit(Fit::Page, area),
-                (_, Some('1')) => self.set_fit(Fit::Fixed(1.0_f32.to_bits()), area),
-                (_, Some('r' | 'R')) => self.rotate(area),
-                _ => acted = false,
+                return;
             }
-            if acted {
-                self.clamp_scroll(area);
+            let cur = self.current_page(area);
+            let origin = self.form.focus.map_or(cur, |f| f.page);
+            let looks = &self.looks;
+            let reader = self.reader.as_ref();
+            let res = self.form.tab_next(
+                k.shift(),
+                cur,
+                self.sizes.len(),
+                |p| looks.get(&p).map(|c| &c.data),
+                |p| reader.is_some_and(|r| r.is_look_bad(p)),
+            );
+            match res {
+                TabResult::NeedLook(p) => self.pending_tab = Some((p, k.shift(), origin)),
+                TabResult::Focused(_) | TabResult::None => self.pending_tab = None,
+            }
+            ui.wake_in(0);
+            return;
+        }
+        // Global shortcuts allowed even when focus is on a field.
+        match k.shortcut() {
+            Some(b'f') => {
+                self.find.open_bar(self.current_page(area), self.sizes.len());
+                self.form.blur(true);
                 ui.wake_in(0);
+                return;
+            }
+            Some(b's') => {
+                self.request_save(AfterSave::Stay, ui);
+                ui.wake_in(0);
+                return;
+            }
+            Some(b'p') => {
+                self.request_print();
+                ui.wake_in(0);
+                return;
+            }
+            _ => {}
+        }
+        if k.code == KEY_F3 {
+            if self.find.open {
+                self.find.step(k.shift());
+                ui.wake_in(0);
+                return;
+            } else if self.find.has_query() {
+                self.find.open_bar(self.current_page(area), self.sizes.len());
+                self.form.blur(true);
+                ui.wake_in(0);
+                return;
             }
         }
+        // When a text field, choice list, or Find field holds the keyboard, do not run viewer keys.
+        if self.form.has_keyboard() || (self.find.open && self.find.active) {
+            return;
+        }
+        if let Some(foc) = self.form.focus {
+            if k.typed() == Some(' ') || k.code == key::ENTER {
+                if let Some(f) = self.looks.get(&foc.page).and_then(|l| l.data.fields.iter().find(|f| f.id == foc.id)).cloned() {
+                    if matches!(f.kind, FieldKind::Check { .. } | FieldKind::Radio { .. } | FieldKind::Choice { .. }) {
+                        self.try_activate_field(foc.page, &f);
+                        ui.wake_in(0);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let page_step = (area.h as f64 * 0.9).max(64.0);
+        let mut acted = true;
+        match (k.code, k.typed()) {
+            _ if k.shortcut() == Some(b'g') => {
+                self.dialog = Some(Dialog::GoTo { field: Field::new(&format!("{}", self.current_page(area) + 1)) });
+            }
+            _ if k.shortcut() == Some(b'a') => {
+                let p = self.current_page(area);
+                if let Some(cached) = self.looks.get(&p) {
+                    if cached.data.text.is_empty() {
+                        self.set_note("This page has no text");
+                    } else {
+                        self.selection.select_all_page(p, cached.data.text.len());
+                        self.pending_copy = None;
+                    }
+                } else {
+                    self.set_note("This page has no text");
+                }
+            }
+            _ if k.shortcut() == Some(b'c') => {
+                let (a, b) = self.selection.ordered();
+                if a != b {
+                    let mut missing = false;
+                    for p in a.page..=b.page {
+                        if let Some(c) = self.looks.get(&p) {
+                            self.selection.keep_if_needed(&c.data);
+                        } else if !self.selection.has_snapshot(p) && self.reader.as_ref().is_some_and(|r| !r.is_look_bad(p)) {
+                            missing = true;
+                        }
+                    }
+                    if missing {
+                        self.pending_copy = Some((a, b));
+                        self.set_note("Copying ...");
+                    } else {
+                        self.pending_copy = Some((a, b));
+                        self.try_finish_pending_copy();
+                    }
+                }
+            }
+            (key::LEFT, _) if k.modifiers & ALT != 0 => {
+                if let Some(prev) = self.history.pop() {
+                    self.go_to_page_y(prev.page, Some(prev.y_pt), area, false);
+                }
+            }
+            (key::UP, _) => self.scroll_y -= ARROW_PX,
+            (key::DOWN, _) => self.scroll_y += ARROW_PX,
+            (key::LEFT, _) => self.scroll_x -= ARROW_PX,
+            (key::RIGHT, _) => self.scroll_x += ARROW_PX,
+            (key::PAGE_UP, _) => self.scroll_y -= page_step,
+            (key::PAGE_DOWN, _) => self.scroll_y += page_step,
+            (_, Some(' ')) if k.shift() => self.scroll_y -= page_step,
+            (_, Some(' ')) => self.scroll_y += page_step,
+            (key::HOME, _) => self.scroll_y = 0.0,
+            (key::END, _) => {
+                let layout = compute_layout(&self.sizes, self.scale, self.turns);
+                self.scroll_y = layout.total_h.saturating_sub(area.h as i64).max(0) as f64;
+            }
+            (_, Some('-')) => self.zoom_by(1.0 / STEP, area),
+            (_, Some('+' | '=')) => self.zoom_by(STEP, area),
+            (_, Some('w' | 'W' | '0')) => self.set_fit(Fit::Width, area),
+            (_, Some('p' | 'P')) => self.set_fit(Fit::Page, area),
+            (_, Some('1')) => self.set_fit(Fit::Fixed(1.0_f32.to_bits()), area),
+            (_, Some('r' | 'R')) => self.rotate(area),
+            _ => acted = false,
+        }
+        if acted {
+            self.clamp_scroll(area);
+            ui.wake_in(0);
+        }
+    }
+
+    fn draw_toolbar(&mut self, ui: &mut Ui, area: &mut Rect, cur: usize) -> Option<Tool> {
+        let has_pages = !self.sizes.is_empty();
+        let mut items: Vec<(&str, bool, Tool)> = Vec::with_capacity(11);
+        items.push(("<", has_pages && cur > 0, Tool::Prev));
+        items.push((">", has_pages && cur + 1 < self.sizes.len(), Tool::Next));
+        items.push(("-", has_pages, Tool::ZoomOut));
+        items.push(("+", has_pages, Tool::ZoomIn));
+        items.push(("Find", has_pages, Tool::Find));
+        if self.form.dirty || self.form.has_unsaved_work(self.reloading) {
+            items.push(("Save", !self.path.is_empty(), Tool::Save));
+        }
+        items.push(("Print", !self.path.is_empty(), Tool::Print));
+        items.push(("Width", has_pages, Tool::Width));
+        items.push(("Page", has_pages, Tool::Page));
+        items.push(("100%", has_pages, Tool::Hundred));
+        items.push(("Rotate", has_pages, Tool::Rotate));
+
+        let labels: Vec<(&str, bool)> = items.iter().map(|&(l, e, _)| (l, e)).collect();
+        ui.toolbar(area, &labels).map(|i| items[i].2)
     }
 
     fn draw_pages(&mut self, ui: &mut Ui, area: Rect) {
@@ -648,30 +1518,29 @@ impl PdfApp {
             return;
         }
         let layout = compute_layout(&self.sizes, self.scale, self.turns);
-        if layout.total_h > area.h as i64 || layout.max_w.saturating_add(GAP * 2) > area.w as i64 {
-            ui.cursor(area, windows::Cursor::Grab);
+        if self.hover_field.is_some() {
+            // Field cursor is set per field rect below.
+        } else if self.hover_link.is_some() {
+            ui.cursor(area, Cursor::Pointer);
+        } else if self.hover_text {
+            ui.cursor(area, Cursor::Text);
+        } else if layout.total_h > area.h as i64 || layout.max_w.saturating_add(GAP * 2) > area.w as i64 {
+            ui.cursor(area, Cursor::Grab);
         }
+
         let clip = ui.canvas.clip();
         ui.canvas.set_clip(area.intersect(clip));
         let turns = self.turns;
+        let scale = self.scale;
         let dead = self.reader.as_ref().is_some_and(Reader::is_dead);
         let in_flight = self.reader.as_ref().and_then(Reader::in_flight);
-        let scroll_x = self.scroll_x as i64;
-        let scroll_y = self.scroll_y as i64;
+
+        let mut choice_drawn_page: Option<(usize, Rect)> = None;
         for p in 0..self.sizes.len() {
-            let y = area.y as i64 + layout.tops[p] - scroll_y;
-            let h = layout.heights[p];
-            if y.saturating_add(h) < area.y as i64 || y >= area.bottom() as i64 {
+            let r = page_rect(&layout, p, area, self.scroll_x, self.scroll_y);
+            if r.bottom() < area.y || r.y >= area.bottom() {
                 continue;
             }
-            let w = layout.widths[p];
-            let x = area.x as i64 + (area.w as i64 - w) / 2 - scroll_x;
-            let r = Rect::new(
-                x.clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32,
-                y.clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32,
-                w.clamp(1, i32::MAX as i64 / 2) as i32,
-                h.clamp(1, i32::MAX as i64 / 2) as i32,
-            );
             ui.canvas.fill(r, 0x00FF_FFFF);
             let seen = r.intersect(area);
             let bad = self.reader.as_ref().is_some_and(|rd| rd.is_bad(p));
@@ -682,7 +1551,7 @@ impl PdfApp {
             } else if let Some(cached) = self.touch_cache(p) {
                 if cached.turns == turns {
                     ui.canvas.picture(r, &cached.pixels, cached.w as i32, cached.h as i32);
-                } else if in_flight.is_some_and(|(fp, ms)| fp == p && ms >= DRAWING_HINT_MS) {
+                } else if in_flight.is_some_and(|(j, ms)| j == Job::Draw(p) && ms >= DRAWING_HINT_MS) {
                     if !seen.is_empty() {
                         ui.canvas.centered(seen, "Drawing ...", Font::Ui, 0x0077_7777);
                     }
@@ -693,10 +1562,27 @@ impl PdfApp {
                 if !seen.is_empty() {
                     ui.canvas.centered(seen, "This page cannot be shown", Font::Ui, 0x0055_5555);
                 }
-            } else if in_flight.is_some_and(|(fp, ms)| fp == p && ms >= DRAWING_HINT_MS) {
+            } else if in_flight.is_some_and(|(j, ms)| j == Job::Draw(p) && ms >= DRAWING_HINT_MS) {
                 if !seen.is_empty() {
                     ui.canvas.centered(seen, "Drawing ...", Font::Ui, 0x0077_7777);
                 }
+            }
+
+            let size = self.sizes[p];
+            self.find.draw_highlights(ui, p, size, r, scale, turns);
+            if let Some(cached) = self.looks.get_mut(&p) {
+                self.stamp += 1;
+                cached.stamp = self.stamp;
+                self.selection.draw(ui, &cached.data, size, r, scale, turns);
+                self.form.draw_page_fields(ui, &cached.data, size, r, scale, turns);
+            }
+            if self.form.choice.as_ref().is_some_and(|c| c.page == p) {
+                choice_drawn_page = Some((p, r));
+            }
+        }
+        if let Some((p, r)) = choice_drawn_page {
+            if self.form.draw_choice_menu(ui, self.sizes[p], r, scale, turns, p) {
+                ui.wake_in(0);
             }
         }
         ui.canvas.set_clip(clip);
@@ -704,24 +1590,55 @@ impl PdfApp {
 }
 
 impl App for PdfApp {
+    fn moved(&mut self, _ui: &mut Ui, at: Option<(i32, i32)>) -> bool {
+        let prev_link = self.hover_link.clone();
+        let prev_text = self.hover_text;
+        let prev_field = self.hover_field;
+        self.mouse_at = at;
+        if !self.sizes.is_empty() && !self.last_area.is_empty() {
+            self.update_hover(self.last_area);
+        }
+        self.hover_link != prev_link || self.hover_text != prev_text || self.hover_field != prev_field
+    }
+
+    fn close(&mut self, ui: &mut Ui) -> bool {
+        if self.form.has_unsaved_work(self.reloading) {
+            self.dialog = Some(Dialog::UnsavedClose);
+            ui.wake_in(0);
+            return false;
+        }
+        true
+    }
+
     fn frame(&mut self, ui: &mut Ui) {
+        ui.follow_mouse();
         let loaded = self.look_after_loading();
         let mut area = ui.area;
         let has_pages = !self.sizes.is_empty();
         let cur = self.current_page(area);
-        let pressed = ui.toolbar(
-            &mut area,
-            &[
-                ("<", has_pages && cur > 0),
-                (">", has_pages && cur + 1 < self.sizes.len()),
-                ("-", has_pages),
-                ("+", has_pages),
-                ("Width", has_pages),
-                ("Page", has_pages),
-                ("100%", has_pages),
-                ("Rotate", has_pages),
-            ],
-        );
+        let pressed = self.draw_toolbar(ui, &mut area, cur);
+
+        let dialog_open = self.dialog.is_some() || self.form.multi_edit.is_some();
+        let held_for_dialog = dialog_open.then(|| ui.hold_event());
+        let (find_changed, find_step, find_close) = self.find.draw_bar(&mut area, ui);
+        if let Some(ev) = held_for_dialog {
+            ui.event = ev;
+        }
+        if find_changed {
+            self.find.restart(self.find.field.text.clone(), self.current_page(area), self.sizes.len());
+            ui.wake_in(0);
+        }
+        if let Some(back) = find_step {
+            self.find.step(back);
+            ui.event = Event::None;
+            ui.wake_in(0);
+        }
+        if find_close {
+            self.find.close_bar();
+            ui.event = Event::None;
+            ui.wake_in(0);
+        }
+
         let foot = area.cut_bottom(FOOT_H);
 
         if self.last_area.w != area.w || self.last_area.h != area.h {
@@ -739,20 +1656,48 @@ impl App for PdfApp {
         }
 
         let need_poll = self.poll_reader(area);
-        let dialog_open = self.dialog.is_some();
+
+        // Do the Save or Print that waited, once all edits have finished applying.
+        if !self.is_applying() && self.dialog.is_none() {
+            if let Some(next) = self.after_apply.take() {
+                match next {
+                    AfterApply::Save(after) => self.start_save(after, ui),
+                    AfterApply::Print => self.start_print(),
+                }
+                ui.wake_in(0);
+            }
+        }
+
+        if self.find.pending_scroll {
+            if let Some((page, pl)) = self.find.current_rect() {
+                self.scroll_place_into_view(page, pl, area);
+                self.find.pending_scroll = false;
+            }
+        }
+        if let Some(foc) = self.form.want_focus_scroll.take() {
+            if let Some(f) = self.looks.get(&foc.page).and_then(|l| l.data.fields.iter().find(|f| f.id == foc.id)) {
+                self.scroll_place_into_view(foc.page, f.place, area);
+            }
+        }
+
         let mut next_wake: Option<u64> = None;
         if !dialog_open {
-            if let Some(btn) = pressed {
-                match btn {
-                    0 => self.go_to_page(cur.saturating_sub(1), area),
-                    1 => self.go_to_page(cur + 1, area),
-                    2 => self.zoom_by(1.0 / STEP, area),
-                    3 => self.zoom_by(STEP, area),
-                    4 => self.set_fit(Fit::Width, area),
-                    5 => self.set_fit(Fit::Page, area),
-                    6 => self.set_fit(Fit::Fixed(1.0_f32.to_bits()), area),
-                    7 => self.rotate(area),
-                    _ => {}
+            if let Some(tool) = pressed {
+                match tool {
+                    Tool::Prev => self.go_to_page(cur.saturating_sub(1), area),
+                    Tool::Next => self.go_to_page(cur + 1, area),
+                    Tool::ZoomOut => self.zoom_by(1.0 / STEP, area),
+                    Tool::ZoomIn => self.zoom_by(STEP, area),
+                    Tool::Find => {
+                        self.find.open_bar(self.current_page(area), self.sizes.len());
+                        self.form.blur(true);
+                    }
+                    Tool::Save => self.request_save(AfterSave::Stay, ui),
+                    Tool::Print => self.request_print(),
+                    Tool::Width => self.set_fit(Fit::Width, area),
+                    Tool::Page => self.set_fit(Fit::Page, area),
+                    Tool::Hundred => self.set_fit(Fit::Fixed(1.0_f32.to_bits()), area),
+                    Tool::Rotate => self.rotate(area),
                 }
                 ui.wake_in(0);
             }
@@ -760,9 +1705,32 @@ impl App for PdfApp {
                 self.dialog = Some(Dialog::GoTo { field: Field::new(&format!("{}", self.current_page(area) + 1)) });
                 ui.wake_in(0);
             } else {
-                self.handle_input(ui, area);
+                self.handle_mouse(ui, area);
+                self.handle_keys(ui, area);
             }
-            next_wake = self.request_needed(area);
+            // Auto-scroll when dragging a text selection past the top or bottom edge.
+            if self.selection.dragging {
+                if let Some((mx, my)) = self.mouse_at {
+                    if my < area.y {
+                        let step = ((area.y - my).max(4) as f64).min(48.0);
+                        self.scroll_y -= step;
+                        self.clamp_scroll(area);
+                        self.extend_selection_at(area, mx, my);
+                        next_wake = Some(40);
+                    } else if my >= area.bottom() {
+                        let step = ((my - area.bottom()).max(4) as f64).min(48.0);
+                        self.scroll_y += step;
+                        self.clamp_scroll(area);
+                        self.extend_selection_at(area, mx, my);
+                        next_wake = Some(40);
+                    }
+                }
+            }
+            let req_wake = self.request_needed(area);
+            next_wake = match (next_wake, req_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
 
         self.draw_pages(ui, area);
@@ -771,13 +1739,27 @@ impl App for PdfApp {
         ui.canvas.fill(foot, t.bar);
         let mut line = foot.inset(4);
         line = Rect::new(line.x + 8, line.y, line.w - 16, line.h);
+        let now = time_ms();
+        if self.foot_note.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.foot_note = None;
+        }
         if !self.sizes.is_empty() {
             let page_now = self.current_page(area) + 1;
             let page_label = format!("Page {page_now} of {}", self.sizes.len());
             let label_w = Font::Ui.width(&page_label) + 4;
             self.foot_page_rect = Rect::new(line.x, foot.y, label_w, foot.h);
             let percent = (self.scale * 100.0 + 0.5) as i32;
-            let text = format!("{page_label}   {percent}%");
+            let extra = if let Some((note, _)) = &self.foot_note {
+                format!("   {note}")
+            } else if let Some(link) = &self.hover_link {
+                match &link.to {
+                    Target::Web(u) => format!("   {u}"),
+                    Target::Page { page, .. } => format!("   Page {}", page + 1),
+                }
+            } else {
+                String::new()
+            };
+            let text = format!("{page_label}   {percent}%{extra}");
             ui.canvas.label(line, &text, Font::Ui, t.muted);
         } else {
             self.foot_page_rect = Rect::default();
@@ -786,13 +1768,25 @@ impl App for PdfApp {
             }
         }
 
-        if dialog_open {
+        // Check `self.dialog` before `multi_edit` so UnsavedClose can sit on top without discarding typed text.
+        if self.dialog.is_some() {
             self.handle_dialog(ui, area);
+        } else if self.form.multi_edit.is_some() {
+            if self.form.draw_multi_dialog(ui) == MultiAction::Save {
+                self.request_save(AfterSave::Stay, ui);
+                ui.wake_in(0);
+            }
         }
 
         if !self.path.is_empty() {
-            ui.set_title(file_name(&self.path));
+            let title = if self.form.has_unsaved_work(self.reloading) {
+                format!("{} \u{2022}", file_name(&self.path))
+            } else {
+                String::from(file_name(&self.path))
+            };
+            ui.set_title(&title);
         }
+
         if loaded {
             ui.wake_in(0);
         } else if self.loading.is_some() || need_poll || self.reader.as_ref().is_some_and(Reader::is_busy) {
