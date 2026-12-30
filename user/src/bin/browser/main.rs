@@ -26,17 +26,17 @@ use keep::Doing;
 use letters::Letters;
 use live::{After, Live};
 use media::Media;
-use own::{Find, Offered, Selection, NARROW, OWN};
+use own::{Find, Offered, OwnKind, PageError, Selection, NARROW, OWN};
 use page::{escape, Entries, Need, Picture, Source, View};
 use vayra_user::gfx::theme::THEMES;
-use vayra_user::gfx::{Canvas, Font, Rect, WHITE};
+use vayra_user::gfx::{mix, Canvas, Font, Rect, WHITE};
 use new_os_hal::cookies::{self, From, Jar};
 use new_os_hal::saved::{self, Bookmarks, Passwords};
 use vayra_user::files::Chosen;
 use vayra_user::http::{Extras, Form, Save, Url};
 use vayra_web::policy::{Kind, Policy};
 use vayra_user::load::{self, Loaded};
-use vayra_user::ui::{self, key, App, Event, Field, Key, Ui};
+use vayra_user::ui::{self, key, App, Event, Field, Key, MenuItem, Ui};
 use vayra_user::windows::{ALT, CTRL, SHIFT};
 use vayra_user::*;
 use vayra_script::codes::{ask, tell};
@@ -69,19 +69,9 @@ const MOVES_MS: u64 = 50;
 /// Movement of the mouse that is not a click any more.
 const SLOP: i32 = 6;
 
-/// The page on which the user can begin.
-const START: &str = "<title>Browser</title><style>body{max-width:560px;margin:60px auto;padding:0 20px;text-align:center;color:#334155}
-h1{color:#0d9488;margin-bottom:4px}p{line-height:1.5}</style><h1>Browser</h1>
-<p>Type an address or words to search for at the top.</p>
-<p><a href='https://en.wikipedia.org/'>Wikipedia</a> &middot; <a href='https://html.duckduckgo.com/html/'>Search</a>
-&middot; <a href='https://news.ycombinator.com/'>Hacker News</a> &middot; <a href='https://www.gutenberg.org/'>Free books</a></p>
-";
-/// A link that only works on that page.
-const FORGET: &str = "vayra:forget";
+/// File holding saved cookies inside the Browser's private folder.
 const COOKIES: &str = "cookies";
-/// Changes whether pages may run scripts.
-const SCRIPTS: &str = "vayra:scripts";
-/// A file with this name says that they may not.
+/// A file with this name says that pages may not run scripts.
 const NO_SCRIPTS: &str = "no-scripts";
 /// A folder with what scripts keep, a file for each site.
 const STORE: &str = "storage";
@@ -108,8 +98,12 @@ enum Focus {
     Field(usize),
     /// The page in the element with this number.
     Frame(u32),
-    /// The row for finding text.
+    /// The floating card for finding text.
     Find,
+    /// The search field on the start page.
+    StartSearch,
+    /// The filter search field on Bookmarks, History or Passwords.
+    OwnSearch,
 }
 
 /// A download.
@@ -314,6 +308,12 @@ struct Tab {
     hidden_at: u64,
     /// The next link that is followed gets a tab of its own.
     apart: bool,
+    /// Native error details when the current top-level page failed to open.
+    error: Option<PageError>,
+    /// Scroll offset for built-in Browser pages.
+    own_scroll: i32,
+    /// Largest count of simultaneous/queued requests during this load (for progress).
+    load_peak: usize,
 }
 
 impl Tab {
@@ -354,6 +354,9 @@ impl Tab {
             asleep: false,
             hidden_at: time_ms(),
             apart: false,
+            error: None,
+            own_scroll: 0,
+            load_peak: 0,
         }
     }
 
@@ -367,6 +370,17 @@ impl Tab {
 
     fn is_busy(&self) -> bool {
         !self.loading.is_empty() || !self.waiting.is_empty()
+    }
+
+    /// Ends the scripts of the page and of those in it. What they stored is not saved.
+    /// Returns whether there were any.
+    pub fn forget_scripts(&mut self) -> bool {
+        let mut any = self.frames.iter_mut().fold(false, |any, f| f.forget_scripts() | any);
+        if let Some(live) = self.live.take() {
+            live.end();
+            any = true;
+        }
+        any
     }
 
     /// Whether nothing is lost if the page is loaded again later.
@@ -432,6 +446,13 @@ struct Browser {
     find: Option<Find>,
     downloads: Vec<Download>,
     asks_to_close: bool,
+    asks_clear_history: bool,
+    start_search: Field,
+    own_search: Field,
+    /// The history, read when one of our pages shows it; `None` once it has changed.
+    visits: Option<Vec<new_os_hal::saved::Visited>>,
+    more_open: bool,
+    downloads_open: bool,
     /// The tabs of this window come back the next time, and when they are to be saved.
     owns_session: bool,
     session_due: Option<u64>,
@@ -449,7 +470,7 @@ fn main(_: u64) -> u32 {
     let scripts = files::stat(&own_file(NO_SCRIPTS)).is_err();
     let mut app = Browser {
         letters,
-        tab: Tab::new(start_page(&jar, scripts)),
+        tab: Tab::empty(),
         around: Vec::new(),
         wishes: Vec::new(),
         tabs: Vec::from([Tab::empty()]),
@@ -465,6 +486,12 @@ fn main(_: u64) -> u32 {
         find: None,
         downloads: Vec::new(),
         asks_to_close: false,
+        asks_clear_history: false,
+        start_search: Field::default(),
+        own_search: Field::default(),
+        visits: None,
+        more_open: false,
+        downloads_open: false,
         owns_session: false,
         session_due: None,
         visited: String::new(),
@@ -503,25 +530,6 @@ const NEXT_TAB: char = '\u{c}';
 const SLEPT: &str = "slept ";
 /// Follows if the tabs of the window are kept for the next time.
 const OWNER: &str = "owner ";
-
-/// The page on which the user can begin.
-fn start_page(jar: &Jar, scripts: bool) -> View {
-    let mut text = String::from(START);
-    let marked = keep::bookmarks().0;
-    for b in marked.iter().rev().take(6) {
-        text += &format!("<p><a href=\"{}\">{}</a></p>", escape(&b.address), escape(if b.title.is_empty() { &b.address } else { &b.title }));
-    }
-    text += &format!("<p><a href='{}'>Bookmarks</a> &middot; <a href='{}'>History</a> &middot; <a href='{}'>Passwords</a></p>", own::BOOKMARKS, own::HISTORY, own::PASSWORDS);
-    let sites = jar.sites(unix_time());
-    if !sites.is_empty() {
-        let names: Vec<String> = sites.iter().take(20).map(|s| escape(s)).collect();
-        let more = if sites.len() > 20 { format!(" and {} more", sites.len() - 20) } else { String::new() };
-        text += &format!("<p><small>These sites can know you again: {}{more}.<br><a href='{FORGET}'>Log out everywhere</a></small></p>", names.join(", "));
-    }
-    let (now, other) = if scripts { ("Pages may run scripts.", "Do not run scripts") } else { ("Pages may not run scripts. Many then work only in part.", "Run scripts") };
-    text += &format!("<p><small>{now}<br><a href='{SCRIPTS}'>{other}</a></small></p>");
-    View::new(None, text.as_bytes(), "text/html")
-}
 
 /// In the folder that only the Browser can use.
 fn own_file(name: &str) -> String {
@@ -580,9 +588,10 @@ impl Browser {
         }
     }
 
-    /// The page on which the user can begin.
-    fn start(&self) -> View {
-        start_page(&self.jar, self.scripts)
+    /// Replaces the current tab view with the native start page.
+    fn show_start(&mut self) {
+        load_cookies(&mut self.jar);
+        self.show(View::new(None, b"", "text/html"), String::new());
     }
 
     fn stop(&mut self) {
@@ -590,6 +599,7 @@ impl Browser {
             let _ = kill(pid);
         }
         self.tab.waiting.clear();
+        self.tab.load_peak = 0;
         (self.tab.sheets, self.tab.styles_until) = (0, None);
     }
 
@@ -631,10 +641,7 @@ impl Browser {
             return None;
         }
         let here = self.now;
-        self.tabs.push(match address {
-            None => Tab::new(self.start()),
-            Some(_) => Tab::empty(),
-        });
+        self.tabs.push(Tab::empty());
         let new = self.tabs.len() - 1;
         if let Some((from, address)) = address {
             self.turn_to(new);
@@ -762,7 +769,7 @@ impl Browser {
         self.now = 0;
         self.tab = core::mem::replace(&mut self.tabs[0], Tab::empty());
         if crashed {
-            self.tabs.push(Tab::new(self.start()));
+            self.tabs.push(Tab::empty());
             self.look_at(self.tabs.len() - 1);
             self.tab.status = "The Browser stopped working. The other tabs are loaded when you look at them".into();
             return;
@@ -792,15 +799,16 @@ impl Browser {
             return self.show(View::new(None, b"", "text/html"), String::new());
         }
         if address.is_empty() {
-            load_cookies(&mut self.jar);
-            return self.show(self.start(), String::new());
+            return self.show_start();
         }
         // Only for the user: other pages get here with their own address.
-        if let Some(page) = own::page(address).filter(|_| from.is_none() && !self.is_framed()) {
-            return self.show(page, address.into());
+        if own::kind_of(address).is_some() && from.is_none() && !self.is_framed() {
+            self.find = None;
+            return self.show(View::new(None, b"", "text/html"), address.into());
         }
         self.tab.address = Field::new(&self.tab.history[self.tab.at].address);
         self.tab.pending = address.into();
+        self.tab.load_peak = 1;
         let (plain, part) = address.split_once('#').unwrap_or((address, ""));
         let Some(url) = Url::parse(&vayra_web::encode_address(plain)) else {
             return self.fail(None, address, "this is not an address that can be opened");
@@ -867,8 +875,11 @@ impl Browser {
                 }
             }
         }
+        let active = self.tab.loading.len() + self.tab.waiting.len();
+        self.tab.load_peak = self.tab.load_peak.max(active);
         if self.tab.loading.is_empty() && self.tab.waiting.is_empty() && self.tab.status.starts_with("Loading") {
             self.tab.status.clear();
+            self.tab.load_peak = 0;
         }
     }
 
@@ -877,24 +888,24 @@ impl Browser {
             let text = format!("<body style='color:#64748b;font-size:14px'>{}", escape(why));
             return self.show(View::new(None, text.as_bytes(), "text/html"), address.into());
         }
-        let shown = escape(address);
-        let mut text = format!(
-            "<title>Not opened</title><style>body{{max-width:560px;margin:60px auto;padding:0 20px;color:#334155}}h1{{font-size:24px}}p{{line-height:1.5}}</style>\
-             <h1>This page could not be opened</h1><p>{}</p><p><code>{shown}</code></p>",
-            escape(why)
-        );
-        if let Some(plain) = url.as_ref().filter(|u| u.secure && u.port == 443) {
-            text += &format!(
-                "<p><a href='http://{}{}'>Try without encryption</a><br><small>Others could then read and change what you see and send.</small></p>",
-                plain.host,
-                escape(&plain.path).replace('\'', "%27")
-            );
-        }
-        self.show(View::new(None, text.as_bytes(), "text/html"), address.into());
+        let plain_fallback = url
+            .as_ref()
+            .filter(|u| u.secure && u.port == 443)
+            .map(|plain| format!("http://{}{}", plain.host, plain.path));
+        self.show(View::new(None, b"", "text/html"), address.into());
+        self.tab.title = own::title_of_kind(OwnKind::Error).into();
+        self.tab.error = Some(PageError {
+            address: address.into(),
+            why: why.into(),
+            plain_fallback,
+        });
+        self.find = None;
     }
 
     /// Replaces the page.
     fn show(&mut self, view: View, address: String) {
+        self.visits = None; // Another window may have added to it.
+        let prev_address = self.tab.history.get(self.tab.at).map(|v| v.address.clone()).unwrap_or_default();
         if let Some(old) = self.tab.history.get_mut(self.tab.at) {
             old.scroll = self.tab.scroll.1;
         }
@@ -919,7 +930,16 @@ impl Browser {
             }
         }
         self.tab.address = Field::new(&address);
-        self.tab.title = title_of(&view);
+        self.tab.title = match own::kind_of(&address).filter(|_| !self.is_framed() && view.url.is_none()) {
+            Some(kind) => own::title_of_kind(kind).into(),
+            None => title_of(&view),
+        };
+        if prev_address != address && !self.is_framed() {
+            self.own_search = Field::default();
+        }
+        self.tab.error = None;
+        self.tab.own_scroll = 0;
+        self.tab.pending.clear();
         self.tab.view = view;
         self.tab.unique = false;
         (self.tab.held, self.tab.selected, self.tab.choosing) = (None, None, None);
@@ -945,6 +965,7 @@ impl Browser {
         if *address != self.visited {
             self.visited = address.clone();
             keep::add_visit(address, &self.tab.view.doc.title());
+            self.visits = None;
         }
     }
 
@@ -1172,26 +1193,9 @@ impl Browser {
             };
         }
         let address = doc.attr(node, "href").unwrap_or("").trim().to_string();
-        // Only the page that the Browser made itself has neither of these addresses.
-        let own = self.is_own();
-        if own && self.follow_own(&address) {
+        // Built-in pages handle their own clicks and never follow HTML links.
+        if self.is_own() {
             return;
-        }
-        if own && (address == FORGET || address == SCRIPTS) {
-            let result = if address == FORGET {
-                self.jar = Jar::default();
-                let folder = own_file(STORE);
-                let rest = if files::stat(&folder).is_ok() { trees::remove(&folder) } else { Ok(()) };
-                trees::save(&cookie_file(), b"").and(rest)
-            } else {
-                self.scripts = !self.scripts;
-                let file = own_file(NO_SCRIPTS);
-                if self.scripts { trees::remove(&file) } else { trees::save(&file, b"") }
-            };
-            if let Err(e) = result {
-                self.tab.status = e;
-            }
-            return self.show(self.start(), String::new());
         }
         if let Some(part) = address.strip_prefix('#').filter(|_| !self.tab.apart) {
             self.tab.target = Some(part.into());
@@ -1652,96 +1656,321 @@ impl Browser {
 
     // Drawing.
 
-    fn bar(&mut self, ui: &mut Ui, bar: Rect) {
+    /// Returns the Downloads button rect when visible so its popover can anchor to it.
+    fn bar(&mut self, ui: &mut Ui, bar: Rect) -> Option<Rect> {
+        const BTN: i32 = 32;
+        const PAD: i32 = 8;
+        const GAP: i32 = 4;
         let t = ui.theme;
         ui.canvas.fill(bar, t.window);
-        ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.border);
-        let narrow = bar.w < 560;
-        let busy = !self.tab.loading.is_empty();
-        let labels = if narrow { ["<", ">", if busy { "x" } else { "R" }] } else { ["Back", "Forward", if busy { "Stop" } else { "Reload" }] };
-        let enabled = [self.tab.at > 0, self.tab.at + 1 < self.tab.history.len(), true];
-        let mut x = bar.x + 8;
-        let mut pressed = None;
-        for (i, label) in labels.into_iter().enumerate() {
-            // "Stop" takes the place of "Reload".
-            let widest = if i == 2 && !narrow { "Reload" } else { label };
-            let w = Font::Ui.width(widest) + if narrow { 18 } else { 20 };
-            if ui.button(Rect::new(x, bar.y + 8, w, 30), label, enabled[i]) {
-                pressed = Some(i);
-            }
-            x += w + 6;
+        ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.line);
+
+        let y = bar.y + (bar.h - BTN) / 2;
+        let compact = bar.w < 420;
+        let busy = !self.tab.loading.is_empty() || !self.tab.waiting.is_empty();
+
+        // Left navigation buttons.
+        let back_r = Rect::new(bar.x + PAD, y, BTN, BTN);
+        let fwd_r = Rect::new(back_r.right() + GAP, y, BTN, BTN);
+        if ui.icon_button(back_r, "chevron-left", "Back  Alt+Left", self.tab.at > 0, false) {
+            self.back();
         }
-        match pressed {
-            Some(0) => self.back(),
-            Some(1) => self.go(self.tab.at + 1),
-            Some(_) if busy => {
+        if ui.icon_button(fwd_r, "chevron-right", "Forward  Alt+Right", self.tab.at + 1 < self.tab.history.len(), false) {
+            self.go(self.tab.at + 1);
+        }
+        let left_end = fwd_r.right() + PAD;
+
+        // Right action buttons; on narrow windows they move into the More menu.
+        let mut rx = bar.right() - PAD;
+        rx -= BTN;
+        let more_r = Rect::new(rx, y, BTN, BTN);
+        if ui.icon_button(more_r, "more", "More", true, self.more_open) {
+            self.more_open = !self.more_open;
+            if self.more_open {
+                self.downloads_open = false;
+            }
+        }
+        let mut downloads_anchor = None;
+        if !compact {
+            rx -= GAP + BTN;
+            let new_r = Rect::new(rx, y, BTN, BTN);
+            if ui.icon_button(new_r, "plus", "New tab  Ctrl+T", self.tabs.len() < MAX_TABS, false) {
+                self.wanted = self.new_tab(None);
+            }
+            if !self.downloads.is_empty() {
+                rx -= GAP + BTN;
+                let dl_r = Rect::new(rx, y, BTN, BTN);
+                let running: Vec<&Download> = self.downloads.iter().filter(|d| d.runs()).collect();
+                let tip = match running.len() {
+                    0 => String::from("Downloads"),
+                    1 => String::from("Downloads (1 running)"),
+                    n => format!("Downloads ({n} running)"),
+                };
+                if ui.icon_button(dl_r, "arrow-down", &tip, true, self.downloads_open) {
+                    self.downloads_open = !self.downloads_open;
+                    if self.downloads_open {
+                        self.more_open = false;
+                    }
+                }
+                if !running.is_empty() {
+                    let known: Vec<i32> = running.iter().filter_map(|d| d.percent()).collect();
+                    let pct = if known.is_empty() {
+                        35
+                    } else {
+                        known.iter().sum::<i32>() / known.len() as i32
+                    };
+                    let track = Rect::new(dl_r.x + 6, dl_r.bottom() - 5, dl_r.w - 12, 2);
+                    ui.canvas.round(track, 1, t.line);
+                    let w = (track.w * pct.clamp(10, 100) / 100).max(4).min(track.w);
+                    ui.canvas.round(Rect::new(track.x, track.y, w, 2), 1, t.accent);
+                }
+                downloads_anchor = Some(dl_r);
+            }
+            rx -= GAP + BTN;
+            let star_r = Rect::new(rx, y, BTN, BTN);
+            let marked = self.is_marked();
+            let star_icon = if marked { "star-full" } else { "star" };
+            let star_tip = if marked { "Remove bookmark  Ctrl+D" } else { "Bookmark page  Ctrl+D" };
+            if ui.icon_button(star_r, star_icon, star_tip, self.tab.view.url.is_some(), marked) {
+                self.toggle_mark();
+            }
+        }
+        let right_start = rx - PAD;
+
+        // Centered round address field with connection symbol and inline reload/stop button.
+        let avail = (right_start - left_end).max(48);
+        let pill_w = avail.min(680);
+        let pill_x = left_end + (avail - pill_w) / 2;
+        let pill = Rect::new(pill_x, y, pill_w, BTN);
+        let radius = pill.h / 2;
+        let reload_r = Rect::new(pill.right() - 29, pill.y + 3, 26, 26);
+
+        let focused = self.tab.focus == Focus::Address;
+        let pill_over = ui.is_over(pill);
+        let fill = if focused {
+            if t.is_light() { t.window } else { t.raised }
+        } else if pill_over {
+            t.hover
+        } else {
+            t.card
+        };
+        ui.canvas.round(pill, radius, fill);
+        if focused {
+            ui.canvas.outline(pill.inset(-1), radius + 1, mix(t.accent, t.window, 140));
+            ui.canvas.outline(pill, radius, t.accent);
+        } else {
+            ui.canvas.outline(pill, radius, t.line);
+        }
+
+        // Handle reload/stop before checking pill clicks so it never focuses the field instead.
+        let reload_pressed = if busy {
+            ui.icon_button(reload_r, "close", "Stop", true, false)
+        } else {
+            ui.icon_button(reload_r, "refresh", "Reload  Ctrl+R", true, false)
+        };
+        if reload_pressed {
+            if busy {
                 self.stop();
                 self.tab.status = "Stopped".into();
+            } else {
+                self.reload();
             }
-            Some(_) => self.reload(),
-            None => {}
-        }
-        let insecure = self.tab.view.url.as_ref().is_some_and(|u| !u.secure);
-        if insecure {
-            let label = "Not secure";
-            let w = Font::Ui.width(label) + 16;
-            let r = Rect::new(x, bar.y + 8, w, 30);
-            ui.canvas.round(r, 7, 0xDC_2626);
-            ui.canvas.centered(r, label, Font::Ui, WHITE);
-            x += w + 6;
-        }
-        if ui.button(Rect::new(bar.right() - 38, bar.y + 8, 30, 30), "+", self.tabs.len() < MAX_TABS) {
-            self.wanted = self.new_tab(None);
-        }
-        let marked = self.is_marked();
-        if ui.button(Rect::new(bar.right() - 74, bar.y + 8, 30, 30), if marked { "\u{2605}" } else { "\u{2606}" }, self.tab.view.url.is_some()) {
-            self.toggle_mark();
-        }
-        let r = Rect::new(x, bar.y + 8, bar.right() - x - 80, 30);
-        if ui.pressed(r).is_some() {
+        } else if !focused && ui.pressed(pill).is_some() {
             self.tab.focus = Focus::Address;
             self.tab.address = Field::new(&self.tab.address.text);
         }
-        if self.tab.focus != Focus::Address {
-            // The start of the address says most: whose page it is.
-            ui.canvas.round(r, 6, t.sidebar);
-            ui.canvas.outline(r, 6, t.border);
-            ui.canvas.label(r.inset(8), &self.tab.address.text, Font::Ui, t.text);
-        } else if ui.key().is_some_and(|k| k.code == key::ESC) {
-            self.tab.address = Field::new(&self.tab.history[self.tab.at].address);
-            self.tab.focus = Focus::Page;
-        } else if ui.field(r, &mut self.tab.address) {
-            let text = self.tab.address.text.clone();
-            self.enter(&text);
+
+        let (conn_icon, conn_color, display, is_hint) = self.address_display(t);
+        if focused {
+            let icon_r = Rect::new(pill.x + 11, pill.y + (pill.h - 14) / 2, 14, 14);
+            ui.canvas.symbol(icon_r, conn_icon, conn_color, conn_color);
+            let field_r = Rect::new(pill.x + 31, pill.y, (reload_r.x - pill.x - 35).max(8), pill.h);
+            if ui.key().is_some_and(|k| k.code == key::ESC) {
+                self.tab.address = Field::new(&self.tab.history[self.tab.at].address);
+                self.tab.focus = Focus::Page;
+                ui.hold_event();
+            } else if ui.field_bare(field_r, &mut self.tab.address) {
+                let text = self.tab.address.text.clone();
+                self.enter(&text);
+            }
+        } else {
+            let room = Rect::new(pill.x + 12, pill.y, (reload_r.x - pill.x - 16).max(0), pill.h);
+            let icon_s = 14;
+            let gap = 6;
+            let text_w = Font::Ui.width(&display);
+            let group_w = (icon_s + gap + text_w).min(room.w);
+            let start_x = room.x + (room.w - group_w) / 2;
+            let icon_r = Rect::new(start_x, room.y + (room.h - icon_s) / 2, icon_s, icon_s);
+            ui.canvas.symbol(icon_r, conn_icon, conn_color, conn_color);
+            let text_r = Rect::new(icon_r.right() + gap, room.y, (room.right() - icon_r.right() - gap).max(0), room.h);
+            ui.canvas.label(text_r, &display, Font::Ui, if is_hint { t.muted } else { t.text });
+        }
+
+        // Thin progress line at the bottom edge of the bar while loading.
+        if busy {
+            let pct = if !self.tab.pending.is_empty() {
+                20
+            } else {
+                let left = self.tab.loading.len() + self.tab.waiting.len();
+                let total = self.tab.load_peak.max(left).max(1);
+                let done = total.saturating_sub(left);
+                (25 + done * 70 / total).clamp(25, 95) as i32
+            };
+            let w = (bar.w * pct / 100).max(8).min(bar.w);
+            ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 2, w, 2), t.accent);
+        }
+        downloads_anchor
+    }
+
+    fn address_display(&self, t: &vayra_user::gfx::theme::Theme) -> (&'static str, u32, String, bool) {
+        let warn = if t.is_light() { 0xDC_2626 } else { 0xF8_7171 };
+        if let Some(u) = &self.tab.view.url {
+            let shown = self.tab.address.text
+                .strip_prefix("https://")
+                .or_else(|| self.tab.address.text.strip_prefix("http://"))
+                .unwrap_or(&self.tab.address.text);
+            let cleaned = own::clean_text(shown, 200);
+            if u.secure {
+                ("lock", t.green, cleaned, false)
+            } else {
+                ("warning", warn, format!("Not secure  \u{2013}  {cleaned}"), false)
+            }
+        } else {
+            match self.own_kind() {
+                Some(OwnKind::Bookmarks) => ("star", t.muted, String::from("Bookmarks"), false),
+                Some(OwnKind::History) => ("clock", t.muted, String::from("History"), false),
+                Some(OwnKind::Passwords) => ("lock", t.muted, String::from("Passwords"), false),
+                Some(OwnKind::Downloads) => ("arrow-down", t.muted, String::from("Downloads"), false),
+                Some(OwnKind::Error) => ("warning", warn, own::clean_text(&self.tab.address.text, 200), false),
+                _ => ("search", t.muted, String::from("Search or enter website"), true),
+            }
         }
     }
 
-    /// The row of tabs.
+    /// Popup menu opened by the toolbar's More button.
+    fn more_menu(&mut self, ui: &mut Ui, anchor: (i32, i32)) {
+        if !self.more_open {
+            return;
+        }
+        let marked = self.is_marked();
+        let busy = !self.tab.loading.is_empty() || !self.tab.waiting.is_empty();
+        let has_cookies = !self.jar.sites(unix_time()).is_empty();
+        let items = [
+            MenuItem { label: "New tab  Ctrl+T", icon: Some("plus"), enabled: self.tabs.len() < MAX_TABS, checked: false, line: false },
+            MenuItem {
+                label: if marked { "Remove bookmark  Ctrl+D" } else { "Bookmark page  Ctrl+D" },
+                icon: Some(if marked { "star-full" } else { "star" }),
+                enabled: self.tab.view.url.is_some(),
+                checked: marked,
+                line: false,
+            },
+            MenuItem { label: "Bookmarks", icon: Some("star"), enabled: true, checked: false, line: true },
+            MenuItem { label: "History  Ctrl+H", icon: Some("clock"), enabled: true, checked: false, line: false },
+            MenuItem { label: "Passwords", icon: Some("lock"), enabled: true, checked: false, line: false },
+            MenuItem { label: "Downloads", icon: Some("arrow-down"), enabled: true, checked: false, line: false },
+            MenuItem { label: "Find in page  Ctrl+F", icon: Some("search"), enabled: self.own_kind().is_none(), checked: false, line: true },
+            MenuItem {
+                label: if busy { "Stop" } else { "Reload  Ctrl+R" },
+                icon: Some(if busy { "close" } else { "refresh" }),
+                enabled: true,
+                checked: false,
+                line: false,
+            },
+            MenuItem { label: "Reopen closed tab  Ctrl+Shift+T", icon: Some("undo"), enabled: !self.closed.is_empty(), checked: false, line: true },
+            MenuItem { label: "Allow scripts", icon: Some("shield"), enabled: true, checked: self.scripts, line: true },
+            MenuItem { label: "Clear site cookies", icon: Some("trash"), enabled: has_cookies, checked: false, line: false },
+        ];
+        if let Some(pick) = ui.menu(anchor, &items) {
+            self.more_open = false;
+            match pick {
+                Some(0) => self.wanted = self.new_tab(None),
+                Some(1) => self.toggle_mark(),
+                Some(2) => self.open(own::BOOKMARKS, How::New),
+                Some(3) => self.open(own::HISTORY, How::New),
+                Some(4) => self.open(own::PASSWORDS, How::New),
+                Some(5) => self.open(own::DOWNLOADS_PAGE, How::New),
+                Some(6) => self.open_find(),
+                Some(7) if busy => {
+                    self.stop();
+                    self.tab.status = "Stopped".into();
+                }
+                Some(7) => self.reload(),
+                Some(8) => self.reopen(),
+                Some(9) => self.toggle_scripts(),
+                Some(10) => self.clear_cookies(),
+                _ => {}
+            }
+        }
+    }
+
+    /// The row of tabs in the shared style, with drag-to-reorder and site badges.
     fn tab_row(&mut self, ui: &mut Ui, row: Rect) {
         let t = ui.theme;
         ui.canvas.fill(row, t.sidebar);
-        ui.canvas.fill(Rect::new(row.x, row.bottom() - 1, row.w, 1), t.border);
-        let w = ((row.w - 8) / self.tabs.len() as i32).min(200);
+        ui.canvas.fill(Rect::new(row.x, row.bottom() - 1, row.w, 1), t.line);
+        let count = self.tabs.len().max(1) as i32;
+        let w = ((row.w - 8) / count).min(200).max(28);
         let (mut shown, mut closed) = (None, None);
+        let mut prev_plain = false;
         for i in 0..self.tabs.len() {
-            let tab = if i == self.now { &self.tab } else { &self.tabs[i] };
-            let r = Rect::new(row.x + 4 + i as i32 * w, row.y + 4, w - 4, row.h - 4);
-            if i == self.now {
-                ui.canvas.round(Rect::new(r.x, r.y, r.w, r.h + 6).intersect(row), 7, t.window);
+            let is_now = i == self.now;
+            let tab = if is_now { &self.tab } else { &self.tabs[i] };
+            let r = Rect::new(row.x + 4 + i as i32 * w, row.y + 4, (w - 4).max(20), row.h - 8);
+            let over = ui.is_over(r);
+            if is_now {
+                ui.canvas.shadow(r, 8, 3, 24);
+                ui.canvas.round(r, 8, t.raised);
+                ui.canvas.outline(r, 8, t.line);
+            } else {
+                if prev_plain && !over {
+                    ui.canvas.fill(Rect::new(r.x - 2, r.y + 5, 1, (r.h - 10).max(0)), t.line);
+                }
+                if over {
+                    ui.canvas.round(r, 8, t.hover);
+                }
             }
-            // Without room for more, the button is only on the tab that is shown.
-            let has_button = w >= 90 || i == self.now && w >= 40;
-            let button = Rect::new(r.right() - 24, r.y + 4, 20, 20);
-            let color = if tab.asleep { t.muted } else { t.text };
-            let room = Rect::new(r.x + 8, r.y, r.w - if has_button { 34 } else { 10 }, r.h);
-            if room.w >= 14 {
-                let title = if tab.is_busy() && !tab.pending.is_empty() && tab.view.url.is_none() { "Loading ..." } else { &tab.title };
-                ui.canvas.label(room, title, Font::Ui, color);
+            prev_plain = !is_now && !over;
+
+            let can_close = self.tabs.len() > 1 && (r.w > 64 || is_now);
+            let show_close = can_close && (is_now || over);
+            let cross = Rect::new(r.right() - 22, r.y + (r.h - 18) / 2, 18, 18);
+
+            let mut text_x = r.x + 10;
+            if r.w >= 54 {
+                let icon_r = Rect::new(r.x + 8, r.y + (r.h - 16) / 2, 16, 16);
+                let addr = &tab.history[tab.at].address;
+                if let Some(kind) = own::kind_of(addr).filter(|_| tab.view.url.is_none() && tab.error.is_none()) {
+                    let sym = match kind {
+                        OwnKind::Bookmarks => "star",
+                        OwnKind::History => "clock",
+                        OwnKind::Passwords => "lock",
+                        OwnKind::Downloads => "arrow-down",
+                        OwnKind::Start | OwnKind::Error => "globe",
+                    };
+                    let col = if is_now { t.accent } else { t.muted };
+                    ui.canvas.symbol(icon_r, sym, col, col);
+                } else if tab.error.is_some() {
+                    let warn = if t.is_light() { 0xDC_2626 } else { 0xF8_7171 };
+                    ui.canvas.symbol(icon_r, "warning", warn, warn);
+                } else {
+                    own::draw_site_tile(ui, icon_r, 4, &tab.title, addr, Font::Small);
+                }
+                text_x = icon_r.right() + 6;
             }
-            if has_button {
-                ui.canvas.centered(button, "x", Font::Ui, t.muted);
+            let right_pad = if can_close { 26 } else { 8 };
+            let room = (r.right() - right_pad - text_x).max(0);
+            if room >= 10 {
+                let title = if tab.is_busy() && !tab.pending.is_empty() && tab.view.url.is_none() {
+                    "Loading ..."
+                } else {
+                    &tab.title
+                };
+                let color = if tab.asleep { t.muted } else if is_now || over { t.text } else { t.muted };
+                ui.canvas.label(Rect::new(text_x, r.y, room, r.h), title, Font::Ui, color);
             }
-            if has_button && ui.pressed(button).is_some() {
+            if show_close && ui.icon_button(cross, "close", "Close tab  Ctrl+W", true, false) {
+                closed = Some(i);
+            } else if can_close && ui.pressed(cross).is_some() {
                 closed = Some(i);
             } else if ui.pressed(r).is_some() {
                 shown = Some(i);
@@ -2394,6 +2623,7 @@ impl Browser {
                 if self.around.is_empty() {
                     self.visited = first.into();
                     keep::add_visit(first, &self.tab.view.doc.title());
+                    self.visits = None;
                     self.tabs_changed();
                 }
                 let Some(live) = &mut self.tab.live else { return };
@@ -2587,7 +2817,10 @@ impl App for Browser {
     }
 
     fn moved(&mut self, _: &mut Ui, at: Option<(i32, i32)>) -> bool {
-        self.moved_in(self.page_area, at.filter(|_| !self.asks_to_close))
+        if self.own_kind().is_some() || self.asks_to_close || self.asks_clear_history || self.more_open {
+            return false;
+        }
+        self.moved_in(self.page_area, at)
     }
 
     fn state(&self) -> Option<Vec<u8>> {
@@ -2637,11 +2870,16 @@ impl App for Browser {
     }
 
     fn frame(&mut self, ui: &mut Ui) {
-        let held = self.asks_to_close.then(|| ui.hold_event());
+        let dialog = self.asks_to_close || self.asks_clear_history;
+        let held = dialog.then(|| ui.hold_event());
         self.draw(ui);
         if let Some(held) = held {
             ui.event = held;
-            self.ask_to_close(ui);
+            if self.asks_to_close {
+                self.ask_to_close(ui);
+            } else if self.asks_clear_history {
+                self.ask_clear_history(ui);
+            }
         }
     }
 }
@@ -2691,6 +2929,10 @@ impl Browser {
         self.grant_wishes();
         self.look_after_tabs(ui);
         self.look_after_session(ui);
+        // Handle the More menu first so its deferred popup catches clicks and keys before anything behind it.
+        let top_y = ui.area.y + if self.tabs.len() > 1 { TABS } else { 0 };
+        self.more_menu(ui, (ui.area.right() - 8, top_y + BAR - 7 + 4));
+
         if let Some(k) = ui.key() {
             let taken = match k.shortcut() {
                 _ if k.ctrl() && k.shift() && matches!(k.code, key::PAGE_UP | key::PAGE_DOWN) => {
@@ -2699,7 +2941,9 @@ impl Browser {
                     true
                 }
                 Some(b'f') => {
-                    self.open_find();
+                    if self.own_kind().is_none() {
+                        self.open_find();
+                    }
                     true
                 }
                 Some(b'd') => {
@@ -2764,19 +3008,35 @@ impl Browser {
             self.tab_row(ui, row);
         }
         let bar = area.cut_top(BAR);
-        self.bar(ui, bar);
-        self.strips(ui, &mut area);
-        self.find_row(ui, &mut area);
-        let status = (!self.tab.status.is_empty()).then(|| area.cut_bottom(26));
+        let downloads_anchor = self.bar(ui, bar);
         self.page_area = area;
-        self.frame_page(ui, area);
-        self.grant_wishes();
-        if self.tab.view.wants_mouse() || !self.tab.frames.is_empty() {
-            ui.follow_mouse();
+
+        self.leave_downloads(ui, area, downloads_anchor);
+        let hold_for_overlay = self.overlay_consumes(ui, area, downloads_anchor);
+        let held = hold_for_overlay.then(|| ui.hold_event());
+        if let Some(kind) = self.own_kind() {
+            self.draw_own_page(ui, area, kind);
+        } else {
+            self.frame_page(ui, area);
+            self.grant_wishes();
+            if self.tab.view.wants_mouse() || !self.tab.frames.is_empty() {
+                ui.follow_mouse();
+            }
         }
-        if let Some(r) = status {
-            ui.canvas.fill(r, ui.theme.sidebar);
-            ui.canvas.label(r.inset(4).moved(8, 0), &self.tab.status, Font::Ui, ui.theme.muted);
+        if let Some(held) = held {
+            ui.event = held;
+        }
+        self.draw_overlays(ui, area, downloads_anchor);
+
+        if !self.tab.status.is_empty() && !self.tab.status.starts_with("Loading ") {
+            let t = ui.theme;
+            let text = own::clean_text(&self.tab.status, 120);
+            let w = (Font::Small.width(&text) + 20).clamp(48, (area.w - 28).max(48));
+            let pill = Rect::new(area.x + 14, area.bottom() - 14 - 28, w, 28);
+            ui.canvas.shadow(pill, 8, 10, 60);
+            ui.canvas.round(pill, 8, t.raised);
+            ui.canvas.outline(pill, 8, t.line);
+            ui.canvas.label(Rect::new(pill.x + 10, pill.y, (pill.w - 20).max(0), pill.h), &text, Font::Small, t.muted);
         }
         if self.tab.view.live {
             self.tab.title = title_of(&self.tab.view); // Scripts may change it.

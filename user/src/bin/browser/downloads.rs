@@ -114,6 +114,27 @@ impl Download {
         }
     }
 
+    /// Bytes written and known total length, if the server reported one.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        self.length.filter(|&l| l > 0).map(|l| (self.written.min(l), l))
+    }
+
+    /// Completion percent from 0 to 100 when total length is known.
+    pub fn percent(&self) -> Option<i32> {
+        let (done, all) = self.progress()?;
+        Some(((done as u128 * 100 / all as u128) as i32).clamp(0, 100))
+    }
+
+    /// Short status line for cards, without repeating the file name.
+    pub fn subtitle(&self) -> String {
+        match (&self.state, self.length) {
+            (State::Running, Some(all)) => format!("{} of {}", ui::size(self.written), ui::size(all)),
+            (State::Running, None) => ui::size(self.written),
+            (State::Done(_), _) => "Saved in Downloads".into(),
+            (State::Failed(why), _) => format!("Not saved: {why}"),
+        }
+    }
+
     /// For the user.
     pub fn describe(&self) -> String {
         match (&self.state, self.length) {

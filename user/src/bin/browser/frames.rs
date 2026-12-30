@@ -79,6 +79,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// See [`Tab::forget_scripts`].
+    pub fn forget_scripts(&mut self) -> bool {
+        self.tab.as_deref_mut().is_some_and(Tab::forget_scripts)
+    }
+
     pub fn end(self) {
         if let Some(tab) = self.tab {
             tab.end();

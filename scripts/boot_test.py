@@ -2430,7 +2430,10 @@ def browser(tmp, start):
         idle()
         yield "a picture", s.see(lambda p: pixel(p, 150, 250) == PINK)
         shown = s.settle("browser-page")
-        yield "warns that it is not encrypted", any(pixel(shown, x, 82) == (0xDC, 0x26, 0x26) for x in range(200, 300))
+        yield "warns that it is not encrypted", any(
+            c[0] > 180 and c[0] > c[1] + 80 and c[0] > c[2] + 80
+            for c in (pixel(shown, x, y) for y in range(83, 100) for x in range(300, 620))
+        )
         s.click(500, 150)
         yield "a link", s.see(lambda p: middle(p) == BLUE, 15)
         s.press("alt", "left")
@@ -2450,7 +2453,7 @@ def browser(tmp, start):
         go(f"{site.plain}/leave")
         s.see(lambda p: middle(p) == GREEN, 15)
         idle()
-        bar = lambda p: [row[3 * 320:3 * 1270] for row in p[76:106]]
+        bar = lambda p: [row[3 * 320:3 * 920] for row in p[76:106]]
         old = bar(s.settle())
         s.click(500, 250)
         s.running("webload")
@@ -2695,7 +2698,8 @@ def web_login(tmp, start):
             s.open("browser")
             s.click(640, 60, times=2)
             s.press("ctrl", "t")
-            s.click(*small_links(s.settle("web-start"))[-2])
+            s.settle("web-start")
+            s.click(900, 618)  # "Log out everywhere" in start page footer
             s.settle("web-forgotten")
             go(s, f"{site.plain}/inside")
             yield "log out everywhere", shows(s, PINK)
@@ -2772,6 +2776,11 @@ def web_scripts(tmp, start):
             go(s, f"{site.plain}/js")
             yield "the page again", shows(s, GREEN)
             yield "it knows what it kept", "visits 2 files" in s.until("[page] end", 60)
+            s.click(1256, 91)  # More
+            s.settle("web-more")
+            s.click(1106, 466)  # Clear site cookies
+            yield "an open page does not bring back what was cleared", "visits 1 files" in s.until("[page] end", 60)
+            shows(s, GREEN)
             s.click(300, 294)
             s.until("[page] endless")
             yield "a stuck script does not hold up a link", shows(s, CYAN)
@@ -2784,7 +2793,8 @@ def web_scripts(tmp, start):
             s.open("browser")
             s.click(640, 60, times=2)
             s.press("ctrl", "t")
-            s.click(*small_links(s.settle("web-start-scripts"))[-1])
+            s.settle("web-start-scripts")
+            s.click(341, 618)  # Scripts toggle in start page footer
             s.settle("web-no-scripts")
             go(s, f"{site.plain}/js")
             yield "scripts switched off", s.see(lambda p: pixel(p, 800, 600) == CYAN, 20) and pixel(s.screenshot(), 1100, 600) == RED
@@ -3749,14 +3759,14 @@ def web_daily_login(tmp, start):
             yield "logged in", d.shows(s, d.BLUE)
             s.settle("daily-offer")
             yield "nothing is saved without asking", "s3" not in s.run(f"cat {d.OWN}/passwords")
-            s.click(1235, 621)
+            s.click(1210, 604)  # Save in bottom-right password offer card
             yield "the password is saved", d.content(s, f"{d.OWN}/passwords", lambda t: f"{site.plain}\tme\ts3 cret" in t)
             d.go(s, "enter")
             d.shows(s, d.GREEN)
             s.settle()
             s.click(100, 174)
             s.settle("daily-fill")
-            s.click(1245, 621)
+            s.click(1106, 604)  # First saved account row in login fill card
             s.settle("daily-filled")
             s.press("ret")
             d.shows(s, d.BLUE)
@@ -3948,7 +3958,7 @@ def web_tabs(tmp, start):
             s.press("ctrl", "2")
             yield "the button closes a tab", shows(s, YELLOW)
             s.settle()
-            s.click(1257, 125)
+            s.click(1220, 125)  # New tab (+) left of More menu button
             s.settle("web-tabs-new")
             s.keyboard(f"{site.plain}/four\n")
             yield "a new tab is ready for an address", shows(s, PINK)
