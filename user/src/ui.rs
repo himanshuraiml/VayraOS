@@ -1056,15 +1056,6 @@ impl Ui {
         chosen
     }
 
-    /// Focuses or clears focus on the [`Ui::search`] field at `r`.
-    pub fn focus_search(&mut self, r: Option<Rect>) {
-        self.search_focus = r;
-    }
-
-    pub fn is_search_focused(&self, r: Rect) -> bool {
-        self.search_focus == Some(r)
-    }
-
     /// A rounded search field with a magnifier icon and a clear button. Returns `true` when
     /// the query changed or Enter was pressed.
     pub fn search(&mut self, r: Rect, field: &mut Field, hint: &str) -> bool {
