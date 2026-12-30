@@ -102,7 +102,7 @@ pub fn report(what: core::fmt::Arguments) {
         "VayraOS has stopped because of a mistake in the system.\n\n\
         What was saved is safe. Hold the power button for ten seconds to turn the computer off,\n\
         then turn it on again. A photo of this page helps to find the mistake:\n\n{what}\n\nVersion {}\n",
-        env!("CARGO_PKG_VERSION")));
+        option_env!("VAYRA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))));
 }
 
 /// Copies one part of the picture to the screen.

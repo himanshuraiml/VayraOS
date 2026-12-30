@@ -67,7 +67,7 @@ VayraOS is actively developed and already boots to a working desktop and phone l
 | **Sutra Link** | Secure pairing, file sharing, shared clipboard, continue-on-other-device | Done |
 | **Browser & Media** | Native web browser, sound, JavaScript support, tabs & sleeping pages | In Progress |
 | **App Ecosystem & Polish** | Richer web parity, better media/script support, mobile UX, multi-language input | Upcoming |
-| **Real Hardware & Product** | Intel/AMD PCs with UEFI, USB stick to try or install, first-start setup (done in QEMU); real laptops, updates, crash reports, app installer (next) | In Progress |
+| **Real Hardware & Product** | Intel/AMD PCs with UEFI, USB stick to try or install, first-start setup, signed updates over the internet (done in QEMU); real laptops, crash reports, app installer (next) | In Progress |
 
 For a more detailed view of what's completed and what's ahead, see [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -113,6 +113,10 @@ Open the image with [balenaEtcher](https://etcher.balena.io), choose the stick, 
 - **Install** asks for a drive, your region and keyboard, your name and a password. It **erases the whole drive**, and only after you type `ERASE`. Installing next to Windows or Linux is planned, but not possible yet.
 
 Take the stick out when VayraOS restarts. If you forget your password, your files cannot be recovered.
+
+### 5. Keep it up to date
+
+*Settings > System > Software Update* looks for a new version once a day and downloads it. It is used after the next restart, and VayraOS never restarts without asking. If a new version does not start, the computer goes back to the one before by itself.
 
 ### Without a spare computer
 

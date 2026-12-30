@@ -339,8 +339,7 @@ fn start_job(
 
 fn run_job(ctx: &Context, job: Job) {
     let result = match job {
-        Job::Auto => do_check_and_maybe_install(ctx, true),
-        Job::Check => do_check_and_maybe_install(ctx, false),
+        Job::Auto | Job::Check => do_check_and_maybe_install(ctx),
         Job::Install => do_install(ctx),
     };
     let mut s = ctx.inner.lock();
@@ -389,16 +388,11 @@ fn run_job(ctx: &Context, job: Job) {
     }
 }
 
-fn do_check_and_maybe_install(ctx: &Context, is_auto: bool) -> Result<(), String> {
+fn do_check_and_maybe_install(ctx: &Context) -> Result<(), String> {
     let st = sys::status()?;
     sync_sys_status(ctx, &st);
     if st.trying {
-        if is_auto {
-            return Err(String::from("trying"));
-        }
-        return Err(String::from(
-            "This system version is still being checked. Try again in a minute.",
-        ));
+        return Err(String::from("trying"));
     }
     if st.state == sys::State::Ready {
         ctx.inner.lock().state.phase = Phase::Ready;
@@ -452,9 +446,7 @@ fn do_install(ctx: &Context) -> Result<(), String> {
     let st = sys::status()?;
     sync_sys_status(ctx, &st);
     if st.trying {
-        return Err(String::from(
-            "This system version is still being checked. Try again in a minute.",
-        ));
+        return Err(String::from("trying"));
     }
     if st.state == sys::State::Ready {
         ctx.inner.lock().state.phase = Phase::Ready;

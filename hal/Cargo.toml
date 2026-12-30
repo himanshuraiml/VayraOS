@@ -1,6 +1,6 @@
 [package]
 name = "new_os_hal"
-version = "0.1.0"
+version = "0.2.0"
 license = "Apache-2.0"
 edition = "2021"
 description = "Hardware Abstraction Layer traits for VayraOS (portable across x86_64 and aarch64)."

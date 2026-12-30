@@ -306,7 +306,7 @@ impl Settings {
             ui.canvas.mark(Rect::new(card.x + 8, card.y + 8, 40, 40), t);
             let words = Rect::new(card.x + 56, card.y + 8, card.w - 60, 20);
             ui.canvas.label(words, "VayraOS", Font::Ui, t.text);
-            ui.canvas.label(words.moved(0, 20), concat!("Version ", env!("CARGO_PKG_VERSION")), Font::Ui, t.muted);
+            ui.canvas.label(words.moved(0, 20), &format!("Version {}", system::RUNNING_VERSION), Font::Ui, t.muted);
             if ui.pressed(card).is_some() && is_seen(card.bottom()) {
                 chosen = Some(Place::About);
             }
@@ -861,7 +861,7 @@ impl Settings {
         let r = p.card(170);
         p.ui.canvas.mark(Rect::new(r.x + r.w / 2 - 44, r.y, 88, 88), t);
         p.ui.canvas.centered(Rect::new(r.x, r.y + 92, r.w, 28), "VayraOS", Font::Title, t.text);
-        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        let version = &format!("Version {}", system::RUNNING_VERSION);
         p.ui.canvas.centered(Rect::new(r.x, r.y + 120, r.w, 22), version, Font::Ui, t.muted);
         let (free, total) = memory();
         p.group(3);

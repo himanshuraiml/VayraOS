@@ -55,6 +55,24 @@ Your files in the emulator are in `vayraos_data.img` (`vayraos_pc.img` for the P
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it fits together, and
 [docs/ROADMAP.md](docs/ROADMAP.md) what is done and what is next.
 
+## Make a release
+
+Only the owner of the signing key can do this: installed systems refuse updates signed by another.
+
+```sh
+scripts/release.py --new-key ~/keys/vayraos.pem    # once; prints the public key. Keep the file secret and backed up
+export VAYRA_UPDATE_KEY=PUBLIC_KEY VAYRA_VERSION=0.2.0 VAYRA_NUMBER=2 VAYRA_WITHOUT="h264 h265"
+scripts/stick.sh release                           # image, licences and checksums in target/publish
+scripts/release.py --key ~/keys/vayraos.pem --kernel target/pc/x86_64-unknown-none/release/new_os_kernel \
+    --number $VAYRA_NUMBER --version $VAYRA_VERSION --notes NOTES.txt \
+    --out-manifest target/publish/vayraos-x86_64.manifest --out-image target/publish/vayraos-x86_64.image
+(cd target/publish && shasum -a 256 vayraos-* THIRD-PARTY-NOTICES.txt > SHA256SUMS)
+```
+
+`VAYRA_NUMBER` must be higher than in every release before. Put all files of `target/publish` into a
+GitHub release with the tag `v0.2.0`. Do not mark it as a pre-release: computers look for the latest
+full release. If the key is lost, installed systems can no longer be updated.
+
 ## Send a change
 
 1. For anything large, open an issue first, so that nobody works in vain.

@@ -55,7 +55,8 @@ use crate::serial::{kprintln, Serial};
 /// `boot`: what the loader passed on. The CPU must be ready for locks and output.
 pub fn kernel_main(boot: usize) -> ! {
     let mut serial = Serial;
-    kprintln!("VayraOS v0.1.0 — Light. Connected. Local-First. ({})", arch::NAME);
+    let version = option_env!("VAYRA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    kprintln!("VayraOS v{version} — Light. Connected. Local-First. ({})", arch::NAME);
     let machine = arch::start_machine(boot);
     let (free, total) = proc::memory();
     kprintln!("[boot] free={} KiB of {} KiB", free / 1024, total / 1024);

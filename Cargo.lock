@@ -793,14 +793,14 @@ version = "0.1.0"
 
 [[package]]
 name = "new_os_hal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "new_os_abi",
 ]
 
 [[package]]
 name = "new_os_kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "new_os_abi",
  "new_os_hal",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "vayra_loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "new_os_hal",
  "r-efi",
