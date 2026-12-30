@@ -888,7 +888,10 @@ fn a_signature_behind_too_many_or_too_deep_fields_is_not_overlooked() {
     let signature = "<< /FT /Sig /T (s) /V << /Type /Sig >> >>";
     let deep = format!("{}{signature}{}", "<< /T (n) /Kids [".repeat(40), "] >>".repeat(40));
     let many = format!("{signature} {}", "<< /FT /Tx >> ".repeat(10_001));
-    for fields in [String::from(signature), deep, many] {
+    // Something that cannot be read must not hide what comes after it.
+    let broken = format!("<< /T (a) >> <zz /T> {signature}");
+    let nowhere = String::from("99 0 R ");
+    for fields in [String::from(signature), deep, many, broken, nowhere] {
         let at = data.windows(9).position(|w| w == b"/Fields [").unwrap() + 9;
         let mut signed = data.clone();
         signed.splice(at..at, fields.bytes());
@@ -898,7 +901,7 @@ fn a_signature_behind_too_many_or_too_deep_fields_is_not_overlooked() {
         signed.truncate(from);
         signed.extend_from_slice(format!("{xref}\n%%EOF\n").as_bytes());
         let doc = Document::open(signed, "").unwrap();
-        assert!(doc.form_lock().is_some());
+        assert!(doc.form_lock().is_some(), "{}", &fields[..fields.len().min(80)]);
         assert!(doc.fill(&[(id, Entry::Text("x".into()))]).is_err());
     }
 }
