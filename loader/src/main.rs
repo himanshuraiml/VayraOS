@@ -158,11 +158,15 @@ impl Place {
 
     /// The system in it, if it is not damaged.
     fn load(&self) -> Result<&'static [u8], Stop> {
-        let damaged = Stop("start: the system on the drive is damaged", efi::Status::CRC_ERROR);
         let data = buffer(self.copy.len as usize)?;
-        check(read(self.device, system::HEAD as u64 / 512, data).err().unwrap_or(efi::Status::SUCCESS), "read the system from the drive")?;
-        let data = &data[..self.copy.len as usize];
-        if self.copy.is(data) { Ok(data) } else { Err(damaged) }
+        let problem = match read(self.device, system::HEAD as u64 / 512, data) {
+            Ok(()) if self.copy.is(&data[..self.copy.len as usize]) => return Ok(&data[..self.copy.len as usize]),
+            Ok(()) => Stop("start: the system on the drive is damaged", efi::Status::CRC_ERROR),
+            Err(e) => Stop("read the system from the drive", e),
+        };
+        // The other copy needs the memory. Nothing refers to it any more.
+        let _ = (services().free_pages)(data.as_ptr() as u64, data.len() / PAGE);
+        Err(problem)
     }
 
     /// Notes an attempt with a copy that has not worked yet.

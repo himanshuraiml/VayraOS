@@ -6777,7 +6777,7 @@ def update_online(tmp, start):
             s.click(440, 236)
 
         def download(s):
-            main_button(s, 545)  # "Download and install" is wider than "Check now".
+            main_button(s, 565)  # "Download and install" is wider than "Check now".
             s.click(460, 236)
 
         with start(disk, tmp, kind=Desktop, stick="", memory="1G", network=NETWORK) as s:
