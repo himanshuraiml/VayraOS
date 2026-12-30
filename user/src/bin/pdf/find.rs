@@ -19,6 +19,7 @@ pub struct Match {
 pub struct FindState {
     pub open: bool,
     pub active: bool,
+    pub want_focus: bool,
     pub field: Field,
     pub query: String,
     /// Normalized query tokens as lowercase chars with whitespace collapsed to single `' '`.
@@ -54,6 +55,7 @@ impl FindState {
         Self {
             open: false,
             active: false,
+            want_focus: false,
             field: Field::new(""),
             query: String::new(),
             norm_query: Vec::new(),
@@ -81,10 +83,12 @@ impl FindState {
         if self.open {
             self.field.select_all();
             self.active = true;
+            self.want_focus = true;
             return;
         }
         self.open = true;
         self.active = true;
+        self.want_focus = true;
         self.field.select_all();
         let wanted = if !self.field.text.is_empty() { self.field.text.clone() } else { self.query.clone() };
         if !wanted.is_empty() && (self.done.is_empty() || self.total_pages != total_pages || self.query != wanted) {
@@ -274,69 +278,72 @@ impl FindState {
         s
     }
 
-    /// Draws the Find bar below the toolbar; returns `(changed_query, step_back, closed)`.
+    /// Draws the slim Find bar below the toolbar; returns `(changed_query, step_back, closed)`.
     pub fn draw_bar(&mut self, area: &mut Rect, ui: &mut Ui) -> (bool, Option<bool>, bool) {
         if !self.open {
             return (false, None, false);
         }
-        const H: i32 = 30;
+        const BAR_H: i32 = 40;
+        const FIELD_H: i32 = 28;
+        const BTN: i32 = 28;
         let t = ui.theme;
-        let bar = area.cut_top(H + 12);
-        ui.canvas.fill(bar, t.sidebar);
-        ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.border);
+        let bar = area.cut_top(BAR_H);
+        let bg = if t.is_light() { t.sidebar } else { t.bar };
+        ui.canvas.fill(bar, bg);
+        ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.line);
 
-        let y = bar.y + 6;
-        let close_w = 52;
-        let nav_w = 28;
+        let y = bar.y + (BAR_H - FIELD_H) / 2;
+        let pad = if bar.w < 320 { 8 } else { 12 };
         let status = self.status_text();
-        let status_w = if status.is_empty() { 0 } else { (Font::Ui.width(&status) + 12).min((bar.w / 3).max(90)) };
-        let field_w = (bar.w - 20 - nav_w * 2 - close_w - status_w - 24).clamp(90, 260);
+        let status_w = if status.is_empty() || bar.w < 320 {
+            0
+        } else {
+            (Font::Small.width(&status) + 8).min((bar.w / 3).max(80))
+        };
+        let fixed = 2 * pad + 3 * BTN + 12 + status_w + if status_w > 0 { 8 } else { 0 };
+        let field_w = (bar.w - fixed).clamp(80, 260);
+        let field_r = Rect::new(bar.x + pad, y, field_w, FIELD_H);
 
-        let field_r = Rect::new(bar.x + 10, y, field_w, H);
-        if ui.pressed(field_r).is_some() {
-            self.active = true;
+        if self.want_focus {
+            ui.focus_search(Some(field_r));
+            self.want_focus = false;
         }
         let mut step = None;
         let mut close = false;
-        let k = ui.key().filter(|_| self.active);
-        if let Some(k) = k {
-            match k.code {
-                key::ESC => close = true,
-                key::ENTER => step = Some(k.shift()),
-                61 => step = Some(k.shift()), // F3
-                _ => {}
-            }
+        let is_focused = self.active || ui.is_search_focused(field_r);
+        let intercepted = ui.key().filter(|_| is_focused).and_then(|k| match k.code {
+            key::ESC => Some((true, None)),
+            key::ENTER | 61 => Some((false, Some(k.shift()))),
+            _ => None,
+        });
+        if let Some((do_close, do_step)) = intercepted {
+            close |= do_close;
+            step = do_step.or(step);
         }
-        let before = self.field.text.clone();
-        let held = (!self.active || k.is_some_and(|k| matches!(k.code, key::ESC | key::ENTER | 61))).then(|| ui.hold_event());
-        if self.active {
-            let _ = ui.field(field_r, &mut self.field);
-        } else {
-            ui.draw_field(field_r, &self.field, false);
-        }
+
+        // Hold intercepted keys so `ui.search` does not clear the query on Esc.
+        let held = intercepted.map(|_| ui.hold_event());
+        let changed = ui.search(field_r, &mut self.field, "Find");
         if let Some(held) = held {
             ui.event = held;
         }
-        if self.field.text.is_empty() {
-            ui.muted(field_r.x + 10, field_r.y + (H - Font::Ui.height()) / 2, "Find");
-        }
+        self.active = ui.is_search_focused(field_r);
 
         let mut x = field_r.right() + 6;
-        if ui.button(Rect::new(x, y, nav_w, H), "<", self.total_matches > 0) {
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "chevron-up", "Previous match  Shift+Enter", self.total_matches > 0, false) {
             step = Some(true);
         }
-        x += nav_w + 4;
-        if ui.button(Rect::new(x, y, nav_w, H), ">", self.total_matches > 0) {
+        x += BTN + 2;
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "chevron-down", "Next match  Enter", self.total_matches > 0, false) {
             step = Some(false);
         }
-        x += nav_w + 6;
-        if !status.is_empty() {
-            let sr = Rect::new(x, y, status_w, H);
-            ui.canvas.label(sr, &status, Font::Ui, t.muted);
+        x += BTN + 6;
+        if status_w > 0 {
+            ui.canvas.label(Rect::new(x, y, status_w, FIELD_H), &status, Font::Small, t.muted);
         }
-        close |= ui.button(Rect::new(bar.right() - 10 - close_w, y, close_w, H), "Close", true);
-        let changed = self.field.text != before;
-        (changed, step, close)
+        close |= ui.icon_button(Rect::new(bar.right() - pad - BTN, y, BTN, BTN), "close", "Close  Esc", true, false);
+        let changed_query = changed && intercepted.is_none();
+        (changed_query, step, close)
     }
 
     pub fn draw_highlights(&self, ui: &mut Ui, page: usize, size: (f32, f32), page_r: Rect, scale: f32, turns: u8) {

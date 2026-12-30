@@ -6,15 +6,18 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use vayra_media::subtitles::{self, Subtitle};
-use vayra_user::files::{file_name, full_path, join, Kind};
+use vayra_media::{Movie, Source};
+use vayra_user::files::{self, file_name, full_path, join, Chosen, Kind};
+use vayra_user::gfx::theme::theme;
 use vayra_user::gfx::{Font, Rect, WHITE};
-use vayra_user::movie::{is_film, Film, Pipe};
+use vayra_user::movie::{self, is_film, Film, Pipe};
 use vayra_user::sound::File;
-use vayra_user::ui::{self, key, App, Event, Key, Ui};
-use vayra_user::windows::Cursor;
+use vayra_user::ui::{self, key, App, Event, Key, MenuItem, Tool, Ui};
+use vayra_user::windows::{self, Cursor};
 use vayra_user::*;
 
 entry!(main);
@@ -25,37 +28,70 @@ const MAX_FILMS: usize = 1000;
 const MAX_DEPTH: usize = 5;
 const MAX_SUBTITLES: u64 = 4 << 20;
 const ROW: i32 = 36;
-const CONTROLS: i32 = 74;
-/// How often the film gets more to do while it plays.
+/// How often the film advances while it plays.
 const TICK_MS: u64 = 100;
-/// On the whole screen the controls disappear so long after the mouse was moved.
+/// Controls hide this long after the last mouse movement while playing.
 const SHOWN_MS: u64 = 2500;
+/// Time budget per frame for reading container lengths in the list view.
+const READ_MS: u64 = 30;
+/// Steps of the position slider: fine enough for long films.
+const FINE: i32 = 10_000;
+const CHOSEN_READ: usize = 64 * 1024;
 const BLACK: u32 = 0;
-const LIGHT: u32 = 0xE8_ECF2;
+const OVERLAY_BG: u32 = 0x0B_0F19;
+const OVERLAY_LINE: u32 = 0x26_3044;
+const AMBER: u32 = 0xFB_BF24;
 const DIM: u32 = 0x94_A3B8;
-const ACCENT: u32 = 0x38_BDF8;
+
+#[derive(Clone)]
+struct FilmItem {
+    path: String,
+    chosen: Option<Arc<Chosen>>,
+}
+
+enum MediaSource {
+    File(File),
+    Chosen(Arc<Chosen>),
+}
+
+impl Source for MediaSource {
+    fn size(&self) -> u64 {
+        match self {
+            Self::File(f) => f.size(),
+            Self::Chosen(c) => c.size,
+        }
+    }
+
+    fn read(&mut self, at: u64) -> Result<Vec<u8>, String> {
+        match self {
+            Self::File(f) => f.read(at),
+            Self::Chosen(c) => Ok(c.read(at, CHOSEN_READ)),
+        }
+    }
+}
 
 struct Videos {
-    films: Vec<String>,
-    /// The one that is shown.
+    films: Vec<FilmItem>,
+    /// Cached duration in milliseconds (`None` = not probed yet, `Some(None)` = unknown).
+    lengths: Vec<Option<Option<u64>>>,
+    grid: bool,
     current: Option<usize>,
     selected: usize,
     first: usize,
     visible: usize,
-    film: Option<Film<File>>,
-    /// Where decoders report.
+    film: Option<Film<MediaSource>>,
     pipe: Pipe,
-    /// What is seen now, and its width and height.
     picture: Vec<u32>,
     size: (i32, i32),
     subtitles: Vec<Subtitle>,
     with_subtitles: bool,
-    /// 0 to 100.
     volume: u8,
     muted: bool,
     ended: bool,
-    /// The user moves the mouse along the film: where it will go on.
-    dragged: Option<u64>,
+    pos_held: bool,
+    dragged: i32,
+    vol_held: bool,
+    more_open: bool,
     shown_until: u64,
     message: String,
 }
@@ -64,6 +100,8 @@ fn main(_: u64) -> u32 {
     let Ok(pipe) = env::pipe() else { return 1 };
     let mut app = Videos {
         films: Vec::new(),
+        lengths: Vec::new(),
+        grid: false,
         current: None,
         selected: 0,
         first: 0,
@@ -77,14 +115,18 @@ fn main(_: u64) -> u32 {
         volume: 100,
         muted: false,
         ended: false,
-        dragged: None,
+        pos_held: false,
+        dragged: 0,
+        vol_held: false,
+        more_open: false,
         shown_until: 0,
         message: String::new(),
     };
-    collect(FOLDER, MAX_DEPTH, &mut app.films);
+    app.refresh();
     if let Some(path) = env::args().get(1).map(|a| full_path(a)) {
-        let at = app.films.iter().position(|f| *f == path).unwrap_or_else(|| {
-            app.films.insert(0, path);
+        let at = app.films.iter().position(|f| f.path == path).unwrap_or_else(|| {
+            app.films.insert(0, FilmItem { path, chosen: None });
+            app.lengths.insert(0, None);
             0
         });
         app.start(at);
@@ -92,20 +134,37 @@ fn main(_: u64) -> u32 {
     ui::run("video", (860, 520), Some(pipe.1), &mut app)
 }
 
-fn collect(folder: &str, depth: usize, films: &mut Vec<String>) {
+fn collect(folder: &str, depth: usize, films: &mut Vec<FilmItem>) {
     for e in files::list(folder).unwrap_or_default() {
         let path = join(folder, &e.name);
         match e.stat.kind {
             Kind::Dir if depth > 0 => collect(&path, depth - 1, films),
-            Kind::File if is_film(&e.name) && films.len() < MAX_FILMS => films.push(path),
+            Kind::File if is_film(&e.name) && films.len() < MAX_FILMS => {
+                films.push(FilmItem { path, chosen: None });
+            }
             _ => {}
         }
     }
 }
 
-/// The subtitles that lie next to a film.
-fn load_subtitles(path: &str) -> Vec<Subtitle> {
-    let stem = path.rsplit_once('.').map_or(path, |p| p.0);
+fn open_source(item: &FilmItem) -> Result<MediaSource, String> {
+    match &item.chosen {
+        Some(c) => Ok(MediaSource::Chosen(c.clone())),
+        None => File::open(&item.path).map(MediaSource::File),
+    }
+}
+
+fn probe_length(item: &FilmItem) -> Option<u64> {
+    let mut src = open_source(item).ok()?;
+    Movie::open(&mut src).ok().flatten()?.length
+}
+
+fn load_subtitles(item: &FilmItem) -> Vec<Subtitle> {
+    if item.chosen.is_some() {
+        return Vec::new();
+    }
+    let path = &item.path;
+    let stem = path.rsplit_once('.').map_or(path.as_str(), |p| p.0);
     let file = ["srt", "vtt"].iter().find_map(|end| {
         let name = format!("{stem}.{end}");
         let stat = files::stat(&name).ok().filter(|s| s.kind == Kind::File && s.size <= MAX_SUBTITLES)?;
@@ -119,6 +178,10 @@ fn load_subtitles(path: &str) -> Vec<Subtitle> {
     file.map_or(Vec::new(), |f| subtitles::subtitles(&String::from_utf8_lossy(&f)))
 }
 
+fn folder_of(path: &str) -> &str {
+    path.strip_prefix(FOLDER).and_then(|p| p.rsplit_once('/')).map_or("", |p| p.0).trim_start_matches('/')
+}
+
 fn clock(ms: u64) -> String {
     let s = ms / 1000;
     match s / 3600 {
@@ -127,40 +190,32 @@ fn clock(ms: u64) -> String {
     }
 }
 
-/// What can be pressed below a film.
-struct Places {
-    bar: Rect,
-    back: Rect,
-    play: Rect,
-    next: Rect,
-    speaker: Rect,
-    volume: Rect,
-    texts: Rect,
-    full: Rect,
-    list: Rect,
-}
-
-impl Places {
-    fn of(area: Rect) -> Self {
-        let y = area.bottom() - 42;
-        let left = |i: i32| Rect::new(area.x + 12 + 42 * i, y, 38, 34);
-        let right = |i: i32| Rect::new(area.right() - 12 - 46 * (i + 1), y, 42, 34);
-        let speaker = left(3);
-        let volume = Rect::new(speaker.right() + 4, y, if area.w > 620 { 80 } else { 0 }, 34);
-        let bar = Rect::new(area.x + 14, area.y + 6, area.w - 28, 22);
-        Self { bar, back: left(0), play: left(1), next: left(2), speaker, volume, full: right(0), texts: right(1), list: right(2) }
-    }
-}
-
 impl Videos {
+    fn refresh(&mut self) {
+        let kept_chosen: Vec<FilmItem> = self.films.iter().filter(|f| f.chosen.is_some()).cloned().collect();
+        self.films.clear();
+        collect(FOLDER, MAX_DEPTH, &mut self.films);
+        for extra in kept_chosen {
+            if !self.films.iter().any(|f| f.path == extra.path) && self.films.len() < MAX_FILMS {
+                self.films.push(extra);
+            }
+        }
+        self.lengths = alloc::vec![None; self.films.len()];
+        self.selected = self.selected.min(self.films.len().saturating_sub(1));
+    }
+
     fn start(&mut self, at: usize) {
         self.stop();
-        let Some(path) = self.films.get(at) else { return };
+        let Some(item) = self.films.get(at).cloned() else { return };
         (self.current, self.selected) = (Some(at), at);
-        self.subtitles = load_subtitles(path);
-        let film = File::open(path).and_then(|f| Film::open(f, Some(self.pipe)));
+        self.shown_until = time_ms().saturating_add(SHOWN_MS);
+        self.subtitles = load_subtitles(&item);
+        let film = open_source(&item).and_then(|f| Film::open(f, Some(self.pipe)));
         match film {
             Ok(film) => {
+                if let Some(len) = film.length_ms() {
+                    self.lengths[at] = Some(Some(len));
+                }
                 self.film = Some(film);
                 let volume = self.loudness();
                 self.with_film(|f| f.set_volume(volume));
@@ -171,14 +226,20 @@ impl Videos {
     }
 
     fn stop(&mut self) {
-        (self.film, self.current, self.dragged, self.ended) = (None, None, None, false);
+        (self.film, self.current, self.ended) = (None, None, false);
+        (self.pos_held, self.vol_held, self.more_open) = (false, false, false);
         (self.picture, self.size) = (Vec::new(), (0, 0));
         self.subtitles.clear();
         self.message.clear();
     }
 
-    /// Does something with the film; if that fails, it ends.
-    fn with_film<T>(&mut self, what: impl FnOnce(&mut Film<File>) -> Result<T, String>) -> Option<T> {
+    fn open_file(&mut self) {
+        if windows::choose().is_err() {
+            self.message = "Could not open the file chooser".into();
+        }
+    }
+
+    fn with_film<T>(&mut self, what: impl FnOnce(&mut Film<MediaSource>) -> Result<T, String>) -> Option<T> {
         match what(self.film.as_mut()?) {
             Ok(value) => Some(value),
             Err(why) => {
@@ -207,11 +268,13 @@ impl Videos {
             }
             f.play(!f.playing())
         });
+        self.shown_until = time_ms().saturating_add(SHOWN_MS);
     }
 
     fn go_to(&mut self, ms: u64) {
         self.ended = false;
         self.with_film(|f| f.seek_ms(ms));
+        self.shown_until = time_ms().saturating_add(SHOWN_MS);
     }
 
     fn go_by(&mut self, seconds: i64) {
@@ -226,7 +289,6 @@ impl Videos {
         }
     }
 
-    /// Lets the film go on. Returns whether there is something new to see.
     fn step(&mut self, ui: &mut Ui) -> bool {
         let Some(goes_on) = self.with_film(|f| f.tick()) else { return false };
         let Some(film) = &mut self.film else { return false };
@@ -254,14 +316,20 @@ impl Videos {
 
     fn keys(&mut self, ui: &mut Ui, k: Key) {
         if self.current.is_none() {
+            if k.shortcut() == Some(b'o') {
+                return self.open_file();
+            }
             let last = self.films.len().saturating_sub(1);
+            let cols = if self.grid { self.grid_cols(ui.area.w - 24) } else { 1 };
             match k.code {
                 key::ENTER => self.start(self.selected),
-                key::UP => self.selected = self.selected.saturating_sub(1),
-                key::DOWN => self.selected = (self.selected + 1).min(last),
+                key::UP => self.selected = self.selected.saturating_sub(cols),
+                key::DOWN => self.selected = (self.selected + cols).min(last),
+                key::LEFT if self.grid => self.selected = self.selected.saturating_sub(1),
+                key::RIGHT if self.grid => self.selected = (self.selected + 1).min(last),
                 _ => return,
             }
-            self.first = ui::scroll_to(self.first, self.visible, self.selected);
+            self.first = ui::scroll_to(self.first, self.visible, if self.grid { self.selected / cols } else { self.selected });
             return;
         }
         let far = if k.shift() { 60 } else { 10 };
@@ -281,39 +349,111 @@ impl Videos {
             (_, 's') => self.with_subtitles = !self.with_subtitles,
             _ => return,
         }
-        self.shown_until = time_ms() + SHOWN_MS;
+        self.shown_until = time_ms().saturating_add(SHOWN_MS);
+    }
+
+    fn grid_cols(&self, width: i32) -> usize {
+        ((width + 12) / 168).clamp(1, 8) as usize
+    }
+
+    fn probe_visible_lengths(&mut self, ui: &mut Ui, range: core::ops::Range<usize>) {
+        let until = time_ms().saturating_add(READ_MS);
+        for i in range.start..range.end.min(self.films.len()) {
+            if self.lengths[i].is_some() {
+                continue;
+            }
+            if time_ms() > until {
+                ui.wake_in(10);
+                break;
+            }
+            self.lengths[i] = Some(probe_length(&self.films[i]));
+        }
     }
 
     fn list(&mut self, ui: &mut Ui) {
         let t = ui.theme;
-        let mut area = ui.area.inset(14);
-        let top = area.cut_top(38);
-        ui.canvas.label(top, "Videos", Font::Title, t.text);
+        let mut area = ui.area;
+        let tools = [
+            Tool::Icon { icon: "open", name: "Open file  Ctrl+O", enabled: true, on: false },
+            Tool::Line,
+            Tool::Icon { icon: "list", name: "List view", enabled: true, on: !self.grid },
+            Tool::Icon { icon: "grid", name: "Grid view", enabled: true, on: self.grid },
+            Tool::Space,
+            Tool::Icon { icon: "refresh", name: "Refresh", enabled: true, on: false },
+        ];
+        if let Some(hit) = ui.tools(&mut area, &tools) {
+            match hit {
+                0 => self.open_file(),
+                2 => {
+                    self.grid = false;
+                    self.first = 0;
+                }
+                3 => {
+                    self.grid = true;
+                    self.first = 0;
+                }
+                5 => self.refresh(),
+                _ => {}
+            }
+        }
         if !self.message.is_empty() {
-            let line = area.cut_top(28);
-            ui.canvas.label(line, &self.message, Font::Ui, t.amber);
+            let banner = area.cut_top(30);
+            ui.canvas.fill(banner, t.sidebar);
+            ui.canvas.fill(Rect::new(banner.x, banner.bottom() - 1, banner.w, 1), t.line);
+            ui.canvas.symbol(Rect::new(banner.x + 12, banner.y + 7, 16, 16), "warning", t.amber, t.amber);
+            ui.canvas.label(Rect::new(banner.x + 34, banner.y, (banner.w - 46).max(0), banner.h), &self.message, Font::Small, t.text);
         }
         if self.films.is_empty() {
-            for text in ["No films here yet.", "Put WebM or MP4 files with AV1, VP8 or VP9 into Documents."] {
-                let line = area.cut_top(28);
-                ui.canvas.centered(line, text, Font::Ui, t.muted);
+            let body = format!("Put WebM or MP4 files with {} into Documents, or open a file.", movie::supported_codecs());
+            if ui.empty(area, "film", "No videos yet", &body, Some("Open file")) {
+                self.open_file();
             }
             return;
         }
+        let body = area.inset(6);
+        if self.grid {
+            self.draw_grid(ui, body);
+        } else {
+            self.draw_rows(ui, body);
+        }
+    }
+
+    fn draw_rows(&mut self, ui: &mut Ui, area: Rect) {
+        let t = ui.theme;
         self.visible = (area.h / ROW).max(1) as usize;
         ui::scroll(ui, &mut self.first, self.visible, self.films.len());
+        self.probe_visible_lengths(ui, self.first..self.first + self.visible);
         let mut chosen = None;
-        for (row, (i, path)) in self.films.iter().enumerate().skip(self.first).take(self.visible).enumerate() {
-            let r = Rect::new(area.x, area.y + row as i32 * ROW, area.w, ROW);
-            chosen = ui.pressed(r).map(|clicks| (i, clicks)).or(chosen);
-            if i == self.selected {
-                ui.canvas.round(r.inset(2), 6, t.accent_soft);
+        for (row_i, (i, item)) in self.films.iter().enumerate().skip(self.first).take(self.visible).enumerate() {
+            let r = Rect::new(area.x, area.y + row_i as i32 * ROW, area.w, ROW);
+            let is_sel = i == self.selected;
+            let next_sel = i + 1 == self.selected;
+            ui.row(r, is_sel);
+            if !is_sel && !next_sel && i + 1 < self.films.len() {
+                ui.canvas.fill(Rect::new(r.x + 42, r.bottom() - 1, (r.w - 54).max(0), 1), t.line);
             }
-            ui.canvas.film(Rect::new(r.x + 10, r.y + 8, 20, 20), t.muted, t.accent);
-            let folder = path.strip_prefix(FOLDER).and_then(|p| p.rsplit_once('/')).map_or("", |p| p.0).trim_start_matches('/');
-            let side = Font::Ui.width(folder).min(r.w / 3);
-            ui.canvas.label(Rect::new(r.x + 40, r.y, r.w - 60 - side, ROW), file_name(path), Font::Ui, t.text);
-            ui.canvas.label(Rect::new(r.right() - 10 - side, r.y, side, ROW), folder, Font::Ui, t.muted);
+            chosen = ui.pressed(r).map(|clicks| (i, clicks)).or(chosen);
+            let icon_bg = Rect::new(r.x + 10, r.y + (ROW - 24) / 2, 24, 24);
+            ui.canvas.round(icon_bg, 6, t.accent_soft);
+            ui.canvas.symbol(icon_bg.inset(4), "film", t.accent, t.accent);
+
+            let mut right_edge = r.right() - 12;
+            if let Some(ms) = self.lengths.get(i).copied().flatten().flatten() {
+                let len_text = clock(ms);
+                let lw = Font::Small.width(&len_text);
+                ui.canvas.label(Rect::new(right_edge - lw, r.y, lw, ROW), &len_text, Font::Small, t.muted);
+                right_edge -= lw + 12;
+            }
+            let folder = folder_of(&item.path);
+            if !folder.is_empty() && r.w >= 340 {
+                let fw = Font::Small.width(folder).min((r.w / 3).min((right_edge - r.x - 100).max(0)));
+                if fw > 20 {
+                    ui.canvas.label(Rect::new(right_edge - fw, r.y, fw, ROW), folder, Font::Small, t.muted);
+                    right_edge -= fw + 12;
+                }
+            }
+            let name_x = r.x + 44;
+            ui.canvas.label(Rect::new(name_x, r.y, (right_edge - name_x).max(20), ROW), file_name(&item.path), Font::Ui, t.text);
         }
         if let Some((i, clicks)) = chosen {
             self.selected = i;
@@ -324,170 +464,310 @@ impl Videos {
         ui.scrollbar(area, self.first, self.visible, self.films.len());
     }
 
-    fn show(&mut self, ui: &mut Ui) {
-        let mut stage = ui.area;
-        let controls = if ui.full { Rect::new(0, stage.bottom() - CONTROLS, stage.w, CONTROLS) } else { stage.cut_bottom(CONTROLS) };
-        let is_playing = self.film.as_ref().is_some_and(|f| f.playing());
-        let has_controls = !ui.full || !is_playing || self.dragged.is_some() || time_ms() < self.shown_until;
-        if ui.full {
-            ui.follow_mouse();
+    fn draw_grid(&mut self, ui: &mut Ui, area: Rect) {
+        let t = ui.theme;
+        let inner = area.inset(6);
+        let gap = 12;
+        let cols = self.grid_cols(inner.w);
+        let card_w = ((inner.w - gap * (cols as i32 - 1)) / cols as i32).max(110);
+        let poster_h = (card_w * 9 / 16).clamp(56, 118);
+        let card_h = poster_h + 44;
+        let row_h = card_h + gap;
+        let rows_total = self.films.len().div_ceil(cols);
+        self.visible = (inner.h / row_h).max(1) as usize;
+        ui::scroll(ui, &mut self.first, self.visible, rows_total);
+        let first_item = self.first * cols;
+        self.probe_visible_lengths(ui, first_item..first_item + self.visible * cols);
+
+        let mut chosen = None;
+        for row_i in 0..self.visible {
+            let row = self.first + row_i;
+            if row >= rows_total {
+                break;
+            }
+            for col in 0..cols {
+                let i = row * cols + col;
+                let Some(item) = self.films.get(i) else { break };
+                let x = inner.x + col as i32 * (card_w + gap);
+                let y = inner.y + row_i as i32 * row_h;
+                let card = Rect::new(x, y, card_w, card_h);
+                let over = ui.is_over(card);
+                let is_sel = i == self.selected;
+                let bg = if is_sel { t.selection } else if over { t.hover } else { t.card };
+                ui.canvas.round(card, 12, bg);
+                if is_sel {
+                    ui.canvas.outline(card, 12, t.accent);
+                }
+                chosen = ui.pressed(card).map(|clicks| (i, clicks)).or(chosen);
+
+                let poster = Rect::new(card.x + 4, card.y + 4, card.w - 8, poster_h);
+                ui.canvas.round_gradient(poster, 8, 0x1E_1B4B, 0x0F_172A);
+                let sym = 32.min(poster.h - 12);
+                ui.canvas.symbol(Rect::new(poster.x + (poster.w - sym) / 2, poster.y + (poster.h - sym) / 2, sym, sym), "film", 0xC4_B5FD, 0xC4_B5FD);
+                if let Some(ms) = self.lengths.get(i).copied().flatten().flatten() {
+                    let len_text = clock(ms);
+                    let lw = Font::Small.width(&len_text) + 10;
+                    let badge = Rect::new(poster.right() - lw - 6, poster.bottom() - 22, lw, 16);
+                    ui.canvas.round_alpha(badge, 6, BLACK, 190);
+                    ui.canvas.centered(badge, &len_text, Font::Small, WHITE);
+                }
+                let text_r = Rect::new(card.x + 8, poster.bottom() + 4, (card.w - 16).max(0), Font::Ui.height());
+                ui.canvas.label(text_r, file_name(&item.path), Font::Ui, t.text);
+                let folder = folder_of(&item.path);
+                if !folder.is_empty() {
+                    ui.canvas.label(Rect::new(text_r.x, text_r.bottom(), text_r.w, Font::Small.height()), folder, Font::Small, t.muted);
+                }
+            }
         }
-        let below = has_controls && controls.contains_event(ui);
-        if let (Some(clicks), false) = (ui.pressed(stage), below) {
-            // The first press of two is undone by the second one.
+        if let Some((i, clicks)) = chosen {
+            self.selected = i;
+            if clicks > 1 {
+                self.start(i);
+            }
+        }
+        ui.scrollbar(area, self.first, self.visible, rows_total);
+    }
+
+    fn floating_bar_rect(&self, stage: Rect) -> Rect {
+        let bar_h = if stage.w < 380 { 74 } else { 80 };
+        let bar_w = (stage.w - 32).clamp(200.min(stage.w - 8), 680);
+        let x = stage.x + (stage.w - bar_w) / 2;
+        let y = (stage.bottom() - 16 - bar_h).max(stage.y + 8);
+        Rect::new(x, y, bar_w, bar_h)
+    }
+
+    fn top_bar_rect(&self, stage: Rect) -> Rect {
+        let h = 36;
+        let w = (stage.w - 24).max(80);
+        if !self.message.is_empty() {
+            return Rect::new(stage.x + 12, stage.y + 12, w, h);
+        }
+        let name = self.current.and_then(|c| self.films.get(c)).map_or("Videos", |f| file_name(&f.path));
+        let want = (46 + Font::Strong.width(name) + 16).clamp(120, w);
+        Rect::new(stage.x + 12, stage.y + 12, want, h)
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        let stage = ui.area;
+        let is_playing = self.film.as_ref().is_some_and(Film::playing);
+        let has_controls = !is_playing || self.pos_held || self.vol_held || self.more_open || time_ms() < self.shown_until;
+        ui.follow_mouse();
+
+        let bar_r = self.floating_bar_rect(stage);
+        let top_r = self.top_bar_rect(stage);
+        let show_top = has_controls || !self.message.is_empty();
+        let on_chrome = (has_controls && bar_r.contains_event(ui)) || (show_top && top_r.contains_event(ui)) || self.more_open;
+
+        if let (Some(clicks), false) = (ui.pressed(stage), on_chrome) {
             self.play_or_pause();
             if clicks == 2 {
                 ui.set_full(!ui.full);
             }
         }
-        if self.size.0 == 0 || !self.fitted(stage).covers(stage) {
+
+        let place = self.fitted(stage);
+        if self.size.0 == 0 || !place.covers(stage) {
             ui.canvas.fill(stage, BLACK);
         }
-        let place = self.fitted(stage);
         if let Some(film) = &mut self.film {
             film.set_size(place.w as u32, place.h as u32);
         }
         if self.size.0 > 0 {
             ui.canvas.picture(place, &self.picture, self.size.0, self.size.1);
         } else if self.message.is_empty() {
-            let name = self.current.and_then(|c| self.films.get(c)).map_or("", |f| file_name(f));
+            let name = self.current.and_then(|c| self.films.get(c)).map_or("", |f| file_name(&f.path));
             ui.canvas.centered(stage, name, Font::Title, DIM);
         }
-        let mut bottom = stage.bottom() - if ui.full && has_controls { CONTROLS } else { 0 } - 14;
-        let at = self.film.as_ref().map_or(0, |f| f.position_ms());
+
+        let mut sub_bottom = if has_controls { bar_r.y - 12 } else { stage.bottom() - 24 };
+        let at = self.film.as_ref().map_or(0, Film::position_ms);
         if let Some(now) = subtitles::at(&self.subtitles, at).filter(|_| self.with_subtitles) {
             for line in now.text.rsplit('\n').take(4) {
-                let (w, h) = (Font::Title.width(line).min(stage.w - 40), Font::Title.height());
-                let r = Rect::new(stage.x + (stage.w - w) / 2 - 10, bottom - h - 6, w + 20, h + 6);
-                ui.canvas.round_alpha(r, 5, BLACK, 170);
+                let (w, h) = (Font::Title.width(line).min((stage.w - 40).max(40)), Font::Title.height());
+                let r = Rect::new(stage.x + (stage.w - w) / 2 - 10, sub_bottom - h - 6, w + 20, h + 6);
+                ui.canvas.round_alpha(r, 8, BLACK, 185);
                 ui.canvas.centered(r.inset(3), line, Font::Title, WHITE);
-                bottom = r.y;
+                sub_bottom = r.y - 4;
             }
         }
-        if !self.message.is_empty() {
-            let r = Rect::new(stage.x + 12, stage.y + 12, (Font::Ui.width(&self.message) + 24).min(stage.w - 24), 32);
-            ui.canvas.round_alpha(r, 6, BLACK, 190);
-            ui.canvas.label(r.inset(8), &self.message, Font::Ui, 0xFB_BF24);
+
+        // Use a dark palette inside the dark translucent video bars even under Daylight theme.
+        let saved_theme = ui.theme;
+        if ui.theme.is_light() {
+            ui.theme = theme(0);
+        }
+        if show_top && self.draw_top_bar(ui, top_r) {
+            ui.theme = saved_theme;
+            ui.wake_in(0);
+            return;
         }
         if has_controls {
-            self.controls(ui, controls, at, is_playing);
+            self.draw_controls(ui, bar_r, at, is_playing);
         } else {
             ui.cursor(ui.area, Cursor::Hidden);
         }
-        if ui.full && is_playing && has_controls {
+        ui.theme = saved_theme;
+
+        if is_playing && has_controls {
             ui.wake_in(self.shown_until.saturating_sub(time_ms()).clamp(TICK_MS, SHOWN_MS));
         }
     }
 
-    /// Where the picture is, as large as it can be.
+    /// Returns `true` when the user pressed Back to return to the library.
+    fn draw_top_bar(&mut self, ui: &mut Ui, r: Rect) -> bool {
+        ui.canvas.round_alpha(r, 12, OVERLAY_BG, 200);
+        ui.canvas.outline(r, 12, OVERLAY_LINE);
+        let back_r = Rect::new(r.x + 4, r.y + 2, 32, 32);
+        if ui.icon_button(back_r, "chevron-left", "Back to list  Esc", true, false) {
+            ui.set_full(false);
+            self.stop();
+            return true;
+        }
+        if !self.message.is_empty() {
+            ui.canvas.symbol(Rect::new(back_r.right() + 6, r.y + 10, 16, 16), "warning", AMBER, AMBER);
+            ui.canvas.label(Rect::new(back_r.right() + 28, r.y, (r.right() - back_r.right() - 40).max(0), r.h), &self.message, Font::Ui, AMBER);
+        } else {
+            let name = self.current.and_then(|c| self.films.get(c)).map_or("Videos", |f| file_name(&f.path));
+            ui.canvas.label(Rect::new(back_r.right() + 6, r.y, (r.right() - back_r.right() - 18).max(0), r.h), name, Font::Strong, WHITE);
+        }
+        false
+    }
+
+    fn draw_controls(&mut self, ui: &mut Ui, bar: Rect, at_ms: u64, is_playing: bool) {
+        let t = ui.theme;
+        ui.canvas.round_alpha(bar, 18, OVERLAY_BG, 212);
+        ui.canvas.outline(bar, 18, OVERLAY_LINE);
+
+        let length = self.film.as_ref().and_then(Film::length_ms).filter(|&l| l > 0);
+        let row1 = Rect::new(bar.x + 16, bar.y + 8, (bar.w - 32).max(40), 24);
+        let time_w = 38;
+        let slider_r = Rect::new(row1.x + time_w + 4, row1.y, (row1.w - 2 * time_w - 8).max(24), 24);
+
+        if let Some(all_ms) = length {
+            if !self.pos_held {
+                self.dragged = (at_ms.min(all_ms) as u128 * FINE as u128 / all_ms as u128) as i32;
+            }
+            let shown_ms = if self.pos_held {
+                (all_ms as u128 * self.dragged.clamp(0, FINE) as u128 / FINE as u128) as u64
+            } else {
+                at_ms.min(all_ms)
+            };
+            ui.canvas.label(Rect::new(row1.x, row1.y, time_w, row1.h), &clock(shown_ms), Font::Small, t.muted);
+            let total_text = clock(all_ms);
+            let tw = Font::Small.width(&total_text);
+            ui.canvas.label(Rect::new(row1.right() - tw, row1.y, tw, row1.h), &total_text, Font::Small, t.muted);
+            if ui.fine_slider(slider_r, &mut self.dragged, FINE, &mut self.pos_held) {
+                let to_ms = (all_ms as u128 * self.dragged.clamp(0, FINE) as u128 / FINE as u128) as u64;
+                self.go_to(to_ms);
+            }
+        } else {
+            ui.canvas.label(Rect::new(row1.x, row1.y, time_w, row1.h), &clock(at_ms), Font::Small, t.muted);
+            let track = Rect::new(slider_r.x + 10, slider_r.y + slider_r.h / 2 - 3, (slider_r.w - 20).max(1), 6);
+            ui.canvas.round(track, 3, t.border);
+        }
+
+        let btn = 32;
+        let row2_y = bar.bottom() - 8 - btn;
+        let mut lx = bar.x + 12;
+        let back10 = Rect::new(lx, row2_y, btn, btn);
+        lx += btn + 4;
+        let play_r = Rect::new(lx, row2_y, btn, btn);
+        lx += btn + 4;
+        let fwd10 = Rect::new(lx, row2_y, btn, btn);
+        lx += btn + 8;
+
+        if ui.icon_button(back10, "arrow-left", "Back 10 s  Left", self.film.is_some(), false) {
+            self.go_by(-10);
+        }
+        let play_name = if is_playing { "Pause  Space" } else { "Play  Space" };
+        if ui.icon_button(play_r, if is_playing { "pause" } else { "play" }, play_name, self.film.is_some(), false) {
+            self.play_or_pause();
+        }
+        if ui.icon_button(fwd10, "arrow-right", "Forward 10 s  Right", self.film.is_some(), false) {
+            self.go_by(10);
+        }
+
+        let mut rx = bar.right() - 12 - btn;
+        let full_r = Rect::new(rx, row2_y, btn, btn);
+        rx -= btn + 4;
+        let more_r = Rect::new(rx, row2_y, btn, btn);
+        rx -= 4;
+
+        let cur = self.current.unwrap_or(0);
+        let has_subs = !self.subtitles.is_empty();
+        if self.more_open {
+            let items = [
+                MenuItem { label: "Previous video  P", icon: Some("previous"), enabled: cur > 0, checked: false, line: false },
+                MenuItem { label: "Next video  N", icon: Some("next"), enabled: cur + 1 < self.films.len(), checked: false, line: false },
+                MenuItem { label: "Subtitles  S", icon: Some("document"), enabled: has_subs, checked: has_subs && self.with_subtitles, line: true },
+                MenuItem { label: "Mute  M", icon: Some("volume-off"), enabled: true, checked: self.muted, line: false },
+                MenuItem { label: "Back to list  Esc", icon: Some("list"), enabled: true, checked: false, line: true },
+            ];
+            if let Some(pick) = ui.menu((more_r.right(), bar.y - 6), &items) {
+                self.more_open = false;
+                match pick {
+                    Some(0) => self.next(-1),
+                    Some(1) => self.next(1),
+                    Some(2) => self.with_subtitles = !self.with_subtitles,
+                    Some(3) => self.set_volume(self.volume as i32, !self.muted),
+                    Some(4) => {
+                        ui.set_full(false);
+                        self.stop();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if has_subs && rx - lx >= 40 {
+            let cc_w = 38;
+            let cc_r = Rect::new(rx - cc_w, row2_y, cc_w, btn);
+            rx -= cc_w + 4;
+            if ui.icon_button(cc_r, "document", "Subtitles  S", true, self.with_subtitles) {
+                self.with_subtitles = !self.with_subtitles;
+            }
+        }
+        if ui.icon_button(more_r, "more", "More", true, self.more_open) {
+            self.more_open = !self.more_open;
+        }
+        let full_name = if ui.full { "Exit full screen  Esc" } else { "Full screen  F" };
+        if ui.icon_button(full_r, "fit", full_name, true, ui.full) {
+            ui.set_full(!ui.full);
+        }
+
+        if bar.w >= 430 && rx - lx >= 120 {
+            let mute_r = Rect::new(lx + 4, row2_y, btn, btn);
+            let vol_icon = if self.muted || self.volume == 0 {
+                "volume-off"
+            } else if self.volume < 45 {
+                "volume-low"
+            } else {
+                "volume"
+            };
+            if ui.icon_button(mute_r, vol_icon, "Mute  M", true, self.muted) {
+                self.set_volume(self.volume as i32, !self.muted);
+            }
+            let mut vol_val = self.loudness() as i32;
+            let old_vol = vol_val;
+            let vol_r = Rect::new(mute_r.right() + 4, row2_y + 4, 84, 24);
+            let _ = ui.slider(vol_r, &mut vol_val, &mut self.vol_held);
+            if vol_val != old_vol {
+                self.set_volume(vol_val, false);
+            }
+        }
+    }
+
     fn fitted(&self, stage: Rect) -> Rect {
-        // Pictures come smaller, so the film says better what shape it has.
-        let (w, h) = self.film.as_ref().and_then(|f| f.size()).filter(|s| s.0 > 0 && s.1 > 0).map_or(self.size, |s| (s.0 as i32, s.1 as i32));
+        let (w, h) = self.film.as_ref().and_then(Film::size).filter(|s| s.0 > 0 && s.1 > 0).map_or(self.size, |s| (s.0 as i32, s.1 as i32));
         let (w, h) = (w.clamp(1, 16_384) as i64, h.clamp(1, 16_384) as i64);
         let (sw, sh) = (stage.w as i64, stage.h as i64);
         let (w, h) = if sw * h <= sh * w { (sw, sw * h / w) } else { (sh * w / h, sh) };
         let (w, h) = (w.max(1) as i32, h.max(1) as i32);
         Rect::new(stage.x + (stage.w - w) / 2, stage.y + (stage.h - h) / 2, w, h)
     }
-
-    fn controls(&mut self, ui: &mut Ui, area: Rect, at: u64, is_playing: bool) {
-        match ui.full {
-            true => ui.canvas.round_alpha(area, 0, 0x0B_0F19, 200),
-            false => ui.canvas.fill(area, 0x0B_0F19),
-        }
-        let p = Places::of(area);
-        let length = self.film.as_ref().and_then(|f| f.length_ms()).filter(|l| *l > 0);
-
-        let line = Rect::new(p.bar.x, p.bar.y + 8, p.bar.w, 6);
-        ui.canvas.round(line, 3, 0x33_3E50);
-        if let Some(all) = length {
-            let under = |x: i32| all * (x - line.x).clamp(0, line.w) as u64 / line.w.max(1) as u64;
-            match ui.event {
-                Event::Down { x, .. } if ui.pressed(p.bar).is_some() => self.dragged = Some(under(x)),
-                Event::Drag { x, .. } if self.dragged.is_some() => self.dragged = Some(under(x)),
-                Event::Up => {
-                    if let Some(to) = self.dragged.take() {
-                        self.go_to(to);
-                    }
-                }
-                _ => {}
-            }
-            let w = (line.w as u64 * self.dragged.unwrap_or(at).min(all) / all) as i32;
-            ui.canvas.round(Rect::new(line.x, line.y, w.max(6), 6), 3, ACCENT);
-            ui.canvas.circle(line.x + w, line.y + 3, 7, WHITE);
-        }
-
-        let square = |r: Rect, side: i32| Rect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
-        for (r, is_next) in [(p.back, false), (p.next, true)] {
-            let s = square(r, 14);
-            for y in 0..s.h {
-                let long = (2 * y.min(s.h - 1 - y) + 1) * 11 / s.h;
-                let x = if is_next { s.x } else { s.right() - long };
-                ui.canvas.fill(Rect::new(x, s.y + y, long.max(1), 1), LIGHT);
-            }
-            ui.canvas.fill(Rect::new(if is_next { s.right() - 2 } else { s.x }, s.y, 2, s.h), LIGHT);
-        }
-        let s = square(p.play, 20);
-        if is_playing {
-            ui.canvas.fill(Rect::new(s.x + 3, s.y + 1, 5, 18), LIGHT);
-            ui.canvas.fill(Rect::new(s.x + 12, s.y + 1, 5, 18), LIGHT);
-        } else {
-            ui.canvas.play_sign(Rect::new(s.x + 3, s.y, 17, 20), LIGHT);
-        }
-        // A loudspeaker, with a line through it if it is off.
-        let (x, y) = (p.speaker.x + 10, p.speaker.y + 17);
-        ui.canvas.fill(Rect::new(x, y - 3, 4, 7), LIGHT);
-        (0..7).for_each(|i| ui.canvas.fill(Rect::new(x + 4 + i, y - 3 - i, 1, 7 + 2 * i), LIGHT));
-        if self.muted || self.volume == 0 {
-            (0..18).for_each(|i| ui.canvas.fill(Rect::new(x - 2 + i, y - 9 + i, 2, 2), 0xF4_3F5E));
-        }
-        if p.volume.w > 0 {
-            let line = Rect::new(p.volume.x, p.volume.y + 15, p.volume.w, 4);
-            ui.canvas.round(line, 2, 0x33_3E50);
-            let w = line.w * self.loudness() as i32 / 100;
-            ui.canvas.round(Rect::new(line.x, line.y, w.max(4), 4), 2, LIGHT);
-            ui.canvas.circle(line.x + w, line.y + 2, 5, LIGHT);
-        }
-        let from = p.volume.right() + 14;
-        let times = format!("{} / {}", clock(self.dragged.unwrap_or(at)), length.map_or("-".into(), clock));
-        ui.canvas.label(Rect::new(from, p.play.y, p.list.x - from, p.play.h), &times, Font::Ui, DIM);
-
-        let s = square(p.list, 16);
-        for i in 0..3 {
-            ui.canvas.fill(Rect::new(s.x, s.y + 2 + i * 5, 2, 2), LIGHT);
-            ui.canvas.fill(Rect::new(s.x + 5, s.y + 2 + i * 5, 11, 2), LIGHT);
-        }
-        let color = if self.subtitles.is_empty() { 0x47_5569 } else if self.with_subtitles { ACCENT } else { LIGHT };
-        ui.canvas.outline(Rect::new(p.texts.x + 6, p.texts.y + 6, 30, 22), 5, color);
-        ui.canvas.centered(p.texts, "CC", Font::Ui, color);
-        let s = square(p.full, 16);
-        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            ui.canvas.fill(Rect::new(s.x + x * 10, s.y + y * 14, 6, 2), LIGHT);
-            ui.canvas.fill(Rect::new(s.x + x * 14, s.y + y * 10, 2, 6), LIGHT);
-        }
-
-        match () {
-            _ if ui.pressed(p.play).is_some() => self.play_or_pause(),
-            _ if ui.pressed(p.back).is_some() => self.next(-1),
-            _ if ui.pressed(p.next).is_some() => self.next(1),
-            _ if ui.pressed(p.speaker).is_some() => self.set_volume(self.volume as i32, !self.muted),
-            _ if ui.pressed(p.volume).is_some() => {
-                if let Event::Down { x, .. } = ui.event {
-                    self.set_volume((x - p.volume.x) * 100 / p.volume.w.max(1), false);
-                }
-            }
-            _ if ui.pressed(p.texts).is_some() => self.with_subtitles = !self.with_subtitles,
-            _ if ui.pressed(p.full).is_some() => ui.set_full(!ui.full),
-            _ if ui.pressed(p.list).is_some() => {
-                ui.set_full(false);
-                self.stop();
-            }
-            _ => {}
-        }
-    }
 }
 
-/// Whether what happens now happens there.
 trait Here {
     fn contains_event(&self, ui: &Ui) -> bool;
 }
@@ -499,6 +779,21 @@ impl Here for Rect {
 }
 
 impl App for Videos {
+    fn chosen(&mut self, ui: &mut Ui, file: Chosen) {
+        let path = file.path.clone();
+        let chosen = Arc::new(file);
+        let at = if let Some(pos) = self.films.iter().position(|f| f.path == path) {
+            self.films[pos].chosen = Some(chosen);
+            pos
+        } else {
+            self.films.insert(0, FilmItem { path, chosen: Some(chosen) });
+            self.lengths.insert(0, None);
+            0
+        };
+        self.start(at);
+        ui.wake_in(0);
+    }
+
     fn frame(&mut self, ui: &mut Ui) {
         if ui.event != Event::None {
             self.step(ui);
@@ -506,14 +801,12 @@ impl App for Videos {
                 self.keys(ui, k);
             }
             if ui.event == Event::Focus && self.current.is_none() {
-                self.films.clear();
-                collect(FOLDER, MAX_DEPTH, &mut self.films);
-                self.selected = self.selected.min(self.films.len().saturating_sub(1));
+                self.refresh();
             }
         }
         match self.current {
             Some(i) => {
-                ui.set_title(self.films.get(i).map_or("Videos", |f| file_name(f)));
+                ui.set_title(self.films.get(i).map_or("Videos", |f| file_name(&f.path)));
                 self.show(ui);
             }
             None => {
@@ -521,7 +814,6 @@ impl App for Videos {
                 self.list(ui);
             }
         }
-        // Whatever the user did, the film has to begin with it.
         if self.film.is_some() && !matches!(ui.event, Event::None | Event::Tick) {
             ui.wake_in(1);
         }
@@ -539,10 +831,14 @@ impl App for Videos {
     }
 
     fn moved(&mut self, _: &mut Ui, at: Option<(i32, i32)>) -> bool {
+        if self.current.is_none() {
+            return false;
+        }
+        let playing = self.film.as_ref().is_some_and(Film::playing);
         let was_hidden = time_ms() >= self.shown_until;
         if at.is_some() {
-            self.shown_until = time_ms() + SHOWN_MS;
+            self.shown_until = time_ms().saturating_add(SHOWN_MS);
         }
-        was_hidden && at.is_some()
+        playing && was_hidden && at.is_some()
     }
 }

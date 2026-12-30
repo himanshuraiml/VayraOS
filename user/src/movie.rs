@@ -179,6 +179,16 @@ impl Drop for Decoder {
     }
 }
 
+/// Video codecs included in this build, in plain English.
+pub fn supported_codecs() -> &'static str {
+    match (vayra_video::Codec::H264.is_here(), vayra_video::Codec::H265.is_here()) {
+        (true, true) => "AV1, VP8, VP9, H.264 and H.265",
+        (true, false) => "AV1, VP8, VP9 and H.264",
+        (false, true) => "AV1, VP8, VP9 and H.265",
+        (false, false) => "AV1, VP8 and VP9",
+    }
+}
+
 fn start_decoder(codec: Codec, pipe: Option<Pipe>) -> Result<Decoder, String> {
     let kind = match codec {
         Codec::Av1 => "av1",
@@ -186,7 +196,8 @@ fn start_decoder(codec: Codec, pipe: Option<Pipe>) -> Result<Decoder, String> {
         Codec::Vp9 => "vp9",
         Codec::H264 if vayra_video::Codec::H264.is_here() => "h264",
         Codec::H265 if vayra_video::Codec::H265.is_here() => "h265",
-        Codec::H264 | Codec::H265 => return Err("this system was built without what shows H.264 or H.265".into()),
+        Codec::H264 => return Err("this system was built without H.264 support".into()),
+        Codec::H265 => return Err("this system was built without H.265 support".into()),
     };
     Decoder::start(kind, None, pipe).map_err(|e| alloc::format!("cannot start the decoder: {e:?}"))
 }
@@ -228,7 +239,14 @@ struct Pictures<S> {
 
 impl<S: Source> Pictures<S> {
     fn open(mut source: S, pipe: Option<Pipe>) -> Result<Option<Self>, String> {
-        let Some(movie) = Movie::open(&mut source)? else { return Ok(None) };
+        let Some(movie) = Movie::open(&mut source).map_err(|why| {
+            // `media` does not depend on `video`, so swap in only the codecs this build has.
+            if why.contains("only AV1, VP8, VP9, H.264 and H.265") {
+                alloc::format!("films of this kind cannot be shown, only {}", supported_codecs())
+            } else {
+                why
+            }
+        })? else { return Ok(None) };
         Self::of(movie, source, pipe).map(Some)
     }
 

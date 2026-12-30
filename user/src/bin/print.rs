@@ -14,20 +14,21 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use new_os_hal::ipp::{self, Address, ColorMode, JobOptions, PageHead, PrinterInfo, Raster, RasterKind, SheetBack};
 use vayra_user::files::{self, file_name, full_path};
-use vayra_user::form::Page;
+use vayra_user::form::{grounds, lines, ROW};
 use vayra_user::gfx::{Font, Rect};
 use vayra_user::http::{self, Extras, Form};
 use vayra_user::pdf::{fit_scale_for, pixel_budget, DocBytes, Drawn, Failure, Reader, Update};
 use vayra_user::sync::Mutex;
 use vayra_user::thread::{self, JoinHandle};
 use vayra_user::trees;
-use vayra_user::ui::{self, key, App, Field, Ui};
+use vayra_user::ui::{self, key, App, Event, Field, Ui};
 use vayra_user::windows;
 use vayra_user::*;
 
 entry!(main);
 
-const BLUE: u32 = 0x25_63EB;
+const PREVIEW_MAX_PIXELS: usize = 200_000;
+const WHEEL: i32 = 48;
 const MAX_COPIES: u32 = 99;
 const MAX_JOB_PAGES: usize = 10_000;
 const POLL_JOB_MS: u64 = 1000;
@@ -98,12 +99,23 @@ enum SendOutcome {
     Cancelled,
 }
 
+struct PreviewPage {
+    page: usize,
+    w: usize,
+    h: usize,
+    color: Vec<u32>,
+    mono: Vec<u32>,
+}
+
 struct PrintApp {
     path: String,
     loading: Option<JoinHandle<Result<Arc<Vec<u8>>, String>>>,
     data: Option<Arc<Vec<u8>>>,
     reader: Option<Reader>,
     sizes: Vec<(f32, f32)>,
+    preview_page: usize,
+    preview: Option<PreviewPage>,
+    preview_drawing: bool,
     file_message: String,
     printer_field: Field,
     pages_field: Field,
@@ -136,6 +148,9 @@ fn main(_: u64) -> u32 {
         data: None,
         reader: None,
         sizes: Vec::new(),
+        preview_page: 0,
+        preview: None,
+        preview_drawing: false,
         file_message: "No file selected".into(),
         printer_field: Field::holding(&saved, false),
         pages_field: Field::holding("All", false),
@@ -171,7 +186,7 @@ fn main(_: u64) -> u32 {
     if !saved.is_empty() {
         app.find_out();
     }
-    ui::run(windows::PRINT.name, (520, 560), None, &mut app)
+    ui::run(windows::PRINT.name, (760, 540), None, &mut app)
 }
 
 fn saved_addr_path() -> String {
@@ -786,6 +801,9 @@ impl PrintApp {
     fn open_with_password(&mut self, password: String) {
         let Some(data) = self.data.clone() else { return };
         self.sizes.clear();
+        self.preview_page = 0;
+        self.preview = None;
+        self.preview_drawing = false;
         match Reader::start(DocBytes::new(data), password) {
             Ok(r) => {
                 self.reader = Some(r);
@@ -831,6 +849,12 @@ impl PrintApp {
     fn start_print(&mut self) {
         if self.job.is_some() || self.sizes.is_empty() {
             return;
+        }
+        if self.preview_drawing {
+            self.preview_drawing = false;
+            if let Some(r) = &mut self.reader {
+                let _ = r.cancel_current();
+            }
         }
         let (Some(addr), Some(printer)) = (self.address.clone(), self.printer.clone()) else {
             self.message = "Press Find out to check the printer first".into();
@@ -1058,6 +1082,8 @@ impl PrintApp {
                 Update::Opened(sizes) => {
                     let count = sizes.len();
                     self.sizes = sizes;
+                    self.preview_page = 0;
+                    self.preview = None;
                     self.file_message = if count == 1 { "1 page".into() } else { format!("{count} pages") };
                 }
                 Update::OpenFailed(Failure::NeedsPassword) => {
@@ -1079,62 +1105,88 @@ impl PrintApp {
                     self.file_message = "This PDF is damaged or cannot be read".into();
                 }
                 Update::Page(drawn) => {
-                    let mut flush_split = false;
-                    let mut flush_final = false;
-                    let mut too_large = None;
-                    if let Some(job) = &mut self.job {
-                        if job.drawing {
-                            job.drawing = false;
-                            let src_pt = self.sizes.get(drawn.page).copied().unwrap_or((595.28, 841.89));
-                            if let Some(mut raster) = job.raster.take() {
-                                let is_back = job.next_idx % 2 == 1;
-                                let fits = encode_page(
-                                    &mut raster,
-                                    &drawn,
-                                    src_pt,
-                                    job.paper_pt,
-                                    job.dpi,
-                                    job.color,
-                                    job.duplex,
-                                    is_back,
-                                    job.sheet_back,
-                                    &job.media,
-                                );
-                                if !fits {
-                                    too_large = Some(partial_error(job.sent_pages, job.pages.len(), "Not enough memory for this page"));
+                    let is_job_draw = self.job.as_ref().is_some_and(|j| j.drawing);
+                    if !is_job_draw {
+                        if self.preview_drawing {
+                            self.preview_drawing = false;
+                            let mono = drawn.pixels.iter().map(|&px| {
+                                let r = (px >> 16) & 0xFF;
+                                let g = (px >> 8) & 0xFF;
+                                let b = px & 0xFF;
+                                let y = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+                                0xFF00_0000 | (y << 16) | (y << 8) | y
+                            }).collect();
+                            self.preview = Some(PreviewPage {
+                                page: drawn.page,
+                                w: drawn.w,
+                                h: drawn.h,
+                                color: drawn.pixels,
+                                mono,
+                            });
+                        }
+                    } else {
+                        let mut flush_split = false;
+                        let mut flush_final = false;
+                        let mut too_large = None;
+                        if let Some(job) = &mut self.job {
+                            if job.drawing {
+                                job.drawing = false;
+                                let src_pt = self.sizes.get(drawn.page).copied().unwrap_or((595.28, 841.89));
+                                if let Some(mut raster) = job.raster.take() {
+                                    let is_back = job.next_idx % 2 == 1;
+                                    let fits = encode_page(
+                                        &mut raster,
+                                        &drawn,
+                                        src_pt,
+                                        job.paper_pt,
+                                        job.dpi,
+                                        job.color,
+                                        job.duplex,
+                                        is_back,
+                                        job.sheet_back,
+                                        &job.media,
+                                    );
+                                    if !fits {
+                                        too_large = Some(partial_error(job.sent_pages, job.pages.len(), "Not enough memory for this page"));
+                                    }
+                                    job.raster = Some(raster);
+                                    job.encoded_in_part += 1;
                                 }
-                                job.raster = Some(raster);
-                                job.encoded_in_part += 1;
-                            }
-                            job.next_idx += 1;
-                            let can_split = !job.duplex || job.next_idx % 2 == 0;
-                            if job.next_idx >= job.pages.len() {
-                                flush_final = true;
-                            } else if can_split && job.raster.as_ref().is_some_and(|r| r.len() > job.mem_limit) {
-                                flush_split = true;
-                            } else {
-                                self.message = format!("Page {} of {}", job.next_idx + 1, job.pages.len());
+                                job.next_idx += 1;
+                                let can_split = !job.duplex || job.next_idx % 2 == 0;
+                                if job.next_idx >= job.pages.len() {
+                                    flush_final = true;
+                                } else if can_split && job.raster.as_ref().is_some_and(|r| r.len() > job.mem_limit) {
+                                    flush_split = true;
+                                } else {
+                                    self.message = format!("Page {} of {}", job.next_idx + 1, job.pages.len());
+                                }
                             }
                         }
-                    }
-                    if let Some(why) = too_large {
-                        self.message = why;
-                        self.job = None;
-                    } else if flush_final {
-                        self.dispatch_raster(true);
-                    } else if flush_split {
-                        self.dispatch_raster(false);
+                        if let Some(why) = too_large {
+                            self.message = why;
+                            self.job = None;
+                        } else if flush_final {
+                            self.dispatch_raster(true);
+                        } else if flush_split {
+                            self.dispatch_raster(false);
+                        }
                     }
                 }
                 Update::PageFailed(page) => {
-                    let ask = self.reader.as_ref().is_none_or(|r| r.is_bad(page) || r.is_dead());
-                    if let Some(job) = &mut self.job {
-                        if job.drawing {
-                            job.drawing = false;
-                            if ask {
-                                self.dialog = Some(Dialog::BadPage { page });
-                            } else {
-                                busy = true;
+                    let is_job_draw = self.job.as_ref().is_some_and(|j| j.drawing);
+                    if !is_job_draw {
+                        self.preview_drawing = false;
+                    } else {
+                        let ask = self.reader.as_ref().is_none_or(|r| r.is_bad(page) || r.is_dead());
+                        if let Some(job) = &mut self.job {
+                            if job.drawing {
+                                job.drawing = false;
+                                if ask {
+                                    self.dialog = Some(Dialog::BadPage { page });
+                                } else {
+                                    busy = true;
+                                }
                             }
                         }
                     }
@@ -1218,7 +1270,284 @@ impl PrintApp {
                 }
             }
         }
+        if self.job.is_none() && !self.preview_drawing && !self.sizes.is_empty() {
+            let need = self.preview.as_ref().is_none_or(|p| p.page != self.preview_page);
+            if need {
+                if let Some(&src_pt) = self.sizes.get(self.preview_page) {
+                    let limit = self.reader.as_ref().map_or(f32::INFINITY, |r| r.most_scale(self.preview_page));
+                    let budget = pixel_budget().min(PREVIEW_MAX_PIXELS);
+                    if let Some(scale) = fit_scale_for(src_pt, (280.0 / src_pt.0.max(1.0)).min(360.0 / src_pt.1.max(1.0)).min(limit).max(0.05), budget) {
+                        if let Some(r) = &mut self.reader {
+                            if !r.is_bad(self.preview_page) && !r.is_dead() && !r.is_busy() && r.draw(self.preview_page, scale, 0, budget) {
+                                self.preview_drawing = true;
+                                busy = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         busy
+    }
+
+    fn draw_preview(&mut self, ui: &mut Ui, area: Rect) {
+        let t = ui.theme;
+        let bg = if t.is_light() { t.card } else { t.sidebar };
+        ui.canvas.fill(area, bg);
+        ui.canvas.fill(Rect::new(area.right() - 1, area.y, 1, area.h), t.line);
+
+        let mut inner = Rect::new(area.x, area.y, (area.w - 1).max(0), area.h);
+        let nav = inner.cut_bottom(42);
+        let stage = inner.inset(20);
+
+        if self.sizes.is_empty() {
+            let title = if self.loading.is_some() || self.reader.is_some() { "Loading preview ..." } else { "No preview" };
+            let _ = ui.empty(stage, "document", title, &self.file_message, None);
+            return;
+        }
+
+        let idx = self.preview_page.min(self.sizes.len() - 1);
+        let (pw, ph) = self.sizes[idx];
+        let s = (stage.w.max(1) as f32 / pw.max(1.0)).min(stage.h.max(1) as f32 / ph.max(1.0));
+        let dw = (pw * s + 0.5).max(1.0) as i32;
+        let dh = (ph * s + 0.5).max(1.0) as i32;
+        let page_r = Rect::new(stage.x + (stage.w - dw) / 2, stage.y + (stage.h - dh) / 2, dw, dh);
+        ui.canvas.shadow(page_r, 0, 10, if t.is_light() { 45 } else { 78 });
+        ui.canvas.fill(page_r, 0x00FF_FFFF);
+        if let Some(prev) = self.preview.as_ref().filter(|p| p.page == idx) {
+            let pixels = if self.color { &prev.color } else { &prev.mono };
+            ui.canvas.picture(page_r, pixels, prev.w as i32, prev.h as i32);
+        } else if self.reader.as_ref().is_some_and(|r| r.is_bad(idx)) {
+            ui.canvas.centered(page_r, "No preview", Font::Small, 0x0066_6666);
+        } else {
+            ui.canvas.centered(page_r, "Drawing ...", Font::Small, 0x0066_6666);
+        }
+
+        let label = format!("{} of {}", idx + 1, self.sizes.len());
+        let lw = Font::Small.width(&label).max(46);
+        let total_w = 28 + 8 + lw + 8 + 28;
+        let nx = nav.x + (nav.w - total_w) / 2;
+        let ny = nav.y + (nav.h - 28) / 2;
+        if self.sizes.len() > 1 {
+            if ui.icon_button(Rect::new(nx, ny, 28, 28), "chevron-left", "Previous page", idx > 0, false) {
+                self.preview_page = idx.saturating_sub(1);
+                ui.wake_in(0);
+            }
+            ui.canvas.centered(Rect::new(nx + 36, ny, lw, 28), &label, Font::Small, t.muted);
+            if ui.icon_button(Rect::new(nx + 44 + lw, ny, 28, 28), "chevron-right", "Next page", idx + 1 < self.sizes.len(), false) {
+                self.preview_page = (idx + 1).min(self.sizes.len() - 1);
+                ui.wake_in(0);
+            }
+        } else {
+            ui.canvas.centered(nav, "1 page", Font::Small, t.muted);
+        }
+    }
+
+    fn draw_settings(&mut self, ui: &mut Ui, area: Rect, working: bool) -> (bool, bool) {
+        let t = ui.theme;
+        let (outer_bg, card_bg) = grounds(t);
+        ui.canvas.fill(area, outer_bg);
+
+        let pad_x = if area.w < 340 { 10 } else { 16 };
+        let inner_w = (area.w - 2 * pad_x).max(120);
+        let card_x = area.x + pad_x;
+
+        if matches!(ui.event, Event::Wheel(_)) && (ui.is_over(area) || area.w == ui.area.w) {
+            if let Event::Wheel(steps) = ui.event {
+                self.scroll = (self.scroll + steps * WHEEL).max(0);
+            }
+        }
+        self.scroll += match ui.event {
+            Event::Key(k) if k.code == key::PAGE_DOWN => area.h - WHEEL,
+            Event::Key(k) if k.code == key::PAGE_UP => WHEEL - area.h,
+            _ => 0,
+        };
+        self.scroll = self.scroll.max(0);
+
+        let held_outside = match ui.event {
+            Event::Down { x, y, .. } if !area.contains(x, y) => Some(ui.hold_event()),
+            _ => None,
+        };
+        let clip = ui.canvas.clip();
+        ui.canvas.set_clip(area.intersect(clip));
+
+        let mut y = area.y + 12 - self.scroll;
+        let mut find_enter = false;
+        let card_pad = 12;
+
+        // Card 1: Printer address and state row.
+        ui.canvas.label(Rect::new(card_x + card_pad, y, inner_w - card_pad, 20), "Printer", Font::Small, t.muted);
+        y += 24;
+        let printer_card_h = ROW + 48;
+        let printer_card = Rect::new(card_x, y, inner_w, printer_card_h);
+        ui.canvas.round(printer_card, 12, card_bg);
+
+        let row1_in = Rect::new(printer_card.x + card_pad, printer_card.y, (printer_card.w - 2 * card_pad).max(60), ROW);
+        let btn_w = if row1_in.w < 240 { 68 } else { 84 };
+        let field_r = Rect::new(row1_in.x, row1_in.y + 6, (row1_in.w - btn_w - 8).max(60), 32);
+        let btn_r = Rect::new(field_r.right() + 8, row1_in.y + 6, btn_w, 32);
+        if !working && ui.pressed(field_r).is_some() {
+            self.focus = Focus::Printer;
+        }
+        if !working && self.focus == Focus::Printer {
+            find_enter = ui.field(field_r, &mut self.printer_field);
+        } else {
+            ui.draw_field(field_r, &self.printer_field, false);
+        }
+        if self.printer_field.text.is_empty() {
+            let hint = Rect::new(field_r.x + 8, field_r.y, (field_r.w - 16).max(0), field_r.h);
+            ui.canvas.label(hint, "192.168.1.20 or ipp://...", Font::Ui, t.muted);
+        }
+        let find_clicked = ui.button(btn_r, if self.probing.is_some() { "..." } else { "Find out" }, !working && self.probing.is_none());
+
+        // Hairline separator before printer row.
+        let sep_y = printer_card.y + ROW;
+        ui.canvas.fill(Rect::new(printer_card.x + card_pad, sep_y, (printer_card.w - 2 * card_pad).max(0), 1), t.line);
+        let row2 = Rect::new(printer_card.x, sep_y, printer_card.w, 48);
+        let r2_in = Rect::new(row2.x + card_pad, row2.y, (row2.w - 2 * card_pad).max(60), row2.h);
+        if let (Some(info), Some(addr)) = (&self.printer, &self.address) {
+            ui.row(row2, true);
+            ui.canvas.symbol(Rect::new(r2_in.x, r2_in.y + 15, 18, 18), "print", t.accent, t.accent);
+            let name = printer_display_name(info, addr);
+            let (dot_color, state_label) = match info.printer_state {
+                Some(3) => (t.green, "Ready"),
+                Some(4) => (t.amber, "Busy"),
+                Some(5) => (t.amber, "Stopped"),
+                _ => (t.muted, "Connected"),
+            };
+            let reasons = format_reasons(&info.printer_state_reasons);
+            let state_line = if reasons.is_empty() {
+                String::from(state_label)
+            } else {
+                format!("{state_label}: {reasons}")
+            };
+            let tx = r2_in.x + 26;
+            let tw = (r2_in.right() - tx).max(20);
+            ui.canvas.label(Rect::new(tx, r2_in.y + 6, tw, 18), &name, Font::Strong, t.text);
+            ui.canvas.circle(tx + 4, r2_in.y + 34, 4, dot_color);
+            ui.canvas.label(Rect::new(tx + 14, r2_in.y + 24, (tw - 14).max(10), 18), &state_line, Font::Small, t.muted);
+        } else {
+            let icon = if self.printer_error { "warning" } else { "print" };
+            let ic = if self.printer_error { t.amber } else { t.muted };
+            ui.canvas.symbol(Rect::new(r2_in.x, r2_in.y + 15, 18, 18), icon, ic, ic);
+            let text_color = if self.printer_error { t.amber } else { t.muted };
+            ui.canvas.label(Rect::new(r2_in.x + 26, r2_in.y, (r2_in.w - 26).max(20), r2_in.h), &self.printer_status, Font::Small, text_color);
+        }
+        y += printer_card_h + 6;
+        if self.printer_status.len() > 48 {
+            for line in lines(&self.printer_status, inner_w - 2 * card_pad) {
+                ui.canvas.label(Rect::new(card_x + card_pad, y, inner_w - 2 * card_pad, 16), line, Font::Small, if self.printer_error { t.amber } else { t.muted });
+                y += 16;
+            }
+        }
+        y += 12;
+
+        // Card 2: Copies & Pages.
+        ui.canvas.label(Rect::new(card_x + card_pad, y, inner_w - card_pad, 20), "Copies & Pages", Font::Small, t.muted);
+        y += 24;
+        let cp_card_h = ROW * 2;
+        let cp_card = Rect::new(card_x, y, inner_w, cp_card_h);
+        ui.canvas.round(cp_card, 12, card_bg);
+
+        let max_copies = self.printer.as_ref().and_then(|pr| pr.copies_range).map_or(1, |(_, hi)| hi.min(MAX_COPIES));
+        let cr = Rect::new(cp_card.x + card_pad, cp_card.y, (cp_card.w - 2 * card_pad).max(60), ROW);
+        ui.canvas.label(cr, "Copies", Font::Ui, t.text);
+        let sy = cr.y + (ROW - 30) / 2;
+        let less = ui.button(Rect::new(cr.right() - 122, sy, 32, 30), "-", !working && self.copies > 1);
+        let more = ui.button(Rect::new(cr.right() - 32, sy, 32, 30), "+", !working && self.copies < max_copies);
+        ui.canvas.centered(Rect::new(cr.right() - 88, sy, 54, 30), &format!("{}", self.copies), Font::Ui, t.text);
+        if (less || more) && !working {
+            let delta = more as i32 - less as i32;
+            self.copies = (self.copies as i32 + delta).clamp(1, max_copies as i32) as u32;
+        }
+
+        let sep2_y = cp_card.y + ROW;
+        ui.canvas.fill(Rect::new(cp_card.x + card_pad, sep2_y, (cp_card.w - 2 * card_pad).max(0), 1), t.line);
+        let pr = Rect::new(cp_card.x + card_pad, sep2_y, (cp_card.w - 2 * card_pad).max(60), ROW);
+        ui.canvas.label(Rect::new(pr.x, pr.y, 70, pr.h), "Pages", Font::Ui, t.text);
+        let pages_w = (pr.w - 80).clamp(80, 172);
+        let pages_r = Rect::new(pr.right() - pages_w, pr.y + 6, pages_w, 32);
+        if !working && ui.pressed(pages_r).is_some() {
+            self.focus = Focus::Pages;
+        }
+        let pages_enter = if !working && self.focus == Focus::Pages {
+            ui.field(pages_r, &mut self.pages_field)
+        } else {
+            ui.draw_field(pages_r, &self.pages_field, false);
+            false
+        };
+        if pages_enter {
+            self.focus = Focus::None;
+        }
+        y += cp_card_h + 16;
+
+        // Card 3: Options.
+        let has_color = self.printer.as_ref().is_some_and(printer_supports_color);
+        let has_duplex = self.printer.as_ref().is_some_and(PrinterInfo::supports_duplex);
+        let opt_rows = 1 + usize::from(has_color) + usize::from(has_duplex);
+        ui.canvas.label(Rect::new(card_x + card_pad, y, inner_w - card_pad, 20), "Options", Font::Small, t.muted);
+        y += 24;
+        let opt_h = opt_rows as i32 * ROW;
+        let opt_card = Rect::new(card_x, y, inner_w, opt_h);
+        ui.canvas.round(opt_card, 12, card_bg);
+        let mut oy = opt_card.y;
+        let mut drawn_opt = false;
+
+        let mut next_opt = |ui: &mut Ui, drawn: &mut bool| -> Rect {
+            if *drawn {
+                ui.canvas.fill(Rect::new(opt_card.x + card_pad, oy, (opt_card.w - 2 * card_pad).max(0), 1), t.line);
+            }
+            *drawn = true;
+            let r = Rect::new(opt_card.x + card_pad, oy, (opt_card.w - 2 * card_pad).max(60), ROW);
+            oy += ROW;
+            r
+        };
+
+        if has_color {
+            let r = next_opt(ui, &mut drawn_opt);
+            ui.canvas.label(Rect::new(r.x, r.y, (r.w - 52).max(20), r.h), "Color", Font::Ui, t.text);
+            let tog_r = Rect::new(r.right() - 44, r.y + (ROW - 24) / 2, 44, 24);
+            if ui.toggle(tog_r, self.color) && !working {
+                self.color ^= true;
+            }
+        }
+        if has_duplex {
+            let r = next_opt(ui, &mut drawn_opt);
+            ui.canvas.label(Rect::new(r.x, r.y, (r.w - 52).max(20), r.h), "Both sides", Font::Ui, t.text);
+            let tog_r = Rect::new(r.right() - 44, r.y + (ROW - 24) / 2, 44, 24);
+            if ui.toggle(tog_r, self.duplex) && !working {
+                self.duplex ^= true;
+            }
+        }
+        let mr = next_opt(ui, &mut drawn_opt);
+        ui.canvas.label(mr, "Paper", Font::Ui, t.text);
+        let media_name = self.media_list.get(self.media_idx).map_or(DEFAULT_MEDIA, String::as_str);
+        let media_label = ipp::media_label(media_name);
+        let my = mr.y + (ROW - 30) / 2;
+        let m_less = ui.button(Rect::new(mr.right() - 166, my, 32, 30), "-", !working && self.media_idx > 0);
+        let m_more = ui.button(Rect::new(mr.right() - 32, my, 32, 30), "+", !working && self.media_idx + 1 < self.media_list.len());
+        ui.canvas.centered(Rect::new(mr.right() - 130, my, 94, 30), media_label, Font::Ui, t.text);
+        if (m_less || m_more) && !working {
+            let delta = m_more as i32 - m_less as i32;
+            self.media_idx = (self.media_idx as i32 + delta).clamp(0, self.media_list.len().saturating_sub(1) as i32) as usize;
+        }
+        y += opt_h + 12;
+
+        if self.split_notice {
+            for line in lines("Large document: sent in parts. Copies are set for each part.", inner_w - 2 * card_pad) {
+                ui.canvas.label(Rect::new(card_x + card_pad, y, inner_w - 2 * card_pad, 16), line, Font::Small, t.muted);
+                y += 16;
+            }
+        }
+
+        let total_h = (y + self.scroll - area.y + 12).max(0);
+        self.scroll = self.scroll.min((total_h - area.h).max(0));
+        ui.scrollbar(area.inset(2), self.scroll as usize, area.h.max(1) as usize, total_h as usize);
+        ui.canvas.set_clip(clip);
+        if let Some(held) = held_outside {
+            ui.event = held;
+        }
+        (find_enter, find_clicked)
     }
 
     fn handle_dialog(&mut self, ui: &mut Ui) {
@@ -1281,115 +1610,57 @@ impl App for PrintApp {
             };
         }
 
-        let mut scroll = self.scroll;
-        let area = ui.area;
-        let (mut p, _) = Page::new(ui, area, &mut scroll, "Print", false);
-        let t = p.theme();
+        let t = ui.theme;
+        let mut area = ui.area;
+        let bar_bg = if t.is_light() { t.sidebar } else { t.window };
 
-        // File card.
-        p.group(1);
+        // Header bar with title, file name and page count.
+        let head = area.cut_top(48);
+        ui.canvas.fill(head, bar_bg);
+        ui.canvas.fill(Rect::new(head.x, head.bottom() - 1, head.w, 1), t.line);
+        let head_in = Rect::new(head.x + 16, head.y, (head.w - 32).max(0), head.h);
+        ui.canvas.label(head_in, "Print", Font::Title, t.text);
         let shown_file = if self.path.is_empty() { "No file" } else { file_name(&self.path) };
-        p.value(shown_file, &self.file_message);
-
-        // Printer card.
-        p.caption("Printer");
-        p.group(2);
-        let (row, _) = p.row();
-        let btn_w = 88;
-        let field_r = Rect::new(row.x, row.y + 6, (row.w - btn_w - 8).max(80), 32);
-        let btn_r = Rect::new(field_r.right() + 8, row.y + 6, btn_w, 32);
-        if !working && p.ui.pressed(field_r).is_some() {
-            self.focus = Focus::Printer;
-        }
-        let find_enter = if !working && self.focus == Focus::Printer {
-            p.ui.field(field_r, &mut self.printer_field)
-        } else {
-            p.ui.draw_field(field_r, &self.printer_field, false);
-            false
-        };
-        if self.printer_field.text.is_empty() {
-            let hint = Rect::new(field_r.x + 8, field_r.y, field_r.w - 16, field_r.h);
-            p.ui.canvas.label(hint, "192.168.1.20 or ipp://...", Font::Ui, t.muted);
-        }
-        let find_clicked = p.ui.button(btn_r, if self.probing.is_some() { "..." } else { "Find out" }, !working && self.probing.is_none());
-        let (status_row, _) = p.row();
-        let status_color = if self.printer_error { t.amber } else { t.muted };
-        p.ui.canvas.label(status_row, &self.printer_status, Font::Ui, status_color);
-        if self.printer_status.len() > 54 {
-            p.note(&self.printer_status);
+        let meta = format!("{shown_file}  \u{2022}  {}", self.file_message);
+        let mw = Font::Small.width(&meta).min((head_in.w - 90).max(0));
+        if mw > 24 {
+            ui.canvas.label(Rect::new(head_in.right() - mw, head_in.y, mw, head_in.h), &meta, Font::Small, t.muted);
         }
 
-        // Options card.
-        let has_color = self.printer.as_ref().is_some_and(printer_supports_color);
-        let has_duplex = self.printer.as_ref().is_some_and(PrinterInfo::supports_duplex);
-        let max_copies = self.printer.as_ref().and_then(|pr| pr.copies_range).map_or(1, |(_, hi)| hi.min(MAX_COPIES));
-        let option_rows = 3 + usize::from(has_color) + usize::from(has_duplex);
-        p.caption("Options");
-        p.group(option_rows);
+        // Bottom action bar kept clear of rounded lower window corners.
+        let foot = area.cut_bottom(56);
+        ui.canvas.fill(foot, bar_bg);
+        ui.canvas.fill(Rect::new(foot.x, foot.y, foot.w, 1), t.line);
+        let foot_pad = if foot.w < 320 { 12 } else { 16 };
+        let btn_w = if foot.w < 320 { 78 } else { 94 };
+        let btn_y = foot.y + (foot.h - 34) / 2;
+        let print_r = Rect::new(foot.right() - foot_pad - btn_w, btn_y, btn_w, 34);
+        let cancel_r = Rect::new(print_r.x - 8 - btn_w, btn_y, btn_w, 34);
 
-        let delta = p.stepper("Copies", &format!("{}", self.copies), !working && self.copies > 1, !working && self.copies < max_copies);
-        if delta != 0 && !working {
-            self.copies = (self.copies as i32 + delta).clamp(1, max_copies as i32) as u32;
-        }
-
-        let (pages_row, _) = p.row();
-        p.ui.canvas.label(Rect::new(pages_row.x, pages_row.y, 90, pages_row.h), "Pages", Font::Ui, t.text);
-        let pages_w = (pages_row.w - 100).min(172);
-        let pages_r = Rect::new(pages_row.right() - pages_w, pages_row.y + 6, pages_w, 32);
-        if !working && p.ui.pressed(pages_r).is_some() {
-            self.focus = Focus::Pages;
-        }
-        let pages_enter = if !working && self.focus == Focus::Pages {
-            p.ui.field(pages_r, &mut self.pages_field)
-        } else {
-            p.ui.draw_field(pages_r, &self.pages_field, false);
-            false
-        };
-        if pages_enter {
-            self.focus = Focus::None;
+        let msg_w = (cancel_r.x - foot.x - foot_pad - 12).max(0);
+        if !self.message.is_empty() && msg_w > 24 {
+            ui.canvas.label(Rect::new(foot.x + foot_pad, foot.y, msg_w, foot.h), &self.message, Font::Small, t.text);
         }
 
-        if has_color && p.toggle("Color", self.color) && !working {
-            self.color ^= true;
-        }
-        if has_duplex && p.toggle("Both sides", self.duplex) && !working {
-            self.duplex ^= true;
-        }
-
-        let media_name = self.media_list.get(self.media_idx).map_or(DEFAULT_MEDIA, String::as_str);
-        let media_label = ipp::media_label(media_name);
-        let m_delta = p.stepper("Paper", media_label, !working && self.media_idx > 0, !working && self.media_idx + 1 < self.media_list.len());
-        if m_delta != 0 && !working {
-            let next = (self.media_idx as i32 + m_delta).clamp(0, self.media_list.len().saturating_sub(1) as i32) as usize;
-            self.media_idx = next;
-        }
-
-        // Action row.
-        let btn_row = p.button_row();
         let can_print = !self.sizes.is_empty() && self.printer.is_some() && self.address.is_some() && !working;
-        let action_r = Rect::new(btn_row.right() - 108, btn_row.y, 108, btn_row.h);
-        let msg_r = Rect::new(btn_row.x + 14, btn_row.y, (btn_row.w - 134).max(40), btn_row.h);
-        if !self.message.is_empty() {
-            p.ui.canvas.label(msg_r, &self.message, Font::Ui, t.text);
-        }
-        let mut do_print = false;
-        let mut do_cancel = false;
-        if working {
-            do_cancel = p.ui.button(action_r, "Cancel", self.cancelling.is_none());
-        } else if can_print {
-            do_print = p.ui.main_button(action_r, "Print", BLUE);
+        let cancel_clicked = ui.button(cancel_r, "Cancel", self.cancelling.is_none());
+        let do_print = if can_print {
+            ui.main_button(print_r, "Print", t.button)
         } else {
-            let _ = p.ui.button(action_r, "Print", false);
-        }
+            let _ = ui.button(print_r, "Print", false);
+            false
+        };
 
-        if self.message.len() > 42 {
-            p.note(&self.message);
-        }
-        if self.split_notice {
-            p.note("Large document: sent in parts. Copies are set for each part.");
-        }
-        p.end();
-        self.scroll = scroll;
+        // Preview on the left when wide enough; settings cards on the right.
+        let (find_enter, find_clicked) = if area.w >= 560 {
+            let prev_w = (area.w * 42 / 100).clamp(220, 340);
+            let prev_r = Rect::new(area.x, area.y, prev_w, area.h);
+            let right_r = Rect::new(prev_r.right(), area.y, (area.w - prev_w).max(0), area.h);
+            self.draw_preview(ui, prev_r);
+            self.draw_settings(ui, right_r, working)
+        } else {
+            self.draw_settings(ui, area, working)
+        };
 
         if !working && self.probing.is_none() && (self.printer.is_some() || self.address.is_some()) && self.printer_field.text.trim() != self.probed_text {
             self.address = None;
@@ -1407,9 +1678,13 @@ impl App for PrintApp {
             self.start_print();
             ui.wake_in(40);
         }
-        if do_cancel {
-            self.cancel_job();
-            ui.wake_in(40);
+        if cancel_clicked {
+            if working {
+                self.cancel_job();
+                ui.wake_in(40);
+            } else {
+                ui.quit = true;
+            }
         }
 
         if let Some(held) = held {
@@ -1417,7 +1692,7 @@ impl App for PrintApp {
             self.handle_dialog(ui);
         }
 
-        if busy || self.job.is_some() || self.probing.is_some() || self.loading.is_some() || self.cancelling.is_some() {
+        if busy || self.job.is_some() || self.probing.is_some() || self.loading.is_some() || self.cancelling.is_some() || self.preview_drawing {
             ui.wake_in(80);
         }
     }

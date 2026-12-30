@@ -671,6 +671,16 @@ impl Ui {
         self.canvas.set_clip(clip);
     }
 
+    /// Gives or removes keyboard focus on a search field drawn with [`Ui::search`].
+    pub fn focus_search(&mut self, r: Option<Rect>) {
+        self.search_focus = r;
+    }
+
+    /// Whether the search field at `r` currently holds keyboard focus.
+    pub fn is_search_focused(&self, r: Rect) -> bool {
+        self.search_focus == Some(r)
+    }
+
     /// Whether the pointer is inside `r`. Registers `r` during drawing so the window is
     /// redrawn only when the pointer moves between registered places.
     pub fn is_over(&mut self, r: Rect) -> bool {
@@ -1343,7 +1353,13 @@ impl Ui {
 
     /// Horizontal slider from 0 to 100 with a white knob. Returns whether it was released.
     pub fn slider(&mut self, r: Rect, value: &mut i32, held: &mut bool) -> bool {
-        *value = (*value).clamp(0, 100);
+        self.fine_slider(r, value, 100, held)
+    }
+
+    /// A slider from 0 to `most`, for places in long films.
+    pub fn fine_slider(&mut self, r: Rect, value: &mut i32, most: i32, held: &mut bool) -> bool {
+        let most = most.max(1);
+        *value = (*value).clamp(0, most);
         let t = self.theme;
         let track = Rect::new(r.x + 10, r.y + r.h / 2 - 3, (r.w - 20).max(1), 6);
         let mut done = false;
@@ -1360,10 +1376,10 @@ impl Ui {
             _ => None,
         };
         if let Some(x) = at {
-            *value = ((x - track.x) as i64 * 100 / track.w as i64).clamp(0, 100) as i32;
+            *value = ((x - track.x) as i64 * most as i64 / track.w as i64).clamp(0, most as i64) as i32;
         }
         let over = self.is_over(r);
-        let x = track.x + (track.w as i64 * *value as i64 / 100) as i32;
+        let x = track.x + (track.w as i64 * *value as i64 / most as i64) as i32;
         let cy = r.y + r.h / 2;
         self.canvas.round(track, 3, t.border);
         let full = Rect { w: x - track.x, ..track };

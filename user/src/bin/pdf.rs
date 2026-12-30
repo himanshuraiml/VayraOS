@@ -28,15 +28,15 @@ use find::FindState;
 use form::{FormState, MultiAction, TabResult};
 use select::{hit_char, line_bounds, word_bounds, Selection, TextPos};
 
-use vayra_user::files::{self, file_name, full_path};
-use vayra_user::gfx::{Font, Rect};
+use vayra_user::files::{self, file_name, full_path, Chosen};
+use vayra_user::gfx::{mix, Font, Rect};
 use vayra_user::pdf::{
-    expected_pixels, fit_scale_for, pixel_budget, DocBytes, Drawn, Failure, FieldKind, Job, Link, LookData, Reader,
+    expected_pixels, fit_scale_for, pixel_budget, DocBytes, Drawn, Failure, FieldKind, FillFailure, Job, Link, LookData, Reader,
     Target, Update, MAX_FILL_BYTES,
 };
 use vayra_user::thread::{self, JoinHandle};
 use vayra_user::trees;
-use vayra_user::ui::{self, key, App, Event, Field, Ui};
+use vayra_user::ui::{self, key, App, Event, Field, MenuItem, Tool as UiTool, Ui};
 use vayra_user::windows::{self, Cursor, ALT};
 use vayra_user::*;
 
@@ -129,6 +129,30 @@ fn load_file_bytes(path: &str) -> Result<DocBytes, String> {
     }
     let bytes = files::read_all(path).map(Arc::new).map_err(|e| format!("{e}"))?;
     Ok(DocBytes::new(bytes))
+}
+
+fn load_chosen_bytes(chosen: Arc<Chosen>) -> Result<DocBytes, String> {
+    let size = chosen.size;
+    if size > free_memory() / 4 {
+        return Err("This PDF is too large for the free memory".into());
+    }
+    let bytes = Arc::new(chosen.read(0, size as usize));
+    Ok(DocBytes::new(bytes))
+}
+
+fn wrap_notice(text: &str, room: i32) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = Font::Small.fitting(rest, room.max(40));
+        if end < rest.len() {
+            end = rest[..end].rfind(' ').filter(|e| *e > 0).unwrap_or(end);
+        }
+        end = end.max(rest.chars().next().map_or(1, char::len_utf8));
+        out.push(rest[..end].trim_end());
+        rest = rest[end..].trim_start();
+    }
+    out
 }
 
 fn file_equals_doc(path: &str, expected: &DocBytes) -> bool {
@@ -236,6 +260,7 @@ fn display_url_two_lines(url: &str, max_w: i32) -> (String, String) {
 
 #[derive(Clone, Copy)]
 enum Tool {
+    Sidebar,
     Prev,
     Next,
     ZoomOut,
@@ -247,10 +272,13 @@ enum Tool {
     Page,
     Hundred,
     Rotate,
+    GoTo,
+    Open,
 }
 
 struct PdfApp {
     path: String,
+    read_only_chosen: bool,
     loading: Option<JoinHandle<Result<DocBytes, String>>>,
     data: Option<DocBytes>,
     /// Exact document bytes last read from or saved to disk for full external-change detection.
@@ -265,6 +293,10 @@ struct PdfApp {
     turns: u8,
     scroll_x: f64,
     scroll_y: f64,
+    sidebar_open: bool,
+    sidebar_scroll: usize,
+    page_edit: Option<Field>,
+    more_open: bool,
     held: Option<(i32, i32)>,
     down_pos: Option<(i32, i32)>,
     mouse_at: Option<(i32, i32)>,
@@ -302,12 +334,13 @@ struct PdfApp {
 fn main(_: u64) -> u32 {
     let mut app = PdfApp {
         path: String::new(),
+        read_only_chosen: false,
         loading: None,
         data: None,
         orig_doc: None,
         reader: None,
         sizes: Vec::new(),
-        message: "Open a PDF from Files".into(),
+        message: "Open a PDF document to read, search, fill forms or print.".into(),
         foot_note: None,
         dialog: None,
         fit: Fit::Width,
@@ -315,6 +348,10 @@ fn main(_: u64) -> u32 {
         turns: 0,
         scroll_x: 0.0,
         scroll_y: 0.0,
+        sidebar_open: false,
+        sidebar_scroll: 0,
+        page_edit: None,
+        more_open: false,
         held: None,
         down_pos: None,
         mouse_at: None,
@@ -433,6 +470,12 @@ impl PdfApp {
         }
         let group = self.same_group_radios(f);
         self.form.activate_field(page, f, &group);
+    }
+
+    fn open_file(&mut self) {
+        if windows::choose().is_err() {
+            self.set_note("Could not open the file chooser");
+        }
     }
 
     fn compute_scale(&self, area: Rect) -> f32 {
@@ -1032,6 +1075,10 @@ impl PdfApp {
 
     fn request_save(&mut self, after: AfterSave, ui: &mut Ui) {
         self.form.commit_active();
+        if self.read_only_chosen {
+            self.set_note("Open from Files to save changes.");
+            return;
+        }
         if self.path.is_empty() || self.data.is_none() {
             return;
         }
@@ -1079,7 +1126,10 @@ impl PdfApp {
 
     fn request_print(&mut self) {
         self.form.commit_active();
-        if self.path.is_empty() {
+        if self.path.is_empty() || self.read_only_chosen {
+            if self.read_only_chosen {
+                self.set_note("Open from Files to print.");
+            }
             return;
         }
         if self.is_applying() {
@@ -1139,7 +1189,7 @@ impl PdfApp {
                 }
                 let enter = ui.key().is_some_and(|k| k.code == key::ENTER);
                 let esc = ui.key().is_some_and(|k| k.code == key::ESC);
-                let open = ui.main_button(Rect::new(row.right() - 104, row.y, 104, row.h), "Open", 0x25_63EB) || enter;
+                let open = ui.main_button(Rect::new(row.right() - 104, row.y, 104, row.h), "Open", ui.theme.button) || enter;
                 let cancel = ui.button(Rect::new(row.right() - 216, row.y, 104, row.h), "Cancel", true) || esc;
                 if open {
                     if url_is_safe_to_open(&url) {
@@ -1400,14 +1450,14 @@ impl PdfApp {
                 return;
             }
         }
-        // When a text field, choice list, or Find field holds the keyboard, do not run viewer keys.
-        if self.form.has_keyboard() || (self.find.open && self.find.active) {
+        // When a text field, choice list, page field, or Find field holds the keyboard, do not run viewer keys.
+        if self.form.has_keyboard() || (self.find.open && self.find.active) || self.page_edit.is_some() {
             return;
         }
         if let Some(foc) = self.form.focus {
             if k.typed() == Some(' ') || k.code == key::ENTER {
                 if let Some(f) = self.looks.get(&foc.page).and_then(|l| l.data.fields.iter().find(|f| f.id == foc.id)).cloned() {
-                    if matches!(f.kind, FieldKind::Check { .. } | FieldKind::Radio { .. } | FieldKind::Choice { .. }) {
+                    if matches!(f.kind, vayra_user::pdf::FieldKind::Check { .. } | vayra_user::pdf::FieldKind::Radio { .. } | vayra_user::pdf::FieldKind::Choice { .. }) {
                         self.try_activate_field(foc.page, &f);
                         ui.wake_in(0);
                         return;
@@ -1489,31 +1539,321 @@ impl PdfApp {
 
     fn draw_toolbar(&mut self, ui: &mut Ui, area: &mut Rect, cur: usize) -> Option<Tool> {
         let has_pages = !self.sizes.is_empty();
-        let mut items: Vec<(&str, bool, Tool)> = Vec::with_capacity(11);
-        items.push(("<", has_pages && cur > 0, Tool::Prev));
-        items.push((">", has_pages && cur + 1 < self.sizes.len(), Tool::Next));
-        items.push(("-", has_pages, Tool::ZoomOut));
-        items.push(("+", has_pages, Tool::ZoomIn));
-        items.push(("Find", has_pages, Tool::Find));
-        if self.form.dirty || self.form.has_unsaved_work(self.reloading) {
-            items.push(("Save", !self.path.is_empty(), Tool::Save));
-        }
-        items.push(("Print", !self.path.is_empty(), Tool::Print));
-        items.push(("Width", has_pages, Tool::Width));
-        items.push(("Page", has_pages, Tool::Page));
-        items.push(("100%", has_pages, Tool::Hundred));
-        items.push(("Rotate", has_pages, Tool::Rotate));
+        let can_print = !self.path.is_empty() && !self.read_only_chosen;
+        let show_save = !self.read_only_chosen && (self.form.dirty || self.form.has_unsaved_work(self.reloading));
+        let t = ui.theme;
 
-        let labels: Vec<(&str, bool)> = items.iter().map(|&(l, e, _)| (l, e)).collect();
-        ui.toolbar(area, &labels).map(|i| items[i].2)
+        // Narrow windows move actions into the toolkit's automatic overflow menu.
+        if area.w < 540 {
+            let mut tools: Vec<UiTool<'_>> = Vec::with_capacity(14);
+            let mut map: Vec<Tool> = Vec::with_capacity(14);
+            tools.push(UiTool::Icon { icon: "sidebar", name: "Sidebar", enabled: has_pages, on: self.sidebar_open });
+            map.push(Tool::Sidebar);
+            tools.push(UiTool::Line);
+            map.push(Tool::Sidebar);
+            tools.push(UiTool::Icon { icon: "chevron-up", name: "Previous page  PageUp", enabled: has_pages && cur > 0, on: false });
+            map.push(Tool::Prev);
+            tools.push(UiTool::Icon { icon: "chevron-down", name: "Next page  PageDown", enabled: has_pages && cur + 1 < self.sizes.len(), on: false });
+            map.push(Tool::Next);
+            tools.push(UiTool::Line);
+            map.push(Tool::Sidebar);
+            tools.push(UiTool::Icon { icon: "zoom-out", name: "Zoom out  -", enabled: has_pages, on: false });
+            map.push(Tool::ZoomOut);
+            tools.push(UiTool::Icon { icon: "zoom-in", name: "Zoom in  +", enabled: has_pages, on: false });
+            map.push(Tool::ZoomIn);
+            tools.push(UiTool::Icon { icon: "fit", name: "Fit width  W", enabled: has_pages, on: has_pages && matches!(self.fit, Fit::Width) });
+            map.push(Tool::Width);
+            tools.push(UiTool::Icon { icon: "search", name: "Find  Ctrl+F", enabled: has_pages, on: self.find.open });
+            map.push(Tool::Find);
+            if show_save {
+                tools.push(UiTool::Main { label: "Save", enabled: !self.path.is_empty() });
+                map.push(Tool::Save);
+            }
+            tools.push(UiTool::Icon { icon: "print", name: "Print  Ctrl+P", enabled: can_print, on: false });
+            map.push(Tool::Print);
+            tools.push(UiTool::Icon { icon: "rotate", name: "Rotate  R", enabled: has_pages, on: false });
+            map.push(Tool::Rotate);
+            tools.push(UiTool::Text { label: "Fit page", enabled: has_pages });
+            map.push(Tool::Page);
+            tools.push(UiTool::Text { label: "100%", enabled: has_pages });
+            map.push(Tool::Hundred);
+            tools.push(UiTool::Text { label: "Go to page", enabled: has_pages });
+            map.push(Tool::GoTo);
+            tools.push(UiTool::Icon { icon: "open", name: "Open PDF", enabled: true, on: false });
+            map.push(Tool::Open);
+            return ui.tools(area, &tools).and_then(|i| map.get(i).copied());
+        }
+
+        const H: i32 = 46;
+        const BTN: i32 = 32;
+        const GAP: i32 = 4;
+        const PAD: i32 = 8;
+        let bar = area.cut_top(H);
+        let y = bar.y + (H - BTN) / 2;
+        ui.canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.line);
+
+        let more_r = Rect::new(bar.right() - PAD - BTN, y, BTN, BTN);
+        let mut chosen = None;
+        if self.more_open {
+            let pct_is_100 = (self.scale - 1.0).abs() < 0.01;
+            let items = [
+                MenuItem { label: "Fit width  W", icon: Some("fit"), enabled: has_pages, checked: has_pages && matches!(self.fit, Fit::Width), line: false },
+                MenuItem { label: "Fit page  P", icon: None, enabled: has_pages, checked: has_pages && matches!(self.fit, Fit::Page), line: false },
+                MenuItem { label: "Actual size (100%)  1", icon: None, enabled: has_pages, checked: has_pages && pct_is_100, line: false },
+                MenuItem { label: "Rotate right  R", icon: Some("rotate"), enabled: has_pages, checked: false, line: true },
+                MenuItem { label: "Go to page  Ctrl+G", icon: None, enabled: has_pages, checked: false, line: false },
+                MenuItem { label: "Save  Ctrl+S", icon: Some("save"), enabled: !self.path.is_empty() && !self.read_only_chosen, checked: false, line: true },
+                MenuItem { label: "Print  Ctrl+P", icon: Some("print"), enabled: can_print, checked: false, line: false },
+                MenuItem { label: "Show sidebar", icon: Some("sidebar"), enabled: has_pages, checked: self.sidebar_open, line: false },
+                MenuItem { label: "Open PDF", icon: Some("open"), enabled: true, checked: false, line: true },
+            ];
+            if let Some(pick) = ui.menu((more_r.right(), more_r.bottom() + 4), &items) {
+                self.more_open = false;
+                chosen = match pick {
+                    Some(0) => Some(Tool::Width),
+                    Some(1) => Some(Tool::Page),
+                    Some(2) => Some(Tool::Hundred),
+                    Some(3) => Some(Tool::Rotate),
+                    Some(4) => Some(Tool::GoTo),
+                    Some(5) => Some(Tool::Save),
+                    Some(6) => Some(Tool::Print),
+                    Some(7) => Some(Tool::Sidebar),
+                    Some(8) => Some(Tool::Open),
+                    _ => None,
+                };
+            }
+        }
+
+        let sep = |ui: &mut Ui, x: &mut i32| {
+            *x += 4;
+            ui.canvas.fill(Rect::new(*x, bar.y + (H - 20) / 2, 1, 20), t.line);
+            *x += 9;
+        };
+
+        let mut x = bar.x + PAD;
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "sidebar", "Sidebar", has_pages, self.sidebar_open) {
+            chosen = Some(Tool::Sidebar);
+        }
+        x += BTN;
+        sep(ui, &mut x);
+
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "chevron-up", "Previous page  PageUp", has_pages && cur > 0, false) {
+            chosen = Some(Tool::Prev);
+        }
+        x += BTN + GAP;
+
+        // Inline editable page field: "3 / 12".
+        let page_box = Rect::new(x, y + 2, 42, 28);
+        let total_text = if has_pages { format!("/ {}", self.sizes.len()) } else { String::from("/ —") };
+        let total_w = Font::Small.width(&total_text);
+        if has_pages && ui.pressed(page_box).is_some() && self.page_edit.is_none() {
+            self.page_edit = Some(Field::new(&format!("{}", cur + 1)));
+            self.form.blur(true);
+            self.find.active = false;
+        } else if let Event::Down { x: mx, y: my, .. } = ui.event {
+            if self.page_edit.is_some() && !page_box.contains(mx, my) {
+                self.page_edit = None;
+            }
+        }
+        if let Some(mut field) = self.page_edit.take() {
+            let k = ui.key();
+            if k.is_some_and(|k| k.code == key::ESC) {
+                ui.hold_event();
+            } else if ui.field(page_box, &mut field) {
+                if let Ok(n) = field.text.trim().parse::<usize>() {
+                    if n >= 1 {
+                        self.go_to_page(n - 1, area.moved(0, 0));
+                    }
+                }
+                ui.hold_event();
+            } else {
+                if k.is_some() {
+                    ui.hold_event();
+                }
+                self.page_edit = Some(field);
+            }
+        } else {
+            let over = has_pages && ui.is_over(page_box);
+            ui.canvas.round(page_box, 8, if over { t.hover } else { t.card });
+            let cur_text = if has_pages { format!("{}", cur + 1) } else { String::from("—") };
+            ui.canvas.centered(page_box, &cur_text, Font::Small, if has_pages { t.text } else { t.muted });
+        }
+        x = page_box.right() + 6;
+        ui.canvas.label(Rect::new(x, y, total_w, BTN), &total_text, Font::Small, t.muted);
+        x += total_w + GAP;
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "chevron-down", "Next page  PageDown", has_pages && cur + 1 < self.sizes.len(), false) {
+            chosen = Some(Tool::Next);
+        }
+        x += BTN;
+        sep(ui, &mut x);
+
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "zoom-out", "Zoom out  -", has_pages, false) {
+            chosen = Some(Tool::ZoomOut);
+        }
+        x += BTN + GAP;
+        let pct_r = Rect::new(x, y, 48, BTN);
+        let pct_text = if has_pages { format!("{}%", (self.scale * 100.0 + 0.5) as i32) } else { String::from("—") };
+        if has_pages && ui.is_over(pct_r) {
+            ui.canvas.round(pct_r, 8, t.hover);
+        }
+        ui.canvas.centered(pct_r, &pct_text, Font::Small, if has_pages { t.text } else { t.muted });
+        if has_pages && ui.pressed(pct_r).is_some() {
+            chosen = Some(Tool::Hundred);
+        }
+        x += 48 + GAP;
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "zoom-in", "Zoom in  +", has_pages, false) {
+            chosen = Some(Tool::ZoomIn);
+        }
+        x += BTN + GAP;
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "fit", "Fit width  W", has_pages, has_pages && matches!(self.fit, Fit::Width)) {
+            chosen = Some(Tool::Width);
+        }
+        x += BTN;
+        sep(ui, &mut x);
+
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "search", "Find  Ctrl+F", has_pages, self.find.open) {
+            chosen = Some(Tool::Find);
+        }
+        x += BTN + GAP;
+        if ui.icon_button(Rect::new(x, y, BTN, BTN), "print", "Print  Ctrl+P", can_print, false) {
+            chosen = Some(Tool::Print);
+        }
+
+        let mut rx = more_r.x - GAP;
+        if show_save {
+            let save_w = 64;
+            let save_r = Rect::new(rx - save_w, y, save_w, BTN);
+            if ui.main_button(save_r, "Save", t.button) {
+                chosen = Some(Tool::Save);
+            }
+            rx = save_r.x - GAP;
+        }
+        let _ = rx;
+        if ui.icon_button(more_r, "more", "More", true, self.more_open) {
+            self.more_open = !self.more_open;
+        }
+        chosen
+    }
+
+    fn draw_notice_banner(&self, ui: &mut Ui, area: &mut Rect) {
+        let notice = if !self.sizes.is_empty() {
+            if let Some(why) = self.reader.as_ref().and_then(Reader::form_lock) {
+                let icon = match why {
+                    FillFailure::Locked | FillFailure::Signed => "lock",
+                    _ => "warning",
+                };
+                Some((icon, FormState::fill_error_message(why)))
+            } else if self.reader.as_ref().is_some_and(Reader::is_dead) {
+                Some(("warning", "This PDF is damaged or cannot be read"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((icon, text)) = notice else { return };
+        let t = ui.theme;
+        let room = (area.w - 46).max(60);
+        let lines = wrap_notice(text, room);
+        let lh = Font::Small.height();
+        let h = (lines.len() as i32 * lh + 10).max(30);
+        let banner = area.cut_top(h);
+        let bg = mix(t.amber, t.window, if t.is_light() { 228 } else { 220 });
+        ui.canvas.fill(banner, bg);
+        ui.canvas.fill(Rect::new(banner.x, banner.bottom() - 1, banner.w, 1), t.line);
+        ui.canvas.symbol(Rect::new(banner.x + 12, banner.y + (h - 16) / 2, 16, 16), icon, t.amber, t.amber);
+        let mut y = banner.y + (h - lines.len() as i32 * lh) / 2;
+        for line in lines {
+            ui.canvas.text(banner.x + 34, y, line, Font::Small, t.text);
+            y += lh;
+        }
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut Ui, side: Rect, main_area: Rect, cur: usize) {
+        let t = ui.theme;
+        ui.canvas.fill(side, t.sidebar);
+        ui.canvas.fill(Rect::new(side.right() - 1, side.y, 1, side.h), t.line);
+
+        let held_wheel = matches!(ui.event, Event::Wheel(_))
+            && ui.is_over(side);
+        let wheel_steps = match (held_wheel, ui.event) {
+            (true, Event::Wheel(s)) => {
+                ui.event = Event::None;
+                s
+            }
+            _ => 0,
+        };
+        let mut inner = Rect::new(side.x, side.y, (side.w - 1).max(0), side.h);
+        let card_h = 112;
+        let vis = (inner.h / card_h).max(1) as usize;
+        let total = self.sizes.len();
+        self.sidebar_scroll = self.sidebar_scroll.saturating_add_signed(wheel_steps as isize).min(total.saturating_sub(vis));
+        let mut jump = None;
+        let clip = ui.canvas.clip();
+        ui.canvas.set_clip(inner.intersect(clip));
+
+        for row_i in 0..vis + 1 {
+            let p = self.sidebar_scroll + row_i;
+            if p >= total {
+                break;
+            }
+            let row_r = Rect::new(inner.x + 6, inner.y + 6 + row_i as i32 * card_h, (inner.w - 14).max(40), card_h - 4);
+            if row_r.y >= inner.bottom() {
+                break;
+            }
+            let is_cur = p == cur;
+            ui.row(row_r, is_cur);
+            if ui.pressed(row_r).is_some() {
+                jump = Some(p);
+            }
+            let (pw, ph) = rotated_pt(self.sizes[p], self.turns);
+            let max_w = (row_r.w - 28).clamp(24, 96) as f32;
+            let max_h = (row_r.h - 28).clamp(24, 78) as f32;
+            let s = (max_w / pw.max(1.0)).min(max_h / ph.max(1.0));
+            let tw = (pw * s + 0.5).clamp(16.0, max_w) as i32;
+            let th = (ph * s + 0.5).clamp(16.0, max_h) as i32;
+            let tr = Rect::new(row_r.x + (row_r.w - tw) / 2, row_r.y + 6 + (max_h as i32 - th) / 2, tw, th);
+            ui.canvas.shadow(tr, 2, 4, 35);
+            ui.canvas.fill(tr, 0x00FF_FFFF);
+            if let Some(c) = self.cache.iter().find(|c| c.page == p && c.turns == self.turns) {
+                ui.canvas.picture(tr, &c.pixels, c.w as i32, c.h as i32);
+            } else {
+                let mut ly = tr.y + 8;
+                while ly < tr.bottom() - 6 {
+                    ui.canvas.fill(Rect::new(tr.x + 6, ly, (tr.w - 12).max(2), 2), 0x00E5_E7EB);
+                    ly += 7;
+                }
+            }
+            ui.canvas.outline(tr, 0, if is_cur { t.accent } else { t.line });
+            let num = format!("{}", p + 1);
+            ui.canvas.centered(Rect::new(row_r.x, row_r.bottom() - 18, row_r.w, 16), &num, Font::Small, if is_cur { t.accent } else { t.muted });
+        }
+        ui.canvas.set_clip(clip);
+        ui.scrollbar(inner, self.sidebar_scroll, vis, total);
+        if let Some(p) = jump {
+            self.go_to_page(p, main_area);
+            ui.wake_in(0);
+        }
+        if matches!(ui.event, Event::Down { x, y, .. } if side.contains(x, y)) {
+            ui.hold_event();
+        }
     }
 
     fn draw_pages(&mut self, ui: &mut Ui, area: Rect) {
         let t = ui.theme;
-        ui.canvas.fill(area, t.sidebar);
+        let ground = if t.is_light() { t.card } else { t.sidebar };
+        ui.canvas.fill(area, ground);
         if self.sizes.is_empty() {
             if self.dialog.is_none() {
-                ui.canvas.centered(area, &self.message, Font::Ui, t.muted);
+                if self.path.is_empty() {
+                    if ui.empty(area, "document", "No PDF open", &self.message, Some("Open PDF")) {
+                        self.open_file();
+                    }
+                } else if self.loading.is_some() || self.reader.is_some() {
+                    ui.canvas.centered(area, &self.message, Font::Ui, t.muted);
+                } else {
+                    let _ = ui.empty(area, "warning", &self.message, "Check that the file is valid and try again.", None);
+                }
             }
             return;
         }
@@ -1541,6 +1881,7 @@ impl PdfApp {
             if r.bottom() < area.y || r.y >= area.bottom() {
                 continue;
             }
+            ui.canvas.shadow(r, 0, 8, if t.is_light() { 44 } else { 75 });
             ui.canvas.fill(r, 0x00FF_FFFF);
             let seen = r.intersect(area);
             let bad = self.reader.as_ref().is_some_and(|rd| rd.is_bad(p));
@@ -1590,6 +1931,18 @@ impl PdfApp {
 }
 
 impl App for PdfApp {
+    fn chosen(&mut self, ui: &mut Ui, file: Chosen) {
+        self.path = file.path.clone();
+        self.read_only_chosen = true;
+        self.message = "Opening ...".into();
+        let chosen = Arc::new(file);
+        match thread::spawn(move || load_chosen_bytes(chosen)) {
+            Ok(handle) => self.loading = Some(handle),
+            Err(_) => self.message = "Not enough memory".into(),
+        }
+        ui.wake_in(0);
+    }
+
     fn moved(&mut self, _ui: &mut Ui, at: Option<(i32, i32)>) -> bool {
         let prev_link = self.hover_link.clone();
         let prev_text = self.hover_text;
@@ -1639,7 +1992,18 @@ impl App for PdfApp {
             ui.wake_in(0);
         }
 
+        if has_pages {
+            self.draw_notice_banner(ui, &mut area);
+        }
+
         let foot = area.cut_bottom(FOOT_H);
+        let side = (self.sidebar_open && has_pages && area.w >= 460).then(|| {
+            let sw = if area.w >= 1000 { 160 } else { 148 };
+            let r = Rect::new(area.x, area.y, sw, area.h);
+            area.x += sw;
+            area.w -= sw;
+            r
+        });
 
         if self.last_area.w != area.w || self.last_area.h != area.h {
             if !self.last_area.is_empty() && has_pages && matches!(self.fit, Fit::Width | Fit::Page) {
@@ -1684,6 +2048,7 @@ impl App for PdfApp {
         if !dialog_open {
             if let Some(tool) = pressed {
                 match tool {
+                    Tool::Sidebar => self.sidebar_open = !self.sidebar_open,
                     Tool::Prev => self.go_to_page(cur.saturating_sub(1), area),
                     Tool::Next => self.go_to_page(cur + 1, area),
                     Tool::ZoomOut => self.zoom_by(1.0 / STEP, area),
@@ -1698,6 +2063,10 @@ impl App for PdfApp {
                     Tool::Page => self.set_fit(Fit::Page, area),
                     Tool::Hundred => self.set_fit(Fit::Fixed(1.0_f32.to_bits()), area),
                     Tool::Rotate => self.rotate(area),
+                    Tool::GoTo => {
+                        self.dialog = Some(Dialog::GoTo { field: Field::new(&format!("{}", self.current_page(area) + 1)) });
+                    }
+                    Tool::Open => self.open_file(),
                 }
                 ui.wake_in(0);
             }
@@ -1733,12 +2102,20 @@ impl App for PdfApp {
             };
         }
 
+        if let Some(side_r) = side {
+            let held = dialog_open.then(|| ui.hold_event());
+            self.draw_sidebar(ui, side_r, area, cur);
+            if let Some(ev) = held {
+                ui.event = ev;
+            }
+        }
         self.draw_pages(ui, area);
 
         let t = ui.theme;
-        ui.canvas.fill(foot, t.bar);
-        let mut line = foot.inset(4);
-        line = Rect::new(line.x + 8, line.y, line.w - 16, line.h);
+        let foot_bg = if t.is_light() { t.sidebar } else { t.window };
+        ui.canvas.fill(foot, foot_bg);
+        ui.canvas.fill(Rect::new(foot.x, foot.y, foot.w, 1), t.line);
+        let line = Rect::new(foot.x + 16, foot.y, (foot.w - 32).max(0), foot.h);
         let now = time_ms();
         if self.foot_note.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.foot_note = None;
@@ -1746,7 +2123,7 @@ impl App for PdfApp {
         if !self.sizes.is_empty() {
             let page_now = self.current_page(area) + 1;
             let page_label = format!("Page {page_now} of {}", self.sizes.len());
-            let label_w = Font::Ui.width(&page_label) + 4;
+            let label_w = Font::Small.width(&page_label) + 4;
             self.foot_page_rect = Rect::new(line.x, foot.y, label_w, foot.h);
             let percent = (self.scale * 100.0 + 0.5) as i32;
             let extra = if let Some((note, _)) = &self.foot_note {
@@ -1760,11 +2137,11 @@ impl App for PdfApp {
                 String::new()
             };
             let text = format!("{page_label}   {percent}%{extra}");
-            ui.canvas.label(line, &text, Font::Ui, t.muted);
+            ui.canvas.label(line, &text, Font::Small, t.muted);
         } else {
             self.foot_page_rect = Rect::default();
             if !self.message.is_empty() {
-                ui.canvas.label(line, &self.message, Font::Ui, t.muted);
+                ui.canvas.label(line, &self.message, Font::Small, t.muted);
             }
         }
 
