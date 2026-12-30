@@ -5,7 +5,7 @@
 > **Tagline**: *Light. Connected. Local-First.*  
 > **Native App Package**: `.apx` (Adaptive Package)
 
-This plan translates [FEATURE_BLUEPRINT.md](file:///Users/himanshurai/project/NEW_OS/docs/FEATURE_BLUEPRINT.md) into **2-week execution sprints** across four phases, preserving our locked targets:
+This plan translates [FEATURE_BLUEPRINT.md](./FEATURE_BLUEPRINT.md) into **2-week execution sprints** across four phases, preserving our locked targets:
 - **Phone**: 2–4 GB RAM (**<350 MB OS idle**), **2-day standby**
 - **Laptop**: 8 GB+ RAM, full multitasking on AC power
 - **AI**: on-demand **mmap'd INT4 SLM** (0 MB idle on battery) + laptop NPU offload over Sutra Link

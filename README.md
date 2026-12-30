@@ -9,7 +9,7 @@
 **One native operating system built from scratch for both laptops and phones.**
 
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](#)
-[![Architecture](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue.svg)](#)
+[![Architecture](https://img.shields.io/badge/arch-x86__64%20%7C%20ARM64-blue.svg)](#)
 [![Status](https://img.shields.io/badge/status-active%20development-brightgreen.svg)](#current-progress--future-milestones)
 [![Contributions Welcome](https://img.shields.io/badge/contributions-welcome-purple.svg)](#join-us--contribute)
 
@@ -73,6 +73,55 @@ For a more detailed view of what's completed and what's ahead, see [docs/ROADMAP
 
 ---
 
+## Install VayraOS
+
+> **This is an early version.** It has been tested in emulated PCs, not yet on a real laptop. Use a spare computer without files that you need, and keep backups.
+
+### What you need
+
+| | |
+| :--- | :--- |
+| **Processor** | Intel or AMD, 64 bits |
+| **Firmware** | UEFI, with *Secure Boot* turned off |
+| **Drive** | SATA, in AHCI mode, 1 GB or more. **NVMe drives do not work yet** |
+| **Network** | An Intel network card and a cable. **Wi-Fi does not work yet** |
+| **USB stick** | 1 GB or more. Everything on it is erased |
+
+### 1. Get the image
+
+Download the USB image (`.img.gz`) from [Releases](https://github.com/himanshuraiml/VayraOS/releases) and compare its SHA-256 checksum with the one on that page:
+
+```sh
+shasum -a 256 FILE.img.gz            # macOS, Linux
+certutil -hashfile FILE.img.gz SHA256   # Windows
+```
+
+If there is no release yet, make the image yourself: `scripts/stick.sh` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+### 2. Write it to a USB stick
+
+Open the image with [balenaEtcher](https://etcher.balena.io), choose the stick, and write it. Check twice that it is the right drive.
+
+### 3. Start from the stick
+
+1. In the settings of the firmware (BIOS), turn *Secure Boot* off and set the SATA mode to *AHCI*. Windows on the same computer may not start until you change this back.
+2. Start from the stick. The key for the boot menu is often F12, F9 or Esc.
+
+### 4. Try or install
+
+- **Try it** changes nothing on your drives. What you save is gone when you turn the computer off.
+- **Install** asks for a drive, your region and keyboard, your name and a password. It **erases the whole drive**, and only after you type `ERASE`. Installing next to Windows or Linux is planned, but not possible yet.
+
+Take the stick out when VayraOS restarts. If you forget your password, your files cannot be recovered.
+
+### Without a spare computer
+
+On a Mac you can run it in a window; [CONTRIBUTING.md](CONTRIBUTING.md) shows how.
+
+What does not work yet is listed under [Known limits](docs/ROADMAP.md#known-limits).
+
+---
+
 ## Join Us & Contribute
 
 Building an operating system from scratch is a big, rewarding journey — and we'd love for you to be part of it. You don't need to be a kernel veteran to help; there's meaningful work at every layer.
@@ -84,13 +133,11 @@ Building an operating system from scratch is a big, rewarding journey — and we
 - **Apps & Tools** — Improve built-in apps or imagine new native tools that belong in a lightweight OS.
 - **Web & Media** — Help bring modern web layouts, image/audio formats, and multilingual scripts to life.
 - **Core OS & Security** — Contribute to scheduling, drivers, networking, encryption, and testing.
-- **Documentation & Ideas** — Improve guides, share feedback, or propose directions in Discussions and Issues.
+- **Documentation & Ideas** — Improve guides, share feedback, or propose directions in Issues.
 
 ### Getting Started
 
-1. Fork this repository and clone your fork.
-2. Explore [docs/ROADMAP.md](docs/ROADMAP.md) to find an area that excites you.
-3. Open an issue to discuss bigger ideas, or jump straight into a pull request for focused improvements.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to set up your computer, build, test and send a change.
 
 *Every bug report, design critique, line of code, and suggestion helps move VayraOS forward.*
 

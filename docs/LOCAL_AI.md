@@ -44,8 +44,8 @@ Because VayraOS currently returns freed heap/mapped pages to the kernel on **pro
 ## 3. Inference Engine & Model Storage
 
 - **Engine**: Port a minimal C inference engine (`llama.cpp` / `ggml` subset) into its own workspace crate (e.g. `ai/`), following the same build pattern used for QuickJS-ng in `script/`.
-  - Reuse the existing policy prototype in [hal/src/ai_daemon.rs](file:///Users/himanshurai/project/NEW_OS/hal/src/ai_daemon.rs) (sleep-on-idle, thermal step-down, memory-pressure eviction) and agent guardrails in [hal/src/agent.rs](file:///Users/himanshurai/project/NEW_OS/hal/src/agent.rs).
-  - [hal/src/slm.rs](file:///Users/himanshurai/project/NEW_OS/hal/src/slm.rs) remains useful as a host-testable INT4 reference kernel.
+  - Reuse the existing policy prototype in [hal/src/ai_daemon.rs](../hal/src/ai_daemon.rs) (sleep-on-idle, thermal step-down, memory-pressure eviction) and agent guardrails in [hal/src/agent.rs](../hal/src/agent.rs).
+  - [hal/src/slm.rs](../hal/src/slm.rs) remains useful as a host-testable INT4 reference kernel.
 - **Model Storage**: GGUF/INT4 weight files live **on disk** (`/System/models/` or `/Documents/Models/`), **never** embedded inside the kernel image.
 - **Integrity**: Record expected SHA-256 hashes for installed models; verify before loading in `aiwork`.
 - **Quantization**: Standardize on **INT4 / Q4_K_M** to cut weight size ~4× vs FP16 and ~8× vs FP32.
