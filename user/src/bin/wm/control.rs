@@ -602,8 +602,8 @@ pub fn paint(d: &Desktop, tile: &mut [u32], part: Rect) {
         }
         let cx = r.x + 20;
         let cy = r.y + r.h / 2;
-        let circle_bg = if active { t.accent } else { mix(t.text, card_col, 30) };
-        let icon_fg = if active { draw::on_accent(t) } else { t.muted };
+        let circle_bg = if active { t.button } else { mix(t.text, card_col, 30) };
+        let icon_fg = if active { WHITE } else { t.muted };
         c.circle(cx, cy, 14, circle_bg);
         c.symbol(Rect::new(cx - 8, cy - 8, 16, 16), icon, icon_fg, icon_fg);
         let text_x = cx + 22;
@@ -625,7 +625,7 @@ pub fn paint(d: &Desktop, tile: &mut [u32], part: Rect) {
         let is_hover = hover == Some(item);
         let is_focus = focus_item == Some(item);
         let bg = if active {
-            t.accent
+            t.button
         } else if is_hover {
             draw::hover_fill(t, card_col)
         } else {
@@ -640,7 +640,7 @@ pub fn paint(d: &Desktop, tile: &mut [u32], part: Rect) {
         if is_focus {
             c.outline(r, 12, if active { WHITE } else { t.accent });
         }
-        let fg = if active { draw::on_accent(t) } else { t.text };
+        let fg = if active { WHITE } else { t.text };
         let ic = Rect::new(r.x + (r.w - 22) / 2, r.y + 18, 22, 22);
         c.symbol(ic, icon, fg, fg);
         draw::small_centered(c, Rect::new(r.x + 2, r.y + 50, r.w - 4, 20), label, fg);
@@ -687,12 +687,12 @@ pub fn paint(d: &Desktop, tile: &mut [u32], part: Rect) {
     // 5. User row with Settings, Restart and Shut down buttons.
     let urow = shift(l.user);
     let av = Rect::new(urow.x + 2, urow.y + (urow.h - 28) / 2, 28, 28);
-    c.circle(av.x + 14, av.y + 14, 14, t.accent);
+    c.circle(av.x + 14, av.y + 14, 14, t.button);
     if let Some(ch) = d.user.chars().next() {
         let letter: String = ch.to_uppercase().collect();
-        c.centered(av, &letter, Font::Ui, draw::on_accent(t));
+        c.centered(av, &letter, Font::Ui, WHITE);
     } else {
-        let fg = draw::on_accent(t);
+        let fg = WHITE;
         c.symbol(Rect::new(av.x + 6, av.y + 6, 16, 16), "user", fg, fg);
     }
     let uname = if d.user.is_empty() { "VayraOS" } else { d.user.as_str() };

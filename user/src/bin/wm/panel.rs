@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vayra_user::gfx::{Canvas, Font, Rect};
+use vayra_user::gfx::{Canvas, Font, Rect, WHITE};
 use vayra_user::ui::key;
 use vayra_user::windows::{encode, event, APPS, CTRL};
 use vayra_user::*;
@@ -514,8 +514,8 @@ fn paint_calendar(d: &Desktop, c: &mut Canvas, card: Rect) {
         let cell = Rect::new(grid_x + col * col_w, rows_y + row * row_h, col_w, row_h);
         let text = format!("{day}");
         if day == today {
-            c.circle(cell.x + cell.w / 2, cell.y + cell.h / 2, 10, t.accent);
-            draw::small_centered(c, cell, &text, draw::on_accent(t));
+            c.circle(cell.x + cell.w / 2, cell.y + cell.h / 2, 10, t.button);
+            draw::small_centered(c, cell, &text, WHITE);
         } else {
             draw::small_centered(c, cell, &text, t.text);
         }

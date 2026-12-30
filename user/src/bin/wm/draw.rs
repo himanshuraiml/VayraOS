@@ -1,7 +1,4 @@
-//! Drawing helpers used by the window server until `gfx` gains `Font::Small`,
-//! `Font::Strong`, `Font::Huge`, `theme.line`, and `Canvas::shadow`.
-//!
-//! Keep these local to `wm` so they can be replaced cleanly after merging.
+//! Drawing helpers of the window server: frosted glass, corners of windows, dimming, sliders.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -75,15 +72,6 @@ pub fn focused_line(t: &Theme) -> u32 {
     } else {
         mix(WHITE, t.window, 36)
     }
-}
-
-/// Readable ink color on top of a filled `theme.accent` shape.
-pub fn on_accent(t: &Theme) -> u32 {
-    let r = (t.accent >> 16) & 0xFF;
-    let g = (t.accent >> 8) & 0xFF;
-    let b = t.accent & 0xFF;
-    // Perceived luminance (BT.601 integer approximation).
-    if r * 299 + g * 587 + b * 114 > 150_000 { 0x0F_172A } else { WHITE }
 }
 
 /// Soft ground for hovered items in bars, menus and lists.
@@ -489,183 +477,34 @@ pub fn build_luts(brightness: i32, night_light: bool) -> (bool, [u8; 256], [u8; 
     (identity, lr, lg, lb)
 }
 
-/// Draws a white-on-black coverage mask of `text` rendered with `font`.
-fn rasterize(text: &str, font: Font, max_w: i32) -> Option<(i32, i32, Vec<u8>)> {
-    if text.is_empty() || max_w <= 0 {
-        return None;
-    }
-    let w = font.width(text).clamp(0, max_w);
-    let h = font.height();
-    if w <= 0 || h <= 0 || w > 512 || h > 64 {
-        return None;
-    }
-    let mut buf = vec![0u32; (w * h) as usize];
-    let mut scratch = unsafe { Canvas::new(buf.as_mut_ptr(), Rect::new(0, 0, w, h)) };
-    scratch.text(0, 0, text, font, WHITE);
-    let cov = buf.into_iter().map(|p| (p & 0xFF) as u8).collect();
-    Some((w, h, cov))
-}
+pub const SMALL_H: i32 = Font::Small.height();
 
-/// Slightly bolder `Font::Ui` text (replaces `Font::Strong`).
-pub fn strong_text(c: &mut Canvas, x: i32, y: i32, text: &str, color: u32) -> i32 {
-    let w = Font::Ui.width(text);
-    let h = Font::Ui.height();
-    let dst = Rect::new(x, y, w + 1, h);
-    if !dst.intersect(c.clip()).is_empty() {
-        if let Some((sw, sh, cov)) = rasterize(text, Font::Ui, 512) {
-            let dw = sw + 1;
-            let mut bold = vec![0u8; (dw * sh) as usize];
-            for row in 0..sh {
-                for col in 0..sw {
-                    let a = cov[(row * sw + col) as usize];
-                    let dst_i = (row * dw + col) as usize;
-                    bold[dst_i] = bold[dst_i].max(a);
-                    let bleed = (a as u32 * 145 / 255) as u8;
-                    bold[dst_i + 1] = bold[dst_i + 1].max(bleed);
-                }
-            }
-            c.mask(Rect::new(x, y, dw, sh), &bold, color);
-        }
-    }
-    x + w + 1
-}
-
-/// One line of `strong_text`, vertically centered in `r` and cut off with `...`.
-pub fn strong_label(c: &mut Canvas, r: Rect, text: &str, color: u32) {
-    let h = Font::Ui.height();
-    let y = r.y + (r.h - h) / 2;
-    if Font::Ui.width(text) + 1 <= r.w {
-        strong_text(c, r.x, y, text, color);
-        return;
-    }
-    let end = Font::Ui.fitting(text, (r.w - Font::Ui.width("...") - 1).max(0));
-    let nx = strong_text(c, r.x, y, &text[..end], color);
-    strong_text(c, nx, y, "...", color);
-}
-
-/// Centered `strong_text` in `r`.
-pub fn strong_centered(c: &mut Canvas, r: Rect, text: &str, color: u32) {
-    let left = ((r.w - (Font::Ui.width(text) + 1)) / 2).max(0);
-    strong_label(c, Rect::new(r.x + left, r.y, r.w - left, r.h), text, color);
-}
-
-/// Approximate width of `small_text` (4/5 scale of `Font::Ui`).
 pub fn small_width(text: &str) -> i32 {
-    (Font::Ui.width(text) * 4 + 4) / 5
+    Font::Small.width(text)
 }
 
-pub const SMALL_H: i32 = 15;
-
-/// Resamples a coverage mask from `(sw, sh)` to `(dw, dh)` with smooth bilinear/area filtering.
-fn resample_mask(src: &[u8], sw: i32, sh: i32, dw: i32, dh: i32, boost: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dw * dh) as usize];
-    if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
-        return dst;
-    }
-    if dw <= sw && dh <= sh {
-        // Area box filter when shrinking.
-        for dy in 0..dh {
-            let y0 = dy as i64 * sh as i64 * 256 / dh as i64;
-            let y1 = (dy + 1) as i64 * sh as i64 * 256 / dh as i64;
-            let iy0 = (y0 >> 8) as i32;
-            let iy1 = ((y1 + 255) >> 8).min(sh as i64) as i32;
-            for dx in 0..dw {
-                let x0 = dx as i64 * sw as i64 * 256 / dw as i64;
-                let x1 = (dx + 1) as i64 * sw as i64 * 256 / dw as i64;
-                let ix0 = (x0 >> 8) as i32;
-                let ix1 = ((x1 + 255) >> 8).min(sw as i64) as i32;
-                let (mut sum, mut wsum) = (0u64, 0u64);
-                for sy in iy0..iy1 {
-                    let sy0 = (sy as i64) << 8;
-                    let sy1 = sy0 + 256;
-                    let wy = (y1.min(sy1) - y0.max(sy0)).max(0) as u64;
-                    for sx in ix0..ix1 {
-                        let sx0 = (sx as i64) << 8;
-                        let sx1 = sx0 + 256;
-                        let wx = (x1.min(sx1) - x0.max(sx0)).max(0) as u64;
-                        let w = wx * wy;
-                        sum += src[(sy * sw + sx) as usize] as u64 * w;
-                        wsum += w;
-                    }
-                }
-                if wsum > 0 {
-                    let v = (sum / wsum) as u32 * boost / 256;
-                    dst[(dy * dw + dx) as usize] = v.min(255) as u8;
-                }
-            }
-        }
-        return dst;
-    }
-    // Bilinear upscale when enlarging.
-    for dy in 0..dh {
-        let fy = (((dy as i64 * 256 + 128) * sh as i64) / dh as i64 - 128).clamp(0, (sh - 1) as i64 * 256);
-        let y0 = (fy >> 8) as usize;
-        let y1 = (y0 + 1).min((sh - 1) as usize);
-        let ty = (fy & 0xFF) as u32;
-        for dx in 0..dw {
-            let fx = (((dx as i64 * 256 + 128) * sw as i64) / dw as i64 - 128).clamp(0, (sw - 1) as i64 * 256);
-            let x0 = (fx >> 8) as usize;
-            let x1 = (x0 + 1).min((sw - 1) as usize);
-            let tx = (fx & 0xFF) as u32;
-            let p00 = src[y0 * sw as usize + x0] as u32;
-            let p10 = src[y0 * sw as usize + x1] as u32;
-            let p01 = src[y1 * sw as usize + x0] as u32;
-            let p11 = src[y1 * sw as usize + x1] as u32;
-            let top = p00 * (256 - tx) + p10 * tx;
-            let bot = p01 * (256 - tx) + p11 * tx;
-            let val = ((top * (256 - ty) + bot * ty) >> 16) * boost / 256;
-            dst[(dy * dw + dx) as usize] = val.min(255) as u8;
-        }
-    }
-    dst
-}
-
-/// Smaller UI text (~12 px, replaces `Font::Small`).
 pub fn small_text(c: &mut Canvas, x: i32, y: i32, text: &str, color: u32) -> i32 {
-    let dw = small_width(text).clamp(0, 512);
-    let dh = SMALL_H;
-    let dst = Rect::new(x, y, dw, dh);
-    if dw > 0 && !dst.intersect(c.clip()).is_empty() {
-        if let Some((sw, sh, cov)) = rasterize(text, Font::Ui, 512) {
-            let scaled = resample_mask(&cov, sw, sh, dw, dh, 290);
-            c.mask(dst, &scaled, color);
-        }
-    }
-    x + dw
+    c.text(x, y, text, Font::Small, color)
 }
 
-/// One line of `small_text`, vertically centered in `r` and cut off with `...`.
 pub fn small_label(c: &mut Canvas, r: Rect, text: &str, color: u32) {
-    let y = r.y + (r.h - SMALL_H) / 2;
-    if small_width(text) <= r.w {
-        small_text(c, r.x, y, text, color);
-        return;
-    }
-    let room = ((r.w - small_width("...")).max(0) * 5 / 4).max(0);
-    let end = Font::Ui.fitting(text, room);
-    let nx = small_text(c, r.x, y, &text[..end], color);
-    small_text(c, nx, y, "...", color);
+    c.label(r, text, Font::Small, color);
 }
 
-/// Centered `small_text` in `r`.
 pub fn small_centered(c: &mut Canvas, r: Rect, text: &str, color: u32) {
-    let left = ((r.w - small_width(text)) / 2).max(0);
-    small_label(c, Rect::new(r.x + left, r.y, r.w - left, r.h), text, color);
+    c.centered(r, text, Font::Small, color);
 }
 
-/// Large smoothly scaled text from `Font::Title` (replaces `Font::Huge`).
-pub fn huge_centered(c: &mut Canvas, r: Rect, text: &str, target_h: i32, color: u32) {
-    let sh = Font::Title.height().max(1);
-    let dh = target_h.clamp(sh, 96);
-    let sw = Font::Title.width(text).clamp(0, 512);
-    let dw = (sw * dh / sh).clamp(0, 1024);
-    let dst = Rect::new(r.x + (r.w - dw) / 2, r.y + (r.h - dh) / 2, dw, dh);
-    if dw > 0 && !dst.intersect(c.clip()).is_empty() {
-        if let Some((rw, rh, cov)) = rasterize(text, Font::Title, 512) {
-            let scaled = resample_mask(&cov, rw, rh, dw, dh, 270);
-            c.mask(dst, &scaled, color);
-        }
-    }
+pub fn strong_text(c: &mut Canvas, x: i32, y: i32, text: &str, color: u32) -> i32 {
+    c.text(x, y, text, Font::Strong, color)
+}
+
+pub fn strong_label(c: &mut Canvas, r: Rect, text: &str, color: u32) {
+    c.label(r, text, Font::Strong, color);
+}
+
+pub fn strong_centered(c: &mut Canvas, r: Rect, text: &str, color: u32) {
+    c.centered(r, text, Font::Strong, color);
 }
 
 /// Splits text into at most two lines that fit within `width` using `Font::Ui`.
@@ -698,7 +537,7 @@ pub fn slider(c: &mut Canvas, track: Rect, value: i32, min: i32, max: i32, t: &T
     let rail = if t.is_light() { mix(0x00_0000, t.card, 40) } else { mix(WHITE, t.card, 38) };
     c.round(bar, 3, rail);
     let fill_w = (knob_x - track.x).clamp(6, track.w);
-    c.round(Rect::new(track.x, bar_y, fill_w, bar_h), 3, t.accent);
+    c.round(Rect::new(track.x, bar_y, fill_w, bar_h), 3, t.button);
     if focused {
         c.circle(knob_x, track.y + track.h / 2, knob_r + 3, t.accent_soft);
     }

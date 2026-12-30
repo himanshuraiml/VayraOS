@@ -198,7 +198,7 @@ fn lock_screen(d: &Desktop, tile: &mut [u32], part: Rect, lock: &Lock) {
     let text_col = t.text;
     let muted_col = if d.screen.blur.is_empty() { t.muted } else { draw::hover_fill(t, t.text) };
     draw::strong_centered(&mut c, date_r, &time::date(now), muted_col);
-    draw::huge_centered(&mut c, clock_r, &time::clock(now), clock_h, text_col);
+    c.centered(clock_r, &time::clock(now), Font::Huge, text_col);
 
     // Round avatar, user name, and rounded password pill below the middle.
     let card = d.lock_card();
@@ -206,13 +206,13 @@ fn lock_screen(d: &Desktop, tile: &mut [u32], part: Rect, lock: &Lock) {
     let av = Rect::new(s.w / 2 - av_size / 2, card.y, av_size, av_size);
     draw::shadow(tile, part, part, av, av_size / 2, 12, 4, if t.is_light() { 40 } else { 80 });
     let mut c = unsafe { Canvas::new(tile.as_mut_ptr(), part) };
-    c.circle(av.x + av_size / 2, av.y + av_size / 2, av_size / 2, t.accent);
+    c.circle(av.x + av_size / 2, av.y + av_size / 2, av_size / 2, t.button);
     c.outline(av, av_size / 2, draw::line_color(t));
     if let Some(ch) = d.user.chars().next() {
         let letter: alloc::string::String = ch.to_uppercase().collect();
-        draw::huge_centered(&mut c, av, &letter, 36, draw::on_accent(t));
+        c.centered(av, &letter, Font::Title, WHITE);
     } else {
-        let fg = draw::on_accent(t);
+        let fg = WHITE;
         c.symbol(Rect::new(av.x + 18, av.y + 18, 36, 36), "user", fg, fg);
     }
 

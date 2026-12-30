@@ -1623,7 +1623,7 @@ def link_desktops(tmp, start):
 
     laptop.open("files")
     laptop.press("down")
-    laptop.click(760, 174)  # Send
+    laptop.click(731, 174)  # Send
     yield "Files sends a file", eventually(
         lambda: "pasted.txt" in phone.run("ls /Documents/Received"))
     laptop.settle("link-files")
@@ -1778,9 +1778,10 @@ def settings_pages(tmp, start):
     card = sound_card(f"{tmp}/heard.wav")
     settings = lambda s: s.content("/System/settings").split()
 
-    def shape(s, x, y):
-        """Width and height of what is drawn for the mouse there."""
-        s.move(5, 5)
+    def shape(s, x, y, away=(5, 5)):
+        """Width and height of what is drawn for the mouse there. `away`: in the same place, if
+        that looks different with the mouse over it."""
+        s.move(*away)
         without = s.settle()
         s.move(x, y)
         s.see(lambda p: p != without)
@@ -1837,7 +1838,7 @@ def settings_pages(tmp, start):
 
         (w, h) = shape(s, 1100, 300)
         yield f"arrow on the desktop: {w} x {h}", 8 < w < 24 and 12 < h < 28
-        (w, h) = shape(s, 250, 107)
+        (w, h) = shape(s, 250, 107, away=(320, 107))
         yield f"text in a field: {w} x {h}", h > 1.5 * w
         (w, h) = shape(s, 995, 400)
         yield f"at the side of a window: {w} x {h}", w > 1.5 * h
@@ -1991,7 +1992,7 @@ def login(tmp, start):
         s.open("settings")
         page(s, "password")
         s.keyboard("second")
-        s.click(500, 546)  # Remove
+        s.click(500, 522)  # Remove
         time.sleep(0.5)
         s.settle("password-removed")
         s.run("sync")
@@ -6103,7 +6104,7 @@ def control_centre(tmp, start):
         bell = lambda p: [r[3 * 1040:3 * 1078] for r in p[4:30]]
         s.open("term")
         before_notify = s.settle()
-        s.keyboard("notify 'quiet test'\n")
+        s.keyboard("notify quiet\n")
         yield "focus keeps notice behind bell", s.see(lambda p: bell(p) != bell(quiet_bar), 10)
         after_notify = s.settle("control-focus-toast")
         yield "focus hides pop-up", all(after_notify[y][3 * 920:3 * 1272] == before_notify[y][3 * 920:3 * 1272]
