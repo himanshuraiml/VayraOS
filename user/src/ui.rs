@@ -181,6 +181,8 @@ pub struct Ui {
     typing: (bool, bool),
     /// Whether the app called `follow_mouse` this frame, and whether the server was told.
     follows: (bool, bool),
+    /// Whether this window currently has focus.
+    focused: bool,
     /// Last pointer position inside the window (`None` when outside), and button state.
     mouse: Option<(i32, i32)>,
     mouse_down: bool,
@@ -259,6 +261,7 @@ fn open_and_run(
         told: Vec::new(),
         typing: (false, false),
         follows: (false, false),
+        focused: true,
         mouse: None,
         mouse_down: false,
         drawing: false,
@@ -475,6 +478,7 @@ impl Ui {
             }
             event::FOCUS => {
                 self.sleep_after_ms = b.max(1) as u64 * 1000;
+                self.focused = a != 0;
                 if a != 0 {
                     self.react(app, Event::Focus);
                 } else {
@@ -740,6 +744,11 @@ impl Ui {
     /// After a message (see [`App::message`]): nothing looks different now.
     pub fn is_unchanged(&mut self) {
         self.unchanged = true;
+    }
+
+    /// Whether this window currently has focus.
+    pub fn focused(&self) -> bool {
+        self.focused
     }
 
     /// Hides the event from what is drawn next, such as everything behind a dialog.

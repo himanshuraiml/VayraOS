@@ -238,6 +238,14 @@ impl Text {
         true
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     fn jump(&mut self, to: Pos) {
         self.cursor = to;
         self.anchor = None;
