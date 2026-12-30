@@ -404,8 +404,9 @@ Colours are not corrected by profiles, apart from CMYK.
 - [x] Questions of the first start: place and keyboard, names and password, look, internet and privacy
 - [x] Two copies of the system; a new one that does not start three times is given up for the old one
 - [x] Foundation for system updates (`sysd`, signed manifests, `sysupdate` on the serial console, marking a copy as working after 30 s)
+- [x] Online updates from Settings > System > Software Update
+- [ ] Crash reports
 - [ ] The first real laptop
-- [ ] Downloading updates over the internet with a Settings page, and crash reports
 - [ ] App installer
 
 ### How VayraOS is installed
@@ -422,6 +423,36 @@ Colours are not corrected by profiles, apart from CMYK.
   with VayraOS in the same computer is not mixed up with it.
 - The chosen keyboard is in the encrypted settings. The lock screen tries what was typed on each
   keyboard, so a password with `#` or `"` works before that is known.
+
+### How updates work
+
+- Only `sysd` can touch the two system copies (no files, no network). Only `updated` downloads
+  updates over the internet; it gets outgoing network access and `sysd`'s `ADMIN` label, and no
+  files, windows, disks or power control. Even if `updated` is taken over by what it downloads,
+  the worst it can do is install a correctly signed newer system, and it cannot restart the computer.
+- The base URL comes from `VAYRA_UPDATE_URL` at build time (default GitHub Releases). Manifests
+  are read from `{base}/latest/download/vayraos-x86_64.manifest` and images from
+  `{base}/download/v{version}/vayraos-x86_64.image` only after Ed25519 signature verification
+  (shared in `user/src/system.rs` by both `sysd` and `updated`). Version names in URLs accept only
+  letters, digits, `.`, `-` and `_`.
+- Redirects use `http::follow` (limited, never from HTTPS to HTTP) and stay on the base host and
+  port (or GitHub's HTTPS `*.githubusercontent.com` asset hosts). Plain HTTP is accepted only when
+  `VAYRA_UPDATE_URL` itself is HTTP. No cookies or identifying headers are sent.
+- Manifests are bounded to `MAX_MANIFEST_LEN`; images must match `image_len` exactly, stream to
+  `sysd` in parts (never whole in memory), and are checked again with SHA-256 after reading back
+  from disk. Broken connections retry a few times with growing pauses.
+- `updated` checks 5 minutes after startup and then every 24 hours (when turned on), skipping a
+  release number that was already given up unless a higher one appears or the user asks, and
+  waiting while the running copy is still being tried. Settings > System > Software Update talks
+  to `updated` through a restricted label and persists both switches in `/System/settings`.
+  "Restart now" uses the desktop's normal restart, which asks open apps to save work first.
+- Notifications announce an available update, a ready update, and (once after rebooting into a
+  higher `VAYRA_NUMBER`) `"VayraOS was updated to X"`.
+
+Known update limits: PCs with two system copies only (not ARM or USB stick); requires
+`VAYRA_UPDATE_KEY` built in; HTTPS needs a reasonably right clock; downloads the full image (no
+delta updates); retries start over after a broken download; the given-up copy header only stores
+its release number (not its version text); no crash reports yet.
 
 ## Known limits
 

@@ -35,6 +35,7 @@ pub mod time;
 pub mod trees;
 pub mod ui;
 pub mod unrar;
+pub mod updates;
 pub mod windows;
 
 pub use heap::{limit_heap, map_mem, unmap_mem};

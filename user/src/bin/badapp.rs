@@ -13,6 +13,7 @@ fn main(_: u64) -> u32 {
     let how = env::args().get(1).map_or("", |a| a.as_str());
     let result = match how {
         "reach" => reach(),
+        "updates" => check_updates(),
         "noise" => noise(),
         _ => run(how),
     };
@@ -158,5 +159,10 @@ fn reach() -> Result<(), SysError> {
     for op in [link::request::FORGET, link::request::SHOW, link::request::GRANT] {
         println!("{}", link::tell(op, &[2]).err().unwrap_or("ALLOWED".into()));
     }
+    Ok(())
+}
+
+fn check_updates() -> Result<(), SysError> {
+    println!("{}", if env::updates().is_none() { "none" } else { "ALLOWED" });
     Ok(())
 }

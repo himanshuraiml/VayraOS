@@ -61,6 +61,8 @@ const MAX_WINDOWS: usize = 16;
 const MAX_BACKLOG: usize = 200;
 /// Label of messages from the server for the link to the other device.
 const LINK: u32 = 1;
+/// Label of messages from `updated`.
+const UPDATER: u32 = 2;
 /// Longest name of the other device in the bar.
 const MAX_PARTNER: usize = 16;
 
@@ -233,6 +235,8 @@ pub struct Desktop {
     zone: i32,
     lock: Option<Lock>,
     link: Option<Link>,
+    updater: Option<Updater>,
+    update_announced: bool,
     /// For apps: they may play, but not change the volume.
     player: Option<Cap>,
     /// 0 to 100, and whether nothing is heard for now.
@@ -253,6 +257,14 @@ pub struct Desktop {
 pub const EXITS: [&str; 3] = ["Lock", "Restart", "Shut down"];
 const EXIT: i32 = 36;
 pub const INSTALL: &str = "Install VayraOS";
+
+/// The online update server (`updated`), present only on systems with two copies.
+struct Updater {
+    server: Cap,
+    /// Restricted `SETTINGS` capability passed only to Settings.
+    settings: Option<Cap>,
+    prefs_sent: bool,
+}
 
 /// The link to the user's other device.
 struct Link {
@@ -394,6 +406,8 @@ fn run() -> Result<u32, String> {
         zone: 0,
         lock: None,
         link: start_link(clients, phone),
+        updater: start_updater(clients),
+        update_announced: false,
         player: sound::player(),
         volume: 0,
         muted: false,
@@ -516,6 +530,7 @@ impl Desktop {
         self.keyboard.load();
         self.user = settings::load_name(Name::User);
         self.tell_device_name();
+        self.tell_updates();
         if settings::needs_setup() {
             self.start(&SETUP, &[], &[], None);
         }
@@ -952,6 +967,10 @@ impl Desktop {
                 "settings" | "setup" => l.owner,
                 _ => None,
             }),
+            updates: self.updater.as_ref().and_then(|u| match info.name {
+                "settings" => u.settings,
+                _ => None,
+            }),
             sound: self.player,
             state,
             ..Command::new(info.name, args)
@@ -1271,7 +1290,7 @@ impl Desktop {
                 }
             }
             (request::DEVICE, ..) if self.is_system_app(sender) => self.tell_device_name(),
-            (request::RESTART, ..) if self.is_app(sender, SETUP.title) => self.close_all(true),
+            (request::RESTART, ..) if self.is_system_app(sender) => self.close_all(true),
             (request::LOCK, ..) if self.is_app(sender, "Settings") => self.lock(),
             // The clipboard belongs to the program the user is working with.
             (request::COPY, Some(_), Some(memory)) if self.focused == Some(sender) => {
@@ -1418,6 +1437,12 @@ impl Desktop {
     fn client_message(&mut self, m: &[u8], from: Received) {
         match from.label {
             LINK => self.link_event(m, from.cap),
+            UPDATER => {
+                self.update_event(m);
+                if let Some(cap) = from.cap {
+                    let _ = cap.close();
+                }
+            }
             _ => self.request(m, from.cap, from.sender),
         }
     }
@@ -1861,6 +1886,15 @@ impl Desktop {
     }
 }
 
+fn start_updater(clients: Cap) -> Option<Updater> {
+    let server = env::updates()?;
+    let events = clients.label(UPDATER).ok()?;
+    let settings = updates::grant_settings(server);
+    updates::subscribe(server, events);
+    let _ = events.close();
+    Some(Updater { server, settings, prefs_sent: false })
+}
+
 /// Asks for events about the other device. Nothing here waits for the network.
 fn start_link(clients: Cap, phone: bool) -> Option<Link> {
     let server = env::link()?;
@@ -1882,6 +1916,37 @@ fn start_link(clients: Cap, phone: bool) -> Option<Link> {
 
 /// The other device.
 impl Desktop {
+    fn update_event(&mut self, m: &[u8]) {
+        if let Some((&updates::event::NOTICE, data)) = m.split_first() {
+            let text = title(data);
+            if !text.trim().is_empty() {
+                self.show_notice(text);
+            }
+        }
+    }
+
+    fn tell_updates(&mut self) {
+        let Some(updater) = self.updater.as_mut() else { return };
+        if !updater.prefs_sent {
+            if let Ok((auto_check, auto_download)) = settings::load_update_prefs() {
+                let msg = [updates::request::PREFS, auto_check as u8, auto_download as u8];
+                updater.prefs_sent = updater.server.try_send(&msg).is_ok();
+            }
+        }
+        if !self.update_announced {
+            if let Ok(seen) = settings::load_update_seen() {
+                let now = system::number();
+                if seen.is_some_and(|prev| now > prev) {
+                    self.show_notice(format!("VayraOS was updated to {}", system::RUNNING_VERSION));
+                }
+                if seen != Some(now) {
+                    let _ = settings::save_update_seen(now);
+                }
+                self.update_announced = true;
+            }
+        }
+    }
+
     fn link_event(&mut self, m: &[u8], cap: Option<Cap>) {
         let (Some((&op, data)), Some(link)) = (m.split_first(), &mut self.link) else { return };
         match (op, cap) {

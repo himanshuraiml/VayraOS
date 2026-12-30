@@ -175,6 +175,39 @@ pub fn save_volume(percent: i32) -> Outcome {
     set("volume", &format!("{percent}"))
 }
 
+/// Whether to check for updates daily and whether to download them automatically.
+/// Fails when `/System/settings` cannot be read yet (e.g. disk locked). Both default to on.
+pub fn load_update_prefs() -> Result<(bool, bool), FileError> {
+    let auto_check = find("update_auto_check")?.is_none_or(|v| v != "0");
+    let auto_download = find("update_auto_download")?.is_none_or(|v| v != "0");
+    Ok((auto_check, auto_download))
+}
+
+pub fn load_update_check() -> bool {
+    get("update_auto_check").is_none_or(|v| v != "0")
+}
+
+pub fn save_update_check(on: bool) -> Outcome {
+    set("update_auto_check", if on { "1" } else { "0" })
+}
+
+pub fn load_update_download() -> bool {
+    get("update_auto_download").is_none_or(|v| v != "0")
+}
+
+pub fn save_update_download(on: bool) -> Outcome {
+    set("update_auto_download", if on { "1" } else { "0" })
+}
+
+/// The release number last seen by the desktop, to announce an update once.
+pub fn load_update_seen() -> Result<Option<u64>, FileError> {
+    Ok(find("update_seen_number")?.and_then(|v| v.parse().ok()))
+}
+
+pub fn save_update_seen(number: u64) -> Outcome {
+    set("update_seen_number", &format!("{number}"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAccess {
     /// Only files that the user opens with the app.

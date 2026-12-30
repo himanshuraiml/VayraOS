@@ -365,7 +365,7 @@ fn faint(t: &Theme) -> u32 {
 }
 
 /// Breaks a text between words.
-fn lines(text: &str, room: i32) -> Vec<&str> {
+pub fn lines(text: &str, room: i32) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {

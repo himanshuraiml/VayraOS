@@ -4,9 +4,38 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use new_os_hal::update::MAX_MANIFEST_LEN;
+use new_os_hal::update::{self, Manifest, MAX_MANIFEST_LEN};
+use ring::signature::{UnparsedPublicKey, ED25519};
 
 use crate::*;
+
+/// Hex-encoded Ed25519 public key supplied at build time; unset refuses all updates.
+const UPDATE_KEY: Option<&str> = option_env!("VAYRA_UPDATE_KEY");
+/// Version text of the running system, kept out of `Copy` to stay compatible with older drives.
+pub const RUNNING_VERSION: &str = match option_env!("VAYRA_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// Whether a valid Ed25519 update public key is built into this system.
+pub fn has_update_key() -> bool {
+    UPDATE_KEY.is_some_and(|hex| update::parse_hex_key(hex).is_some())
+}
+
+/// Decodes a signed manifest and verifies its Ed25519 signature against the built-in key.
+/// Shared by `sysd` and `updated` so both enforce the exact same check.
+pub fn verify_manifest(raw: &[u8]) -> Result<Manifest, &'static str> {
+    let decoded = update::decode(raw).map_err(|e| e.as_str())?;
+    let Some(hex) = UPDATE_KEY else {
+        return Err("no update key is built into this system");
+    };
+    let key = update::parse_hex_key(hex).ok_or("update key is invalid")?;
+    let msg = update::signed_message(decoded.body).ok_or("manifest is too large")?;
+    UnparsedPublicKey::new(&ED25519, &key)
+        .verify(&msg, &decoded.signature)
+        .map_err(|_| "invalid update signature")?;
+    Ok(decoded.manifest)
+}
 
 /// The number of this system, in the form in which `scripts/release.py` looks for it: a signed
 /// description must not name another one.
@@ -62,8 +91,12 @@ pub enum State {
 pub struct Status {
     pub running: Option<u64>,
     pub version: Option<String>,
+    /// True when the running copy has not yet been confirmed working.
+    pub trying: bool,
     /// True when the other copy is newer, never worked, and has no attempts left.
     pub given_up: bool,
+    /// Release number of the given-up copy, if any.
+    pub given_up_number: Option<u64>,
     pub state: State,
 }
 
@@ -75,6 +108,7 @@ impl Status {
     pub fn encode(&self) -> String {
         let running = self.running.map_or_else(String::new, |n| format!("{n}"));
         let version = self.version.as_deref().map_or_else(String::new, clean_line);
+        let given_up_number = self.given_up_number.map_or_else(String::new, |n| format!("{n}"));
         let (state, percent, reason) = match &self.state {
             State::Idle => ("idle", 0, String::new()),
             State::Receiving(p) => ("receiving", (*p).min(100), String::new()),
@@ -82,7 +116,8 @@ impl Status {
             State::Failed(why) => ("failed", 0, clean_line(why)),
         };
         format!(
-            "running={running}\nversion={version}\ngiven_up={}\nstate={state}\npercent={percent}\nreason={reason}\n",
+            "running={running}\nversion={version}\ntrying={}\ngiven_up={}\ngiven_up_number={given_up_number}\nstate={state}\npercent={percent}\nreason={reason}\n",
+            self.trying as u8,
             self.given_up as u8
         )
     }
@@ -91,7 +126,9 @@ impl Status {
         let mut s = Self {
             running: None,
             version: None,
+            trying: false,
             given_up: false,
+            given_up_number: None,
             state: State::Idle,
         };
         let mut state = "";
@@ -101,7 +138,9 @@ impl Status {
             match name {
                 "running" => s.running = value.parse().ok(),
                 "version" if !value.is_empty() => s.version = Some(String::from(value)),
+                "trying" => s.trying = value == "1",
                 "given_up" => s.given_up = value == "1",
+                "given_up_number" => s.given_up_number = value.parse().ok(),
                 "state" => state = value,
                 "percent" => percent = value.parse::<u8>().unwrap_or(0).min(100),
                 "reason" => reason = String::from(value),

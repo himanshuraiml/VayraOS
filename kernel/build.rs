@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-const APPS: [&str; 38] = [
+const APPS: [&str; 39] = [
     "hello", "crash", "selftest", "init", "fsd", "sh", "fstest", "wm", "files", "edit", "term",
     "calc", "activity", "settings", "badapp", "netd", "get",
     "linkd", "link", "browser", "webload", "webscript", "websock", "websound", "decoder", "soundd", "play", "music", "video", "view",
-    "archive", "unrar", "pdf", "pdfread", "print", "setup", "sysd", "sysupdate",
+    "archive", "unrar", "pdf", "pdfread", "print", "setup", "sysd", "sysupdate", "updated",
 ];
 /// Small commands that share one program, which looks at the name it was started with.
 const TOOLS: [&str; 26] = [
@@ -115,6 +115,17 @@ fn main() {
             "VAYRA_VERSION must be 1 to 32 printable ASCII bytes"
         );
     }
+    println!("cargo:rerun-if-env-changed=VAYRA_UPDATE_URL");
+    let update_url = env::var("VAYRA_UPDATE_URL").ok();
+    if let Some(url) = &update_url {
+        assert!(
+            !url.is_empty()
+                && (url.starts_with("https://") || url.starts_with("http://"))
+                && url.bytes().all(|b| b.is_ascii_graphic())
+                && !url.contains(['?', '#']),
+            "VAYRA_UPDATE_URL must be an http:// or https:// base URL without query or fragment"
+        );
+    }
     println!("cargo:rerun-if-env-changed=VAYRA_NUMBER");
     let number = env::var("VAYRA_NUMBER").unwrap_or_else(|_| "1".into());
     let mut cargo = Command::new(env::var("CARGO").unwrap());
@@ -126,6 +137,10 @@ fn main() {
     match &version {
         Some(ver) => cargo.env("VAYRA_VERSION", ver),
         None => cargo.env_remove("VAYRA_VERSION"),
+    };
+    match &update_url {
+        Some(url) => cargo.env("VAYRA_UPDATE_URL", url),
+        None => cargo.env_remove("VAYRA_UPDATE_URL"),
     };
     if arch == "x86_64" {
         cargo

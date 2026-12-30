@@ -996,6 +996,7 @@ class Site:
         self.pages = {}
         self.headers = {}
         self.moved = {}
+        self.cut = {}
         self.uploads = []
         self.said = []
         ca = ["-CA", f"{tmp}/ca.pem", "-CAkey", f"{tmp}/ca.key"]
@@ -1135,6 +1136,9 @@ class Site:
                     time.sleep(6)
                 if self.path in site.pages:
                     kind, body = site.pages[self.path]
+                    if self.path in site.cut:
+                        return self.answer(200, body[:site.cut[self.path]], length=len(body),
+                                           **{"Content-Type": kind.split()[0]})
                     part = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
                     if part and self.path.startswith("/parts/"):
                         first, last = int(part[1]), min(int(part[2] or len(body)), len(body) - 1)
@@ -6342,64 +6346,87 @@ def install_trouble(tmp, start):
         yield "a damaged copy is passed over", s.content("/Documents/a.txt") == "own\n"
 
 
-def update(tmp, start):
-    """Signed updates installed from the console, refusals, power cuts and fallback."""
-    def copy_valid(disk, number):
-        with open(disk, "rb") as f:
-            f.seek((65 + 256 * (number - 1)) << 20)
-            page = f.read(4096)
-        return len(page) == 4096 and page[:8] == b"VAYRASYS" and zlib.crc32(page[:-4]) == struct.unpack("<I", page[-4:])[0]
+_UPDATE_LOCK = threading.Lock()
 
-    def copy_head(disk, number):
-        with open(disk, "rb") as f:
-            f.seek((65 + 256 * (number - 1)) << 20)
-            return f.read(4096)
 
-    def new_key(name):
-        path = os.path.join(tmp, name)
-        out = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "scripts", "release.py"), "--new-key", path],
-            capture_output=True, text=True, check=True,
-        )
-        return path, out.stdout.strip()
+def _copy_valid(disk, number):
+    with open(disk, "rb") as f:
+        f.seek((65 + 256 * (number - 1)) << 20)
+        page = f.read(4096)
+    return len(page) == 4096 and page[:8] == b"VAYRASYS" and zlib.crc32(page[:-4]) == struct.unpack("<I", page[-4:])[0]
 
-    def build_with(target_dir, pubkey, version, number):
-        env = dict(os.environ, VAYRA_UPDATE_KEY=pubkey, VAYRA_VERSION=version, VAYRA_NUMBER=str(number))
+
+def _copy_head(disk, number):
+    with open(disk, "rb") as f:
+        f.seek((65 + 256 * (number - 1)) << 20)
+        return f.read(4096)
+
+
+def _new_update_key(tmp, name):
+    path = os.path.join(tmp, name)
+    out = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "release.py"), "--new-key", path],
+        capture_output=True, text=True, check=True,
+    )
+    return path, out.stdout.strip()
+
+
+def _build_update_kernel(target_dir, pubkey, version, number, out_path, url=None):
+    env = dict(os.environ, VAYRA_UPDATE_KEY=pubkey, VAYRA_VERSION=version, VAYRA_NUMBER=str(number))
+    if url is not None:
+        env["VAYRA_UPDATE_URL"] = url
+    else:
+        env.pop("VAYRA_UPDATE_URL", None)
+    with _UPDATE_LOCK:
         subprocess.run(
             ["cargo", "build", "-q", "--release", "-p", "new_os_kernel", "--target", TARGET,
              "--target-dir", target_dir],
             cwd=ROOT, env=env, check=True,
         )
-        return os.path.join(target_dir, TARGET, "release", "new_os_kernel")
+        shutil.copy2(os.path.join(target_dir, TARGET, "release", "new_os_kernel"), out_path)
+    return out_path
 
-    def release(key, kernel_path, number, version, name, arch="x86_64"):
-        manifest = os.path.join(tmp, f"{name}.manifest")
-        image = os.path.join(tmp, f"{name}.image")
+
+def _build_update_loader(target_dir):
+    with _UPDATE_LOCK:
         subprocess.run(
-            [sys.executable, os.path.join(ROOT, "scripts", "release.py"),
-             "--key", key, "--kernel", kernel_path, "--number", str(number),
-             "--version", version, "--arch", arch, "--notes-text", "Update notes",
-             "--out-manifest", manifest, "--out-image", image],
-            check=True,
+            ["cargo", "build", "-q", "--release", "-p", "vayra_loader", "--target", "x86_64-unknown-uefi",
+             "--target-dir", target_dir],
+            cwd=ROOT, check=True,
         )
-        return manifest, image
+
+
+def _make_release(tmp, key, kernel_path, number, version, name, arch="x86_64", notes="Update notes"):
+    manifest = os.path.join(tmp, f"{name}.manifest")
+    image = os.path.join(tmp, f"{name}.image")
+    subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "release.py"),
+         "--key", key, "--kernel", kernel_path, "--number", str(number),
+         "--version", version, "--arch", arch, "--notes-text", notes,
+         "--out-manifest", manifest, "--out-image", image],
+        check=True,
+    )
+    return manifest, image
+
+
+def update(tmp, start):
+    """Signed updates installed from the console, refusals, power cuts and fallback."""
+    copy_valid = _copy_valid
+    copy_head = _copy_head
+    new_key = lambda name: _new_update_key(tmp, name)
+    release = lambda key, kernel_path, number, version, name, arch="x86_64": _make_release(
+        tmp, key, kernel_path, number, version, name, arch
+    )
 
     key, pubkey = new_key("update.pem")
     wrong_key, _ = new_key("wrong.pem")
     yield "private key mode is 0600", (os.stat(key).st_mode & 0o777) == 0o600
 
     update_dir = os.path.join(ROOT, "target", "pc-update")
-    v1_path = os.path.join(tmp, "kernel_v1")
-    v2_path = os.path.join(tmp, "kernel_v2")
-    shutil.copy2(build_with(update_dir, pubkey, "0.1.0", 11), v1_path)
-    shutil.copy2(build_with(update_dir, pubkey, "0.2.0", 12), v2_path)
-    v3_path = os.path.join(tmp, "kernel_v3")
-    shutil.copy2(build_with(update_dir, pubkey, "0.3.0", 13), v3_path)
-    subprocess.run(
-        ["cargo", "build", "-q", "--release", "-p", "vayra_loader", "--target", "x86_64-unknown-uefi",
-         "--target-dir", update_dir],
-        cwd=ROOT, check=True,
-    )
+    v1_path = _build_update_kernel(update_dir, pubkey, "0.1.0", 11, os.path.join(tmp, "kernel_v1"))
+    v2_path = _build_update_kernel(update_dir, pubkey, "0.2.0", 12, os.path.join(tmp, "kernel_v2"))
+    v3_path = _build_update_kernel(update_dir, pubkey, "0.3.0", 13, os.path.join(tmp, "kernel_v3"))
+    _build_update_loader(update_dir)
 
     stick = make_start(os.path.join(tmp, "stick.img"), update_dir, v1_path, "live")
     disk = other_drive(os.path.join(tmp, "drive.img"), 1100)
@@ -6509,6 +6536,187 @@ def update(tmp, start):
             yield "fell back to copy 2 and reported given up", (
                 "Running: 12 (0.2.0)" in status and "Last update given up: yes" in status
             )
+
+
+def update_online(tmp, start):
+    """Online updates from Settings > Software Update against the local `Site` server.
+
+    Starts `Site` first (it picks an ephemeral port) so `VAYRA_UPDATE_URL` can be compiled
+    directly into the test kernels while reusing `target/pc-update` with the `update` test.
+    HTTPS->HTTP downgrade rejection is covered by `hal::update` unit tests because `Site`'s
+    ephemeral CA is not in Mozilla's roots and `updated` has no CA override.
+    """
+    manifest_path = "/latest/download/vayraos-x86_64.manifest"
+    image_path = "/download/v0.2.0/vayraos-x86_64.image"
+    update_dir = os.path.join(ROOT, "target", "pc-update")
+    key, pubkey = _new_update_key(tmp, "online.pem")
+    wrong_key, _ = _new_update_key(tmp, "online-wrong.pem")
+
+    with Site(tmp) as site:
+        v1_path = _build_update_kernel(
+            update_dir, pubkey, "0.1.0", 11, os.path.join(tmp, "online_v1"), url=site.plain
+        )
+        v2_path = _build_update_kernel(
+            update_dir, pubkey, "0.2.0", 12, os.path.join(tmp, "online_v2"), url=site.plain
+        )
+        _build_update_loader(update_dir)
+
+        # Exercise default output names and unsafe version rejection in release.py.
+        rel_dir = os.path.join(tmp, "rel")
+        os.makedirs(rel_dir, exist_ok=True)
+        subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "release.py"),
+             "--key", key, "--kernel", v2_path, "--number", "12",
+             "--version", "0.2.0", "--notes-text", "Bug fixes and faster updates."],
+            cwd=rel_dir, check=True,
+        )
+        good_m = os.path.join(rel_dir, "vayraos-x86_64.manifest")
+        good_i = os.path.join(rel_dir, "vayraos-x86_64.image")
+        yield "release.py writes default names", os.path.isfile(good_m) and os.path.isfile(good_i)
+        bad_ver = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "release.py"),
+             "--key", key, "--kernel", v2_path, "--number", "12",
+             "--version", "0.2.0/evil"],
+            cwd=rel_dir, capture_output=True, text=True,
+        )
+        yield "release.py rejects unsafe version", bad_ver.returncode != 0
+        bad_sig_m, _ = _make_release(tmp, wrong_key, v2_path, 12, "0.2.0", "online-badsig")
+        good_manifest_bytes = open(good_m, "rb").read()
+        good_image_bytes = open(good_i, "rb").read()
+        bad_sig_bytes = open(bad_sig_m, "rb").read()
+
+        stick = make_start(os.path.join(tmp, "online-stick.img"), update_dir, v1_path, "live")
+        disk = other_drive(os.path.join(tmp, "online-drive.img"), 1100)
+        with start(disk, tmp, kind=Desktop, stick=stick, memory="1G") as s:
+            s.prompt()
+            s.wait_for_desktop()
+            s.running("setup")
+            install(s, "update-online-install")
+            yield "fresh install completed", s.see(lambda p: pixel(p, 830, 683) == (0x25, 0x63, 0xEB), 120)
+
+        # The questions of the first start are tested by `installing`.
+        with start(disk, tmp, kind=Desktop, stick="", memory="1G") as s:
+            s.prompt()
+            s.wait_for_desktop()
+            s.running("setup")
+            s.run("echo setup=done > /System/settings; sync")
+
+        def main_button(s, x=402):
+            """Waits for a blue button that reaches at least to `x`; "Cancel" is not blue."""
+            def blue(p):
+                r, g, b = pixel(p, x, 236)
+                return b > 180 and r < 90
+            if not s.see(blue, 20):
+                raise TimeoutError(f"no main button at {x}")
+
+        def check_now(s):
+            main_button(s)
+            s.click(440, 236)
+
+        def download(s):
+            main_button(s, 545)  # "Download and install" is wider than "Check now".
+            s.click(460, 236)
+
+        with start(disk, tmp, kind=Desktop, stick="", memory="1G", network=NETWORK) as s:
+            s.until("[boot] copy 1 of")
+            s.prompt()
+            s.wait_for_desktop()
+            yield "updated is running", "updated" in s.run("ps")
+            yield "other programs cannot reach updated", "none" in s.run("badapp updates")
+            yield "child shell cannot call sysd", "not available" in s.run("sh -c sysupdate")
+
+            s.open("settings")
+            page(s, "update")
+            s.settle("update-online-initial")
+
+            # Turn "Download by itself" off so Check now stops at Available first.
+            s.click(930, 420)
+            s.settle("update-online-manual-toggle")
+            yield "auto-download switch is saved", "update_auto_download=0" in s.content("/System/settings")
+
+            # 404 manifest.
+            check_now(s)
+            s.until("404", 30)
+            s.settle("update-online-404")
+            yield "missing manifest handled", "404" in s.text
+
+            # Bad signature.
+            site.pages[manifest_path] = ("application/octet-stream", bad_sig_bytes)
+            check_now(s)
+            s.until("invalid update signature", 30)
+            s.settle("update-online-badsig")
+            yield "bad signature refused", "invalid update signature" in s.text
+
+            # Redirect to another server.
+            site.moved[manifest_path] = "http://other.example/vayraos-x86_64.manifest"
+            check_now(s)
+            s.until("another server", 30)
+            s.settle("update-online-redirect")
+            yield "redirect to another server refused", "another server" in s.text
+
+            # Redirect on the same origin is allowed, and Check now finds version 0.2.0.
+            site.moved[manifest_path] = "/alt.manifest"
+            site.pages["/alt.manifest"] = ("application/octet-stream", good_manifest_bytes)
+            check_now(s)
+            eventually(lambda: manifest_path in site.asked and "/alt.manifest" in site.asked, 30)
+            s.settle("update-online-available")
+            yield "found update via same-origin redirect", "/alt.manifest" in site.asked
+
+            # Connection cut in the middle of the image download (retries then fails cleanly).
+            site.pages[image_path] = ("application/octet-stream", good_image_bytes)
+            site.cut[image_path] = max(1, len(good_image_bytes) // 3)
+            download(s)
+            s.until("ended too early", 45)
+            s.settle("update-online-cut")
+            yield "cut download handled and copy 2 left invalid", (
+                "ended too early" in s.text and not _copy_valid(disk, 2)
+            )
+
+            # Good download, percent shown, ready, then restart from the Settings page.
+            site.cut.clear()
+            site.moved.clear()
+            site.pages[manifest_path] = ("application/octet-stream", good_manifest_bytes)
+            asks = site.asked.count(manifest_path)
+            check_now(s)
+            eventually(lambda: site.asked.count(manifest_path) > asks, 30)
+            s.settle("update-online-available-retry")
+            before_dl = s.settle()
+            download(s)
+            s.see(lambda p: p != before_dl, 15)
+            s.settle("update-online-progress")
+            eventually(lambda: _copy_valid(disk, 2) and system_copy(disk, 2) == (12, 3, 0), 120)
+            s.settle("update-online-ready")
+            yield "copy 2 downloaded and ready", system_copy(disk, 2) == (12, 3, 0)
+
+            # Restart now from the Software Update page.
+            main_button(s)
+            s.click(440, 236)
+            s.until("Starting anew.", 30)
+            s.pointer = None  # The mouse begins in the middle again.
+            s.until("[boot] copy 2 of", 60)
+            s.prompt()
+            s.wait_for_desktop()
+            s.settle("update-online-restarted")
+            yield "new version running", "Running: 12 (0.2.0)" in s.run("sysupdate")
+            yield "seen update number saved", "update_seen_number=12" in s.content("/System/settings")
+            yield "saved switch survived restart", "update_auto_download=0" in s.content("/System/settings")
+
+            # Checking again on version 0.2.0 reports up to date.
+            s.open("settings")
+            page(s, "update")
+            s.settle()
+            asks = site.asked.count(manifest_path)
+            if system_copy(disk, 2)[2] == 0:
+                check_now(s)
+                s.settle("update-online-trying")
+                yield "no check while the new version is on trial", site.asked.count(manifest_path) == asks
+            eventually(lambda: system_copy(disk, 2)[2] == 1, 60)
+            yield "the new version is kept", system_copy(disk, 2)[2] == 1
+            check_now(s)
+            eventually(lambda: site.asked.count(manifest_path) > asks, 30)
+            time.sleep(2)
+            s.settle("update-online-uptodate")
+            yield "re-check completed", site.asked.count(manifest_path) > asks
 
 
 def screens(tmp, start):
@@ -6629,6 +6837,7 @@ if __name__ == "__main__":
         jobs["install"] = (storage, "installing from a USB stick", installing)
         jobs["install-trouble"] = (storage, "trouble with drives and copies of the system", install_trouble)
         jobs["update"] = (storage, "signed system updates and fallback", update)
+        jobs["update-online"] = (storage, "online updates from Settings", update_online)
         jobs["crash-screen"] = (storage, "the screen after a crash", crash_screen)
         for name in ["selftest-el2", "memory-gap", "old-state", "mobile", "keys-on-screen", "splash", "link-desktops", "old-disk"]:
             del jobs[name]

@@ -14,19 +14,11 @@ use new_os_hal::crc::{crc32, extend};
 use new_os_hal::system::{self as hal_system, Copy, HEAD, TRIES};
 use new_os_hal::update::{self, Manifest};
 use ring::digest::{Context, SHA256};
-use ring::signature::{UnparsedPublicKey, ED25519};
-use vayra_user::system::{request, role, State, Status, ERR, MAX_PART, OK};
+use vayra_user::system::{request, role, verify_manifest, State, Status, ERR, MAX_PART, OK, RUNNING_VERSION};
 use vayra_user::*;
 
 entry!(main);
 
-/// Hex-encoded Ed25519 public key supplied at build time; unset refuses all updates.
-const UPDATE_KEY: Option<&str> = option_env!("VAYRA_UPDATE_KEY");
-/// Version text of the running system, kept out of `Copy` to stay compatible with older drives.
-const RUNNING_VERSION: &str = match option_env!("VAYRA_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
 /// How often to check whether an active update client disconnected.
 const POLL_MS: u64 = 500;
 const SECTOR_SIZE: u64 = 512;
@@ -118,17 +110,6 @@ fn read_copy(cap: Cap) -> Option<Copy> {
     Copy::decode(&read_head(cap)?)
 }
 
-fn verify_signature(body: &[u8], signature: &[u8; update::SIGNATURE_LEN]) -> Result<(), &'static str> {
-    let Some(hex) = UPDATE_KEY else {
-        return Err("no update key is built into this system");
-    };
-    let key = update::parse_hex_key(hex).ok_or("update key is invalid")?;
-    let msg = update::signed_message(body).ok_or("manifest is too large")?;
-    UnparsedPublicKey::new(&ED25519, &key)
-        .verify(&msg, signature)
-        .map_err(|_| "invalid update signature")
-}
-
 fn read_shm(cap: Cap, len: usize, mut f: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let (ptr, size) = cap.map_raw(false).map_err(|_| "cannot map shared memory")?;
     let result = if len > size {
@@ -171,13 +152,17 @@ impl Server {
     fn status(&self) -> Status {
         let cur = self.running_copy();
         let other = read_copy(self.other);
-        let given_up = cur.is_some_and(|c| {
-            other.is_some_and(|o| o.drive == c.drive && o.number > c.number && !o.works && o.tries == 0)
+        let running = cur.map(|c| c.number.max(vayra_user::system::number()));
+        let given_up_number = cur.zip(other).and_then(|(c, o)| {
+            let now = c.number.max(vayra_user::system::number());
+            (o.drive == c.drive && o.number > now && !o.works && o.tries == 0).then_some(o.number)
         });
         Status {
-            running: cur.map(|c| c.number.max(vayra_user::system::number())),
+            running,
             version: cur.map(|_| String::from(RUNNING_VERSION)),
-            given_up,
+            trying: cur.is_some_and(|c| !c.works),
+            given_up: given_up_number.is_some(),
+            given_up_number,
             state: self.state.clone(),
         }
     }
@@ -346,10 +331,9 @@ impl Server {
             Ok(())
         })?;
 
-        let decoded = update::decode(&raw).map_err(|e| e.as_str())?;
-        // Verify signature before rejecting fields or touching either partition.
-        verify_signature(decoded.body, &decoded.signature)?;
-        if decoded.manifest.arch != update::ARCH_X86_64 {
+        // Verify signature before checking fields or touching either partition.
+        let manifest = verify_manifest(&raw)?;
+        if manifest.arch != update::ARCH_X86_64 {
             return Err("update is for another processor");
         }
         let cur = self.running_copy().ok_or("running system copy is unknown")?;
@@ -358,17 +342,17 @@ impl Server {
             return Err("the running system is still being tried; wait half a minute");
         }
         // Both: an old system that was signed once must not come back, whatever the drive says.
-        if decoded.manifest.number <= cur.number.max(vayra_user::system::number()) {
+        if manifest.number <= cur.number.max(vayra_user::system::number()) {
             return Err("update is not newer than the running system");
         }
         if let Some(other) = read_copy(self.other) {
-            if other.drive == cur.drive && other.works && decoded.manifest.number <= other.number {
+            if other.drive == cur.drive && other.works && manifest.number <= other.number {
                 return Err("update is not newer than a working system copy");
             }
         }
         let room = self.other_sectors.checked_mul(SECTOR_SIZE).ok_or("invalid partition size")?;
         let needed = (HEAD as u64)
-            .checked_add(decoded.manifest.image_len)
+            .checked_add(manifest.image_len)
             .ok_or("update image does not fit")?;
         if needed > room {
             return Err("update image does not fit");
@@ -379,7 +363,7 @@ impl Server {
         if let Some(s) = self.session.as_mut() {
             s.head_erased = true;
             s.receiving = Some(Receiving {
-                manifest: decoded.manifest,
+                manifest,
                 received: 0,
                 flushed: 0,
                 partial: [0u8; DISK_BLOCK],
