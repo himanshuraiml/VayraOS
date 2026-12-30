@@ -1576,7 +1576,7 @@ def link_desktops(tmp, start):
     laptop.open("edit")
     laptop.keyboard("begun here\nand")
     laptop.settle("link-editor")
-    laptop.click(960, 17)
+    laptop.click(813, 17)
     phone.running("edit")
     phone.settle("link-continued")
     phone.keyboard(" ended there")
@@ -6042,6 +6042,109 @@ def old_state(tmp, start):
     yield "the old disk is unchanged", open(state, "rb").read() == before
 
 
+def control_centre(tmp, start):
+    """Control Centre: connections, Focus, dark mode, night light, brightness, volume and idle."""
+    disk = new_disk(tmp, 32)
+    card = sound_card(f"{tmp}/heard.wav")
+    cfg = lambda s: s.content("/System/settings").split()
+    eth_blue = lambda p: any(pixel(p, x, y)[2] - pixel(p, x, y)[0] > 120
+                             for x in range(936, 953) for y in range(112, 136))
+    with start(disk, tmp, network=NETWORK + card, kind=Desktop) as s:
+        s.prompt()
+        s.wait_for_desktop()
+        eventually(lambda: "10.0.2.15/" in s.run("net"))
+        s.move(5, 5)
+        base = s.settle("control-desktop")
+        # Open by clicking the control icon, verify Ethernet shows Connected.
+        s.click(1024, 17)
+        opened = s.settle("control-open")
+        yield "control icon opens panel", opened[42:460] != base[42:460]
+        yield "Ethernet shows Connected", s.see(eth_blue, 10)
+        # Escape closes it.
+        s.press("esc")
+        s.move(5, 5)
+        yield "Escape closes it", s.see(lambda p: p[42:460] == base[42:460])
+        # Open by Super+S.
+        s.press("meta_l", "s")
+        via_key = s.settle("control-super-s")
+        yield "Super+S opens it", via_key[42:460] != base[42:460]
+        # Brightness slider darkens the screen and writes on release.
+        bright_before = sum(pixel(via_key, 200, 200))
+        s.click(990, 294)
+        dim = s.settle("control-dim")
+        yield "brightness darkens screen", sum(pixel(dim, 200, 200)) < bright_before * 0.7
+        bval = next((int(v[11:]) for v in cfg(s) if v.startswith("brightness=")), 100)
+        yield f"brightness saved ({bval})", 30 <= bval <= 55
+        s.click(1213, 294)
+        s.settle()
+        # Volume slider matches Settings.
+        s.click(1164, 372)
+        s.settle("control-sound")
+        vol = next((int(v[7:]) for v in cfg(s) if v.startswith("volume=")), 0)
+        yield f"volume saved ({vol})", 75 <= vol <= 85
+        s.click(1182, 420)  # Settings button in footer row
+        s.running("settings")
+        page(s, "sound")
+        s.settle("control-sound-settings")
+        s.press("left")
+        s.settle()
+        yield "volume matches in Settings", f"volume={vol - 5}" in cfg(s)
+        s.press("alt", "f4")
+        s.running("settings", 0)
+        # Focus holds back pop-ups while keeping them behind the bell.
+        s.click(1024, 17)
+        s.settle()
+        s.click(1150, 98)  # Focus tile
+        s.settle("control-focus")
+        yield "focus saved", "focus=1" in cfg(s)
+        s.press("esc")
+        s.move(5, 5)
+        quiet_bar = s.settle()
+        bell = lambda p: [r[3 * 1040:3 * 1078] for r in p[4:30]]
+        s.open("term")
+        before_notify = s.settle()
+        s.keyboard("notify 'quiet test'\n")
+        yield "focus keeps notice behind bell", s.see(lambda p: bell(p) != bell(quiet_bar), 10)
+        after_notify = s.settle("control-focus-toast")
+        yield "focus hides pop-up", all(after_notify[y][3 * 920:3 * 1272] == before_notify[y][3 * 920:3 * 1272]
+                                        for y in range(42, 120))
+        s.press("meta_l", "n")
+        s.settle("control-focus-bell")
+        s.press("esc")
+        s.press("alt", "f4")
+        s.running("term", 0)
+        # Dark mode -> Daylight, Night light -> warmer colors.
+        s.click(1024, 17)
+        s.settle()
+        s.click(1150, 98)  # Focus off
+        s.click(1226, 98)  # Dark mode tile -> Daylight
+        light = s.settle("control-light")
+        yield "dark mode switches to Daylight", sum(pixel(light, 640, 17)) > 580 and "theme=Daylight" in cfg(s)
+        s.click(1150, 194)  # Night light tile
+        night = s.settle("control-night")
+        lr, _, lb = pixel(light, 640, 17)
+        nr, _, nb = pixel(night, 640, 17)
+        yield "night light warms colors", "night_light=1" in cfg(s) and (nr - nb) > (lr - lb) + 20
+        s.press("esc")
+        s.move(5, 5)
+        s.settle("control-idle")
+        s.run("sync")
+        # Idle check: nothing keeps waking up after closing.
+        time.sleep(1)
+        before_cpu = cpu_seconds(s.p.pid)
+        time.sleep(5)
+        used = (cpu_seconds(s.p.pid) - before_cpu) / 5
+        yield f"nothing wakes up afterwards ({used:.1%})", used < 0.012
+    # Restart verifies persisted Daylight + Night light.
+    with start(disk, tmp, network=NETWORK + card, kind=Desktop) as s:
+        s.until("Desktop ready.")
+        restarted = s.settle("control-restarted")
+        rr, _, rb = pixel(restarted, 640, 17)
+        settings = cfg(s)
+        yield "theme survives restart", "theme=Daylight" in settings and sum(pixel(restarted, 640, 17)) > 550
+        yield "night light survives restart", "night_light=1" in settings and rr > rb + 20
+
+
 def idle_desktop(tmp, start):
     with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
         s.until("Desktop ready.")
@@ -6091,7 +6194,7 @@ def turning_off(tmp, start):
         def shut_down():
             s.click(*dock_icon("launcher"))
             s.settle("power-launcher")
-            s.click(765, 605)
+            s.click(817, 525)
 
         shut_down()
         s.settle("power-asked")
@@ -6218,7 +6321,7 @@ def installing(tmp, start):
         s.run("echo mine > /Documents/a.txt; sync")
         yield "files can be tried", s.content("/Documents/a.txt") == "mine\n"
         yield "trying changes nothing on the drive", digest(disk) == before
-        s.click(1010, 17)
+        s.click(831, 17)
         s.running("setup")
         install(s)
         time.sleep(1)
@@ -6282,7 +6385,7 @@ def installing(tmp, start):
         s.keyboard("pass")
         s.press("backslash")
         s.keyboard("1\n")
-        s.see(lambda p: pixel(p, 640, 5) == (255, 255, 255), 30)  # The bar
+        s.see(lambda p: min(pixel(p, 640, 5)) > 200, 30)  # The bar
         s.settle("setup-unlocked")
         s.at = 0
         s.until("Password: ")
@@ -6829,6 +6932,7 @@ if __name__ == "__main__":
         "selftest-2": (selftest, 2),
         "selftest-desktop": (selftest_desktop,),
         "idle": (storage, "the CPU sleeps while nothing happens", idle_desktop),
+        "control-centre": (storage, "Control Centre, Focus, Night light and brightness", control_centre),
         "old-state": (storage, "note and theme of the old desktop are taken over", old_state),
         "apps": (storage, "files handled with Files, Editor and Settings", app_files),
         "windows": (storage, "moving, resizing and switching windows", window_handling),

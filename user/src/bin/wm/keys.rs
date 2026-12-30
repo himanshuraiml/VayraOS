@@ -10,6 +10,7 @@ use vayra_user::{settings, time_ms};
 use super::{Desktop, BAR, DOUBLE_CLICK_MS, NAVIGATION, DOCK};
 
 pub const TAB: i32 = 15;
+pub const S: i32 = 31;
 pub const C: i32 = 46;
 pub const K: i32 = 37;
 pub const L: i32 = 38;
@@ -207,7 +208,13 @@ impl Desktop {
     pub fn update_keys(&mut self) {
         let is_typing = match self.lock {
             Some(_) => true,
-            None => self.top().is_some_and(|w| w.typing) && self.launcher.is_none() && self.panel.open.is_none(),
+            None => {
+                self.top().is_some_and(|w| w.typing)
+                    && self.launcher.is_none()
+                    && self.panel.open.is_none()
+                    && !self.control.open
+                    && !self.menu.open
+            }
         };
         let k = &mut self.keys;
         let shown = k.always || self.phone && k.by_touch && !k.hidden && is_typing;
@@ -304,8 +311,8 @@ impl Desktop {
 
     /// The sign of the keyboard in the bar, if there are two.
     pub fn keyboard_chip(&self) -> Option<Rect> {
-        let bell = self.bell();
-        self.keyboard.has_other().then(|| Rect::new(bell.x - 36, bell.y, 34, bell.h))
+        let right = self.bar_left_icon_edge();
+        self.keyboard.has_other().then(|| Rect::new(right - 38, 4, 34, BAR - 8))
     }
 }
 

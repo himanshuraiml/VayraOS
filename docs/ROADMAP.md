@@ -186,6 +186,7 @@ only passes unit tests does not count.
 - [x] Videos: films in AV1, VP8 and VP9 with subtitles, also on the whole screen
 - [x] PDF: opens PDFs from Files; scrolling, zoom, turning, going to a page, passwords, finding and copying text, links, filling and saving forms, printing
 - [x] Notifications that can be read later, and the last texts of the clipboard
+- [x] Frosted desktop shell: menu bar with logo menu and status icons, Control Centre (Ethernet, Sutra Link, Focus, dark mode, night light, brightness, sound), Spotlight + Launchpad launcher, rounded shadowed windows, monthly calendar and frosted notices
 - [x] Latin, Greek, Cyrillic and Devanagari letters in all apps
 - [x] Icons, wallpapers, cursors and logo of the Sutra brand kit
 - [x] Settings with its pages in groups, a search, and a list of its own on the phone
