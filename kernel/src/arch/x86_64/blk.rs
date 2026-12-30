@@ -30,8 +30,6 @@ enum Place {
 
 pub struct Disk {
     place: Place,
-    /// Where it begins on the drive.
-    first: u64,
     pub sectors: u64,
     /// The answer to the last request, for memory.
     done: Option<bool>,
@@ -40,21 +38,21 @@ pub struct Disk {
 }
 
 impl Disk {
-    fn new(place: Place, first: u64, sectors: u64) -> Self {
-        Self { place, first, sectors, done: None, buffer: vec![0; MAX_DISK_RUN * DISK_BLOCK] }
+    fn new(place: Place, sectors: u64) -> Self {
+        Self { place, sectors, done: None, buffer: vec![0; MAX_DISK_RUN * DISK_BLOCK] }
     }
 
     /// The whole drive.
     pub fn drive(port: Port) -> Self {
         let sectors = port.sectors;
-        Self::new(Place::Drive(port), 0, sectors)
+        Self::new(Place::Drive(port), sectors)
     }
 
     /// Its content is gone when the computer is turned off. Takes memory only for what is
     /// written.
     pub fn memory(bytes: usize) -> Self {
         let blocks = bytes / DISK_BLOCK;
-        Self::new(Place::Memory(vec![0; blocks]), 0, blocks as u64 * SECTORS_PER_BLOCK)
+        Self::new(Place::Memory(vec![0; blocks]), blocks as u64 * SECTORS_PER_BLOCK)
     }
 
     pub fn partitions(&mut self) -> Option<Vec<Partition>> {
@@ -63,12 +61,6 @@ impl Disk {
             out.copy_from_slice(&self.buffer[..out.len()]);
             ok
         })
-    }
-
-    /// Only this part of the drive from now on: nothing else on it can be reached.
-    pub fn limit(mut self, part: &Partition) -> Self {
-        (self.first, self.sectors) = (part.first, part.last + 1 - part.first);
-        self
     }
 
     /// Whether every request is done at once.
@@ -80,10 +72,13 @@ impl Disk {
     /// finished.
     pub fn start(&mut self, op: Op, sector: u64, len: usize) {
         assert!(len <= self.buffer.len());
-        let inside = op == Op::Flush || sector + (len / SECTOR_SIZE) as u64 <= self.sectors;
+        let inside = op == Op::Flush
+            || sector
+                .checked_add((len / SECTOR_SIZE) as u64)
+                .is_some_and(|end| end <= self.sectors);
         assert!(inside, "beyond the end of the disk");
         match &mut self.place {
-            Place::Drive(port) => port.start(op, self.first + sector, self.buffer.as_ptr() as usize, len),
+            Place::Drive(port) => port.start(op, sector, self.buffer.as_ptr() as usize, len),
             Place::Memory(blocks) => {
                 let first = (sector / SECTORS_PER_BLOCK) as usize;
                 let mut parts = blocks[first..].iter_mut().zip(self.buffer[..len].chunks_mut(DISK_BLOCK));

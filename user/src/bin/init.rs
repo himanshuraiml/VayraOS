@@ -13,6 +13,7 @@ use new_os_hal::{journal, legacy};
 use vayra_user::env::Command;
 use vayra_user::services::request;
 use vayra_user::splash::Splash;
+use vayra_user::system as sys;
 use vayra_user::trees::{self, say, Outcome};
 use vayra_user::*;
 
@@ -37,6 +38,9 @@ const FSD: usize = 0;
 const NETD: usize = 1;
 const SOUNDD: usize = 2;
 const LINKD: usize = 3;
+const SYSD: usize = 4;
+/// How long the desktop must stay up before the running system copy is marked working.
+const DESKTOP_OK_MS: u64 = 30_000;
 /// How long saving may take before the computer is turned off all the same.
 const SAVE_MS: u64 = 20_000;
 
@@ -81,6 +85,13 @@ struct Init {
     kept: Option<Cap>,
     /// Until the desktop is started.
     splash: Option<Splash>,
+    /// Labeled channels to `sysd` (present only when system copy partitions exist).
+    sysd_init: Option<Cap>,
+    sysd_admin: Option<Cap>,
+    /// When `wm` was last started, and whether it already stayed healthy long enough.
+    wm_started_at: Option<u64>,
+    desktop_ok: bool,
+    desktop_ok_sent: bool,
 }
 
 fn main(_: u64) -> u32 {
@@ -107,6 +118,11 @@ fn run() -> Result<u32, SysError> {
         desktop: ends.label(DESKTOP)?,
         kept: shared_memory(journal::BYTES).ok(),
         splash,
+        sysd_init: None,
+        sysd_admin: None,
+        wm_started_at: None,
+        desktop_ok: false,
+        desktop_ok_sent: false,
     };
     init.progress(15);
     // Each server gets only what it is given here, not what other programs may use.
@@ -127,6 +143,13 @@ fn run() -> Result<u32, SysError> {
     let grant = |path: &str| files::Grant { path: path.into(), write: true };
     let files = files::lasting_grant(&[grant(PRIVATE), grant("/Documents")]).ok();
     env::set_link(init.add("linkd", None, files, network));
+    if let Some((current, _)) = env::system_copies() {
+        if let Some(unused) = init.add("sysd", Some(current), None, None) {
+            let _ = unused.close();
+        }
+        init.sysd_init = init.only(SYSD, sys::role::INIT);
+        init.sysd_admin = init.only(SYSD, sys::role::ADMIN);
+    }
     init.keep_running()
 }
 
@@ -186,7 +209,7 @@ impl Init {
 
     /// For ordinary programs: may do only what the server allows for this label.
     fn only(&self, i: usize, label: u32) -> Option<Cap> {
-        self.services[i].clients?.label(label).ok()
+        self.services.get(i)?.clients?.label(label).ok()
     }
 
     fn start_service(&mut self, i: usize) -> Result<(), SysError> {
@@ -200,6 +223,7 @@ impl Init {
             kept: self.kept.filter(|_| i == FSD),
             network_device: s.device.filter(|_| i == NETD),
             sound_device: s.device.filter(|_| i == SOUNDD),
+            system_copies: env::system_copies().filter(|_| i == SYSD),
             files: s.files,
             network: s.network,
             sound: None,
@@ -318,6 +342,9 @@ impl Init {
             if let Some(i) = self.pids.iter().position(|p| *p == Some(ended)) {
                 self.pids[i] = None;
                 self.start_at[i] = time_ms() + 500; // Do not spin if it keeps failing.
+                if PROGRAMS[i] == "wm" {
+                    self.wm_started_at = None;
+                }
             } else if let Some(i) = self.services.iter().position(|s| s.pid == Some(ended)) {
                 self.service_ended(i, status);
             }
@@ -325,7 +352,12 @@ impl Init {
         }
         let service = (r.label as usize).checked_sub(1).filter(|i| *i < self.services.len());
         match (service, m.split_first()) {
-            (Some(i), None) => self.services[i].worked = true,
+            (Some(i), None) => {
+                self.services[i].worked = true;
+                if i == SYSD {
+                    self.desktop_ok_sent = false;
+                }
+            }
             (Some(i), Some((&request::KEEP, message))) if !message.is_empty() => {
                 return self.keep(i, message, r.cap);
             }
@@ -392,6 +424,26 @@ impl Init {
             if self.services.iter().any(|s| s.missing > 0 && s.clients.is_some()) {
                 next = next.min(now + RETRY_MS);
             }
+            if !self.desktop_ok && self.sysd_init.is_some() {
+                if let Some(at) = self.wm_started_at {
+                    let due = at.saturating_add(DESKTOP_OK_MS);
+                    if now >= due {
+                        self.desktop_ok = true;
+                    } else {
+                        next = next.min(due);
+                    }
+                }
+            }
+            if self.desktop_ok && !self.desktop_ok_sent {
+                if let Some(sysd) = self.sysd_init {
+                    match sysd.try_send(&[sys::request::DESKTOP_OK]) {
+                        Ok(()) | Err(SysError::Closed) => self.desktop_ok_sent = true,
+                        Err(_) => next = next.min(now + RETRY_MS),
+                    }
+                } else {
+                    self.desktop_ok_sent = true;
+                }
+            }
             let wait = match next {
                 u64::MAX => Wait::Forever,
                 at => Wait::Ms(at.saturating_sub(time_ms())),
@@ -413,10 +465,16 @@ impl Init {
             installs: is_desktop,
             sound: if is_desktop { self.sound } else { env::sound() },
             services: Some(if is_desktop { self.desktop } else { self.admin }),
+            system: (!is_desktop).then_some(self.sysd_admin).flatten(),
             ..Command::new(PROGRAMS[i], if is_desktop { &[] } else { &login })
         };
         match command.start() {
-            Ok(pid) => self.pids[i] = Some(pid),
+            Ok(pid) => {
+                self.pids[i] = Some(pid);
+                if is_desktop {
+                    self.wm_started_at = Some(time_ms());
+                }
+            }
             Err(e) => {
                 eprintln!("init: cannot start {}: {e:?}", PROGRAMS[i]);
                 self.start_at[i] = time_ms() + 500;

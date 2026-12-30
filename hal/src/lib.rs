@@ -60,6 +60,7 @@ pub mod sync_policy;
 pub mod telephony;
 pub mod text;
 pub mod ui;
+pub mod update;
 pub mod web;
 pub mod zram;
 

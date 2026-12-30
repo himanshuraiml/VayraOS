@@ -46,6 +46,9 @@ struct Env {
     drives: Vec<(String, Cap)>,
     package: Option<Cap>,
     kept: Option<Cap>,
+    system_current: Option<Cap>,
+    system_other: Option<Cap>,
+    system: Option<Cap>,
     variables: Vec<(String, String)>,
 }
 
@@ -105,6 +108,9 @@ static ENV: Global = Global(UnsafeCell::new(Env {
     drives: Vec::new(),
     package: None,
     kept: None,
+    system_current: None,
+    system_other: None,
+    system: None,
     variables: Vec::new(),
 }));
 
@@ -181,6 +187,9 @@ pub fn start(arg: u64, cap: u64, inbox: u64) -> u64 {
             startup::DRIVE => e.drives.extend(r.cap.map(|c| (String::from_utf8_lossy(data).into_owned(), c))),
             startup::PACKAGE => e.package = r.cap,
             startup::KEPT => e.kept = r.cap,
+            startup::SYSTEM_CURRENT => e.system_current = r.cap,
+            startup::SYSTEM_OTHER => e.system_other = r.cap,
+            startup::SYSTEM => e.system = r.cap,
             startup::VARIABLES => {
                 let text = String::from_utf8_lossy(data);
                 let all = text.split_terminator('\0').filter_map(|v| v.split_once('='));
@@ -336,6 +345,16 @@ pub fn package() -> Option<Cap> {
 /// For the filesystem server: memory from the one before it.
 pub fn kept() -> Option<Cap> {
     env().kept
+}
+
+/// The `(running, other)` system partitions. Only `init` and `sysd` receive these.
+pub fn system_copies() -> Option<(Cap, Cap)> {
+    env().system_current.zip(env().system_other)
+}
+
+/// The system update server, held only by the serial shell and `sysupdate`.
+pub fn system() -> Option<Cap> {
+    env().system
 }
 
 pub fn set_services(cap: Option<Cap>) {
@@ -730,6 +749,10 @@ pub struct Command<'a> {
     pub state: Option<(Cap, u32)>,
     /// With this program's drives and package.
     pub installs: bool,
+    /// The `(running, other)` system partitions, passed only by `init` to `sysd`.
+    pub system_copies: Option<(Cap, Cap)>,
+    /// The system update server, never inherited unless explicitly set.
+    pub system: Option<Cap>,
 }
 
 impl<'a> Command<'a> {
@@ -759,6 +782,8 @@ impl<'a> Command<'a> {
             windows: windows(),
             state: None,
             installs: false,
+            system_copies: None,
+            system: None,
         }
     }
 
@@ -801,6 +826,9 @@ impl<'a> Command<'a> {
                 (startup::DISK, self.disk),
                 (startup::READY, self.ready),
                 (startup::KEPT, self.kept),
+                (startup::SYSTEM_CURRENT, self.system_copies.map(|c| c.0)),
+                (startup::SYSTEM_OTHER, self.system_copies.map(|c| c.1)),
+                (startup::SYSTEM, self.system),
                 (startup::WINDOWS, self.windows),
                 (startup::NETWORK, self.network),
                 (startup::LINK, self.link),

@@ -362,7 +362,7 @@ impl Kernel {
     /// In sectors.
     fn disk_size(&mut self, handle: u64) -> Result<u64, SysError> {
         let id = self.cap(handle, Rights::NONE)?.object;
-        self.disks.iter().find(|d| d.object == id).map(|d| d.disk.sectors).ok_or(SysError::Invalid)
+        self.windows.iter().find(|w| w.object == id).map(|w| w.sectors).ok_or(SysError::Invalid)
     }
 
     /// Runs once to start the request and again, after the interrupt, to collect it.
@@ -376,63 +376,98 @@ impl Kernel {
     ) -> Result<[u64; 3], Stop> {
         let needed = if op == Op::Read { Rights::READ } else { Rights::WRITE };
         let id = self.cap(handle, needed)?.object;
-        let sectors = self.disk_size(handle)?;
+        let win = self.windows.iter().find(|w| w.object == id).ok_or(SysError::Invalid)?;
+        let (number, first, sectors) = (win.disk, win.first, win.sectors);
         let (me, program) = (self.current_task().pid, self.current_proc().pid);
-        let number = self.disks.iter().position(|d| d.object == id).ok_or(SysError::Invalid)?;
-        self.collect_abandoned_request(number);
+        if self.collect_abandoned_request(number) {
+            self.wake_next_disk_waiter(number);
+        }
+        let (abs_sector, len) = if op == Op::Flush {
+            (0, 0)
+        } else {
+            let end = block.checked_add(count).ok_or(SysError::Invalid)?;
+            if count == 0 || count > MAX_DISK_RUN as u64 || end > sectors.div_ceil(SECTORS_PER_BLOCK) {
+                return Err(SysError::Invalid.into());
+            }
+            let start = block.checked_mul(SECTORS_PER_BLOCK).ok_or(SysError::Invalid)?;
+            let abs = first.checked_add(start).ok_or(SysError::Invalid)?;
+            // The last block of a drive or partition may be shorter than DISK_BLOCK.
+            let left = sectors
+                .checked_sub(start)
+                .and_then(|s| s.checked_mul(SECTOR_SIZE as u64))
+                .ok_or(SysError::Invalid)?;
+            let bytes = (count as usize).checked_mul(DISK_BLOCK).ok_or(SysError::Invalid)?;
+            let len = bytes.min(usize::try_from(left).unwrap_or(usize::MAX));
+            let sec_count = (len / SECTOR_SIZE) as u64;
+            let sec_end = abs.checked_add(sec_count).ok_or(SysError::Invalid)?;
+            let win_end = first.checked_add(sectors).ok_or(SysError::Invalid)?;
+            if sec_count == 0 || sec_end > win_end || sec_end > self.disks[number].disk.sectors {
+                return Err(SysError::Invalid.into());
+            }
+            (abs, len)
+        };
         let slot = self.slot_of(program).expect("current program");
         let space = self.procs[slot].as_ref().and_then(|p| p.space.as_ref());
         let Some(space) = space else { return Err(SysError::Unsupported.into()) };
-        let SharedDisk { disk, owner, .. } = &mut self.disks[number];
-        let len = (count.min(MAX_DISK_RUN as u64) as usize) * DISK_BLOCK;
-        // The last block of a drive may be a part of one.
-        let left = sectors.saturating_sub(block.saturating_mul(SECTORS_PER_BLOCK)).saturating_mul(SECTOR_SIZE as u64);
-        let len = len.min(usize::try_from(left).unwrap_or(usize::MAX));
+        let SharedDisk { disk, wait_id, owner, owner_window, waiters } = &mut self.disks[number];
+        let wait_id = *wait_id;
 
         if *owner == Some(me) {
+            if *owner_window != id {
+                return Err(SysError::Invalid.into());
+            }
             let Some(ok) = disk.finished() else {
-                return Err(Stop::RetryOn([Some(id), None]));
+                return Err(Stop::RetryOn([Some(wait_id), None]));
             };
             let copied = op != Op::Read || !ok || space.copy_out(ptr, &disk.buffer[..len]);
             *owner = None;
-            self.wake_blocked(Some(id));
+            *owner_window = 0;
+            self.wake_next_disk_waiter(number);
             return match (ok, copied) {
                 (false, _) => Err(SysError::Io.into()),
                 (_, false) => Err(SysError::Fault.into()),
                 _ => Ok([0; 3]),
             };
         }
-        if op != Op::Flush {
-            let end = block.checked_add(count).ok_or(SysError::Invalid)?;
-            if count == 0 || count > MAX_DISK_RUN as u64 || end > sectors.div_ceil(SECTORS_PER_BLOCK) {
-                return Err(SysError::Invalid.into());
+        if owner.is_some() || (!waiters.is_empty() && waiters.front() != Some(&me)) {
+            if !waiters.contains(&me) {
+                if waiters.len() >= waiters.capacity() {
+                    return Err(SysError::NoMemory.into());
+                }
+                waiters.push_back(me);
             }
-        }
-        if owner.is_some() {
-            return Err(Stop::RetryOn([Some(id), None]));
+            return Err(Stop::RetryOn([Some(wait_id), None]));
         }
         let accessible = match op {
             Op::Read => space.is_writable(ptr, len),
             Op::Write => space.copy_in(ptr, &mut disk.buffer[..len]),
             Op::Flush => true,
         };
+        if waiters.front() == Some(&me) {
+            waiters.pop_front();
+        }
         if !accessible {
+            self.wake_next_disk_waiter(number);
             return Err(SysError::Fault.into());
         }
-        disk.start(op, block * SECTORS_PER_BLOCK, len);
+        disk.start(op, abs_sector, len);
         *owner = Some(me);
+        *owner_window = id;
         if disk.is_memory() {
             return self.disk_io(op, handle, block, ptr, count); // It is done already.
         }
-        Err(Stop::RetryOn([Some(id), None]))
+        Err(Stop::RetryOn([Some(wait_id), None]))
     }
 
     /// Frees the disk if it finished the request of a program that has ended.
-    pub fn collect_abandoned_request(&mut self, number: usize) {
+    pub fn collect_abandoned_request(&mut self, number: usize) -> bool {
         let d = &mut self.disks[number];
         if d.owner == Some(NOBODY) && d.disk.finished().is_some() {
             d.owner = None;
+            d.owner_window = 0;
+            return true;
         }
+        false
     }
 
     fn copy_in(&mut self, ptr: u64, out: &mut [u8]) -> Result<(), SysError> {

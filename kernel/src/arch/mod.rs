@@ -29,6 +29,10 @@ pub enum Signal {
 pub struct Devices {
     /// The disk for files.
     pub files: Option<blk::Disk>,
+    /// Sector range `(first, count)` of the files partition when `files` is a whole drive.
+    pub files_part: Option<(u64, u64)>,
+    /// Sector ranges `(first, count)` for the `(running, other)` system copies on that drive.
+    pub system_parts: Option<[(u64, u64); 2]>,
     /// One with the desktop state of the first version; only read.
     pub old_state: Option<blk::Disk>,
     pub display: Option<gpu::Display>,

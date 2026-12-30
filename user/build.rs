@@ -23,6 +23,20 @@ fn main() {
     println!("cargo:rerun-if-changed=user.ld");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-env-changed=VAYRA_UPDATE_KEY");
+    if let Ok(key) = env::var("VAYRA_UPDATE_KEY") {
+        assert!(
+            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "VAYRA_UPDATE_KEY must be exactly 64 hex digits"
+        );
+    }
+    println!("cargo:rerun-if-env-changed=VAYRA_VERSION");
+    if let Ok(ver) = env::var("VAYRA_VERSION") {
+        assert!(
+            !ver.is_empty() && ver.len() <= 32 && ver.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+            "VAYRA_VERSION must be 1 to 32 printable ASCII bytes"
+        );
+    }
     // For a PC, ring's own build script adds them.
     if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
         add_ring_assembly();

@@ -230,6 +230,8 @@ pub fn kernel_main(boot: usize) -> ! {
     arch::start_interrupts();
     let arch::Devices {
         files,
+        files_part,
+        system_parts,
         mut old_state,
         display,
         mut network,
@@ -384,11 +386,13 @@ pub fn kernel_main(boot: usize) -> ! {
     kprintln!("[smp] {} CPU(s) running", proc::cpu_count());
     unsafe { arch::uart::enable_input() };
     let started = if cfg!(feature = "selftest") {
-        proc::spawn_selftest(files)
+        proc::spawn_selftest(files, files_part)
     } else {
         let state = old_state.as_mut().and_then(read_old_state);
         proc::spawn_init(
             files,
+            files_part,
+            system_parts,
             display.as_ref(),
             state.as_ref().map(|s| &s[..]),
             network.as_ref().map(|n| n.mac),

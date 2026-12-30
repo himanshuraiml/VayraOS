@@ -343,6 +343,12 @@ pub mod startup {
     /// Followed by the beginning of the input, which another program has read but not used.
     /// Attached: where to send what is left of the input that was read, at the end.
     pub const INPUT_REST: u8 = 27;
+    /// Attached: the partition holding the running copy of the system (only `init` and `sysd`).
+    pub const SYSTEM_CURRENT: u8 = 28;
+    /// Attached: the partition holding the other copy of the system (only `init` and `sysd`).
+    pub const SYSTEM_OTHER: u8 = 29;
+    /// Attached: the system update server, with the right to query and install updates.
+    pub const SYSTEM: u8 = 30;
 }
 
 /// The memory with the fonts and pictures: for each file its place and length (`u32`), then the files.
