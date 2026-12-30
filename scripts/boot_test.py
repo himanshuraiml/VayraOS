@@ -3470,10 +3470,17 @@ def web_look(tmp, start):
     """Kinds of pictures, places by hand and grids: is everything where it belongs?"""
     with Site(tmp) as site:
         svg = lambda color: f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 4'><rect width='8' height='4' fill='{color}'/></svg>".encode()
-        for path, kind, body in [("/x/look", "text/html", LOOK), ("/x/css/look.css", "text/css", LOOK_CSS), ("/a.webp", "image/webp", WEBP[0]),
-                                 ("/b.webp", "image/webp", WEBP[1]), ("/c.gif", "image/gif", gif((128, 0, 255))),
+        data_png = "data:image/png;base64," + base64.b64encode(png(16, 16, (0, 128, 255))).decode()
+        data_svg = "data:image/svg+xml," + svg("#cc0066").decode().replace("<", "%3C").replace(">", "%3E").replace("#", "%23").replace(" ", "%20").replace("'", "%27")
+        extra = (f"<img src='{data_png}' style='left:300px'><img src='{data_svg}' style='left:360px' width=50 height=50>"
+                 "<img src='data:image/png;base64,!!!' style='left:420px'>").encode()
+        look = LOOK.replace(b"<svg class=icon", extra + b"<svg class=icon")
+        csp_page = f"<body style='margin:0'><img src='{data_png}' style='position:absolute;top:0;left:0;width:50px;height:50px'><div style='position:absolute;top:0;left:60px;width:50px;height:50px;background:#00c000'></div>".encode()
+        for path, kind, body in [("/x/look", "text/html", look), ("/x/look-csp", "text/html", csp_page), ("/x/css/look.css", "text/css", LOOK_CSS),
+                                 ("/a.webp", "image/webp", WEBP[0]), ("/b.webp", "image/webp", WEBP[1]), ("/c.gif", "image/gif", gif((128, 0, 255))),
                                  ("/d.svg", "image/svg+xml", svg("#00aa00")), ("/x/tile.svg", "image/svg+xml", svg("#c0c0ff"))]:
             site.pages[path] = kind, body
+        site.headers["/x/look-csp"] = {"Content-Security-Policy": "img-src 'self'"}
         with start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
             Daily.browse(s)
             s.press("ctrl", "l")
@@ -3482,7 +3489,9 @@ def web_look(tmp, start):
             TOP = 114
             wanted = {
                 "WebP without loss": (25, 65, (255, 128, 0)), "WebP with loss": (85, 65, (255, 128, 0)), "GIF": (145, 65, (128, 0, 255)),
-                "SVG": (205, 65, (0, 170, 0)), "a drawing in the page": (280, 50, (0, 192, 192)), "a picture behind an element": (100, 150, (192, 192, 255)),
+                "SVG": (205, 65, (0, 170, 0)), "a drawing in the page": (280, 50, (0, 192, 192)),
+                "a PNG in its address": (325, 65, (0, 128, 255)), "a percent-encoded SVG in its address": (385, 65, (204, 0, 102)),
+                "a picture behind an element": (100, 150, (192, 192, 255)),
                 "in the middle": (640, 150, (255, 0, 0)), "in a corner": (1255, 190, (255, 255, 0)), "the fixed head": (600, 15, (16, 32, 48)),
                 "a grid: top": (600, 210, (0, 128, 64)), "a grid: side": (50, 250, (128, 64, 0)), "a grid: main": (600, 250, (64, 0, 128))}
             s.see(lambda p: all(near(p, *w) for w in wanted.values()), 25)
@@ -3490,9 +3499,15 @@ def web_look(tmp, start):
             for name, place in wanted.items():
                 yield name, near(p, *place)
             yield "half of a drawing is free", near(p, 250, 85, (255, 255, 255))
+            yield "a damaged data picture does no harm", near(p, 445, 65, (255, 255, 255))
             s.keyboard(" ")
             p = s.settle("web-look-scrolled")
             yield "the head stays", near(p, 600, 15, (16, 32, 48)) and near(p, 600, 150, (255, 255, 255))
+            s.press("ctrl", "l")
+            s.keyboard(f"{site.plain}/x/look-csp\n")
+            s.see(lambda p: near(p, 85, 25, (0, 192, 0)) and near(p, 600, 15, (255, 255, 255)), 15)
+            p = s.settle("web-look-csp")
+            yield "img-src 'self' blocks data:", near(p, 85, 25, (0, 192, 0)) and near(p, 25, 25, (255, 255, 255))
 
 
 class Daily:

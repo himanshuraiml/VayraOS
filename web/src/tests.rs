@@ -703,3 +703,117 @@ fn a_least_width_of_nothing_lets_the_words_be_cut() {
     assert!(width("") > Some(100));
     assert_eq!(width("min-width:0"), Some(100));
 }
+
+#[test]
+fn data_urls() {
+    let parse = |u: &str| data_url(u);
+    assert_eq!(parse("data:,Hello%2C%20World%21"), Some(("text/plain;charset=US-ASCII".into(), b"Hello, World!".to_vec())));
+    assert_eq!(parse("DATA:text/plain;charset=utf-8,caf%C3%A9"), Some(("text/plain;charset=utf-8".into(), "café".as_bytes().to_vec())));
+    assert_eq!(parse("data:image/svg+xml;utf8,%3Csvg%20width='100%'/%3E"), Some(("image/svg+xml;utf8".into(), b"<svg width='100%'/>".to_vec())));
+    assert_eq!(parse("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"), Some(("image/svg+xml".into(), b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec())));
+    assert_eq!(parse("data:image/png;BASE64, iVBOR\n\tw== "), Some(("image/png".into(), b"\x89PNG".to_vec())));
+    assert_eq!(parse("data:image/png;base64,iVBORw"), Some(("image/png".into(), b"\x89PNG".to_vec())));
+    assert_eq!(parse("data:image/png;base64,iVBORw%3D%3D"), Some(("image/png".into(), b"\x89PNG".to_vec())));
+    assert_eq!(parse("data:image/png;base64,a+b/"), parse("data:image/png;base64,a%2Bb%2F"));
+    assert_eq!(parse("data:;base64,Zg=="), Some(("text/plain;charset=US-ASCII".into(), b"f".to_vec())));
+    assert_eq!(parse("data:;base64,Zm8="), Some(("text/plain;charset=US-ASCII".into(), b"fo".to_vec())));
+    assert_eq!(parse("data:;base64,Zm8"), Some(("text/plain;charset=US-ASCII".into(), b"fo".to_vec())));
+    assert_eq!(parse("data:;base64,Zg"), Some(("text/plain;charset=US-ASCII".into(), b"f".to_vec())));
+    assert_eq!(parse("data:;base64,"), Some(("text/plain;charset=US-ASCII".into(), vec![])));
+    assert_eq!(parse("data:image/png;base64;extra,abc"), Some(("image/png;base64;extra".into(), b"abc".to_vec())));
+    for sample in [&b""[..], b"a", b"ab", b"abc", b"\0\xff\x80\x7f\x01"] {
+        let encoded = format!("data:application/octet-stream;base64,{}", base64(sample));
+        assert_eq!(parse(&encoded).map(|(_, b)| b), Some(sample.to_vec()));
+    }
+    for bad in [
+        "",
+        "data:",
+        "data:image/png;base64",
+        "https://example.com/",
+        "data:image/png;base64,!",
+        "data:image/png;base64,\0",
+        "data:image/png;base64,é",
+        "data:image/png;base64,%ZZ",
+        "data:image/png;base64,A",
+        "data:image/png;base64,A=",
+        "data:image/png;base64,A==",
+        "data:image/png;base64,A===",
+        "data:image/png;base64,AA=",
+        "data:image/png;base64,AAAA=",
+        "data:image/png;base64,=",
+        "data:image/png;base64,==",
+        "data:image/png;base64,AA=A",
+        "data:image/png;base64,AA=B",
+    ] {
+        assert_eq!(parse(bad), None, "{bad:?}");
+    }
+    // Incomplete percent escapes stay literal in non-base64 text without panicking.
+    assert_eq!(parse("data:text/plain,%"), Some(("text/plain".into(), b"%".to_vec())));
+    assert_eq!(parse("data:text/plain,%2"), Some(("text/plain".into(), b"%2".to_vec())));
+    assert_eq!(parse("data:text/plain,%GG"), Some(("text/plain".into(), b"%GG".to_vec())));
+    let huge = format!("data:text/plain,{}", "a".repeat(MAX_DATA));
+    assert_eq!(parse(&huge), None);
+    assert!(is_data("data:x") && is_data("DATA:x") && !is_data("dat:x") && !is_data(""));
+}
+
+#[test]
+fn css_data_ground_is_kept() {
+    let url = format!("data:image/png;base64,{}", "A".repeat(2500));
+    let html = format!("<style>div{{background-image:url(' {url} ')}}</style><div></div>");
+    let (doc, _) = page_with(&html, 400, &[]);
+    let mut sheet = Sheet::default();
+    sheet.add(&doc.text(doc.find("style").unwrap()), 400);
+    let styles = Styles::new(&doc, &sheet, 400, 600);
+    let g = styles.of(&doc, doc.find("div").unwrap()).ground.as_deref().unwrap();
+    assert_eq!(&*g.address, url);
+}
+
+#[test]
+fn css_data_ground_is_shared() {
+    use alloc::rc::Rc;
+    let url = format!("data:image/png;base64,{}", "A".repeat(1 << 20));
+    let html = format!("<style>div{{background-image:url('{url}')}}</style>{}", "<div></div>".repeat(5000));
+    let doc = Document::parse(&html);
+    let mut sheet = Sheet::default();
+    sheet.add(&doc.text(doc.find("style").unwrap()), 400);
+    let styles = Styles::new(&doc, &sheet, 400, 600);
+    let divs: Vec<usize> = (0..doc.nodes.len()).filter(|n| doc.tag(*n) == "div").collect();
+    assert_eq!(divs.len(), 5000);
+    let first = styles.of(&doc, divs[0]).ground.as_deref().unwrap();
+    assert_eq!(&*first.address, url);
+    assert!(divs.iter().all(|n| Rc::ptr_eq(&first.address, &styles.of(&doc, *n).ground.as_deref().unwrap().address)));
+}
+
+#[test]
+fn css_data_unquoted_and_quoted_parens() {
+    use crate::style::{Fit, Length};
+    let png = "data:image/png;base64,AAAA";
+    let of_sheet = |css: &str| {
+        let doc = Document::parse(&format!("<style>div{{{css}}}</style><div></div>"));
+        let mut sheet = Sheet::default();
+        sheet.add(&doc.text(doc.find("style").unwrap()), 400);
+        let styles = Styles::new(&doc, &sheet, 400, 600);
+        styles.of(&doc, doc.find("div").unwrap()).ground.as_deref().cloned()
+    };
+    let of_inline = |css: &str| {
+        let doc = Document::parse(&format!("<div style='{css}'></div>"));
+        let styles = Styles::new(&doc, &Sheet::default(), 400, 600);
+        styles.of(&doc, doc.find("div").unwrap()).ground.as_deref().cloned()
+    };
+    for of in [of_sheet, of_inline] {
+        let g = of(&format!("background-image:url({png})")).unwrap();
+        assert_eq!(&*g.address, png);
+        let g = of(&format!("background:url({png}) no-repeat center/cover")).unwrap();
+        assert_eq!((&*g.address, g.fit, g.repeat), (png, Fit::Cover, [false; 2]));
+        assert_eq!(g.at[0], Length::Is { px: 0, percent: 50.0 });
+    }
+    let svg = "data:image/svg+xml,<svg transform='rotate(45)'><path d='M0 0)),'/></svg>";
+    let g = of_sheet(&format!("background-image:linear-gradient(red,blue),url(\"{svg}\")")).unwrap();
+    assert_eq!(&*g.address, svg);
+    // Repeated inline styles share one copy too.
+    let repeated = format!("<div style=\"background-image:url('data:image/png;base64,{0}')\"></div><div style=\"background-image:url('data:image/png;base64,{0}')\"></div>", "A".repeat(2500));
+    let doc = Document::parse(&repeated);
+    let styles = Styles::new(&doc, &Sheet::default(), 400, 600);
+    let divs: Vec<usize> = (0..doc.nodes.len()).filter(|n| doc.tag(*n) == "div").collect();
+    assert!(alloc::rc::Rc::ptr_eq(&styles.of(&doc, divs[0]).ground.as_deref().unwrap().address, &styles.of(&doc, divs[1]).ground.as_deref().unwrap().address));
+}

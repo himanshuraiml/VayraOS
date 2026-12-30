@@ -148,6 +148,97 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Largest `data:` URL accepted for a picture.
+pub const MAX_DATA: usize = 2 << 20;
+
+/// Whether an address is a `data:` URL, in any letter case.
+pub fn is_data(address: &str) -> bool {
+    address.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+/// Parses a `data:` URL into its media type and decoded bytes.
+pub fn data_url(address: &str) -> Option<(String, Vec<u8>)> {
+    if address.len() > MAX_DATA || !is_data(address) {
+        return None;
+    }
+    let (head, body) = address[5..].split_once(',')?;
+    let (media, is_base64) = match head.rsplit_once(';') {
+        Some((before, last)) if last.trim().eq_ignore_ascii_case("base64") => (before.trim(), true),
+        _ => (head.trim(), false),
+    };
+    let media = if media.is_empty() { "text/plain;charset=US-ASCII" } else { media };
+    let decoded = percent_decode(body);
+    let bytes = if is_base64 { from_base64(&decoded)? } else { decoded };
+    Some((media.into(), bytes))
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(hi), Some(lo)) = (hex(hi), hex(lo)) {
+                    out.push(hi << 4 | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes standard base64, ignoring ASCII whitespace and allowing missing `=` padding.
+fn from_base64(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let (mut all, mut bits, mut data, mut pad) = (0u32, 0u8, 0usize, 0usize);
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 {
+                return None;
+            }
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let n = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        data += 1;
+        all = all << 6 | n as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((all >> bits) as u8);
+        }
+    }
+    let ok = if pad == 0 { data % 4 != 1 } else { (data + pad) % 4 == 0 };
+    ok.then_some(out)
+}
+
 fn percent(b: u8) -> String {
     alloc::format!("%{b:02X}")
 }

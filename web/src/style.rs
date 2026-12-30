@@ -2,7 +2,7 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -133,7 +133,7 @@ pub enum Fit {
 /// A picture behind an element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ground {
-    pub address: String,
+    pub address: Rc<str>,
     pub fit: Fit,
     /// From left to right, and from top to bottom.
     pub repeat: [bool; 2],
@@ -319,17 +319,20 @@ impl Style {
     }
 
     fn ground(&mut self) -> &mut Ground {
-        let new = || Ground { address: String::new(), fit: Fit::None, repeat: [true; 2], at: [ZERO; 2] };
+        let new = || Ground { address: Rc::from(""), fit: Fit::None, repeat: [true; 2], at: [ZERO; 2] };
         self.ground.get_or_insert_with(|| Box::new(new()))
     }
 
     /// Reads what the `background` properties say about a picture.
-    fn set_ground(&mut self, name: &str, value: &str, units: &Units) {
+    fn set_ground(&mut self, name: &str, value: &str, data: Option<&Rc<str>>, units: &Units) {
         // Of several pictures the last one: it is the lowest, and the others are often only shades.
         let last = split_commas(value).filter(|v| v.contains("url(")).last();
         let value = last.or(split_commas(value).last()).unwrap_or("");
         if let "background" | "background-image" = name {
-            let address = css::address_ends(value).map(|(from, to)| value[from..to].into());
+            let address = match data {
+                Some(d) => Some(Rc::clone(d)),
+                None => css::address_ends(value).map(|(from, to)| Rc::from(value[from..to].trim())),
+            };
             if name == "background" || address.is_none() {
                 self.ground = None;
             }
@@ -337,8 +340,26 @@ impl Style {
             self.ground().address = address;
         }
         let lower = value.to_ascii_lowercase();
+        fn slash(s: &str) -> Option<(&str, &str)> {
+            let mut depth = 0i32;
+            s.bytes()
+                .enumerate()
+                .find(|&(_, b)| match b {
+                    b'(' => {
+                        depth += 1;
+                        false
+                    }
+                    b')' => {
+                        depth = (depth - 1).max(0);
+                        false
+                    }
+                    b'/' => depth == 0,
+                    _ => false,
+                })
+                .map(|(i, _)| (&s[..i], &s[i + 1..]))
+        }
         let (place, size) = match name {
-            "background" => lower.split_once(" / ").or(lower.split_once("/ ")).unwrap_or((&lower, "")),
+            "background" => slash(&lower).unwrap_or((&lower, "")),
             "background-size" => ("", &*lower),
             _ => (&*lower, ""),
         };
@@ -425,12 +446,30 @@ button,input[type=submit],input[type=button],input[type=reset]{background:#ececf
 input[type=hidden]{display:none}
 ";
 
-/// Splits at commas outside of brackets.
+/// Splits at commas outside of brackets and quotes.
 fn split_commas(value: &str) -> impl Iterator<Item = &str> {
-    let mut depth = 0;
+    let (mut depth, mut quote, mut escaped) = (0i32, '\0', false);
     value.split(move |c: char| {
-        depth += (c == '(') as i32 - (c == ')') as i32;
-        depth <= 0 && c == ','
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        if quote != '\0' {
+            if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                quote = '\0';
+            }
+            return false;
+        }
+        match c {
+            '"' | '\'' => quote = c,
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+        false
     })
 }
 
@@ -775,7 +814,7 @@ impl Style {
         }
     }
 
-    fn apply(&mut self, name: &str, value: &str, parent: &Style, units: &Units) {
+    fn apply(&mut self, name: &str, value: &str, data: Option<&Rc<str>>, parent: &Style, units: &Units) {
         let lower = value.to_ascii_lowercase();
         let v = lower.as_str();
         let set = |to: &mut Length, l: Option<Length>| *to = l.unwrap_or(*to);
@@ -828,15 +867,15 @@ impl Style {
                 }
             }
             "background-image" | "background-repeat" | "background-position" | "background-size" => {
-                self.set_ground(name, value, units);
+                self.set_ground(name, value, data, units);
                 // Of a gradient, its first colour.
                 if name == "background-image" && v.contains("gradient(") && self.background == 0 {
-                    self.apply("background-color", v, parent, units);
+                    self.apply("background-color", v, None, parent, units);
                 }
             }
             "background" | "background-color" => {
                 if name == "background" {
-                    self.set_ground(name, value, units);
+                    self.set_ground(name, value, data, units);
                 }
                 // Of a gradient, its first colour.
                 let first = parts(v).find_map(color);
@@ -1117,7 +1156,7 @@ impl Style {
             }
         }
         if let Some(v) = attr("valign") {
-            self.apply("vertical-align", v, &Style::first(), units);
+            self.apply("vertical-align", v, None, &Style::first(), units);
         }
         match tag {
             "center" => self.center_blocks = true,
@@ -1301,17 +1340,27 @@ fn variables<'a>(above: Option<Rc<Variables<'a>>>, sheet: &'a Sheet, declared: &
     if own.is_empty() { above } else { Some(Rc::new(Variables { own, above })) }
 }
 
-/// Name and value of a declaration.
-type Said<'a> = (Cow<'a, str>, Cow<'a, str>);
+/// Name, value, and any `data:` picture address moved out of the value.
+type Said<'a> = (Cow<'a, str>, Cow<'a, str>, Option<Rc<str>>);
 
 /// What the page says about an element, the strongest last.
-fn said<'a>(doc: &Document, n: usize, around: &Around, sheet: &'a Sheet) -> Vec<Said<'a>> {
+fn said<'a>(doc: &Document, n: usize, around: &Around, sheet: &'a Sheet, seen: &mut BTreeSet<Rc<str>>) -> Vec<Said<'a>> {
     let page = sheet.matching(doc, n, around);
     let inline = doc.attr(n, "style").map(css::declarations).unwrap_or_default();
+    // Those of a sheet are shared already, and comparing long ones for each element takes time.
+    let intern = |d: Option<Rc<str>>, seen: &mut BTreeSet<Rc<str>>| {
+        d.map(|addr| match seen.get(&addr) {
+            Some(kept) => Rc::clone(kept),
+            None => {
+                seen.insert(Rc::clone(&addr));
+                addr
+            }
+        })
+    };
     let mut out = Vec::with_capacity(page.len() + inline.len());
     for important in [false, true] {
-        out.extend(page.iter().filter(|d| d.2 == important).map(|d| (Cow::Borrowed(d.0.as_str()), Cow::Borrowed(d.1.as_str()))));
-        out.extend(inline.iter().filter(|d| d.2 == important).map(|d| (Cow::Owned(d.0.clone()), Cow::Owned(d.1.clone()))));
+        out.extend(page.iter().filter(|d| d.2 == important).map(|d| (Cow::Borrowed(d.0.as_str()), Cow::Borrowed(d.1.as_str()), d.3.clone())));
+        out.extend(inline.iter().filter(|d| d.2 == important).map(|d| (Cow::Owned(d.0.clone()), Cow::Owned(d.1.clone()), intern(d.3.clone(), seen))));
     }
     out
 }
@@ -1333,6 +1382,7 @@ impl Styles {
         let mut around = alloc::vec![Around::default(); doc.nodes.len()];
         let mut known: Vec<Option<Rc<Variables>>> = alloc::vec![None; doc.nodes.len()];
         let mut left = MAX_VARIABLES;
+        let mut seen: BTreeSet<Rc<str>> = BTreeSet::new();
         // Parents come before what is in them.
         for n in 1..doc.nodes.len() {
             let parent = doc.nodes[n].parent;
@@ -1346,11 +1396,11 @@ impl Styles {
             }
             let style = match &styles[parent] {
                 Some(above) if !doc.is_text(n) => {
-                    let said = said(doc, n, &here, sheet);
+                    let said = said(doc, n, &here, sheet, &mut seen);
                     known[n] = variables(known[parent].clone(), sheet, &said, &mut left);
                     let find = |name: &str| variable(known[n].as_ref(), sheet, name);
                     let ready = said.iter().filter(|d| !d.0.starts_with("--"));
-                    let ready: Vec<(&str, String)> = ready.filter_map(|(name, value)| Some((&**name, with_variables(value, find)?))).collect();
+                    let ready: Vec<(&str, String, Option<&Rc<str>>)> = ready.filter_map(|(name, value, data)| Some((&**name, with_variables(value, find)?, data.as_ref()))).collect();
                     Some(Box::new(style(doc, n, above, &here, &own, &ready, (width, height))))
                 }
                 _ => None,
@@ -1382,27 +1432,27 @@ impl Styles {
 }
 
 /// `own`: the sheet of the browser; `ready`: what the page says.
-fn style(doc: &Document, n: usize, parent: &Style, around: &Around, own: &Sheet, ready: &[(&str, String)], (width, height): (i32, i32)) -> Style {
+fn style(doc: &Document, n: usize, parent: &Style, around: &Around, own: &Sheet, ready: &[(&str, String, Option<&Rc<str>>)], (width, height): (i32, i32)) -> Style {
     let mut s = parent.inherit();
     let tag = doc.tag(n);
     let mut units = Units { em: s.font.size as f32, width, height };
     let own = own.matching(doc, n, around);
 
-    for (name, value, _) in &own {
+    for (name, value, _, _) in &own {
         s.apply_first(name, value, parent, &units);
     }
     units.em = s.font.size as f32;
-    for (name, value, _) in &own {
-        s.apply(name, value, parent, &units);
+    for (name, value, _, data) in &own {
+        s.apply(name, value, data.as_ref(), parent, &units);
     }
     s.apply_attributes(doc, n, &units);
-    for (name, value) in ready {
+    for (name, value, _) in ready {
         s.apply_first(name, value, parent, &units);
     }
     units.em = s.font.size as f32;
     s.border_color = s.border_color.map(|c| if c == 0 { s.color } else { c });
-    for (name, value) in ready {
-        s.apply(name, value, parent, &units);
+    for (name, value, data) in ready {
+        s.apply(name, value, *data, parent, &units);
     }
 
     for i in 0..4 {
@@ -1419,7 +1469,7 @@ fn style(doc: &Document, n: usize, parent: &Style, around: &Around, own: &Sheet,
     // With a padding it is a place for a picture, as high as a part of the width.
     let empty = [0, 2].iter().all(|i| s.padding[*i] == ZERO);
     let closed = s.clips && empty && (shut(s.height) || shut(s.max_height)) && !doc.tag(n).starts_with("html");
-    if s.ground.as_ref().is_some_and(|g| g.address.is_empty() || g.address.starts_with("data:")) {
+    if s.ground.as_ref().is_some_and(|g| g.address.is_empty()) {
         s.ground = None;
     }
     let placed = s.is_placed();

@@ -170,7 +170,7 @@ impl<'a> Drawing<'a> {
         let rules = self.sheet.matching(doc, n, around);
         let own = doc.attr(n, "style").map(declarations).unwrap_or_default();
         for important in [false, true] {
-            for (name, value, _) in rules.iter().copied().chain(&own).filter(|d| d.2 == important) {
+            for (name, value, _, _) in rules.iter().copied().chain(&own).filter(|d| d.2 == important) {
                 out.extend(with_variables(value, |name| self.sheet.variables.get(name).map(String::as_str)).map(|v| (name.clone(), v.trim().to_string())));
             }
         }

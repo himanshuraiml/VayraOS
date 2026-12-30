@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::OnceCell;
@@ -71,7 +72,9 @@ pub fn address_ends(text: &str) -> Option<(usize, usize)> {
     Some((from, from + text[from..to].trim_end().len()))
 }
 
-pub type Declaration = (String, String, bool);
+/// Property name, value (with `url(data:...)` bodies cleared for background properties),
+/// whether `!important`, and the extracted `data:` picture address shared across elements.
+pub type Declaration = (String, String, bool, Option<Rc<str>>);
 
 /// Which tags, classes and ids there may be among the elements around one. If it says no,
 /// there is none; if it says yes, one has to look.
@@ -254,6 +257,69 @@ fn pixels(v: &str) -> Option<i32> {
     }
 }
 
+/// Finds `(addr_start, addr_end, url_end)` after `url(`, honoring quotes and escapes.
+fn url_span(text: &str, body_start: usize) -> Option<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let at = body_start + text[body_start..].len() - text[body_start..].trim_start().len();
+    match *bytes.get(at)? {
+        quote @ (b'"' | b'\'') => {
+            let addr_start = at + 1;
+            let (mut i, mut escaped) = (addr_start, false);
+            let addr_end = loop {
+                let &b = bytes.get(i)?;
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == quote {
+                    break i;
+                }
+                i += 1;
+            };
+            let after = i + 1;
+            let after = after + text[after..].len() - text[after..].trim_start().len();
+            (*bytes.get(after)? == b')').then_some((addr_start, addr_end, after + 1))
+        }
+        _ => {
+            let rel = bytes[at..].iter().position(|&b| b == b')')?;
+            Some((at, at + rel, at + rel + 1))
+        }
+    }
+}
+
+/// Replaces each `url(data:...)` body with empty `url()` and returns the last picture's
+/// `data:` address out-of-band, so matching elements share one copy and never scan it.
+fn extract_data(value: &str) -> Option<(String, Option<Rc<str>>)> {
+    let bytes = value.as_bytes();
+    let mut out = String::new();
+    let mut last: Option<&str> = None;
+    let mut i = 0;
+    let mut has_data = false;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].windows(4).position(|w| w.eq_ignore_ascii_case(b"url(")) else {
+            out.push_str(&value[i..]);
+            break;
+        };
+        let body_start = i + rel + 4;
+        let Some((addr_start, addr_end, url_end)) = url_span(value, body_start) else {
+            out.push_str(&value[i..]);
+            break;
+        };
+        let addr = value[addr_start..addr_end].trim();
+        if crate::is_data(addr) {
+            has_data = true;
+            out.push_str(&value[i..body_start]);
+            out.push(')');
+            last = (addr.len() <= crate::MAX_DATA).then_some(addr);
+        } else {
+            out.push_str(&value[i..url_end]);
+            last = None;
+        }
+        i = url_end;
+    }
+    has_data.then(|| (out, last.map(Rc::from)))
+}
+
 pub fn declarations(text: &str) -> Vec<Declaration> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -265,11 +331,24 @@ pub fn declarations(text: &str) -> Vec<Declaration> {
         rest = after;
         let Some((name, value)) = one.split_once(':') else { continue };
         let (name, value) = (name.trim(), value.trim());
-        let important = value.to_ascii_lowercase().ends_with("important");
+        let important = value.as_bytes().last_chunk::<9>().is_some_and(|t| t.eq_ignore_ascii_case(b"important"));
         let value = if important { value[..value.len() - 9].trim_end().trim_end_matches('!').trim_end() } else { value };
-        if name.is_ascii() && value.len() < 2000 {
+        if !name.is_ascii() {
+            continue;
+        }
+        let is_ground = name.eq_ignore_ascii_case("background") || name.eq_ignore_ascii_case("background-image");
+        let (value, data) = match is_ground.then(|| extract_data(value)).flatten() {
+            Some((short, data)) => (short, data),
+            None => {
+                if value.len() >= 2000 {
+                    continue;
+                }
+                (String::from(value), None)
+            }
+        };
+        if value.len() < 2000 {
             let name = if name.starts_with("--") { name.into() } else { name.to_ascii_lowercase() };
-            out.push((name, value.into(), important));
+            out.push((name, value, important, data));
         }
     }
     out
@@ -306,13 +385,12 @@ impl Sheet {
                 }
                 continue;
             }
-            let declared = declarations(content);
-            for d in declared.iter().filter(|d| d.0.starts_with("--")) {
-                if head.split(',').any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host")) {
+            if head.split(',').any(|s| matches!(s.trim(), ":root" | "html" | "body" | ":host")) {
+                let declared = declarations(content);
+                for d in declared.iter().filter(|d| d.0.starts_with("--")) {
                     self.variables.insert(d.0.clone(), d.1.clone());
                 }
             }
-            drop(declared);
             self.blocks.push(Lazy::new(&mut self.all, content));
             let mut heads = head;
             while !heads.is_empty() {
@@ -368,7 +446,7 @@ impl Sheet {
     /// Text that rules add before or after what is in an element.
     pub fn text(&self, doc: &Document, n: usize, around: &Around, after: bool) -> Option<String> {
         let all = self.matching_for(doc, n, around, Some(after));
-        let (_, value, _) = all.iter().filter(|d| d.0 == "content").max_by_key(|d| d.2)?;
+        let (_, value, _, _) = all.iter().filter(|d| d.0 == "content").max_by_key(|d| d.2)?;
         let hidden = |d: &&&Declaration| d.0 == "display" && d.1 == "none" || d.0 == "position" && d.1 != "relative";
         if all.iter().any(|d| hidden(&d)) {
             return None;

@@ -49,6 +49,9 @@ pub enum Loaded {
     Want(usize, u64),
 }
 
+/// Argument passed to `webload` when a picture's `data:` address is in shared state.
+pub const DATA: &str = "data:";
+
 /// Starts loading. The answer comes on `reports`, from the pid that is returned. Pictures
 /// get smaller to fit `size`; each 0 for any.
 /// `extras`: cookies and a form to send.
@@ -60,6 +63,23 @@ pub fn start(address: &str, size: (i32, i32), extras: &Extras, reports: Cap) -> 
     // Not as arguments, which are limited.
     let state = share(&extras)?;
     let command = Command { console: Some(console), state: Some((state, extras.len() as u32)), files: None, link: None, sound: None, windows: None, ..Command::new("webload", &args) };
+    let pid = command.start();
+    console.close()?;
+    state.close()?;
+    pid
+}
+
+/// Starts decoding a `data:` picture in `webload`. The address goes in shared state because
+/// command-line arguments are limited.
+pub fn start_data(address: &str, size: (i32, i32), reports: Cap) -> Result<u64, SysError> {
+    use alloc::string::ToString;
+    if address.len() > vayra_web::MAX_DATA {
+        return Err(SysError::Invalid);
+    }
+    let args = [DATA.into(), size.0.to_string(), size.1.to_string()];
+    let console = reports.restrict(Rights::WRITE)?;
+    let state = share(address.as_bytes())?;
+    let command = Command { console: Some(console), state: Some((state, address.len() as u32)), files: None, link: None, sound: None, windows: None, ..Command::new("webload", &args) };
     let pid = command.start();
     console.close()?;
     state.close()?;

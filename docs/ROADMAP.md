@@ -439,7 +439,7 @@ Colours are not corrected by profiles, apart from CMYK.
   other speed and no list of films to play one after the other. There is one window.
 - Browser: no AVIF pictures. Of colours that flow into each other, only the first is shown behind
   elements. What does not fit in an element is shown all the same (`overflow`), except elements placed by
-  hand that are fully outside. Pictures that are part of the address (`data:`) are not shown.
+  hand that are fully outside.
 - Scripts: no workers, `EventSource`, WebGL or Web Audio. Questions of a page (`confirm`) are answered
   with no. Dates and numbers are written in English. `:focus` and `:active` never apply, and on pages that take
   long to arrange `:hover` does not either. Of the headers of an answer, scripts see only the kind of its content.

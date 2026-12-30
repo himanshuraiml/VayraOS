@@ -27,7 +27,7 @@ use letters::Letters;
 use live::{After, Live};
 use media::Media;
 use own::{Find, Offered, Selection, NARROW, OWN};
-use page::{escape, Entries, Need, Picture, View};
+use page::{escape, Entries, Need, Picture, Source, View};
 use vayra_user::gfx::theme::THEMES;
 use vayra_user::gfx::{Canvas, Font, Rect, WHITE};
 use new_os_hal::cookies::{self, From, Jar};
@@ -114,7 +114,7 @@ enum Focus {
 
 /// A download.
 struct Fetch {
-    url: Url,
+    source: Source,
     job: Job,
     /// How often servers sent it to another address.
     moved: usize,
@@ -138,9 +138,20 @@ impl Fetch {
     fn new(url: Url, job: Job, from: Option<Url>) -> Self {
         let save = if matches!(job, Job::Page(_)) { Save::Perhaps } else { Save::Never };
         let extras = Extras { save, ..Extras::default() };
-        let mut fetch = Self { url, job, moved: 0, form: None, from, extras, crossed: false, asks: false, submits: false, files: Vec::new(), name: String::new() };
+        let mut fetch = Self { source: Source::Web(url), job, moved: 0, form: None, from, extras, crossed: false, asks: false, submits: false, files: Vec::new(), name: String::new() };
         fetch.crossed = fetch.is_from_other_origin();
         fetch
+    }
+
+    fn data(data: String, need: Need, from: Option<Url>) -> Self {
+        Self { source: Source::Data(data), job: Job::Part(need), moved: 0, form: None, from, extras: Extras::default(), crossed: false, asks: false, submits: false, files: Vec::new(), name: String::new() }
+    }
+
+    fn url(&self) -> Option<&Url> {
+        match &self.source {
+            Source::Web(url) => Some(url),
+            Source::Data(_) => None,
+        }
     }
 
     /// Only these kinds need permission: a page and a form can go anywhere.
@@ -176,16 +187,19 @@ impl Fetch {
     }
 
     fn is_from_other_origin(&self) -> bool {
-        self.from.as_ref().is_some_and(|f| f.origin() != self.url.origin())
+        self.url().is_some_and(|u| self.from.as_ref().is_some_and(|f| f.origin() != u.origin()))
     }
 
     fn is_from_other_site(&self) -> bool {
-        self.from.as_ref().is_some_and(|f| cookies::site(&f.host) != cookies::site(&self.url.host))
+        self.url().is_some_and(|u| self.from.as_ref().is_some_and(|f| cookies::site(&f.host) != cookies::site(&u.host)))
     }
 
     /// Whether the server may get and set cookies. What a page contains from other sites
     /// may not: it could follow the user from site to site.
     fn has_cookies(&self) -> bool {
+        if self.url().is_none() {
+            return false;
+        }
         match self.job {
             Job::Page(_) => true,
             Job::Answer(_, none, _) => !none && !self.crossed,
@@ -820,21 +834,27 @@ impl Browser {
                 Job::Part(Need::Picture(_, size)) => *size,
                 _ => (0, 0),
             };
-            let kind = match (fetch.is_from_other_site(), &fetch.form) {
-                (false, _) => From::Same,
-                (true, None) => From::Link,
-                (true, Some(_)) => From::Form,
+            let started = match &fetch.source {
+                Source::Data(data) => load::start_data(data, size, self.reports),
+                Source::Web(url) => {
+                    let kind = match (fetch.is_from_other_site(), &fetch.form) {
+                        (false, _) => From::Same,
+                        (true, None) => From::Link,
+                        (true, Some(_)) => From::Form,
+                    };
+                    let own = if fetch.asks { fetch.question() } else { Extras { form: fetch.form.clone(), ..fetch.extras.clone() } };
+                    let extras = Extras {
+                        cookies: if fetch.has_cookies() && self.knows(url) { self.jar.header(url, kind, unix_time()) } else { String::new() },
+                        origin: match &fetch.from {
+                            Some(f) if !self.rules().own || f.host == frames::NOBODY => "null".into(),
+                            from => from.as_ref().map_or(String::new(), Url::origin),
+                        },
+                        ..own
+                    };
+                    load::start(&url.to_string(), size, &extras, self.reports)
+                }
             };
-            let own = if fetch.asks { fetch.question() } else { Extras { form: fetch.form.clone(), ..fetch.extras.clone() } };
-            let extras = Extras {
-                cookies: if fetch.has_cookies() && self.knows(&fetch.url) { self.jar.header(&fetch.url, kind, unix_time()) } else { String::new() },
-                origin: match &fetch.from {
-                    Some(f) if !self.rules().own || f.host == frames::NOBODY => "null".into(),
-                    from => from.as_ref().map_or(String::new(), Url::origin),
-                },
-                ..own
-            };
-            match load::start(&fetch.url.to_string(), size, &extras, self.reports) {
+            match started {
                 Ok(pid) => self.tab.loading.push((pid, fetch)),
                 Err(_) if self.tab.loading.is_empty() && others == 0 => {
                     self.tab.status = "Not enough memory to load this".into();
@@ -942,11 +962,12 @@ impl Browser {
             return;
         }
         let kind = fetch.kind();
-        let Fetch { url, job, moved, form, from, mut extras, mut crossed, submits, files, mut name, .. } = fetch;
-        let what = match what {
-            Some(Loaded::Moved(to, _)) if self.leaves_policy(kind, &url, &to) => Some(Loaded::Failed("the policy of the page does not allow it".into())),
-            Some(Loaded::Moved(to, again)) => {
-                let next = http::follow(&url, &to).and_then(|n| if moved < http::MAX_REDIRECTS { Ok(n) } else { Err(http::TOO_MANY) });
+        let Fetch { source, job, moved, form, from, mut extras, mut crossed, submits, files, mut name, .. } = fetch;
+        let what = match (what, &source) {
+            (Some(Loaded::Moved(..)), Source::Data(_)) => Some(Loaded::Failed("not allowed".into())),
+            (Some(Loaded::Moved(to, _)), Source::Web(url)) if self.leaves_policy(kind, url, &to) => Some(Loaded::Failed("the policy of the page does not allow it".into())),
+            (Some(Loaded::Moved(to, again)), Source::Web(url)) => {
+                let next = http::follow(url, &to).and_then(|n| if moved < http::MAX_REDIRECTS { Ok(n) } else { Err(http::TOO_MANY) });
                 match next {
                     Ok(url) if matches!(job, Job::Page(_)) && self.may_go_to(&url, true).is_err() => Some(Loaded::Failed("This page may not be shown within the other one".into())),
                     Ok(url) => {
@@ -963,14 +984,27 @@ impl Browser {
                         if !again && extras.method != "GET" {
                             extras.method.clear();
                         }
-                        let mut next = Fetch { url, job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, asks: false, submits, files, name };
+                        let mut next = Fetch { source: Source::Web(url), job, moved: moved + 1, form: form.filter(|_| again), from, extras, crossed, asks: false, submits, files, name };
                         next.asks = next.needs_permission().is_some();
                         return self.tab.waiting.push_front(next);
                     }
                     Err(why) => Some(Loaded::Failed(format!("{}: {why}", url.host))),
                 }
             }
-            other => other,
+            (other, _) => other,
+        };
+        let url = match source {
+            Source::Web(url) => url,
+            Source::Data(_) => {
+                match (job, what) {
+                    (Job::Part(_), _) if free_memory() < LEAST_FREE => self.tab.status = "Parts of this page are missing: there is not enough memory".into(),
+                    (Job::Part(Need::Picture(nodes, _)), Some(Loaded::Picture(pixels, (w, h), natural))) => {
+                        self.tab.view.add_picture(&nodes, Picture { pixels, w, h }, natural);
+                    }
+                    _ => {}
+                }
+                return;
+            }
         };
         let address = url.to_string();
         let is_answer = form.is_some();
@@ -1175,7 +1209,7 @@ impl Browser {
                     fetch.extras.save = if own { Save::Always } else { Save::Perhaps };
                     self.stop();
                     (self.tab.how, self.tab.from, self.tab.pending) = (How::New, fetch.from.clone(), address);
-                    self.tab.status = format!("Loading {} ...", fetch.url.host);
+                    self.tab.status = format!("Loading {} ...", fetch.url().map_or("", |u| u.host.as_str()));
                     self.tab.waiting.push_back(fetch);
                     return self.load_more();
                 }
@@ -1825,8 +1859,10 @@ impl Browser {
                 Item::Ground { node, rect, .. } => {
                     let r = place(rect);
                     let view = &self.tab.view;
-                    if let (Some(p), Some(own), Some(g), false) = (view.picture(*node), view.natural(*node), view.ground(*node), r.intersect(seen).is_empty()) {
-                        draw_ground(&mut ui.canvas, r, p, own, g);
+                    if !r.intersect(seen).is_empty() {
+                        if let (Some(p), Some(own), Some(g)) = (view.picture(*node), view.natural(*node), view.ground(*node)) {
+                            draw_ground(&mut ui.canvas, r, p, own, g);
+                        }
                     }
                 }
                 Item::Field { node, rect, .. } => self.draw_field(ui, *node, place(rect), &mut done),
@@ -2145,9 +2181,14 @@ impl Browser {
 
     /// Loads what the page needs and has not asked for yet.
     fn load_parts(&mut self) {
-        let mut parts = self.tab.view.wanted_sheets();
-        parts.extend(self.tab.view.wanted_pictures());
-        self.tab.waiting.extend(parts.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), self.tab.view.url.clone())));
+        let from = self.tab.view.url.clone();
+        let sheets = self.tab.view.wanted_sheets();
+        let pictures = self.tab.view.wanted_pictures();
+        self.tab.waiting.extend(sheets.into_iter().map(|(url, need)| Fetch::new(url, Job::Part(need), from.clone())));
+        self.tab.waiting.extend(pictures.into_iter().map(|(source, need)| match source {
+            Source::Web(url) => Fetch::new(url, Job::Part(need), from.clone()),
+            Source::Data(data) => Fetch::data(data, need, from.clone()),
+        }));
         self.load_more();
     }
 
@@ -2451,8 +2492,10 @@ impl Browser {
             if let Some(Loaded::Cookie(line)) = &what {
                 // More follows from this program.
                 let fetch = &self.tab.loading[i].1;
-                if fetch.has_cookies() && frames::knows(&self.around, &fetch.url) {
-                    self.jar.set(&fetch.url, line, unix_time());
+                if let (Some(url), true) = (fetch.url(), fetch.has_cookies()) {
+                    if frames::knows(&self.around, url) {
+                        self.jar.set(url, line, unix_time());
+                    }
                 }
             } else if let Some(Loaded::Want(file, from)) = what {
                 let fetch = &self.tab.loading[i].1;
@@ -2471,8 +2514,9 @@ impl Browser {
                 }
                 if let Some(Loaded::File(name, _, length)) = what {
                     // What the server says, then the page, then the address.
+                    let fallback = fetch.url().map_or_else(|| "index.html".into(), |u| saved::from_percent(&u.file_name()));
                     let own = Some(name).filter(|n| !n.is_empty()).unwrap_or(fetch.name);
-                    let name = if own.is_empty() { saved::from_percent(&fetch.url.file_name()) } else { own };
+                    let name = if own.is_empty() { fallback } else { own };
                     if fetch.extras.save != Save::Never {
                         self.begin_download(pid, &name, length);
                     }
