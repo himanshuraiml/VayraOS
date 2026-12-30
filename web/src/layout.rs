@@ -35,6 +35,57 @@ impl Rect {
     }
 }
 
+/// A clip region in page coordinates. `None` on an axis means uncut there.
+/// Only chained via `parent` across a sticky/fixed boundary so scrolling moves each clip alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clip {
+    pub x: Option<(i32, i32)>,
+    pub y: Option<(i32, i32)>,
+    /// Enclosing clip (1-based index into `Page::clips`, or 0 for none).
+    pub parent: u32,
+}
+
+impl Clip {
+    fn from_rect(r: Rect, cut: [bool; 2], parent: u32) -> Self {
+        Self {
+            x: cut[0].then_some((r.x, r.x.saturating_add(r.w))),
+            y: cut[1].then_some((r.y, r.y.saturating_add(r.h))),
+            parent,
+        }
+    }
+
+    pub(crate) fn shift(&mut self, dx: i32, dy: i32) {
+        if let Some((a, b)) = &mut self.x {
+            *a = a.saturating_add(dx);
+            *b = b.saturating_add(dx);
+        }
+        if let Some((a, b)) = &mut self.y {
+            *a = a.saturating_add(dy);
+            *b = b.saturating_add(dy);
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        let axis = |a: Option<(i32, i32)>, b: Option<(i32, i32)>| match (a, b) {
+            (None, v) | (v, None) => v,
+            (Some((a0, a1)), Some((b0, b1))) => {
+                let lo = a0.max(b0);
+                Some((lo, a1.min(b1).max(lo)))
+            }
+        };
+        Self { x: axis(self.x, other.x), y: axis(self.y, other.y), parent: self.parent }
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.x.is_none_or(|(a, b)| x >= a && x < b) && self.y.is_none_or(|(a, b)| y >= a && y < b)
+    }
+}
+
+fn padding_box(r: Rect, border: [i32; 4]) -> Rect {
+    let [t, right, b, l] = border;
+    Rect { x: r.x + l, y: r.y + t, w: (r.w - l - right).max(0), h: (r.h - t - b).max(0) }
+}
+
 /// Something to draw, in this order. Colours are `0xAARRGGBB`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -64,6 +115,11 @@ pub struct Page {
     pub height: i32,
     pub background: u32,
     pub items: Vec<Item>,
+    /// Clip regions referenced by 1-based indices in `item_clips` (0 means unclipped).
+    pub clips: Vec<Clip>,
+    /// Parallel to `items` (empty when unclipped): 1-based index into `clips` for each item.
+    /// Kept beside `items` so z-index reordering preserves every item's clip.
+    item_clips: Vec<u32>,
     stuck: Vec<Stuck>,
     /// Elements that the mouse goes through.
     through: BTreeSet<usize>,
@@ -72,20 +128,63 @@ pub struct Page {
 impl Page {
     /// Moves what stays in the window, for a page that is scrolled this far.
     pub fn scrolled(&mut self, to: i32) {
-        self.stuck.iter_mut().for_each(|s| s.scrolled(&mut self.items, to));
+        self.stuck.iter_mut().for_each(|s| s.scrolled(&mut self.items, &mut self.clips, to));
+    }
+
+    pub fn clip_id(&self, i: usize) -> u32 {
+        self.item_clips.get(i).copied().unwrap_or(0)
+    }
+
+    fn allows(&self, i: usize, x: i32, y: i32) -> bool {
+        let mut id = self.clip_id(i);
+        while let Some(c) = id.checked_sub(1).and_then(|j| self.clips.get(j as usize)) {
+            if !c.contains(x, y) {
+                return false;
+            }
+            if c.parent >= id {
+                break;
+            }
+            id = c.parent;
+        }
+        true
+    }
+
+    /// Intersects `within` (in screen coordinates) with the clip of `items[i]`,
+    /// where `(dx, dy)` turns page coordinates into screen coordinates.
+    pub fn clip_rect(&self, i: usize, (dx, dy): (i32, i32), within: Rect) -> Rect {
+        let mut id = self.clip_id(i);
+        let (mut x0, mut x1) = (within.x, within.x.saturating_add(within.w));
+        let (mut y0, mut y1) = (within.y, within.y.saturating_add(within.h));
+        while let Some(c) = id.checked_sub(1).and_then(|j| self.clips.get(j as usize)) {
+            if let Some((a, b)) = c.x {
+                x0 = x0.max(a.saturating_add(dx));
+                x1 = x1.min(b.saturating_add(dx));
+            }
+            if let Some((a, b)) = c.y {
+                y0 = y0.max(a.saturating_add(dy));
+                y1 = y1.min(b.saturating_add(dy));
+            }
+            if x1 <= x0 || y1 <= y0 || c.parent >= id {
+                break;
+            }
+            id = c.parent;
+        }
+        Rect { x: x0, y: y0, w: x1.saturating_sub(x0).max(0), h: y1.saturating_sub(y0).max(0) }
     }
 
     pub fn link_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.items.iter().rev().find_map(|i| match i {
-            Item::Link { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) && !self.through.contains(node) => Some(*node),
+        self.items.iter().enumerate().rev().find_map(|(i, item)| match item {
+            Item::Link { node, rect } | Item::Field { node, rect, .. }
+                if rect.contains(x, y) && !self.through.contains(node) && self.allows(i, x, y) => Some(*node),
             _ => None,
         })
     }
 
     /// The uppermost element there, if the page was laid out with boxes.
     pub fn node_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.items.iter().rev().find_map(|i| match i {
-            Item::Box { node, rect } | Item::Image { node, rect } | Item::Field { node, rect, .. } if rect.contains(x, y) && !self.through.contains(node) => Some(*node),
+        self.items.iter().enumerate().rev().find_map(|(i, item)| match item {
+            Item::Box { node, rect } | Item::Image { node, rect } | Item::Field { node, rect, .. }
+                if rect.contains(x, y) && !self.through.contains(node) && self.allows(i, x, y) => Some(*node),
             _ => None,
         })
     }
@@ -275,6 +374,13 @@ struct Layout<'a> {
     holders: BTreeSet<usize>,
     /// Where elements are that others can be placed in.
     frames: BTreeMap<usize, Rect>,
+    /// Clip regions collected while settling elements.
+    clips: Vec<Clip>,
+    /// The stay frame each clip belongs to (0 = document flow).
+    clip_stay: Vec<u32>,
+    /// Content `(clip, stay)` of settled elements, for `position: absolute` inside them.
+    node_clip: BTreeMap<usize, (u32, u32)>,
+    next_stay: u32,
     /// Those placed by hand do not make a page wider, and those in the window not longer.
     reach: (i32, i32),
 }
@@ -336,18 +442,22 @@ pub fn layout_with(doc: &Document, styles: &Styles, images: &BTreeMap<usize, (i3
         least: 0,
         holders: (1..doc.nodes.len()).filter(sticks).map(|n| doc.nodes[n].parent).collect(),
         frames: BTreeMap::new(),
+        clips: Vec::new(),
+        clip_stay: Vec::new(),
+        node_clip: BTreeMap::new(),
+        next_stay: 1,
         reach: (width, 0),
     };
     l.children(0);
     l.finish();
     l.reach.1 = l.flow.y;
     let items = mem::take(&mut l.items);
-    let items = l.settle(items, 0);
-    let (items, stuck) = ordered(items);
+    let (items, item_clips) = l.settle(items, 0, 0, 0);
+    let (items, item_clips, stuck) = ordered(items, item_clips);
     let background = l.ground_of_page().map_or(0, |n| styles.of(doc, n).background);
     let is_through = |n: &usize| !doc.is_text(*n) && (styles.of(doc, *n).through || styles.of(doc, *n).hidden);
     let through = (1..doc.nodes.len()).filter(is_through).collect();
-    Page { width: l.reach.0.min(20_000), height: l.reach.1, background, items, stuck, through }
+    Page { width: l.reach.0.min(20_000), height: l.reach.1, background, items, clips: l.clips, item_clips, stuck, through }
 }
 
 fn is_replaced(doc: &Document, n: usize) -> bool {
@@ -517,9 +627,51 @@ impl<'a> Layout<'a> {
         })
     }
 
-    /// Moves what is moved from its place, and gives a place to what is in none. Returns the
-    /// items with those.
-    fn settle(&mut self, mut items: Vec<Item>, depth: usize) -> Vec<Item> {
+    /// Whether `n` cuts off overflowing content on `[x, y]`.
+    fn cut(&self, n: usize) -> [bool; 2] {
+        let s = self.style(n);
+        if s.display == Display::Inline || matches!(self.doc.tag(n), "html" | "body") {
+            [false; 2]
+        } else {
+            s.cut
+        }
+    }
+
+    fn push_clip(&mut self, cur_clip: u32, cur_stay: u32, rect: Rect, cut: [bool; 2]) -> (u32, u32) {
+        if self.clips.len() >= MAX_ITEMS {
+            return (cur_clip, 0);
+        }
+        let new = Clip::from_rect(rect, cut, 0);
+        let clip = match cur_clip.checked_sub(1).and_then(|i| self.clips.get(i as usize).copied()) {
+            Some(old) if self.clip_stay[cur_clip as usize - 1] == cur_stay => old.join(new),
+            Some(_) => Clip { parent: cur_clip, ..new },
+            None => new,
+        };
+        self.clips.push(clip);
+        self.clip_stay.push(cur_stay);
+        let id = self.clips.len() as u32;
+        (id, id)
+    }
+
+    fn clamp_reach(&self, mut id: u32, mut right: i32, mut bottom: i32) -> (i32, i32) {
+        while let Some(c) = id.checked_sub(1).and_then(|i| self.clips.get(i as usize)) {
+            if let Some((_, x1)) = c.x {
+                right = right.min(x1);
+            }
+            if let Some((_, y1)) = c.y {
+                bottom = bottom.min(y1);
+            }
+            if c.parent >= id {
+                break;
+            }
+            id = c.parent;
+        }
+        (right, bottom)
+    }
+
+    /// Moves what is moved from its place, resolves clips, and gives a place to what is in none.
+    /// Returns the items and their parallel 1-based clip indices.
+    fn settle(&mut self, mut items: Vec<Item>, outer_clip: u32, outer_stay: u32, depth: usize) -> (Vec<Item>, Vec<u32>) {
         let mut open: Vec<(usize, usize)> = Vec::new();
         let mut moves: Vec<(core::ops::Range<usize>, i32, i32)> = Vec::new();
         for i in 0..items.len() {
@@ -557,49 +709,107 @@ impl<'a> Layout<'a> {
                 *end = around.map_or(self.flow.y, |r| r.y + r.h);
             }
         }
-        self.measure_reach(&items, depth);
+        struct OpenClip {
+            prev_clip: u32,
+            content_clip: u32,
+            content_stay: u32,
+            own_left: u8,
+            fixed: bool,
+        }
+        let mut stack: Vec<OpenClip> = Vec::new();
+        let mut fixed = 0usize;
         let mut out = Vec::with_capacity(items.len());
+        let mut out_clips: Vec<u32> = Vec::new();
+        let push = |out: &mut Vec<Item>, out_clips: &mut Vec<u32>, item: Item, clip: u32| {
+            out.push(item);
+            if !out_clips.is_empty() || clip != 0 {
+                out_clips.resize(out.len() - 1, 0);
+                out_clips.push(clip);
+            }
+        };
         for item in items {
             match item {
-                Item::Mark(Mark::Hole { node, x, y, room }) => {
-                    if depth < 30 && self.lines < MAX_ITEMS as u32 {
-                        let inside = self.fill_hole(node, x, y, room);
-                        out.extend(self.settle(inside, depth + 1));
-                    }
-                }
-                item => out.push(item),
-            }
-        }
-        out
-    }
-
-    fn measure_reach(&mut self, items: &[Item], depth: usize) {
-        let mut fixed = 0;
-        for item in items {
-            let (right, bottom) = match item {
-                Item::Mark(Mark::Open { layer, .. }) => {
-                    fixed += (fixed > 0 || matches!(layer, Layer::Own(_, Some(Stay::Window)))) as usize;
-                    continue;
+                Item::Mark(Mark::Open { node, rect, layer, own, .. }) => {
+                    let prev_clip = stack.last().map_or(outer_clip, |o| o.content_clip);
+                    let prev_stay = stack.last().map_or(outer_stay, |o| o.content_stay);
+                    let content_stay = if matches!(layer, Layer::Own(_, Some(_))) {
+                        let s = self.next_stay;
+                        self.next_stay = self.next_stay.saturating_add(1);
+                        s
+                    } else {
+                        prev_stay
+                    };
+                    let cut = self.cut(node);
+                    let (content_clip, own_clip) = if cut != [false; 2] {
+                        let border = self.style(node).border;
+                        self.push_clip(prev_clip, content_stay, padding_box(rect, border), cut)
+                    } else {
+                        (prev_clip, 0)
+                    };
+                    self.node_clip.entry(node).or_insert((content_clip, content_stay));
+                    let is_fixed = matches!(layer, Layer::Own(_, Some(Stay::Window)));
+                    fixed += is_fixed as usize;
+                    stack.push(OpenClip { prev_clip, content_clip, content_stay, own_left: own, fixed: is_fixed });
+                    push(&mut out, &mut out_clips, Item::Mark(Mark::Open { node, rect, layer, own, clip: own_clip }), 0);
                 }
                 Item::Mark(Mark::Close) => {
-                    fixed = fixed.saturating_sub(1);
-                    continue;
+                    if let Some(o) = stack.pop() {
+                        fixed = fixed.saturating_sub(o.fixed as usize);
+                    }
+                    push(&mut out, &mut out_clips, Item::Mark(Mark::Close), 0);
                 }
-                Item::Fill { rect, .. } | Item::Outline { rect, .. } | Item::Image { rect, .. } | Item::Field { rect, .. } => {
-                    (rect.x + rect.w, rect.y + rect.h)
+                Item::Mark(Mark::Hole { node, x, y, room }) => {
+                    if depth < 30 && self.lines < MAX_ITEMS as u32 {
+                        let (inside, holder) = self.fill_hole(node, x, y, room);
+                        let (hole_clip, hole_stay) = match holder {
+                            None => (0, 0),
+                            Some(h) => {
+                                let mut chain = core::iter::successors(Some(h), |a| Some(self.doc.nodes[*a].parent)).take_while(|a| *a != 0);
+                                chain.find_map(|a| self.node_clip.get(&a).copied()).unwrap_or((0, 0))
+                            }
+                        };
+                        let (sub, sub_clips) = self.settle(inside, hole_clip, hole_stay, depth + 1);
+                        let by = out.len();
+                        out.extend(sub);
+                        if !out_clips.is_empty() || !sub_clips.is_empty() {
+                            out_clips.resize(by, 0);
+                            out_clips.extend(sub_clips);
+                            out_clips.resize(out.len(), 0);
+                        }
+                    }
                 }
-                Item::Text { x, y, w, .. } => (x + w, *y),
-                _ => continue,
-            };
-            if fixed == 0 {
-                self.reach.0 = self.reach.0.max(if depth == 0 { right } else { 0 });
-                self.reach.1 = self.reach.1.max(bottom);
+                item => {
+                    let clip = match stack.last_mut() {
+                        Some(o) if o.own_left > 0 => {
+                            o.own_left -= 1;
+                            o.prev_clip
+                        }
+                        Some(o) => o.content_clip,
+                        None => outer_clip,
+                    };
+                    if fixed == 0 {
+                        let span = match &item {
+                            Item::Fill { rect, .. } | Item::Outline { rect, .. } | Item::Image { rect, .. } | Item::Field { rect, .. } => {
+                                Some((rect.x.saturating_add(rect.w), rect.y.saturating_add(rect.h)))
+                            }
+                            Item::Text { x, y, w, .. } => Some((x.saturating_add(*w), *y)),
+                            _ => None,
+                        };
+                        if let Some((right, bottom)) = span {
+                            let (right, bottom) = self.clamp_reach(clip, right, bottom);
+                            self.reach.0 = self.reach.0.max(if depth == 0 { right } else { 0 });
+                            self.reach.1 = self.reach.1.max(bottom);
+                        }
+                    }
+                    push(&mut out, &mut out_clips, item, clip);
+                }
             }
         }
+        (out, out_clips)
     }
 
     /// Lays out an element that is placed by hand, which would be at `x`, `y`.
-    fn fill_hole(&mut self, n: usize, x: i32, y: i32, room: i32) -> Vec<Item> {
+    fn fill_hole(&mut self, n: usize, x: i32, y: i32, room: i32) -> (Vec<Item>, Option<usize>) {
         let (doc, s) = (self.doc, self.style(n));
         let fixed = s.position == Position::Fixed;
         let above = |n: usize| core::iter::successors(Some(doc.nodes[n].parent), |n| Some(doc.nodes[*n].parent)).take_while(|n| *n != 0);
@@ -612,10 +822,7 @@ impl<'a> Layout<'a> {
         let around = match holder {
             None => window,
             Some(h) => match self.frames.get(&h) {
-                Some(r) => {
-                    let [t, right, b, l] = self.style(h).border;
-                    Rect { x: r.x + l, y: r.y + t, w: (r.w - l - right).max(0), h: (r.h - t - b).max(0) }
-                }
+                Some(r) => padding_box(*r, self.style(h).border),
                 // Within a line, which has no frame: where it would be.
                 None => Rect { x, y, w: room, h: 0 },
             },
@@ -680,16 +887,19 @@ impl<'a> Layout<'a> {
 
         let r = Rect { x: to_x, y: to_y, ..r };
         // Not seen in an element that shows only what is within it.
-        let holders = holder.into_iter().chain(holder.into_iter().flat_map(above));
-        let mut frames = holders.filter(|h| self.style(*h).clips && !matches!(doc.tag(*h), "html" | "body")).filter_map(|h| self.frames.get(&h));
-        let apart = |f: &Rect| r.x >= f.x + f.w || r.x + r.w <= f.x || r.y >= f.y + f.h || r.y + r.h <= f.y;
+        let mut holders = holder.into_iter().chain(holder.into_iter().flat_map(above));
+        let apart = |h: usize, f: &Rect| {
+            let cut = self.cut(h);
+            cut[0] && (r.x >= f.x + f.w || r.x + r.w <= f.x) || cut[1] && (r.y >= f.y + f.h || r.y + r.h <= f.y)
+        };
+        let hidden = holders.any(|h| self.frames.get(&h).is_some_and(|f| apart(h, f)));
         let moves = s.moved != [Length::px(0); 2];
         // Without scripts nothing closes what covers the window.
         let covers = fixed && !self.boxes && r.w as i64 * r.h as i64 > window.w as i64 * window.h as i64 * 3 / 4;
-        if covers || !moves && r.h > 0 && frames.any(apart) {
+        if covers || !moves && r.h > 0 && hidden {
             items.clear();
         }
-        items
+        (items, holder)
     }
 
     fn children(&mut self, n: usize) {
@@ -1120,7 +1330,7 @@ impl<'a> Layout<'a> {
             if let Some(layer) = self.layer(*n, self.style(*n)) {
                 // Only for what is placed in it.
                 let layer = if matches!(layer, Layer::Own(..)) { Layer::Auto } else { layer };
-                self.items.extend([Item::Mark(Mark::Open { node: *n, rect: *rect, layer, own: 0 }), Item::Mark(Mark::Close)]);
+                self.items.extend([Item::Mark(Mark::Open { node: *n, rect: *rect, layer, own: 0, clip: 0 }), Item::Mark(Mark::Close)]);
             }
             self.items.extend(self.decoration(*n, *rect));
         }
@@ -1329,7 +1539,7 @@ impl<'a> Layout<'a> {
         let decoration = self.decoration(n, Rect::default());
         if let Some(layer) = layer {
             let own = decoration.len() as u8 + self.link.is_some() as u8 + self.boxes as u8;
-            self.items.push(Item::Mark(Mark::Open { node: n, rect: Rect::default(), layer, own }));
+            self.items.push(Item::Mark(Mark::Open { node: n, rect: Rect::default(), layer, own, clip: 0 }));
         }
         self.items.extend(decoration);
         let pressed = self.link;
@@ -1387,6 +1597,27 @@ impl<'a> Layout<'a> {
             self.flow.y = self.flow.y.max(top + least) + edges[2];
         }
         let top = self.flow.first.unwrap_or(self.flow.y);
+        if self.cut(n)[1] && !replaced {
+            let max_h = (s.max_height != Length::Auto && (around_tall.is_some() || !s.max_height.has_percent()))
+                .then(|| height(s.max_height) - if s.border_box { upright } else { 0 });
+            let own_h = if known {
+                Some(height(s.height) - if s.border_box { upright } else { 0 })
+            } else if least_whole > 0 {
+                Some(least_whole - upright)
+            } else {
+                None
+            };
+            let min_h = (height(s.min_height) - if s.border_box { upright } else { 0 }).max(0);
+            let cap = match (own_h, max_h) {
+                (Some(h), Some(m)) => Some(h.min(m).max(min_h)),
+                (Some(h), None) => Some(h.max(min_h)),
+                (None, Some(m)) => Some(m.max(min_h)),
+                (None, None) => None,
+            };
+            if let Some(c) = cap {
+                self.flow.y = self.flow.y.min(top + (edges[0] + c + edges[2]).max(0));
+            }
+        }
         self.flow.first = outer_first.or(self.flow.first);
         self.flow.margin.add(s.margin[2].of(whole).unwrap_or(0));
         self.flow.y = self.flow.y.min(1_000_000_000);

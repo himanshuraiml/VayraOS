@@ -580,7 +580,7 @@ impl Ui {
     pub fn draw_field(&mut self, r: Rect, field: &Field, active: bool) {
         let t = self.theme;
         let text = field.shown();
-        self.cursor(r, Cursor::Text);
+        self.cursor(r.intersect(self.canvas.clip()), Cursor::Text);
         self.typing.0 |= active;
         self.canvas.round(r, 6, t.sidebar);
         self.canvas.outline(r, 6, if active { t.accent } else { t.border });

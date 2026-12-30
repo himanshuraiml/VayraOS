@@ -1747,17 +1747,30 @@ impl Browser {
         let marks = self.marks(view);
         // Taken out while it is drawn, as fields change what was entered.
         let items = core::mem::take(&mut self.tab.view.page.items);
-        let page = &self.tab.view.page;
-        let ground = if page.background >> 24 == 255 { page.background & 0xFF_FFFF } else { WHITE };
+        let ground = if self.tab.view.page.background >> 24 == 255 { self.tab.view.page.background & 0xFF_FFFF } else { WHITE };
         // While events are dealt with, nothing outside may be drawn; within the page it is known.
         let limit = if self.is_framed() { view.intersect(ui.canvas.clip()) } else { view };
         let clip = ui.canvas.set_clip(limit);
         ui.canvas.fill(view, ground);
         let scroll = self.tab.scroll;
+        let offset = (view.x.saturating_sub(scroll.0), view.y.saturating_sub(scroll.1));
+        let limit_web = vayra_web::layout::Rect { x: limit.x, y: limit.y, w: limit.w, h: limit.h };
         let place = |r: &vayra_web::layout::Rect| Rect::new(r.x - scroll.0 + view.x, r.y - scroll.1 + view.y, r.w, r.h);
-        let seen = ui.canvas.clip();
+        let mut last = (u32::MAX, limit);
         let mut done = Entry::default();
         for (i, item) in items.iter().enumerate() {
+            let id = self.tab.view.page.clip_id(i);
+            let seen = if id == last.0 {
+                last.1
+            } else {
+                let r = self.tab.view.page.clip_rect(i, offset, limit_web);
+                last = (id, Rect::new(r.x, r.y, r.w, r.h));
+                last.1
+            };
+            if seen.is_empty() {
+                continue;
+            }
+            let prev = if id == 0 { None } else { Some(ui.canvas.set_clip(seen)) };
             match item {
                 Item::Fill { rect, color, radius } => {
                     let r = place(rect);
@@ -1776,50 +1789,48 @@ impl Browser {
                 Item::Text { x, y, w, text, font, color, underline, strike, .. } => {
                     let (x, y) = (x - self.tab.scroll.0 + view.x, y - self.tab.scroll.1 + view.y);
                     let size = font.size as i32;
-                    if y + size < seen.y || y - size * 2 > seen.bottom() {
-                        continue;
-                    }
-                    let color = if color >> 24 == 0 { continue } else { color & 0xFF_FFFF };
-                    self.letters.text(&mut ui.canvas, x, y, text, *font, color);
-                    let thick = (size / 16).max(1);
-                    if *underline {
-                        ui.canvas.fill(Rect::new(x, y + size / 8, *w, thick), color);
-                    }
-                    if *strike {
-                        ui.canvas.fill(Rect::new(x, y - size * 3 / 10, *w, thick), color);
-                    }
-                    for (part, ground) in marks.get(&i).into_iter().flatten() {
-                        let (from, to) = (self.letters.width(&text[..part.start], *font), self.letters.width(&text[..part.end], *font));
-                        let r = Rect::new(x + from, y - size, to - from, size + size * 3 / 10);
-                        ui.canvas.fill(r, *ground);
-                        // Dark letters can be read on all of these colors.
-                        let clip = ui.canvas.set_clip(r.intersect(seen));
-                        self.letters.text(&mut ui.canvas, x, y, text, *font, 0x1A_1A1A);
-                        ui.canvas.set_clip(clip);
+                    if y + size >= seen.y && y - size * 2 <= seen.bottom() && color >> 24 != 0 {
+                        let color = color & 0xFF_FFFF;
+                        self.letters.text(&mut ui.canvas, x, y, text, *font, color);
+                        let thick = (size / 16).max(1);
+                        if *underline {
+                            ui.canvas.fill(Rect::new(x, y + size / 8, *w, thick), color);
+                        }
+                        if *strike {
+                            ui.canvas.fill(Rect::new(x, y - size * 3 / 10, *w, thick), color);
+                        }
+                        for (part, ground) in marks.get(&i).into_iter().flatten() {
+                            let (from, to) = (self.letters.width(&text[..part.start], *font), self.letters.width(&text[..part.end], *font));
+                            let r = Rect::new(x + from, y - size, to - from, size + size * 3 / 10);
+                            ui.canvas.fill(r, *ground);
+                            // Dark letters can be read on all of these colors.
+                            let clip = ui.canvas.set_clip(r.intersect(seen));
+                            self.letters.text(&mut ui.canvas, x, y, text, *font, 0x1A_1A1A);
+                            ui.canvas.set_clip(clip);
+                        }
                     }
                 }
                 Item::Image { node, rect } => {
                     let r = place(rect);
-                    if r.intersect(seen).is_empty() {
-                        continue;
-                    }
-                    let fit = self.tab.view.fit(*node);
-                    let is_canvas = self.tab.view.doc.tag(*node) == "canvas";
-                    let picture = if self.tab.view.doc.tag(*node) == "svg" { self.tab.view.drawing(*node, (r.w, r.h)) } else { self.tab.view.picture(*node) };
-                    match picture {
-                        Some(p) => {
-                            let clip = ui.canvas.set_clip(r.intersect(seen));
-                            let (w, h) = fitted(fit, (p.w, p.h), (r.w, r.h), (r.w, r.h));
-                            ui.canvas.picture(Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), &p.pixels, p.w, p.h);
-                            ui.canvas.set_clip(clip);
-                        }
-                        None if r.w > 12 && r.h > 12 && !is_canvas => {
-                            ui.canvas.outline(r, 0, 0xD0_D4DA);
-                            if let (Some(alt), true) = (self.tab.view.doc.attr(*node, "alt"), r.w > 60 && r.h > 20) {
-                                ui.canvas.label(r.inset(6), alt, Font::Ui, 0x80_8890);
+                    if !r.intersect(seen).is_empty() {
+                        let fit = self.tab.view.fit(*node);
+                        let is_canvas = self.tab.view.doc.tag(*node) == "canvas";
+                        let picture = if self.tab.view.doc.tag(*node) == "svg" { self.tab.view.drawing(*node, (r.w, r.h)) } else { self.tab.view.picture(*node) };
+                        match picture {
+                            Some(p) => {
+                                let clip = ui.canvas.set_clip(r.intersect(seen));
+                                let (w, h) = fitted(fit, (p.w, p.h), (r.w, r.h), (r.w, r.h));
+                                ui.canvas.picture(Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), &p.pixels, p.w, p.h);
+                                ui.canvas.set_clip(clip);
                             }
+                            None if r.w > 12 && r.h > 12 && !is_canvas => {
+                                ui.canvas.outline(r, 0, 0xD0_D4DA);
+                                if let (Some(alt), true) = (self.tab.view.doc.attr(*node, "alt"), r.w > 60 && r.h > 20) {
+                                    ui.canvas.label(r.inset(6), alt, Font::Ui, 0x80_8890);
+                                }
+                            }
+                            None => {}
                         }
-                        None => {}
                     }
                 }
                 Item::Ground { node, rect, .. } => {
@@ -1830,8 +1841,11 @@ impl Browser {
                     }
                 }
                 Item::Field { node, rect, .. } => self.draw_field(ui, *node, place(rect), &mut done),
-                Item::Link { rect, .. } => ui.cursor(place(rect), windows::Cursor::Pointer),
+                Item::Link { rect, .. } => ui.cursor(place(rect).intersect(seen), windows::Cursor::Pointer),
                 Item::Anchor { .. } | Item::Box { .. } | Item::Mark(_) => {}
+            }
+            if let Some(prev) = prev {
+                ui.canvas.set_clip(prev);
             }
         }
         self.tab.view.page.items = items;

@@ -3455,6 +3455,7 @@ LOOK = b"""<!DOCTYPE html><meta charset=utf-8><title>Look</title><link rel=style
 <svg class=icon viewBox='0 0 10 10'><path d='M0 0h10v10z'/></svg>
 <div class=hero><div class=middle></div><div class=below></div><span class=corner></span></div>
 <div class=grid><i class=side></i><i class=top></i><i class=main></i></div>
+<div class=clip><div class=spill></div></div>
 <div style='height:2000px'></div>"""
 
 LOOK_CSS = """body{margin:0} header{position:fixed;top:0;left:0;right:0;height:30px;background:#102030;color:#fff;z-index:9}
@@ -3463,7 +3464,8 @@ img,.icon{position:absolute;top:40px;width:50px;height:50px} img:nth-of-type(2){
 .hero{position:relative;margin-top:100px;height:100px;background:url('../tile.svg') center/cover}
 .middle{position:absolute;left:50%;top:50%;width:40px;height:40px;transform:translate(-50%,-50%);background:#ff0000}
 .below{position:absolute;inset:0;z-index:-1;background:#0000ff} .corner{position:absolute;right:0;bottom:0;width:30px;height:30px;background:#ffff00}
-.grid{display:grid;grid-template:'t t' 20px 's m' 60px / 100px 1fr} .side{grid-area:s;background:#804000} .top{grid-area:t;background:#008040} .main{grid-area:m;background:#400080}""".encode()
+.grid{display:grid;grid-template:'t t' 20px 's m' 60px / 100px 1fr} .side{grid-area:s;background:#804000} .top{grid-area:t;background:#008040} .main{grid-area:m;background:#400080}
+.clip{width:100px;height:40px;border:5px solid #00ff00;overflow:hidden} .spill{width:150px;height:80px;background:#ff00ff}""".encode()
 
 
 def web_look(tmp, start):
@@ -3484,7 +3486,9 @@ def web_look(tmp, start):
                 "WebP without loss": (25, 65, (255, 128, 0)), "WebP with loss": (85, 65, (255, 128, 0)), "GIF": (145, 65, (128, 0, 255)),
                 "SVG": (205, 65, (0, 170, 0)), "a drawing in the page": (280, 50, (0, 192, 192)), "a picture behind an element": (100, 150, (192, 192, 255)),
                 "in the middle": (640, 150, (255, 0, 0)), "in a corner": (1255, 190, (255, 255, 0)), "the fixed head": (600, 15, (16, 32, 48)),
-                "a grid: top": (600, 210, (0, 128, 64)), "a grid: side": (50, 250, (128, 64, 0)), "a grid: main": (600, 250, (64, 0, 128))}
+                "a grid: top": (600, 210, (0, 128, 64)), "a grid: side": (50, 250, (128, 64, 0)), "a grid: main": (600, 250, (64, 0, 128)),
+                "overflow inside": (50, 305, (255, 0, 255)), "overflow border": (107, 305, (0, 255, 0)),
+                "overflow cut right": (120, 305, (255, 255, 255)), "overflow cut below": (50, 340, (255, 255, 255))}
             s.see(lambda p: all(near(p, *w) for w in wanted.values()), 25)
             p = s.settle("web-look")
             for name, place in wanted.items():

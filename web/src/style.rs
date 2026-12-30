@@ -184,7 +184,7 @@ pub struct Style {
     pub max_width: Length,
     pub height: Length,
     pub min_height: Length,
-    max_height: Length,
+    pub max_height: Length,
     pub border_box: bool,
     /// `Some(true)`: to the right.
     pub float: Option<bool>,
@@ -193,6 +193,9 @@ pub struct Style {
     /// It reaches around the floats in it.
     pub holds_floats: bool,
     pub clips: bool,
+    /// Whether overflow is cut off on the x and y axes (`hidden` or `clip`).
+    pub cut: [bool; 2],
+    overflow_set: [bool; 2],
     pub vertical: Vertical,
     pub column: bool,
     pub wraps: bool,
@@ -263,6 +266,8 @@ impl Style {
             clear: [false; 2],
             holds_floats: false,
             clips: false,
+            cut: [false; 2],
+            overflow_set: [false; 2],
             vertical: Vertical::Baseline,
             column: false,
             wraps: false,
@@ -897,7 +902,31 @@ impl Style {
                 }
             }
             "clear" => self.clear = [matches!(v, "left" | "both"), matches!(v, "right" | "both")],
-            "overflow" | "overflow-x" | "overflow-y" => self.clips = !v.starts_with("visible"),
+            "overflow" | "overflow-x" | "overflow-y" => {
+                let kind = |p: &str| match p {
+                    "visible" | "initial" | "unset" => Some((false, false)),
+                    "hidden" | "clip" => Some((true, true)),
+                    "auto" | "scroll" | "overlay" => Some((true, false)),
+                    _ => None,
+                };
+                let mut it = parts(v);
+                let (Some(first), second, None) = (it.next().and_then(kind), it.next(), it.next()) else { return };
+                let second = match second {
+                    Some(s) if name == "overflow" => match kind(s) {
+                        Some(v) => v,
+                        None => return,
+                    },
+                    Some(_) => return,
+                    None => first,
+                };
+                if name != "overflow-y" {
+                    (self.overflow_set[0], self.cut[0]) = first;
+                }
+                if name != "overflow-x" {
+                    (self.overflow_set[1], self.cut[1]) = if name == "overflow" { second } else { first };
+                }
+                self.clips = self.overflow_set[0] || self.overflow_set[1];
+            }
             "position" => {
                 self.position = match v {
                     "relative" => Position::Relative,

@@ -703,3 +703,109 @@ fn a_least_width_of_nothing_lets_the_words_be_cut() {
     assert!(width("") > Some(100));
     assert_eq!(width("min-width:0"), Some(100));
 }
+
+#[test]
+fn overflow_clips() {
+    let view = Rect { x: 0, y: 0, w: 400, h: 600 };
+    let fill_of = |p: &Page, color: u32| {
+        p.items.iter().enumerate().find(|(_, i)| matches!(i, Item::Fill { color: c, .. } if *c & 0xFFFFFF == color))
+            .map(|(idx, i)| {
+                let Item::Fill { rect, .. } = *i else { unreachable!() };
+                (rect, p.clip_rect(idx, (0, 0), view))
+            })
+    };
+    let page_boxes = |html: &str| {
+        let doc = Document::parse(&format!("<body style='margin:0'>{html}"));
+        let p = layout_with(&doc, &Styles::new(&doc, &Sheet::default(), 400, 600), &BTreeMap::new(), &Even, (400, 600), true);
+        (doc, p)
+    };
+
+    // Simple cut at the padding box; container's own background and border are not cut.
+    for kw in ["hidden", "clip"] {
+        let p = page(&format!("<div style='width:100px;height:40px;border:5px solid lime;padding:4px;background:blue;overflow:{kw}'><div style='width:200px;height:150px;background:red'></div></div><p style='margin:0'>after"));
+        assert_eq!(fill_of(&p, BLUE).unwrap(), (Rect { x: 0, y: 0, w: 118, h: 58 }, view), "{kw}");
+        assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 5, y: 5, w: 108, h: 48 }, "{kw}");
+        assert_eq!(at(&p, "after").1, 58 + 15, "{kw}");
+    }
+    // max-height cuts when overflow-y is hidden.
+    let p = page("<div style='width:100px;max-height:30px;overflow:hidden'><div style='height:120px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 100, h: 30 });
+
+    // auto and scroll never cut.
+    for kw in ["auto", "scroll"] {
+        let p = page(&format!("<div style='width:100px;height:40px;overflow:{kw}'><div style='width:200px;height:150px;background:red'></div></div>"));
+        assert_eq!(fill_of(&p, RED).unwrap().1, view, "{kw}");
+    }
+
+    // One axis at a time and two-value shorthand.
+    let p = page("<div style='width:100px;height:40px;overflow:hidden auto'><div style='width:200px;height:150px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 100, h: 600 });
+    let p = page("<div style='width:100px;height:40px;overflow:visible clip'><div style='width:200px;height:150px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 400, h: 40 });
+    let p = page("<div style='width:100px;height:40px;overflow-x:hidden;overflow-y:visible'><div style='width:200px;height:150px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 100, h: 600 });
+    let p = page("<div style='width:100px;height:40px;overflow:hidden;overflow-x:visible'><div style='width:200px;height:150px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 400, h: 40 });
+    // An absolute child outside only on the uncut axis is kept.
+    let p = page("<div style='position:relative;width:100px;height:40px;overflow-x:hidden;overflow-y:visible'><div style='position:absolute;top:120px;left:10px;width:20px;height:20px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap(), (Rect { x: 10, y: 120, w: 20, h: 20 }, Rect { x: 0, y: 0, w: 100, h: 600 }));
+
+    // Nested clips intersect.
+    let p = page("<div style='width:100px;height:100px;overflow:hidden'><div style='margin-left:40px;margin-top:30px;width:100px;height:100px;overflow:hidden'><div style='width:100px;height:100px;background:red'></div></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 40, y: 30, w: 60, h: 70 });
+
+    // Absolute whose containing block is outside escapes; one inside is clipped; fixed is never clipped.
+    let p = page("<div style='position:relative'><div style='width:80px;height:30px;overflow:hidden'><div style='position:absolute;left:120px;top:5px;width:20px;height:20px;background:red'></div></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap(), (Rect { x: 120, y: 5, w: 20, h: 20 }, view));
+    let p = page("<div style='width:80px;height:30px;overflow:hidden'><div style='position:relative;height:20px'><div style='position:absolute;left:50px;top:5px;width:60px;height:20px;background:red'></div></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 80, h: 30 });
+    let p = page("<div style='position:relative;width:80px;height:30px;overflow:hidden'><div style='position:fixed;left:120px;top:5px;width:20px;height:20px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap(), (Rect { x: 120, y: 5, w: 20, h: 20 }, view));
+
+    // html and body never cut.
+    let doc = Document::parse("<html style='overflow:hidden;height:20px'><body style='margin:0;overflow:hidden;height:20px'><div style='width:200px;height:150px;background:red'></div>");
+    let p = layout(&doc, &Styles::new(&doc, &Sheet::default(), 400, 600), &BTreeMap::new(), &Even, 400);
+    assert!(p.clips.is_empty());
+    assert_eq!(fill_of(&p, RED).unwrap().1, view);
+
+    // Zero-size clip hides content.
+    let p = page("<div style='width:0;height:40px;overflow:hidden'><div style='width:50px;height:40px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 0, h: 40 });
+
+    // z-index reordering preserves the clip; negative z-index inside a clipping stacking context is clipped while background is not.
+    let p = page("<div style='width:80px;height:30px;overflow:hidden'><div style='position:relative;z-index:10;width:150px;height:60px;background:red'></div></div><div style='position:relative;z-index:1;width:200px;height:100px;background:blue'></div>");
+    let red_idx = p.items.iter().position(|i| matches!(i, Item::Fill { color, .. } if *color & 0xFFFFFF == RED)).unwrap();
+    let blue_idx = p.items.iter().position(|i| matches!(i, Item::Fill { color, .. } if *color & 0xFFFFFF == BLUE)).unwrap();
+    assert!(red_idx > blue_idx);
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 80, h: 30 });
+    let p = page("<div style='position:relative;z-index:0;width:80px;height:30px;overflow:hidden;background:blue'><div style='position:absolute;z-index:-1;left:0;top:0;width:150px;height:60px;background:red'></div></div>");
+    assert_eq!(fill_of(&p, BLUE).unwrap().1, view);
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 0, w: 80, h: 30 });
+
+    // Clips inside fixed and sticky elements move with them; an outer static clip stays put.
+    let mut p = page("<div style='position:fixed;top:10px;left:0;width:80px;height:30px;overflow:hidden'><div style='height:100px;background:red'></div></div>
+        <div style='height:200px;width:120px;overflow:hidden'><div style='position:sticky;top:20px;height:40px;overflow:hidden'><div style='height:120px;background:blue'></div></div><div style='height:20px;background:lime'></div></div>
+        <div style='height:1000px'></div>");
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 10, w: 80, h: 30 });
+    assert_eq!(fill_of(&p, BLUE).unwrap().1, Rect { x: 0, y: 0, w: 120, h: 40 });
+    assert_eq!(fill_of(&p, LIME).unwrap().1, Rect { x: 0, y: 0, w: 120, h: 200 });
+    p.scrolled(100);
+    assert_eq!(fill_of(&p, RED).unwrap().1, Rect { x: 0, y: 110, w: 80, h: 30 });
+    assert_eq!(fill_of(&p, BLUE).unwrap().1, Rect { x: 0, y: 120, w: 120, h: 40 });
+    assert_eq!(fill_of(&p, LIME).unwrap().1, Rect { x: 0, y: 0, w: 120, h: 200 });
+    p.scrolled(200);
+    assert_eq!(fill_of(&p, BLUE).unwrap().1, Rect { x: 0, y: 160, w: 120, h: 40 });
+    assert_eq!(fill_of(&p, LIME).unwrap().1, Rect { x: 0, y: 0, w: 120, h: 200 });
+
+    // Clipped content does not inflate page height.
+    let p = page("<div style='width:100px;height:40px;overflow:hidden'><div style='height:500px;background:red'></div></div>");
+    assert_eq!(p.height, 40);
+
+    // Hit testing respects clips, while boxes() reports the full uncut rect.
+    let (doc, p) = page_boxes("<div style='width:80px;height:30px;overflow:hidden'><a id=go href=/x style='display:block;width:150px;height:100px'>go</a></div>");
+    let go = doc.find("a").unwrap();
+    let body = doc.find("body").unwrap();
+    assert_eq!((p.link_at(10, 10), p.link_at(100, 10), p.link_at(10, 50)), (Some(go), None, None));
+    assert_eq!((p.node_at(10, 10), p.node_at(100, 10), p.node_at(10, 50)), (Some(go), Some(body), None));
+    assert_eq!(p.boxes(&doc).get(&go), Some(&Rect { x: 0, y: 0, w: 150, h: 100 }));
+}
