@@ -14,7 +14,7 @@ use new_os_hal::console::{
 };
 use new_os_hal::text::text_width;
 use vayra_user::env::Command;
-use vayra_user::gfx::{Font, Rect, MONO_H, MONO_W};
+use vayra_user::gfx::{mix, Font, Rect, MONO_H, MONO_W};
 use vayra_user::ui::{self, key, App, Event, Key, TabAction, Ui};
 use vayra_user::*;
 
@@ -23,11 +23,7 @@ entry!(main);
 const MAX_TABS: usize = 8;
 /// How often a selection grows while the mouse is held above or below the text.
 const DRAG_MS: u64 = 60;
-
-const GROUND: u32 = 0x0B_1020;
-const TEXT: u32 = 0xE2_E8F0;
-const SELECTED: u32 = 0x33_4E7A;
-const GREEN: u32 = 0x34_D399;
+const PAD: i32 = 12;
 
 struct Tab {
     /// Label of the messages from the programs in it.
@@ -221,8 +217,8 @@ impl Tab {
     fn key(&mut self, k: Key, rows: usize) {
         let mut send = |bytes: &[u8]| bytes.iter().for_each(|b| self.input.key(*b, &mut self.shown));
         match (k.code, k.shortcut()) {
-            (key::PAGE_UP, _) => return self.scroll += rows - 1,
-            (key::PAGE_DOWN, _) => return self.scroll = self.scroll.saturating_sub(rows - 1),
+            (key::PAGE_UP, _) => return self.scroll += rows.saturating_sub(1).max(1),
+            (key::PAGE_DOWN, _) => return self.scroll = self.scroll.saturating_sub(rows.saturating_sub(1).max(1)),
             (key::HOME, _) if k.ctrl() => return self.scroll = usize::MAX,
             (key::ENTER, _) => send(b"\n"),
             (key::BACKSPACE, _) => send(&[BACKSPACE]),
@@ -287,6 +283,7 @@ impl App for Terminal {
         if self.tabs.is_empty() {
             return;
         }
+        let t = ui.theme;
         let mut area = ui.area;
         let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
         let key = ui.key().filter(|k| k.ctrl() && k.shift());
@@ -299,15 +296,18 @@ impl App for Terminal {
         if let Some(action) = ui.tabs(&mut area, &titles, self.now).or(action) {
             self.act(action);
         }
-        ui.canvas.fill(area, GROUND);
+        ui.canvas.fill(area, t.window);
         ui.cursor(area, windows::Cursor::Text);
         ui.takes_text();
         if let Some(status) = &self.status {
             let line = area.cut_bottom(26);
-            ui.canvas.label(line.inset(4), status, Font::Ui, ui.theme.amber);
+            ui.canvas.fill(line, t.sidebar);
+            ui.canvas.fill(Rect::new(line.x, line.y, line.w, 1), t.line);
+            let inner = Rect::new(line.x + PAD, line.y, (line.w - 2 * PAD).max(0), line.h);
+            ui.canvas.label(inner, status, Font::Small, t.amber);
         }
         let whole = area;
-        let area = area.inset(8);
+        let area = area.inset(PAD);
         let (columns, rows) = size(area);
         let Some(tab) = self.tabs.get_mut(self.now) else { return };
         match ui.event {
@@ -346,6 +346,7 @@ impl App for Terminal {
         }
 
         let selection = tab.selection;
+        let cursor_bg = mix(t.accent, t.window, 90);
         let mut first = 0;
         tab.scroll = tab.shown.0.rows(columns, rows, tab.scroll, |r| {
             let y = area.y + r.row as i32 * MONO_H;
@@ -360,19 +361,20 @@ impl App for Terminal {
                 let (start, end) = (in_row(from), in_row(to));
                 if end > start {
                     let r = Rect::new(x_of(start), y, x_of(end) - x_of(start), MONO_H);
-                    ui.canvas.fill(r, SELECTED);
+                    ui.canvas.fill(r, t.selection);
                 }
             }
             if let Some(column) = r.cursor {
-                ui.canvas.fill(Rect::new(x_of(column), y, MONO_W, MONO_H), GREEN);
+                ui.canvas.round(Rect::new(x_of(column), y, MONO_W, MONO_H), 3, cursor_bg);
             }
-            ui.canvas.text(area.x, y, r.text, Font::Mono, TEXT);
+            ui.canvas.text(area.x, y, r.text, Font::Mono, t.text);
             first = first.max(r.row + 1);
         });
         if tab.scroll > 0 {
             // Roughly: long lines take several rows.
             let total = tab.shown.0.len().max(tab.scroll + rows);
-            ui.scrollbar(whole, total - rows - tab.scroll, rows, total);
+            let track = Rect::new(whole.x, whole.y + 4, whole.w, (whole.h - 14).max(0));
+            ui.scrollbar(track, total - rows - tab.scroll, rows, total);
         }
     }
 }
