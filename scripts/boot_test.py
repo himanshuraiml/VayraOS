@@ -2571,7 +2571,7 @@ def sound(tmp, start):
         s.press("audiomute")
         s.open("music")
         s.settle("music")
-        s.click(400, 254, times=2)
+        s.click(400, 142, times=2)
         yield "Music plays", eventually(growing, 5)
         s.screenshot("music-playing")
         # The song is followed by nine seconds of silence.
@@ -3254,10 +3254,10 @@ def videos(tmp, start):
             return next((name for i, name in enumerate(["red", "green", "blue"]) if p[i] > 200 and sum(p) - p[i] < 60), p)
 
         shows = lambda name, timeout=5: s.see(lambda p: color(p) == name, timeout * slow)
-        # The window starts at (136, 78) and is 860 wide; the controls are at its bottom.
-        bar = lambda part: (150 + int(832 * part), 540)
-        play, speaker, to_list, full = (149 + 42, 572), (149 + 42 * 3, 572), (858, 572), (950, 572)
-        texts = lambda p: sum(row.count(b"\xff\xff\xff") for row in p[430:510])
+        # The window starts at (135, 44), content at (135, 78), 860x520; floating pill is 680x80 at bottom (16 px margin).
+        bar = lambda part: (293 + int(544 * part), 522)
+        play, speaker, to_list, full = (289, 558), (369, 558), (167, 108), (877, 558)
+        texts = lambda p: sum(row.count(b"\xff\xff\xff") for row in p[430:585])
         s.open("video")
         s.settle("videos-list")
         s.press("ret")
@@ -3272,7 +3272,8 @@ def videos(tmp, start):
         s.settle()
         yield "subtitles are shown, without what is not text", texts(s.screenshot()) > 200
         s.press("s")
-        yield "or not", s.see(lambda p: texts(p) == 0)
+        # The controls are there for a while after a key, and the text would be above them.
+        yield "or not", s.see(lambda p: sum(row.count(b"\xff\xff\xff") for row in p[430:490]) == 0)
         time.sleep(2)
         s.press("spc")
         yield "after its end it starts again", shows("red")
@@ -3302,7 +3303,7 @@ def videos(tmp, start):
         s.press("spc")
         s.move(700, 300)
         s.screenshot("videos-full")
-        hidden = lambda p: color(p, 5, 700) == color(p, 640, 715) == color(p, 703, 306) in ("red", "green", "blue")
+        hidden = lambda p: color(p, 5, 700) == color(p, 640, 665) == color(p, 703, 306) in ("red", "green", "blue")
         yield "nothing but the film after a while", s.see(hidden, 6 * slow)
         s.screenshot("videos-only")
         s.move(600, 300)
@@ -4143,9 +4144,9 @@ def pictures(tmp, start):
         s.open("files")
         s.click(500, 168, times=2)
         s.running("view")
-        x, y = 565 + 30, 340 + 30  # The second window
+        x, y = 565 + 30, 350  # The second window
         shows = lambda dx, dy, color: s.see(lambda p: near(pixel(p, x + dx, y + dy), color))
-        yield "a double click shows a large PNG", shows(0, 0, GREEN) and shows(-370, 0, GREEN) and shows(370, 0, GREEN)
+        yield "a double click shows a large PNG", shows(0, 0, GREEN) and shows(-350, 0, GREEN) and shows(350, 0, GREEN)
         yield "with its right height", shows(0, -115, GREEN) and not near(pixel(s.settle("picture"), x, y - 140), GREEN)
         s.press("1")
         yield "real size", shows(0, -200, GREEN)
@@ -4692,7 +4693,7 @@ def pdf_forms(tmp, start):
         s.click(500, 168 + 32 * row_i, times=2)
 
     def blue_save_btn(p):
-        blue = [(xx, yy) for yy in range(120, 560, 4) for xx in range(350, 1050, 4)
+        blue = [(xx, yy) for yy in range(140, 560, 4) for xx in range(350, 1050, 4)
                 if all(abs(a - b) < 20 for a, b in zip(pixel(p, xx, yy), (0x25, 0x63, 0xEB)))]
         if not blue:
             return None
@@ -5184,7 +5185,7 @@ def printing(tmp, start):
     near = lambda a, b: all(abs(x - y) < 20 for x, y in zip(a, b))
 
     def find_blue_btn(p):
-        blue = [(xx, yy) for yy in range(100, 700, 2) for xx in range(300, 1050, 2)
+        blue = [(xx, yy) for yy in range(590, 645, 2) for xx in range(300, 1050, 2)  # Only the bar at the bottom: switches are blue too.
                 if all(abs(a - b) < 20 for a, b in zip(pixel(p, xx, yy), (0x25, 0x63, 0xEB)))]
         if not blue:
             return None
@@ -5209,6 +5210,8 @@ def printing(tmp, start):
         return cards
 
     def ensure_print_btn(s):
+        s.move(5, 5)  # A button under the mouse has another colour.
+        s.settle()
         for _ in range(4):
             pos = find_blue_btn(s.screenshot())
             if pos is not None:
@@ -5218,12 +5221,12 @@ def printing(tmp, start):
         return find_blue_btn(s.screenshot())
 
     def option_row_centers(bx, by):
-        """Computes right-aligned control centers relative to the blue Print button (5-row Options card)."""
-        row_right = bx + 54 - 14  # button is 108 wide inside btn_row; card row adds 14 px padding.
+        """Computes right-aligned control centers relative to the blue Print button (760x540 split layout)."""
+        row_right = bx + 47 - 12  # button is 94 wide with 16 px bar padding; cards have 12 px inner padding.
         return {
-            "copies_plus": (row_right - 17, by - 30 - 44 * 4 - 22),
-            "pages": (row_right - 86, by - 30 - 44 * 3 - 22),
-            "both_sides": (row_right - 21, by - 30 - 44 * 1 - 22),
+            "copies_plus": (row_right - 16, by - 272),
+            "pages": (row_right - 86, by - 228),
+            "both_sides": (row_right - 22, by - 100),
         }
 
     with Site(tmp) as site, Printer() as printer, start(new_disk(tmp, 16), tmp, kind=Desktop) as s:
@@ -5331,19 +5334,18 @@ def printing(tmp, start):
         time.sleep(0.4)
         s.settle("print-job3-done")
 
-        # Scroll back to the top and locate the Printer card dynamically for Find out / status / address.
+        # Return to the top of the right settings pane and locate the Printer card relative to the Print button.
         s.press("pgup")
         s.press("pgup")
         time.sleep(0.3)
         top_shot = s.settle("print-top")
-        card_right = bx + 54
-        card_left = card_right - 472
-        cards = find_cards(top_shot, card_right - 5, card_left - 8)  # Beside the fields, which are as dark as the window.
-        printer_y0 = cards[1][0] if len(cards) >= 2 else 200
-        printer_field_pt = (card_left + 120, printer_y0 + 22)
-        find_out_pt = (card_right - 14 - 44, printer_y0 + 22)
-        status_y0, status_y1 = printer_y0 + 48, printer_y0 + 84
-        status_band = lambda p: [p[yy][3 * (card_left + 10):3 * (card_right - 10)] for yy in range(status_y0, status_y1, 2)]
+        card_right = bx + 47
+        card_left = card_right - 409
+        printer_y0 = by - 428
+        printer_field_pt = (card_left + 158, printer_y0 + 22)
+        find_out_pt = (card_right - 12 - 42, printer_y0 + 22)
+        status_y0, status_y1 = printer_y0 + 46, printer_y0 + 90
+        status_band = lambda p: [p[yy][3 * (card_left + 12):3 * (card_right - 12)] for yy in range(status_y0, status_y1, 2)]
         ready_band = status_band(top_shot)
 
         # Printer without paper.

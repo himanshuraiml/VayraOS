@@ -461,8 +461,8 @@ impl FormState {
         ed.scroll_y = ed.scroll_y.clamp(0, max_scroll);
 
         ui.takes_text();
-        ui.canvas.round(box_r, 6, ui.theme.sidebar);
-        ui.canvas.outline(box_r, 6, ui.theme.accent);
+        ui.canvas.round(box_r, 8, ui.theme.card);
+        ui.canvas.outline(box_r, 8, ui.theme.accent);
         let clip = ui.canvas.clip();
         ui.canvas.set_clip(inner.intersect(clip));
         let start_li = ed.scroll_y as usize;
@@ -475,7 +475,7 @@ impl FormState {
         }
         ui.canvas.set_clip(clip);
 
-        if ui.main_button(Rect::new(row.right() - 104, row.y, 104, row.h), "Done", 0x25_63EB) {
+        if ui.main_button(Rect::new(row.right() - 104, row.y, 104, row.h), "Done", ui.theme.button) {
             action = MultiAction::Done;
         }
         if ui.button(Rect::new(row.right() - 216, row.y, 104, row.h), "Cancel", true) {
@@ -595,15 +595,14 @@ impl FormState {
         }
 
         let t = ui.theme;
-        ui.canvas.round(pr, 6, t.card);
-        ui.canvas.outline(pr, 6, t.border);
+        ui.canvas.shadow(pr, 8, 12, 70);
+        ui.canvas.round(pr, 8, t.raised);
+        ui.canvas.outline(pr, 8, t.border);
         for i in 0..vis {
             let idx = menu.first + i;
             let Some(opt) = menu.options.get(idx) else { break };
             let rr = Rect::new(pr.x + 2, pr.y + 2 + i as i32 * row_h, pr.w - 4, row_h);
-            if idx == menu.selected {
-                ui.canvas.round(rr, 4, t.accent_soft);
-            }
+            ui.row(rr, idx == menu.selected);
             ui.canvas.label(rr.inset(4), opt, Font::Ui, t.text);
             if ui.pressed(rr).is_some() {
                 pick = Some(idx);

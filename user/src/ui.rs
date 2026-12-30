@@ -1371,7 +1371,13 @@ impl Ui {
 
     /// Horizontal slider from 0 to 100 with a white knob. Returns whether it was released.
     pub fn slider(&mut self, r: Rect, value: &mut i32, held: &mut bool) -> bool {
-        *value = (*value).clamp(0, 100);
+        self.fine_slider(r, value, 100, held)
+    }
+
+    /// A slider from 0 to `most`, for places in long films.
+    pub fn fine_slider(&mut self, r: Rect, value: &mut i32, most: i32, held: &mut bool) -> bool {
+        let most = most.max(1);
+        *value = (*value).clamp(0, most);
         let t = self.theme;
         let track = Rect::new(r.x + 10, r.y + r.h / 2 - 3, (r.w - 20).max(1), 6);
         let mut done = false;
@@ -1388,10 +1394,10 @@ impl Ui {
             _ => None,
         };
         if let Some(x) = at {
-            *value = ((x - track.x) as i64 * 100 / track.w as i64).clamp(0, 100) as i32;
+            *value = ((x - track.x) as i64 * most as i64 / track.w as i64).clamp(0, most as i64) as i32;
         }
         let over = self.is_over(r);
-        let x = track.x + (track.w as i64 * *value as i64 / 100) as i32;
+        let x = track.x + (track.w as i64 * *value as i64 / most as i64) as i32;
         let cy = r.y + r.h / 2;
         self.canvas.round(track, 3, t.border);
         let full = Rect { w: x - track.x, ..track };

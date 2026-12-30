@@ -375,6 +375,8 @@ fn bar(d: &Desktop, tile: &mut [u32], part: Rect) {
             Some(w) => {
                 let name = if w.app == "setup" {
                     "Setup"
+                } else if w.app == "print" {
+                    "Print"
                 } else {
                     app(&w.app).map_or(w.app.as_str(), |a| a.title)
                 };
