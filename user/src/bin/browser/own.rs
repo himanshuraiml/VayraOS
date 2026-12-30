@@ -281,6 +281,13 @@ impl Browser {
 
     /// Clears saved cookies and script storage.
     pub fn clear_cookies(&mut self) {
+        // First, as open pages would write again what they had stored.
+        let with_scripts = self.tab.forget_scripts();
+        for i in 0..self.tabs.len() {
+            if i != self.now && self.tabs[i].forget_scripts() {
+                self.put_to_sleep(i); // Loaded again when somebody looks at it.
+            }
+        }
         self.jar = new_os_hal::cookies::Jar::default();
         let folder = own_file(STORE);
         let rest = if files::stat(&folder).is_ok() { trees::remove(&folder) } else { Ok(()) };
@@ -288,6 +295,9 @@ impl Browser {
             self.tab.status = e;
         } else {
             self.tab.status = "Cookies cleared".into();
+        }
+        if with_scripts {
+            self.reload();
         }
     }
 

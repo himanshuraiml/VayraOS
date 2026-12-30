@@ -372,6 +372,17 @@ impl Tab {
         !self.loading.is_empty() || !self.waiting.is_empty()
     }
 
+    /// Ends the scripts of the page and of those in it. What they stored is not saved.
+    /// Returns whether there were any.
+    pub fn forget_scripts(&mut self) -> bool {
+        let mut any = self.frames.iter_mut().fold(false, |any, f| f.forget_scripts() | any);
+        if let Some(live) = self.live.take() {
+            live.end();
+            any = true;
+        }
+        any
+    }
+
     /// Whether nothing is lost if the page is loaded again later.
     fn can_sleep(&self) -> bool {
         self.asleep || self.is_idle() && self.address.text == self.history[self.at].address

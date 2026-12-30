@@ -2775,6 +2775,11 @@ def web_scripts(tmp, start):
             go(s, f"{site.plain}/js")
             yield "the page again", shows(s, GREEN)
             yield "it knows what it kept", "visits 2 files" in s.until("[page] end", 60)
+            s.click(1256, 91)  # More
+            s.settle("web-more")
+            s.click(1106, 466)  # Clear site cookies
+            yield "an open page does not bring back what was cleared", "visits 1 files" in s.until("[page] end", 60)
+            shows(s, GREEN)
             s.click(300, 294)
             s.until("[page] endless")
             yield "a stuck script does not hold up a link", shows(s, CYAN)
