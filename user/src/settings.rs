@@ -175,6 +175,33 @@ pub fn save_volume(percent: i32) -> Outcome {
     set("volume", &format!("{percent}"))
 }
 
+/// Whether Focus mode holds back notification pop-ups.
+pub fn load_focus() -> bool {
+    get("focus").is_some_and(|v| v == "1")
+}
+
+pub fn save_focus(on: bool) -> Outcome {
+    set("focus", if on { "1" } else { "0" })
+}
+
+/// Whether the screen uses warmer colors.
+pub fn load_night_light() -> bool {
+    get("night_light").is_some_and(|v| v == "1")
+}
+
+pub fn save_night_light(on: bool) -> Outcome {
+    set("night_light", if on { "1" } else { "0" })
+}
+
+/// Screen brightness in percent, from 30 to 100.
+pub fn load_brightness() -> i32 {
+    get("brightness").and_then(|v| v.parse().ok()).map_or(100, |v: i32| v.clamp(30, 100))
+}
+
+pub fn save_brightness(percent: i32) -> Outcome {
+    set("brightness", &format!("{}", percent.clamp(30, 100)))
+}
+
 /// Whether to check for updates daily and whether to download them automatically.
 /// Fails when `/System/settings` cannot be read yet (e.g. disk locked). Both default to on.
 pub fn load_update_prefs() -> Result<(bool, bool), FileError> {

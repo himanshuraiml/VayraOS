@@ -139,6 +139,21 @@ pub const CHOOSE: &str = "--choose";
 /// Maximum number of [`APPS`] shown in the dock and launcher.
 pub const DOCK_APPS: usize = 20;
 
+/// Pages of Settings that can be opened by argument (e.g. `settings link`) and searched
+/// from the launcher: `(argument, title, icon, colors, keywords)`.
+pub const SETTINGS_PAGES: [(&str, &str, &str, (u32, u32), &str); 10] = [
+    ("link", "Sutra Link", "phone-link", (0x22_D3EE, 0x08_91B2), "devices phone laptop pair code clipboard"),
+    ("appearance", "Appearance", "appearance", (0x81_8CF8, 0x4F_46E5), "look theme dark light color"),
+    ("wallpaper", "Wallpaper", "wallpaper", (0x38_BDF8, 0x1D_4ED8), "background picture desktop"),
+    ("sound", "Sound", "audio", (0xF4_72B6, 0xDB_2777), "volume loud quiet"),
+    ("password", "Password", "lock", (0x34_D399, 0x05_9669), "lock login encryption security"),
+    ("apps", "App Permissions", "capabilities", (0x60_A5FA, 0x25_63EB), "apps access files internet privacy"),
+    ("time", "Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour keyboard language layout"),
+    ("storage", "Storage", "storage", (0x94_A3B8, 0x47_5569), "disk space free"),
+    ("update", "Software Update", "softbus", (0x38_BDF8, 0x25_63EB), "update software upgrade version download install restart"),
+    ("about", "About", "info", (0x94_A3B8, 0x47_5569), "version memory processor system name device"),
+];
+
 /// What the mouse can look like. The names are those of the brand kit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cursor {

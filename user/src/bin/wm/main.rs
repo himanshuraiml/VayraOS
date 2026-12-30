@@ -5,7 +5,11 @@
 
 extern crate alloc;
 
+mod control;
+mod draw;
 mod keys;
+mod launcher;
+mod menu;
 mod paint;
 mod panel;
 
@@ -14,11 +18,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use control::Control;
 use keys::{Keyboard, ScreenKeyboard};
+use launcher::Launcher;
+use menu::LogoMenu;
 use new_os_hal::keyboard::{read_strokes, Stroke};
 use new_os_hal::objects::QUEUE_LEN;
 use paint::Screen;
-use panel::{Panel, Tab};
+use panel::{Panel, Tab, Toast};
 use vayra_user::env::Command;
 use new_os_hal::access::allowed;
 use vayra_user::files::{FileError, FsError, Grant};
@@ -40,7 +47,8 @@ const DOCK: i32 = 72;
 const NAVIGATION: i32 = 52;
 const TITLE: i32 = 34;
 const RADIUS: i32 = 12;
-const SHADOW: i32 = 9;
+/// Covers the largest window shadow (`spread = 18`, `offset_y = 6`).
+const SHADOW: i32 = 24;
 const MIN_SIZE: (i32, i32) = (280, 220);
 /// Screens narrower than this get the phone layout.
 const PHONE_WIDTH: i32 = 600;
@@ -63,8 +71,22 @@ const MAX_BACKLOG: usize = 200;
 const LINK: u32 = 1;
 /// Label of messages from `updated`.
 const UPDATER: u32 = 2;
+/// Label of asynchronous `request::STATUS` replies from `netd`.
+const NET_STATUS: u32 = 3;
 /// Longest name of the other device in the bar.
 const MAX_PARTNER: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BarItem {
+    Logo,
+    Focus,
+    Network,
+    Volume,
+    Search,
+    Control,
+    Bell,
+    Clock,
+}
 
 pub struct Window {
     pid: u64,
@@ -217,8 +239,17 @@ pub struct Desktop {
     earlier_ended: (bool, bool),
     /// The selected app while the launcher is open.
     launcher: Option<usize>,
-    notice: Option<(String, u64)>,
+    launcher_state: Launcher,
+    notice: Option<Toast>,
     panel: Panel,
+    control: Control,
+    menu: LogoMenu,
+    focus: bool,
+    night_light: bool,
+    brightness: i32,
+    bar_hover: Option<BarItem>,
+    dock_hover: Option<usize>,
+    traffic_hover: Option<u64>,
     mouse: (i32, i32),
     cursor: Cursor,
     grab: Option<Grab>,
@@ -255,7 +286,6 @@ pub struct Desktop {
 
 /// Below the apps in the launcher.
 pub const EXITS: [&str; 3] = ["Lock", "Restart", "Shut down"];
-const EXIT: i32 = 36;
 pub const INSTALL: &str = "Install VayraOS";
 
 /// The online update server (`updated`), present only on systems with two copies.
@@ -277,7 +307,9 @@ struct Link {
     /// For Settings.
     owner: Option<Cap>,
     /// Its name while it is connected.
-    partner: Option<String>,
+    pub partner: Option<String>,
+    /// Whether this device is paired with a partner (even if currently disconnected).
+    pub paired: bool,
     /// The clipboard was changed, but the server was busy.
     unshared: bool,
     /// The app that was asked what it is doing.
@@ -393,8 +425,17 @@ fn run() -> Result<u32, String> {
         try_again_at: 0,
         earlier_ended: (false, false),
         launcher: phone.then_some(0),
+        launcher_state: Launcher::default(),
         notice: None,
         panel: Panel::default(),
+        control: Control::new(env::network().and_then(|_| clients.label(NET_STATUS).ok())),
+        menu: LogoMenu::default(),
+        focus: false,
+        night_light: false,
+        brightness: 100,
+        bar_hover: None,
+        dock_hover: None,
+        traffic_hover: None,
         grab: None,
         under_mouse: None,
         last_click: (0, 0, 0, 0),
@@ -420,6 +461,7 @@ fn run() -> Result<u32, String> {
     d.end_earlier();
     d.lock();
     d.load_settings();
+    d.ask_net_status(true);
     if d.live {
         d.start(&SETUP, &[], &[], None);
     }
@@ -475,13 +517,27 @@ fn run() -> Result<u32, String> {
             let problem = services::power(restart);
             d.show_notice(problem);
         }
-        if d.notice.as_ref().is_some_and(|(_, until)| *until <= now) {
-            d.damage_notice();
-            d.notice = None;
+        if let Some(toast) = d.notice.as_mut() {
+            if toast.until <= now {
+                d.damage_notice();
+                d.notice = None;
+            } else if toast.motion.is_active() {
+                toast.motion.tick(now);
+                d.damage_notice();
+            }
         }
+        d.control_tick(now);
+        d.panel_tick(now);
+        d.menu_tick(now);
+        d.launcher_tick(now);
         if unix_time() / 60 != minute {
             minute = unix_time() / 60;
             d.damage_bar();
+            // Check Ethernet state along with the clock so idle wake-ups stay unchanged.
+            d.ask_net_status(true);
+            if d.lock.is_some() {
+                d.screen.add_damage(d.screen.area);
+            }
         }
         d.keep_full_in_front();
         d.look_after_sleep(now);
@@ -504,7 +560,20 @@ impl Desktop {
         let mut ms = (60 - unix_time() % 60) * 1000;
         let mut until = |at: u64| ms = ms.min(at.saturating_sub(now));
         self.windows.iter().filter_map(|w| w.close_by).for_each(&mut until);
-        if let Some((_, at)) = self.notice {
+        if let Some(toast) = &self.notice {
+            until(toast.until);
+            if toast.motion.is_active() {
+                until(now + draw::FRAME_MS);
+            }
+        }
+        let animating = self.control.motion.is_active()
+            || self.panel.motion.is_active()
+            || self.menu.motion.is_active()
+            || self.launcher_state.motion.is_active();
+        if animating {
+            until(now + draw::FRAME_MS);
+        }
+        if let Some(at) = self.control_next_wait(now) {
             until(at);
         }
         for at in self.windows.iter().filter(|w| w.can_sleep()).filter_map(|w| w.hidden_at) {
@@ -525,6 +594,10 @@ impl Desktop {
         self.zone = settings::load_zone();
         self.set_theme(settings::load_theme());
         self.volume = settings::load_volume();
+        self.focus = settings::load_focus();
+        self.night_light = settings::load_night_light();
+        self.brightness = settings::load_brightness();
+        self.screen.set_color_adjust(self.brightness, self.night_light);
         self.sleep_after = settings::load_sleep_after() * 1000;
         sound::set_volume(self.volume);
         self.keyboard.load();
@@ -550,6 +623,10 @@ impl Desktop {
             }
         }
         sound::set_volume(if self.muted { 0 } else { self.volume });
+        self.damage_bar();
+        if self.control.open {
+            self.damage_control();
+        }
         let text = match (env::sound(), self.muted) {
             (None, _) => "No sound device".into(),
             (_, true) => "Sound off".into(),
@@ -563,7 +640,12 @@ impl Desktop {
     fn lock(&mut self) {
         if self.lock.is_none() && files::needs_password() {
             self.set_panel(None);
+            self.set_control(false);
+            self.set_menu(false);
             self.set_launcher(self.phone.then_some(0));
+            self.bar_hover = None;
+            self.dock_hover = None;
+            self.traffic_hover = None;
             self.release();
             self.lock = Some(Lock::default());
             self.screen.add_damage(self.screen.area);
@@ -637,26 +719,93 @@ impl Desktop {
         Rect::new(left(i), s.h - NAVIGATION, left(i + 1) - left(i), NAVIGATION)
     }
 
-    fn launcher_area(&self) -> Rect {
+    pub fn clock_button(&self) -> Rect {
+        let w = self.screen.area.w;
         if self.phone {
-            return self.work_area();
+            let text = time::clock(time::local(self.zone));
+            let cw = Font::Ui.width(&text) + 12;
+            Rect::new(w - 4 - cw, 4, cw, BAR - 8)
+        } else {
+            // Fixed desktop slot keeps the bell at (1042..1076) on 1280 px screens.
+            Rect::new(w - 198, 4, 192, BAR - 8)
         }
-        let s = self.screen.area;
-        let shown = DOCK_APPS.min(APPS.len());
-        let h = shown.div_ceil(3) as i32 * 112 + 28 + EXIT + 6;
-        Rect::new((s.w - 400) / 2, s.h - DOCK - 10 - h, 400, h)
     }
 
-    fn launcher_cell(&self, i: usize) -> Rect {
-        let r = self.launcher_area().inset(14);
-        let w = r.w / 3;
-        Rect::new(r.x + i as i32 % 3 * w, r.y + i as i32 / 3 * 112, w, 112)
+    pub fn control_button(&self) -> Rect {
+        let bell = self.bell();
+        Rect::new(bell.x - 34, 4, 32, BAR - 8)
     }
 
-    fn launcher_exit(&self, i: usize) -> Rect {
-        let r = self.launcher_area().inset(14);
-        let w = (r.w - 16) / 3;
-        Rect::new(r.x + i as i32 * (w + 8), r.bottom() - EXIT, w, EXIT)
+    pub fn search_button(&self) -> Option<Rect> {
+        (!self.phone).then(|| {
+            let ctrl = self.control_button();
+            Rect::new(ctrl.x - 34, 4, 32, BAR - 8)
+        })
+    }
+
+    pub fn volume_button(&self) -> Option<Rect> {
+        (!self.phone).then(|| {
+            let prev = self.search_button().unwrap_or_else(|| self.control_button());
+            Rect::new(prev.x - 34, 4, 32, BAR - 8)
+        })
+    }
+
+    pub fn network_button(&self) -> Rect {
+        let prev = if self.phone {
+            self.control_button()
+        } else {
+            self.volume_button().unwrap_or_else(|| self.control_button())
+        };
+        Rect::new(prev.x - 34, 4, 32, BAR - 8)
+    }
+
+    pub fn focus_button(&self) -> Option<Rect> {
+        self.focus.then(|| {
+            let net = self.network_button();
+            Rect::new(net.x - 32, 4, 30, BAR - 8)
+        })
+    }
+
+    pub fn bar_left_icon_edge(&self) -> i32 {
+        self.focus_button().unwrap_or_else(|| self.network_button()).x
+    }
+
+    pub fn bar_opens_control(&self, x: i32, y: i32) -> bool {
+        self.control_button().contains(x, y)
+            || self.network_button().contains(x, y)
+            || self.volume_button().is_some_and(|r| r.contains(x, y))
+            || self.focus_button().is_some_and(|r| r.contains(x, y))
+    }
+
+    fn bar_item_at(&self, x: i32, y: i32) -> Option<BarItem> {
+        if y < 0 || y >= BAR {
+            return None;
+        }
+        if self.logo_button().contains(x, y) {
+            return Some(BarItem::Logo);
+        }
+        if self.clock_button().contains(x, y) {
+            return Some(BarItem::Clock);
+        }
+        if self.bell().contains(x, y) {
+            return Some(BarItem::Bell);
+        }
+        if self.control_button().contains(x, y) {
+            return Some(BarItem::Control);
+        }
+        if self.search_button().is_some_and(|r| r.contains(x, y)) {
+            return Some(BarItem::Search);
+        }
+        if self.volume_button().is_some_and(|r| r.contains(x, y)) {
+            return Some(BarItem::Volume);
+        }
+        if self.network_button().contains(x, y) {
+            return Some(BarItem::Network);
+        }
+        if self.focus_button().is_some_and(|r| r.contains(x, y)) {
+            return Some(BarItem::Focus);
+        }
+        None
     }
 
     fn leave(&mut self, i: usize) {
@@ -674,21 +823,24 @@ impl Desktop {
     fn close_all(&mut self, restart: bool) {
         self.leaving = Some(restart);
         self.set_launcher(None);
+        self.set_control(false);
+        self.set_menu(false);
+        self.set_panel(None);
         // The one in front is asked last, so that it stays there if it has a question.
         for i in 0..self.windows.len() {
             self.close(i);
         }
     }
 
-    fn notice_area(&self, text: &str) -> Rect {
-        let w = (Font::Ui.width(text) + 40).min(self.screen.area.w - 16);
-        Rect::new((self.screen.area.w - w) / 2, BAR + 10, w, 40)
-    }
-
     fn damage_bar(&mut self) {
         self.screen.add_damage(Rect::new(0, 0, self.screen.area.w, BAR));
-        let s = self.screen.area;
-        self.screen.add_damage(Rect::new(0, s.h - DOCK, s.w, DOCK));
+    }
+
+    fn damage_dock(&mut self) {
+        if !self.phone {
+            let s = self.screen.area;
+            self.screen.add_damage(Rect::new(0, s.h - DOCK - 38, s.w, DOCK + 38));
+        }
     }
 
     fn damage_window(&mut self, i: usize) {
@@ -698,9 +850,7 @@ impl Desktop {
     }
 
     fn damage_notice(&mut self) {
-        if let Some((text, _)) = &self.notice {
-            self.screen.add_damage(self.notice_area(text));
-        }
+        self.screen.add_damage(self.toast_damage_rect());
     }
 
     /// Something that is worth seeing later, too.
@@ -710,15 +860,24 @@ impl Desktop {
 
     /// `from`: the app that says it, if it is not the desktop.
     fn notify(&mut self, from: String, pid: u64, text: String) {
-        self.show_briefly(if from.is_empty() { text.clone() } else { format!("{from}: {text}") });
+        // Focus mode suppresses pop-ups while still keeping notices behind the bell.
+        if !self.focus {
+            self.show_toast(from.clone(), pid, text.clone());
+        }
         self.panel.remember(from, pid, text);
         self.damage_panel();
     }
 
+    fn show_toast(&mut self, from: String, pid: u64, text: String) {
+        let mut motion = draw::Motion::default();
+        motion.start(time_ms());
+        self.damage_notice();
+        self.notice = Some(Toast { from, pid, text, until: time_ms() + NOTICE_MS, motion });
+        self.damage_notice();
+    }
+
     fn show_briefly(&mut self, text: String) {
-        self.damage_notice();
-        self.notice = Some((text, time_ms() + NOTICE_MS));
-        self.damage_notice();
+        self.show_toast(String::new(), 0, text);
     }
 
     // --- Windows ---
@@ -734,7 +893,7 @@ impl Desktop {
     }
 
     fn update_focus(&mut self) {
-        let is_covered = self.launcher.is_some() || self.panel.open.is_some();
+        let is_covered = self.launcher.is_some() || self.panel.open.is_some() || self.control.open || self.menu.open;
         let top = self.top().map(|w| w.pid).filter(|_| !is_covered);
         if top == self.focused {
             return;
@@ -747,17 +906,21 @@ impl Desktop {
         }
         self.focused = top;
         self.damage_bar();
+        self.damage_dock();
     }
 
     /// Shows a window in front of all others.
     fn raise(&mut self, i: usize) {
         self.set_launcher(None);
         self.set_panel(None);
+        self.set_control(false);
+        self.set_menu(false);
         self.windows[i].minimized = false;
         let w = self.windows.remove(i);
         self.windows.push(w);
         self.damage_window(self.windows.len() - 1);
         self.damage_bar();
+        self.damage_dock();
     }
 
     /// Puts a window behind all others.
@@ -766,6 +929,7 @@ impl Desktop {
         let w = self.windows.remove(i);
         self.windows.insert(0, w);
         self.damage_bar();
+        self.damage_dock();
     }
 
     fn minimize(&mut self, i: usize) {
@@ -856,6 +1020,7 @@ impl Desktop {
             let _ = unsafe { unmap(w.pixels) };
         }
         self.damage_bar();
+        self.damage_dock();
         if self.phone && self.windows.is_empty() {
             self.set_launcher(Some(0));
         }
@@ -929,9 +1094,15 @@ impl Desktop {
         self.set_launcher(None);
         let info = app(name)?;
         let mut single = self.phone && args.is_empty()
-            || matches!(info.name, "settings" | "calc" | "activity")
-            || args.is_empty() && matches!(info.name, "music" | "video");
+            || matches!(info.name, "calc" | "activity")
+            || args.is_empty() && matches!(info.name, "settings" | "music" | "video");
         single &= state.is_none();
+        if info.name == "settings" && !args.is_empty() {
+            // Reopen Settings directly on the requested page without duplicating it.
+            if let Some(i) = self.windows.iter().rposition(|w| w.app == "settings") {
+                self.close(i);
+            }
+        }
         if let Some(i) = self.windows.iter().rposition(|w| single && w.app == name) {
             self.raise(i);
             return None;
@@ -1143,7 +1314,7 @@ impl Desktop {
     fn keep_full_in_front(&mut self) {
         let last = self.windows.len().saturating_sub(1);
         // Others give way.
-        while let Some(i) = self.windows.iter().position(|w| w.full && !w.is_setup).filter(|i| *i != last || self.launcher.is_some() || self.panel.open.is_some()) {
+        while let Some(i) = self.windows.iter().position(|w| w.full && !w.is_setup).filter(|i| *i != last || self.launcher.is_some() || self.panel.open.is_some() || self.control.open || self.menu.open) {
             self.set_full(i, false);
         }
         if let Some(i) = self.windows.iter().position(|w| w.full).filter(|i| *i != last) {
@@ -1158,7 +1329,8 @@ impl Desktop {
         if !self.live || self.is_full() {
             return None;
         }
-        let right = self.link_chip().map_or(self.keyboard_chip().unwrap_or(self.bell()).x, |c| c.0.x) - 8;
+        let fallback = self.keyboard_chip().map_or_else(|| self.bar_left_icon_edge(), |k| k.x);
+        let right = self.link_chip().map_or(fallback, |c| c.0.x) - 8;
         let w = Font::Ui.width(INSTALL) + 24;
         Some(Rect::new(right - w, 4, w, BAR - 8))
     }
@@ -1169,21 +1341,6 @@ impl Desktop {
             link.name = name;
             link.subscribe();
         }
-    }
-
-    fn set_launcher(&mut self, selected: Option<usize>) {
-        if selected.is_some() {
-            self.set_panel(None);
-        }
-        if self.launcher != selected {
-            self.launcher = selected;
-            self.screen.add_damage(self.launcher_area());
-            self.damage_bar();
-        }
-    }
-
-    fn toggle_launcher(&mut self) {
-        self.set_launcher(if self.launcher.is_some() { None } else { Some(0) });
     }
 
     // --- Messages from apps ---
@@ -1274,6 +1431,10 @@ impl Desktop {
             (request::VOLUME, ..) if self.is_app(sender, "Settings") => {
                 (self.volume, self.muted) = (a.clamp(0, 100), false);
                 sound::set_volume(self.volume);
+                self.damage_bar();
+                if self.control.open {
+                    self.damage_control();
+                }
             }
             (request::KEYBOARD, ..) if self.is_system_app(sender) => {
                 self.keyboard.load();
@@ -1414,6 +1575,7 @@ impl Desktop {
         self.ask_size(self.windows.len() - 1);
         self.set_launcher(None);
         self.damage_bar();
+        self.damage_dock();
     }
 
     fn new_content(&mut self, i: usize, memory: Cap, (cw, ch): (i32, i32)) {
@@ -1439,6 +1601,12 @@ impl Desktop {
             LINK => self.link_event(m, from.cap),
             UPDATER => {
                 self.update_event(m);
+                if let Some(cap) = from.cap {
+                    let _ = cap.close();
+                }
+            }
+            NET_STATUS => {
+                self.handle_net_status(m);
                 if let Some(cap) = from.cap {
                     let _ = cap.close();
                 }
@@ -1519,6 +1687,7 @@ impl Desktop {
         self.mouse = to;
         self.screen.add_damage(self.cursor_area());
         let (x, y) = to;
+        self.update_hovers(x, y);
         let work = self.work_area();
         match self.grab {
             None => self.tell_motion(),
@@ -1553,10 +1722,73 @@ impl Desktop {
         }
     }
 
+    fn update_hovers(&mut self, x: i32, y: i32) {
+        if self.lock.is_some() || self.is_full() {
+            return;
+        }
+        let bar_hover = self.bar_item_at(x, y);
+        if bar_hover != self.bar_hover {
+            self.bar_hover = bar_hover;
+            self.damage_bar();
+        }
+        let dock_hover = if !self.phone
+            && self.launcher.is_none()
+            && self.panel.open.is_none()
+            && !self.control.open
+            && !self.menu.open
+            && self.dock_area().contains(x, y)
+        {
+            let shown = DOCK_APPS.min(APPS.len());
+            (0..=shown).find(|i| self.dock_icon(*i).contains(x, y))
+        } else {
+            None
+        };
+        if dock_hover != self.dock_hover {
+            self.dock_hover = dock_hover;
+            self.damage_dock();
+        }
+        let traffic_hover = if !self.phone
+            && self.launcher.is_none()
+            && self.panel.open.is_none()
+            && !self.control.open
+            && !self.menu.open
+        {
+            self.window_at(x, y, 0).and_then(|i| {
+                let w = &self.windows[i];
+                if w.full {
+                    return None;
+                }
+                let group = Rect::new(w.frame.x + 9, w.frame.y + 4, 66, TITLE - 8);
+                group.contains(x, y).then_some(w.pid)
+            })
+        } else {
+            None
+        };
+        if traffic_hover != self.traffic_hover {
+            for pid in [self.traffic_hover, traffic_hover].into_iter().flatten() {
+                if let Some(i) = self.find(pid) {
+                    let f = self.windows[i].frame;
+                    self.screen.add_damage(Rect::new(f.x + 8, f.y + 4, 70, TITLE - 8));
+                }
+            }
+            self.traffic_hover = traffic_hover;
+        }
+        self.control_hover(x, y);
+        self.panel_hover(x, y);
+        self.menu_hover(x, y);
+        self.launcher_hover(x, y);
+    }
+
     /// The window whose content is under the mouse.
     fn content_here(&self) -> Option<usize> {
         let (x, y) = self.mouse;
-        if self.lock.is_some() || self.launcher.is_some() || self.panel_covers(x, y) || !self.is_full() && !self.work_area().contains(x, y) {
+        if self.lock.is_some()
+            || self.launcher.is_some()
+            || self.panel_covers(x, y)
+            || self.control_covers(x, y)
+            || self.menu_covers(x, y)
+            || !self.is_full() && !self.work_area().contains(x, y)
+        {
             return None;
         }
         self.window_at(x, y, 0).filter(|i| self.windows[*i].content_area(self.phone).contains(x, y))
@@ -1595,7 +1827,11 @@ impl Desktop {
             Some(Grab::Content(_)) => return self.cursor,
             None => {}
         }
-        let is_covered = self.lock.is_some() || self.launcher.is_some() || self.panel_covers(x, y);
+        let is_covered = self.lock.is_some()
+            || self.launcher.is_some()
+            || self.panel_covers(x, y)
+            || self.control_covers(x, y)
+            || self.menu_covers(x, y);
         if is_covered || !self.is_full() && !self.work_area().contains(x, y) {
             return Cursor::Default;
         }
@@ -1650,6 +1886,9 @@ impl Desktop {
         if self.panel.open.is_some() {
             return self.panel_wheel(steps);
         }
+        if self.control.open || self.menu.open {
+            return;
+        }
         let (x, y) = self.mouse;
         if self.launcher.is_none() && (self.is_full() || self.work_area().contains(x, y)) {
             if let Some(i) = self.window_at(x, y, 0) {
@@ -1663,6 +1902,7 @@ impl Desktop {
     }
 
     fn release(&mut self) {
+        self.control_release();
         if let Some(Grab::Content(pid)) = self.grab.take() {
             self.send_mouse(pid, event::MOUSE_UP, 0);
         }
@@ -1694,7 +1934,23 @@ impl Desktop {
             self.grab = Some(Grab::Content(pid));
             return self.send_mouse(pid, event::MOUSE_DOWN, clicks);
         }
+        if self.toast_press(x, y) {
+            return;
+        }
+        let had_overlay = self.panel.open.is_some() || self.control.open || self.menu.open;
+        if self.menu_press(x, y) {
+            return;
+        }
+        if self.control_press(x, y) {
+            return;
+        }
         if self.panel_press(x, y) {
+            return;
+        }
+        if self.search_button().is_some_and(|r| r.contains(x, y)) {
+            return self.toggle_launcher();
+        }
+        if had_overlay {
             return;
         }
         if self.phone && y >= self.screen.area.h - NAVIGATION {
@@ -1730,17 +1986,7 @@ impl Desktop {
         if self.link_chip().is_some_and(|(r, _)| r.contains(x, y)) {
             return self.continue_elsewhere();
         }
-        if self.launcher.is_some() {
-            let shown = DOCK_APPS.min(APPS.len());
-            match (0..shown).find(|i| self.launcher_cell(*i).contains(x, y)) {
-                Some(i) => self.launch(APPS[i].name, &[], &[]),
-                None if (0..EXITS.len()).any(|i| self.launcher_exit(i).contains(x, y)) => {
-                    let i = (0..EXITS.len()).find(|i| self.launcher_exit(*i).contains(x, y));
-                    self.leave(i.unwrap_or(0));
-                }
-                None if self.phone || self.launcher_area().contains(x, y) => {}
-                None => self.set_launcher(None),
-            }
+        if self.launcher_press(x, y) {
             return;
         }
         if !self.work_area().contains(x, y) {
@@ -1816,22 +2062,31 @@ impl Desktop {
         match code {
             keys::SPACE if self.super_held => {
                 self.set_launcher(None);
+                self.set_control(false);
+                self.set_menu(false);
                 return self.change_keyboard();
             }
             keys::K if self.super_held => {
                 self.set_launcher(None);
+                self.set_control(false);
+                self.set_menu(false);
                 self.keys.always = !self.keys.shown;
                 self.keys.hidden = self.keys.shown;
                 return;
             }
             _ if is_setup => {}
             keys::SUPER => return self.toggle_launcher(),
+            keys::S if self.super_held => return self.toggle_control(),
             keys::L if self.super_held => {
                 self.set_launcher(None);
+                self.set_control(false);
+                self.set_menu(false);
                 return self.lock();
             }
             keys::C if self.super_held => {
                 self.set_launcher(None);
+                self.set_control(false);
+                self.set_menu(false);
                 return self.continue_elsewhere();
             }
             keys::V if self.super_held => return self.toggle_panel(Tab::Clips),
@@ -1845,30 +2100,19 @@ impl Desktop {
             }
             _ => {}
         }
+        if self.menu.open {
+            return self.menu_key(code);
+        }
+        if self.control.open {
+            return self.control_key(code);
+        }
         if self.panel.open.is_some() {
             return self.panel_key(code);
         }
-        if let Some(selected) = self.launcher {
-            let shown = DOCK_APPS.min(APPS.len());
-            let last = shown - 1;
-            let to = match code {
-                key::ENTER if selected > last => return self.leave(selected - shown),
-                key::ENTER => return self.launch(APPS[selected].name, &[], &[]),
-                key::ESC if !self.phone => None,
-                key::LEFT => Some(selected.saturating_sub(1)),
-                key::RIGHT => Some((selected + 1).min(last + EXITS.len())),
-                key::UP if selected > last => Some((selected - shown + last / 3 * 3).min(last)),
-                key::UP => Some(if selected >= 3 { selected - 3 } else { selected }),
-                key::DOWN => Some(match selected {
-                    s if s + 3 <= last => s + 3,
-                    s if s <= last => shown + s % 3,
-                    s => s,
-                }),
-                _ => Some(selected),
-            };
-            return self.set_launcher(to);
-        }
         let (text, modifiers) = self.keyboard.types(code);
+        if let Some(selected) = self.launcher {
+            return self.launcher_key(code, &text, selected);
+        }
         while self.top().is_some() {
             let last = self.windows.len() - 1;
             if text.is_empty() {
@@ -1906,6 +2150,7 @@ fn start_link(clients: Cap, phone: bool) -> Option<Link> {
         sender: link::grant(role::SENDER),
         owner: link::grant(role::OWNER),
         partner: None,
+        paired: false,
         unshared: false,
         asked: None,
     };
@@ -1951,9 +2196,14 @@ impl Desktop {
         let (Some((&op, data)), Some(link)) = (m.split_first(), &mut self.link) else { return };
         match (op, cap) {
             (link::event::CONNECTED, _) => {
-                let name = title(data.get(1..).unwrap_or(&[])).chars().take(MAX_PARTNER).collect();
+                let name: String = title(data.get(1..).unwrap_or(&[])).chars().take(MAX_PARTNER).collect();
+                link.paired = !name.is_empty();
                 link.partner = (data.first() == Some(&1)).then_some(name);
                 self.damage_bar();
+                if self.control.open {
+                    self.damage_control();
+                }
+                self.ask_net_status(false);
             }
             (link::event::NOTICE, _) => self.show_notice(title(data)),
             (link::event::SHARED, Some(memory)) => {
@@ -2004,7 +2254,7 @@ impl Desktop {
             (true, true) => "Continue".into(),
             (true, false) => format!("Continue on {name}"),
         };
-        let right = self.keyboard_chip().unwrap_or(self.bell()).x - 8;
+        let right = self.keyboard_chip().map_or_else(|| self.bar_left_icon_edge(), |k| k.x) - 8;
         let w = Font::Ui.width(&text) + 34;
         Some((Rect::new(right - w, 4, w, BAR - 8), text))
     }
@@ -2073,9 +2323,18 @@ impl Desktop {
 
     fn lock_card(&self) -> Rect {
         let s = self.screen.area;
-        let w = 360.min(s.w - 32);
+        let w = 320.min(s.w - 32);
         let bottom = if self.keys.shown { self.keys_area().y } else { s.h };
-        Rect::new((s.w - w) / 2, (bottom / 2 - 130).max(4), w, 220)
+        let h = 200;
+        // Sit below the middle when there is room, staying above the screen keyboard.
+        let y = (bottom / 2 + 20).min(bottom - h - 16).max((bottom / 2 - 40).max(8));
+        Rect::new((s.w - w) / 2, y, w, h)
+    }
+
+    fn lock_field(&self) -> Rect {
+        let card = self.lock_card();
+        let fw = 240.min(card.w - 24);
+        Rect::new(card.x + (card.w - fw) / 2, card.y + 116, fw, 38)
     }
 }
 

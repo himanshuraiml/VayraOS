@@ -57,20 +57,30 @@ const GROUPS: [(&str, &[Place]); 4] = [
 ];
 
 impl Place {
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    fn from_arg(arg: &str) -> Option<Self> {
+        let all = [
+            Self::Link,
+            Self::Appearance,
+            Self::Wallpaper,
+            Self::Sound,
+            Self::Password,
+            Self::Apps,
+            Self::Time,
+            Self::Storage,
+            Self::Update,
+            Self::About,
+        ];
+        all.into_iter().find(|p| windows::SETTINGS_PAGES[p.index()].0.eq_ignore_ascii_case(arg))
+    }
+
     /// The title, the icon with its colors, and what else it is found by.
     const fn info(self) -> (&'static str, &'static str, (u32, u32), &'static str) {
-        match self {
-            Self::Link => ("Sutra Link", "phone-link", (0x22_D3EE, 0x08_91B2), "devices phone laptop pair code clipboard"),
-            Self::Appearance => ("Appearance", "appearance", (0x81_8CF8, 0x4F_46E5), "look theme dark light color"),
-            Self::Wallpaper => ("Wallpaper", "wallpaper", (0x38_BDF8, 0x1D_4ED8), "background picture desktop"),
-            Self::Sound => ("Sound", "audio", (0xF4_72B6, 0xDB_2777), "volume loud quiet"),
-            Self::Password => ("Password", "lock", (0x34_D399, 0x05_9669), "lock login encryption security"),
-            Self::Apps => ("App Permissions", "capabilities", (0x60_A5FA, 0x25_63EB), "apps access files internet privacy"),
-            Self::Time => ("Date & Time", "clock", (0xFB_923C, 0xEA_580C), "zone clock hour keyboard language layout"),
-            Self::Storage => ("Storage", "storage", (0x94_A3B8, 0x47_5569), "disk space free"),
-            Self::Update => ("Software Update", "softbus", (0x38_BDF8, 0x25_63EB), "update software upgrade version download install restart"),
-            Self::About => ("About", "info", (0x94_A3B8, 0x47_5569), "version memory processor system name device"),
-        }
+        let (_, title, icon, colors, words) = windows::SETTINGS_PAGES[self.index()];
+        (title, icon, colors, words)
     }
 }
 
@@ -145,6 +155,9 @@ fn main(_: u64) -> u32 {
         update_auto_check: settings::load_update_check(),
         update_auto_download: settings::load_update_download(),
     };
+    if let Some(place) = env::args().get(1).and_then(|a| Place::from_arg(a)) {
+        app.go(place);
+    }
     ui::run("settings", (860, 580), None, &mut app)
 }
 
